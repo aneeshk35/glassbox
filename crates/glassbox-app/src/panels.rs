@@ -1786,17 +1786,8 @@ fn captions(map: &TimeMap, now_ms: u64) -> Vec<(f32, String)> {
 /// The hover readout of the track: when, what started there and what failed, e.g.
 /// `2m 10s ago · 3 Edit, 1 Bash (failed: cargo build)`, then one line per call running across
 /// that time (`spans`).
-fn readout_text(
-    ago_ms: u64,
-    counts: &[(String, u32)],
-    failed: &[&str],
-    spans: &[String],
-) -> String {
-    let mut s = if ago_ms < 1000 {
-        "now".to_owned()
-    } else {
-        format!("{} ago", crate::activity::format_duration(ago_ms))
-    };
+fn readout_text(when: &str, counts: &[(String, u32)], failed: &[&str], spans: &[String]) -> String {
+    let mut s = when.to_owned();
     if counts.is_empty() {
         if spans.is_empty() {
             s.push_str(" \u{b7} no tool calls");
@@ -1824,6 +1815,20 @@ fn readout_text(
         s.push_str(span);
     }
     s
+}
+
+/// When a hovered moment was: "now" within a second, else its time of day and how long ago,
+/// e.g. `14:02:10 · 2m 10s ago`.
+fn when_label(ago_ms: u64, ts_ms: u64) -> String {
+    if ago_ms < 1000 {
+        "now".to_owned()
+    } else {
+        format!(
+            "{} \u{b7} {} ago",
+            crate::activity::clock_hms(ts_ms),
+            crate::activity::format_duration(ago_ms)
+        )
+    }
 }
 
 /// The hover readout at `x` on the track (see [`readout_text`]) and where its ghost cursor
@@ -1896,7 +1901,12 @@ fn readout(model: &Model, cache: &TrackCache, x: f32, now_ms: u64) -> (f32, Stri
             }
         })
         .collect();
-    let text = readout_text(now_ms.saturating_sub(ts), &counts, &failed, &spans);
+    let text = readout_text(
+        &when_label(now_ms.saturating_sub(ts), ts),
+        &counts,
+        &failed,
+        &spans,
+    );
     (cursor, text)
 }
 
@@ -3072,16 +3082,24 @@ mod tests {
         assert_eq!(live_label(850, 1, None), "850 ms \u{b7} 1 event");
         assert_eq!(
             readout_text(
-                130_000,
+                "14:02:10",
                 &[("Edit".into(), 3), ("Bash".into(), 1)],
                 &["cargo build"],
                 &[]
             ),
-            "2m 10s ago \u{b7} 3 Edit, 1 Bash (failed: cargo build)"
+            "14:02:10 \u{b7} 3 Edit, 1 Bash (failed: cargo build)"
         );
-        assert_eq!(readout_text(200, &[], &[], &[]), "now \u{b7} no tool calls");
         assert_eq!(
-            readout_text(200, &[], &[], &["running: cargo test \u{b7} 2m 40s".into()]),
+            readout_text("now", &[], &[], &[]),
+            "now \u{b7} no tool calls"
+        );
+        assert_eq!(
+            readout_text(
+                "now",
+                &[],
+                &[],
+                &["running: cargo test \u{b7} 2m 40s".into()]
+            ),
             "now\nrunning: cargo test \u{b7} 2m 40s"
         );
         let many: Vec<(String, u32)> = ["A", "B", "C", "D", "E"]
@@ -3089,9 +3107,13 @@ mod tests {
             .map(|n| ((*n).to_owned(), 2))
             .collect();
         assert_eq!(
-            readout_text(5_000, &many, &["x", "y"], &[]),
+            readout_text("5.0 s ago", &many, &["x", "y"], &[]),
             "5.0 s ago \u{b7} 2 A, 2 B, 2 C, 4 more (2 failed, last: y)"
         );
+        assert_eq!(when_label(200, 0), "now");
+        let when = when_label(130_000, 1_700_000_000_000);
+        assert!(when.ends_with(" \u{b7} 2m 10s ago"), "{when}");
+        assert_eq!(when.matches(':').count(), 2, "{when}");
     }
 
     #[test]

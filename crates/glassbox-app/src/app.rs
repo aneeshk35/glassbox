@@ -1599,6 +1599,7 @@ impl GlassBoxApp {
                     self.mark_settings_dirty();
                 }
                 SettingsAction::Follow(f) => self.code.follow = f,
+                SettingsAction::Redock => self.hud_free = false,
                 SettingsAction::UsageReceiver(on) => {
                     self.settings.usage_receiver_enabled = on;
                     self.set_usage_receiver(on);
@@ -1924,7 +1925,13 @@ impl eframe::App for GlassBoxApp {
                         );
                     }
                     if tier == Tier::Strip {
-                        let used = hud::state_card(ui, central, shown, &mut fx);
+                        let used = hud::state_card(
+                            ui,
+                            central,
+                            shown,
+                            &mut fx,
+                            Some((view, &mut self.session_filter)),
+                        );
                         central.min.y = (central.min.y + used + margin).min(central.max.y);
                     }
 
@@ -2202,6 +2209,21 @@ impl GlassBoxApp {
 
     pub(crate) fn test_open_settings(&mut self) {
         self.settings_ui.open = true;
+    }
+
+    /// Test hook: the settings as edited so far.
+    pub(crate) fn test_settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Test hook: the HUD was dragged off its corner (it no longer docks).
+    pub(crate) fn test_set_hud_free(&mut self, free: bool) {
+        self.hud_free = free;
+    }
+
+    /// Test hook: whether the HUD floats where it was dropped.
+    pub(crate) fn test_hud_free(&self) -> bool {
+        self.hud_free
     }
 
     /// Test hook: posts a notice (as if something failed).

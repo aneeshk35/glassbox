@@ -9,7 +9,7 @@ use egui::{Color32, CornerRadius, Sense, Stroke, vec2};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
-use crate::settings::{GraphicsSetting, ReduceMotionSetting, Settings};
+use crate::settings::{Corner, Density, GraphicsSetting, ReduceMotionSetting, Settings};
 use crate::theme;
 
 /// A part of the settings window that can be opened directly.
@@ -105,6 +105,8 @@ pub enum SettingsAction {
     Follow(bool),
     /// Start or stop the usage receiver.
     UsageReceiver(bool),
+    /// The HUD corner was picked: dock there again, even after a free drag.
+    Redock,
 }
 
 /// Section heading; scrolls itself into view when it is the requested section.
@@ -132,6 +134,16 @@ fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             add(ui);
         });
+}
+
+/// "0 s" / "45 s" / "2 min" / "2 min 30 s", for duration sliders.
+fn fmt_secs(v: f64) -> String {
+    let s = v.max(0.0).round() as u64;
+    match (s / 60, s % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -219,6 +231,15 @@ pub fn settings_window(
                                 "Follow system reads the animation setting on Windows only; here it keeps motion on.",
                             );
                         }
+                        egui::ComboBox::from_label("Feed density")
+                            .selected_text(settings.density.label())
+                            .show_ui(ui, |ui| {
+                                for d in Density::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut settings.density, d, d.label())
+                                        .changed();
+                                }
+                            });
                         changed |= ui
                             .add(
                                 egui::Slider::new(
@@ -232,6 +253,51 @@ pub fn settings_window(
                             .changed();
                     });
 
+                    heading(ui, theme::icon::BELL, "Alerts", false);
+                    group(ui, |ui| {
+                        changed |= ui
+                            .checkbox(&mut settings.dnd, "Do not disturb (no alerts at all)")
+                            .changed();
+                        ui.add_enabled_ui(!settings.dnd, |ui| {
+                            changed |= ui
+                                .checkbox(
+                                    &mut settings.alert_permission,
+                                    "When Claude needs permission or your input",
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut settings.alert_done, "When a long turn finishes")
+                                .changed();
+                            ui.add_enabled_ui(settings.alert_done, |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut settings.flash_done_after_s,
+                                            0..=600,
+                                        )
+                                        .step_by(5.0)
+                                        .custom_formatter(|v, _| fmt_secs(v))
+                                        .text("Long means at least"),
+                                    )
+                                    .changed();
+                            });
+                            changed |= ui
+                                .checkbox(&mut settings.alert_error, "When a turn ends in an error")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut settings.alert_sound, "Play a sound")
+                                .changed();
+                        });
+                        hint(
+                            ui,
+                            if cfg!(windows) {
+                                "Alerts glow the window edge and flash the taskbar; they never take focus."
+                            } else {
+                                "Alerts glow the window edge; taskbar flashes and sounds are Windows-only for now."
+                            },
+                        );
+                    });
+
                     heading(ui, theme::icon::PICTURE_IN_PICTURE, "HUD overlay", false);
                     group(ui, |ui| {
                         changed |= ui
@@ -243,9 +309,44 @@ pub fn settings_window(
                                     &mut settings.hud_opacity,
                                     Settings::MIN_HUD_OPACITY..=1.0,
                                 )
-                                .text("Opacity"),
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                .text("Resting opacity"),
                             )
                             .changed();
+                        egui::ComboBox::from_label("Dock corner")
+                            .selected_text(settings.hud_corner.label())
+                            .show_ui(ui, |ui| {
+                                for c in Corner::ALL {
+                                    if ui
+                                        .selectable_value(&mut settings.hud_corner, c, c.label())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                        out.push(SettingsAction::Redock);
+                                    }
+                                }
+                            });
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.hud_expanded_on_hover,
+                                "Expand into a card on hover",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.hud_click_through,
+                                "Click-through (clicks reach the windows below)",
+                            )
+                            .changed();
+                        if settings.hud_click_through {
+                            hint(
+                                ui,
+                                &format!(
+                                    "Leave the HUD with {} while it ignores the mouse.",
+                                    HotkeyAction::ToggleHud.binding()
+                                ),
+                            );
+                        }
                     });
 
                     heading(ui, theme::icon::CUBE, "Graphics", false);
@@ -708,6 +809,15 @@ fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(fmt_secs(0.0), "0 s");
+        assert_eq!(fmt_secs(45.0), "45 s");
+        assert_eq!(fmt_secs(60.0), "1 min");
+        assert_eq!(fmt_secs(150.0), "2 min 30 s");
+        assert_eq!(fmt_secs(-3.0), "0 s");
+    }
 
     #[test]
     fn open_at_scrolls_once_the_window_exists() {

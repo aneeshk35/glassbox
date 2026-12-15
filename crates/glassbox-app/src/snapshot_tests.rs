@@ -3288,3 +3288,56 @@ fn timeline_long_running_call() {
         save(&mut h, &format!("timeline_long_running_{name}"));
     }
 }
+
+/// The Alerts and HUD settings are editable: Do not disturb greys out the alert choices,
+/// click-through explains how to leave the HUD, and picking a dock corner docks a HUD that was
+/// dragged off its corner. Runs without a GPU (the settings window is plain egui).
+#[test]
+fn alert_and_hud_settings_are_editable() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = build_harness(1000.0, 2000.0, 1.0, data.path(), Settings::default(), false);
+    h.state_mut().test_open_settings();
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "settings_alerts_hud_1000x2000");
+    let finishes = "When a long turn finishes";
+    assert!(!h.get_by_label(finishes).accesskit_node().is_disabled());
+    h.get_by_label("Do not disturb (no alerts at all)").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_settings().dnd, "the checkbox turns DND on");
+    assert!(
+        h.get_by_label(finishes).accesskit_node().is_disabled(),
+        "alert choices are greyed out while DND is on"
+    );
+
+    assert!(h.query_by_label_contains("Leave the HUD with").is_none());
+    h.get_by_label("Click-through (clicks reach the windows below)")
+        .click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_settings().hud_click_through);
+    assert!(
+        h.query_by_label_contains("Leave the HUD with Ctrl+Alt+H")
+            .is_some(),
+        "click-through says how to get out"
+    );
+
+    h.state_mut().test_set_hud_free(true);
+    h.get_by_label("Dock corner").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Bottom left").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_settings().hud_corner,
+        crate::settings::Corner::BottomLeft
+    );
+    assert!(!h.state().test_hud_free(), "picking a corner docks the HUD");
+}

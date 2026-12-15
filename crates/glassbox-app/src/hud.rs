@@ -816,7 +816,16 @@ fn says_state(headline: &str, state_word: &str) -> bool {
 /// The strip's state card at the top of `rect` (in place of the header): the state pill with the
 /// plan caption beside it, then the headline wrapped on up to two lines. Returns the height it
 /// took ([`STATE_CARD_H`], less in a shorter rect).
-pub fn state_card(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) -> f32 {
+///
+/// With `picker` (the model and the session filter) and room for it, a two-letter session
+/// picker sits left of the gear: the strip has no header, and it is the only way to switch.
+pub fn state_card(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    g: &Glance,
+    fx: &mut FrameCtx,
+    picker: Option<(&Model, &mut Option<glassbox_core::event::SessionKey>)>,
+) -> f32 {
     let h = STATE_CARD_H.min(rect.height()).max(0.0);
     let card = Rect::from_min_size(rect.min, vec2(rect.width(), h));
     if card.width() < 24.0 || card.height() < theme::PILL_H {
@@ -831,11 +840,19 @@ pub fn state_card(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) 
         vec2(theme::CONTROL_H + 2.0, theme::CONTROL_H),
     );
     let show_gear = inner.width() >= 200.0;
-    let pill_max = if show_gear {
-        gear.min.x - theme::GAP - inner.min.x
-    } else {
-        inner.width()
+    let picker_w = crate::header::MONOGRAM_PICKER_W;
+    let picker = picker.filter(|(m, _)| !m.sessions().is_empty() && inner.width() >= 260.0);
+    let right_edge = match (&picker, show_gear) {
+        (Some(_), true) => gear.min.x - theme::GAP - picker_w,
+        (Some(_), false) => inner.max.x - picker_w,
+        (None, true) => gear.min.x,
+        (None, false) => inner.max.x + theme::GAP,
     };
+    let pill_max = (right_edge - theme::GAP - inner.min.x).max(0.0);
+    if let Some((model, filter)) = picker {
+        let at = pos2(right_edge, inner.min.y + theme::CONTROL_H / 2.0);
+        crate::header::session_picker(ui, model, filter, at, picker_w);
+    }
     let pill_w = glance::pill_width(&painter, g, true)
         .max(glance::MIN_PILL_W)
         .min(pill_max)

@@ -76,7 +76,7 @@ const MONOGRAM_W: f32 = 520.0;
 /// Width from which the stats are shown.
 const STATS_W: f32 = 1100.0;
 /// Width of the monogram session picker.
-const MONOGRAM_PICKER_W: f32 = 52.0;
+pub(crate) const MONOGRAM_PICKER_W: f32 = 52.0;
 /// Inner width below which the header has no session picker at all.
 const MIN_MONOGRAM_W: f32 = 300.0;
 /// Problems listed in the chip's popup.
@@ -1331,7 +1331,7 @@ fn replay_controls(
 
 /// The session picker at `pos` (left-centre), `width` wide; at [`MONOGRAM_PICKER_W`] it shows
 /// a two-letter monogram.
-fn session_picker(
+pub(crate) fn session_picker(
     ui: &mut egui::Ui,
     view: &Model,
     filter: &mut Option<SessionKey>,

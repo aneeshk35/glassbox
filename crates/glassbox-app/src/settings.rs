@@ -151,6 +151,19 @@ pub enum Density {
     Compact,
 }
 
+impl Density {
+    /// Every density, in menu order.
+    pub const ALL: [Density; 2] = [Self::Comfortable, Self::Compact];
+
+    /// UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "Comfortable",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
 /// A screen corner (where the HUD docks).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -164,6 +177,26 @@ pub enum Corner {
     BottomLeft,
     /// Bottom right.
     BottomRight,
+}
+
+impl Corner {
+    /// Every corner, in menu order.
+    pub const ALL: [Corner; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    /// UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left",
+            Self::TopRight => "Top right",
+            Self::BottomLeft => "Bottom left",
+            Self::BottomRight => "Bottom right",
+        }
+    }
 }
 
 /// Everything the app persists.

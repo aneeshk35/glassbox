@@ -1120,6 +1120,23 @@ fn clock_time(ms: u64) -> String {
     }
 }
 
+/// Local time of day of a Unix timestamp in ms to the second, e.g. `14:03:27` (or
+/// `14:03:27 UTC` where the local zone is unknown).
+pub(crate) fn clock_hms(ms: u64) -> String {
+    match local_hms(ms) {
+        Some((h, m, s, _)) => format!("{h:02}:{m:02}:{s:02}"),
+        None => {
+            let day_s = (ms / 1000) % 86_400;
+            format!(
+                "{:02}:{:02}:{:02} UTC",
+                day_s / 3600,
+                (day_s / 60) % 60,
+                day_s % 60
+            )
+        }
+    }
+}
+
 /// Local (hour, minute, second, millisecond) of a Unix timestamp in ms, with the daylight
 /// saving rule of that date.
 #[cfg(windows)]
