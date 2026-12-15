@@ -1,20 +1,23 @@
 //! App notices: warnings, errors and actionable hints as toasts in the top-right corner of the
-//! central area, and a Diagnostics ring of recent notices (plain info notices only go there).
+//! central area, and a Diagnostics ring of recent notices (plain info notices only go there,
+//! unless they answer a click: see [`Toasts::reply`]).
 //!
 //! A toast slides in over [`motion::BASE`]. A warning (or an actionable hint) runs a timer of
 //! [`motion::NOTICE_TTL`], drawn as a progress line along its bottom; hovering it pauses the
 //! timer. It fades out over the last [`motion::TOAST_FADE`]. An error stays until its × is
-//! clicked. At most [`MAX_TOASTS`] show at once, plus a "+N more" chip.
+//! clicked. At most [`MAX_TOASTS`] show at once, plus a "+N more" chip; the timers of the toasts
+//! waiting behind it are paused, so none expires unseen.
 //!
 //! The animation clock is asked for frames only while something moves: the slide, the progress
-//! line (at 10 fps) and the fades. A resting sticky toast costs nothing, and a timed toast that
-//! is not on screen asks for one frame, when it expires.
+//! line (at 10 fps) and the fades. A resting sticky toast costs nothing, and neither does a
+//! waiting one.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Color32, CornerRadius, Id, Order, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Galley, Id, Order, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::event::Level;
 
 use crate::actions::UiAction;
@@ -51,6 +54,10 @@ const BUTTON_H: f32 = 24.0;
 const CLOSE_SIDE: f32 = 20.0;
 /// Height of the "+N more" chip.
 const MORE_CHIP_H: f32 = theme::CHIP_H + 2.0;
+/// Timer of a reply to a click (see [`Toasts::reply`]).
+const REPLY_TTL: Duration = Duration::from_secs(3);
+/// A toast the pointer reaches while it fades out comes back with this much time left.
+const HOVER_REVIVE: Duration = Duration::from_millis(1500);
 
 /// A button on a toast.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +117,7 @@ pub struct DiagNotice {
 /// One toast on screen (or waiting behind the "+N more" chip).
 #[derive(Debug)]
 struct Toast {
-    /// Stable id for its egui area.
+    /// Stable id for its buttons.
     id: u64,
     text: String,
     level: Level,
@@ -123,10 +130,13 @@ struct Toast {
     ttl: Option<Duration>,
     /// When the timer runs out (moved later by hovering and by repeats).
     deadline: Instant,
-    /// The pointer has rested on it since then; its timer is paused meanwhile.
+    /// The pointer has rested on it (or it was hidden) since then; its timer is paused meanwhile.
     hover_since: Option<Instant>,
     /// Dismissed (× or its action) at this time; it fades out over [`motion::FAST`].
     closing: Option<Instant>,
+    /// Not drawn last frame (waiting behind the "+N more" chip, or no room); its timer is paused
+    /// and it slides in again when it shows.
+    hidden: bool,
 }
 
 impl Toast {
@@ -196,6 +206,12 @@ impl Toasts {
         self.push_at(Instant::now(), text.into(), level, action);
     }
 
+    /// Answers a click with a short info toast (it times out after 3 s), such as "nothing to
+    /// preview yet" after the preview button: unlike other plain info, the user is looking for it.
+    pub fn reply(&mut self, text: impl Into<String>) {
+        self.post(Instant::now(), text.into(), Level::Info, None, true);
+    }
+
     /// [`Toasts::push`] at a given time.
     pub(crate) fn push_at(
         &mut self,
@@ -204,7 +220,19 @@ impl Toasts {
         level: Level,
         action: Option<NoticeAction>,
     ) {
-        let toast = is_toast(level, action.as_ref());
+        self.post(now, text, level, action, false);
+    }
+
+    /// Posts a notice at `now`; a `reply` always toasts, with a short timer.
+    fn post(
+        &mut self,
+        now: Instant,
+        text: String,
+        level: Level,
+        action: Option<NoticeAction>,
+        reply: bool,
+    ) {
+        let toast = reply || is_toast(level, action.as_ref());
         // Diagnostics: a repeat within the window counts up and moves to the front.
         let repeat = self
             .diag
@@ -226,14 +254,21 @@ impl Toasts {
         if !toast {
             return;
         }
-        let ttl = (level != Level::Error).then_some(motion::NOTICE_TTL);
-        // The same toast on screen counts up and restarts its timer.
-        if let Some(t) = self
+        let ttl = match level {
+            _ if reply => Some(REPLY_TTL),
+            Level::Error => None,
+            _ => Some(motion::NOTICE_TTL),
+        };
+        // The same toast still up counts up, restarts its timer and becomes the newest (so a
+        // repeat of one waiting behind the "+N more" chip shows again).
+        if let Some(i) = self
             .toasts
-            .iter_mut()
-            .find(|t| t.closing.is_none() && t.text == text && t.level == level)
+            .iter()
+            .position(|t| t.closing.is_none() && t.text == text && t.level == level)
         {
+            let mut t = self.toasts.remove(i);
             t.count = t.count.saturating_add(1);
+            t.ttl = ttl;
             t.deadline = now + ttl.unwrap_or_default();
             if t.hover_since.is_some() {
                 t.hover_since = Some(now);
@@ -241,6 +276,7 @@ impl Toasts {
             if action.is_some() {
                 t.action = action;
             }
+            self.toasts.push(t);
             return;
         }
         self.next_id = self.next_id.wrapping_add(1);
@@ -255,6 +291,7 @@ impl Toasts {
             deadline: now + ttl.unwrap_or_default(),
             hover_since: None,
             closing: None,
+            hidden: false,
         });
         if self.toasts.len() > MAX_LIVE {
             self.toasts.remove(0);
@@ -278,10 +315,9 @@ impl Toasts {
             .map(|d| (d.text.as_str(), d.level))
     }
 
-    /// When the toasts next need a frame, and for what: `shown` of the newest are on screen.
-    fn next_wake(&self, now: Instant, reduce: bool, shown: usize) -> Option<(Instant, Class)> {
+    /// When the toasts next need a frame, and for what. Hidden toasts are paused and need none.
+    fn next_wake(&self, now: Instant, reduce: bool) -> Option<(Instant, Class)> {
         let arrive = arrive_time(reduce);
-        let first_shown = self.toasts.len().saturating_sub(shown);
         let mut best: Option<(Instant, Class)> = None;
         // Compared by when the clock would really deliver the frame (after its class's cap).
         let mut want = |at: Instant, class: Class| {
@@ -290,23 +326,18 @@ impl Toasts {
                 best = Some((at, class));
             }
         };
-        for (i, t) in self.toasts.iter().enumerate() {
-            let visible = i >= first_shown;
+        for t in self.toasts.iter().filter(|t| !t.hidden) {
             if t.closing.is_some() {
-                if visible {
-                    want(now, Class::Afterglow);
-                }
+                want(now, Class::Afterglow);
                 continue;
             }
-            if visible && now.saturating_duration_since(t.shown_at) < arrive {
+            if now.saturating_duration_since(t.shown_at) < arrive {
                 want(now, Class::Arrival);
             }
             if t.ttl.is_none() || t.hover_since.is_some() {
                 continue;
             }
-            if !visible {
-                want(t.deadline, Class::Afterglow);
-            } else if t.remaining(now).is_some_and(|r| r <= motion::TOAST_FADE) {
+            if t.remaining(now).is_some_and(|r| r <= motion::TOAST_FADE) {
                 want(now, Class::Afterglow);
             } else {
                 want(now, Class::Indicator);
@@ -315,14 +346,17 @@ impl Toasts {
         best
     }
 
-    /// Draws the toasts in the top-right corner of `area` (the central area; its bottom
-    /// [`BOTTOM_CLEAR`] px stay clear for the timeline), newest on top, on the foreground
-    /// layer. Returns the actions of clicked buttons.
+    /// Draws the toasts in the top-right corner of `area` (the central area: the panels' title
+    /// row stays clear at its top, and its bottom [`BOTTOM_CLEAR`] px for the timeline), newest on
+    /// top, on the foreground layer. Returns the actions of clicked buttons.
     pub fn ui(&mut self, ui: &egui::Ui, area: Rect, fx: &mut FrameCtx) -> Vec<UiAction> {
         let now = fx.clock.now();
         self.expire(now);
         let mut out = Vec::new();
-        let area = Rect::from_min_max(area.min, pos2(area.max.x, area.max.y - BOTTOM_CLEAR));
+        let area = Rect::from_min_max(
+            pos2(area.min.x, area.min.y + theme::TITLE_H),
+            pos2(area.max.x, area.max.y - BOTTOM_CLEAR),
+        );
         let width = (area.width() * 0.3)
             .clamp(MIN_WIDTH, MAX_WIDTH)
             .min(area.width() - 2.0 * INSET);
@@ -332,11 +366,15 @@ impl Toasts {
             let arrive = arrive_time(fx.reduce_motion);
             for i in (0..self.toasts.len()).rev().take(MAX_TOASTS) {
                 let t = &mut self.toasts[i];
-                let card = ToastLayout::new(ui, t, width);
                 // Toasts left behind this one need room for the "+N more" chip below.
                 let chip = if i > 0 { STACK_GAP + MORE_CHIP_H } else { 0.0 };
-                if y + card.height + chip > area.max.y && shown > 0 {
+                let Some(card) = ToastLayout::fit(ui, t, width, area.max.y - chip - y) else {
                     break;
+                };
+                if t.hidden {
+                    // Showing (again): slide in.
+                    t.hidden = false;
+                    t.shown_at = now;
                 }
                 let slide = if fx.reduce_motion {
                     0.0
@@ -349,7 +387,7 @@ impl Toasts {
                     vec2(width, card.height),
                 );
                 let alpha = t.alpha(now, arrive, fx.reduce_motion);
-                let (clicked, hovered) = egui::Area::new(Id::unique(("glassbox_toast", t.id)))
+                let (clicked, hovered) = egui::Area::new(slot_id(shown))
                     .order(Order::Foreground)
                     .fixed_pos(r.min)
                     .constrain(false)
@@ -380,16 +418,79 @@ impl Toasts {
                 out.push(UiAction::OpenSettingsAt(SettingsSection::Diagnostics));
             }
         }
-        // Toasts that are not on screen are not hovered.
+        // Toasts that are not on screen wait with their timers paused.
         let hidden = self.toasts.len() - shown;
         for t in &mut self.toasts[..hidden] {
-            set_hover(t, false, now);
+            set_hover(t, true, now);
+            t.hidden = true;
         }
         self.shown = shown;
-        if let Some((at, class)) = self.next_wake(now, fx.reduce_motion, shown) {
+        if let Some((at, class)) = self.next_wake(now, fx.reduce_motion) {
             fx.clock.want(at, class);
         }
         out
+    }
+
+    /// Lists the recent notices of every level, newest first, for the Diagnostics section of the
+    /// settings: age, level glyph, text and repeat count.
+    pub fn diagnostics_ui(&self, ui: &mut egui::Ui, now: Instant) {
+        ui.label(
+            egui::RichText::new("Recent notices")
+                .size(theme::FONT_CAPTION)
+                .color(theme::FAINT),
+        );
+        if self.diag.is_empty() {
+            ui.label(
+                egui::RichText::new("None yet.")
+                    .size(theme::FONT_SMALL)
+                    .color(theme::DIM),
+            );
+            return;
+        }
+        for d in self.recent() {
+            let mut job = LayoutJob::default();
+            let fmt = |font_id: FontId, color: Color32| TextFormat {
+                font_id,
+                color,
+                valign: egui::Align::Center,
+                ..TextFormat::default()
+            };
+            job.append(
+                &format!("{:>4}", fmt_age(now.saturating_duration_since(d.at))),
+                0.0,
+                fmt(theme::num(theme::FONT_CAPTION), theme::FAINT),
+            );
+            job.append(
+                level_glyph(d.level),
+                8.0,
+                fmt(theme::small(), level_color(d.level)),
+            );
+            job.append(&d.text, 6.0, fmt(theme::small(), theme::DIM));
+            if d.count > 1 {
+                job.append(
+                    &format!("\u{d7}{}", d.count),
+                    6.0,
+                    fmt(theme::num(theme::FONT_CAPTION), theme::TEXT),
+                );
+            }
+            ui.add(egui::Label::new(job).wrap());
+        }
+    }
+}
+
+/// Id of the egui area of the `k`th toast from the top (areas are reused by slot, so a long
+/// session does not pile up area state).
+fn slot_id(k: usize) -> Id {
+    Id::unique(("glassbox_toast_slot", k))
+}
+
+/// Short age of a notice: `12s`, `4m`, `2h`.
+fn fmt_age(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h", s / 3600),
     }
 }
 
@@ -398,11 +499,16 @@ fn arrive_time(reduce: bool) -> Duration {
     if reduce { motion::FAST } else { motion::BASE }
 }
 
-/// Pauses a toast's timer while it is hovered; when the pointer leaves, the timer resumes where
-/// it stopped.
+/// Pauses a toast's timer while it is hovered (or hidden); when the pointer leaves, the timer
+/// resumes where it stopped. A toast caught while fading out comes back to full opacity.
 fn set_hover(t: &mut Toast, hovered: bool, now: Instant) {
     match (hovered, t.hover_since) {
-        (true, None) => t.hover_since = Some(now),
+        (true, None) => {
+            if t.remaining(now).is_some_and(|r| r < motion::TOAST_FADE) {
+                t.deadline = now + HOVER_REVIVE;
+            }
+            t.hover_since = Some(now);
+        }
         (false, Some(since)) => {
             t.deadline += now.saturating_duration_since(since);
             t.hover_since = None;
@@ -419,36 +525,43 @@ enum ToastClick {
 
 /// The measured content of one toast.
 struct ToastLayout {
-    text: std::sync::Arc<egui::Galley>,
-    badge: Option<std::sync::Arc<egui::Galley>>,
-    button: Option<std::sync::Arc<egui::Galley>>,
+    /// The message, with the "×N" repeat count after it.
+    text: Arc<Galley>,
+    button: Option<Arc<Galley>>,
     height: f32,
 }
 
 impl ToastLayout {
-    /// Lays out `t` for a toast `width` wide.
-    fn new(ui: &egui::Ui, t: &Toast, width: f32) -> ToastLayout {
+    /// Lays out `t` for a toast `width` wide and at most `room` tall, cutting the message to
+    /// fewer rows as needed; `None` when not even one row fits.
+    fn fit(ui: &egui::Ui, t: &Toast, width: f32, room: f32) -> Option<ToastLayout> {
+        (1..=MAX_TEXT_ROWS)
+            .rev()
+            .map(|rows| ToastLayout::new(ui, t, width, rows))
+            .find(|card| card.height <= room)
+    }
+
+    /// Lays out `t` for a toast `width` wide, its message cut to `max_rows` rows.
+    fn new(ui: &egui::Ui, t: &Toast, width: f32, max_rows: usize) -> ToastLayout {
         let painter = ui.painter();
-        let badge = (t.count > 1).then(|| {
-            painter.layout_no_wrap(
-                format!("\u{d7}{}", t.count),
-                theme::num(theme::FONT_CAPTION),
-                theme::DIM,
-            )
-        });
-        let badge_w = badge.as_ref().map_or(0.0, |g| g.size().x + 12.0);
-        let text_w = (width - 2.0 * theme::PAD - 22.0 - CLOSE_SIDE - 4.0 - badge_w).max(20.0);
-        let mut job = LayoutJob::single_section(
-            t.text.clone(),
-            TextFormat {
-                font_id: theme::body(),
-                color: theme::TEXT,
-                ..TextFormat::default()
-            },
-        );
+        let text_w = (width - 2.0 * theme::PAD - 22.0 - CLOSE_SIDE - 4.0).max(20.0);
+        let format = |font_id: FontId, color: Color32| TextFormat {
+            font_id,
+            color,
+            valign: egui::Align::Center,
+            ..TextFormat::default()
+        };
+        let mut job = LayoutJob::single_section(t.text.clone(), format(theme::body(), theme::TEXT));
+        if t.count > 1 {
+            job.append(
+                &format!("\u{d7}{}", t.count),
+                8.0,
+                format(theme::num(theme::FONT_CAPTION), theme::DIM),
+            );
+        }
         job.wrap = TextWrapping {
             max_width: text_w,
-            max_rows: MAX_TEXT_ROWS,
+            max_rows,
             break_anywhere: false,
             overflow_character: Some('\u{2026}'),
         };
@@ -456,11 +569,7 @@ impl ToastLayout {
         let button = t.action.as_ref().map(|a| {
             let mut job = LayoutJob::single_section(
                 a.label().to_owned(),
-                TextFormat {
-                    font_id: theme::label(),
-                    color: theme::TEXT,
-                    ..TextFormat::default()
-                },
+                format(theme::label(), theme::ACCENT),
             );
             job.wrap = TextWrapping::truncate_at_width(text_w - 20.0);
             painter.layout_job(job)
@@ -476,7 +585,6 @@ impl ToastLayout {
             + 2.0;
         ToastLayout {
             text,
-            badge,
             button,
             height,
         }
@@ -486,12 +594,7 @@ impl ToastLayout {
     fn paint(&self, ui: &egui::Ui, r: Rect, t: &Toast, now: Instant) -> Option<ToastClick> {
         let painter = ui.painter();
         let c = level_color(t.level);
-        let glyph = match t.level {
-            Level::Error => theme::icon::X_CIRCLE,
-            Level::Warning => theme::icon::WARNING,
-            Level::Success => theme::icon::CHECK_CIRCLE,
-            Level::Info => theme::icon::INFO,
-        };
+        let glyph = level_glyph(t.level);
         let radius = CornerRadius::same(theme::ROUNDING);
         painter.add(theme::ELEV_OVERLAY.as_shape(r, radius));
         painter.rect_filled(r, radius, theme::SURFACE_2);
@@ -553,22 +656,6 @@ impl ToastLayout {
             clicked = Some(ToastClick::Close);
         }
 
-        if let Some(badge) = &self.badge {
-            let br = Rect::from_min_size(
-                pos2(
-                    close.min.x - 4.0 - badge.size().x - 10.0,
-                    close.center().y - theme::CHIP_H / 2.0,
-                ),
-                vec2(badge.size().x + 10.0, theme::CHIP_H),
-            );
-            painter.rect_filled(
-                br,
-                CornerRadius::same(theme::CHIP_ROUNDING),
-                theme::SURFACE_3,
-            );
-            painter.galley(br.center() - badge.size() / 2.0, badge.clone(), theme::DIM);
-        }
-
         if let (Some(g), Some(action)) = (&self.button, &t.action) {
             let br = Rect::from_min_size(
                 pos2(text_x, top + self.text.size().y.max(CLOSE_SIDE - 4.0) + 8.0),
@@ -577,13 +664,17 @@ impl ToastLayout {
             let resp = ui.interact(br, Id::unique(("toast_action", t.id)), Sense::click());
             let label = action.label();
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-            let bg = if resp.hovered() {
-                theme::BORDER_STRONG
-            } else {
-                theme::SURFACE_3
-            };
+            // The toast's one action is its primary button.
+            let bg = theme::tint(
+                theme::ACCENT,
+                if resp.hovered() {
+                    2.0 * theme::TINT_CHIP
+                } else {
+                    theme::TINT_CHIP
+                },
+            );
             painter.rect_filled(br, CornerRadius::same(theme::CONTROL_ROUNDING), bg);
-            painter.galley(br.center() - g.size() / 2.0, g.clone(), theme::TEXT);
+            painter.galley(br.center() - g.size() / 2.0, g.clone(), theme::ACCENT);
             if resp.clicked() {
                 clicked = Some(ToastClick::Action);
             }
@@ -639,6 +730,16 @@ fn more_chip(ui: &egui::Ui, area: Rect, y: f32, more: usize) -> bool {
         .inner
 }
 
+/// Glyph of a notice's level.
+fn level_glyph(level: Level) -> &'static str {
+    match level {
+        Level::Error => theme::icon::X_CIRCLE,
+        Level::Warning => theme::icon::WARNING,
+        Level::Success => theme::icon::CHECK_CIRCLE,
+        Level::Info => theme::icon::INFO,
+    }
+}
+
 /// Colour of a toast's glyph and timer line (plain info is blue here, not body text).
 fn level_color(level: Level) -> Color32 {
     match level {
@@ -647,6 +748,21 @@ fn level_color(level: Level) -> Color32 {
         Level::Success => theme::OK,
         Level::Info => theme::INFO,
     }
+}
+
+/// Screen rects of the toasts drawn in the last frame, top to bottom.
+#[cfg(test)]
+pub(crate) fn drawn_rects(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.memory(|m| {
+        (0..MAX_TOASTS)
+            .map(slot_id)
+            .filter(|&id| {
+                m.areas()
+                    .visible_last_frame(&egui::LayerId::new(Order::Foreground, id))
+            })
+            .filter_map(|id| m.area_rect(id))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -820,37 +936,98 @@ mod tests {
     fn next_wake_only_while_something_moves() {
         let now = Instant::now();
         let t = Toasts::default();
-        assert_eq!(t.next_wake(now, false, 3), None, "no toasts, no wake");
+        assert_eq!(t.next_wake(now, false), None, "no toasts, no wake");
 
         let mut t = Toasts::default();
         post(&mut t, now, "preview failed", Level::Error);
         assert_eq!(
-            t.next_wake(now, false, 1).map(|(_, c)| c),
+            t.next_wake(now, false).map(|(_, c)| c),
             Some(Class::Arrival),
             "sliding in"
         );
         let rest = now + Duration::from_secs(1);
-        assert_eq!(t.next_wake(rest, false, 1), None, "a resting error");
+        assert_eq!(t.next_wake(rest, false), None, "a resting error");
 
         post(&mut t, rest, "hotkey taken", Level::Warning);
         let mid = rest + Duration::from_secs(2);
         assert_eq!(
-            t.next_wake(mid, false, 2),
+            t.next_wake(mid, false),
             Some((mid, Class::Indicator)),
             "the progress line"
         );
         let fading = rest + motion::NOTICE_TTL - Duration::from_millis(100);
         assert_eq!(
-            t.next_wake(fading, false, 2),
+            t.next_wake(fading, false),
             Some((fading, Class::Afterglow)),
             "the fade"
         );
-        assert_eq!(
-            t.next_wake(mid, false, 0),
-            Some((rest + motion::NOTICE_TTL, Class::Afterglow)),
-            "off screen: one frame when it expires"
-        );
         set_hover(&mut t.toasts[1], true, mid);
-        assert_eq!(t.next_wake(mid, false, 2), None, "hovered: paused");
+        assert_eq!(t.next_wake(mid, false), None, "hovered: paused");
+        set_hover(&mut t.toasts[1], false, mid);
+        t.toasts[1].hidden = true;
+        assert_eq!(t.next_wake(mid, false), None, "waiting off screen: no wake");
+    }
+
+    #[test]
+    fn replies_to_clicks_toast_briefly() {
+        let mut t = Toasts::default();
+        let now = Instant::now();
+        t.post(
+            now,
+            "nothing to preview yet".into(),
+            Level::Info,
+            None,
+            true,
+        );
+        assert_eq!(t.toasts.len(), 1);
+        assert_eq!(t.toasts[0].ttl, Some(REPLY_TTL));
+        assert_eq!(
+            t.status_line(),
+            None,
+            "it showed, so the status line skips it"
+        );
+        t.expire(now + REPLY_TTL);
+        assert!(t.toasts.is_empty());
+        assert_eq!(t.recent().count(), 1, "still listed in Diagnostics");
+    }
+
+    #[test]
+    fn hovering_a_fading_toast_brings_it_back() {
+        let mut t = Toasts::default();
+        let now = Instant::now();
+        post(&mut t, now, "hotkey taken", Level::Warning);
+        let late = now + motion::NOTICE_TTL - Duration::from_millis(200);
+        assert!(t.toasts[0].alpha(late, motion::BASE, false) < 0.5);
+        set_hover(&mut t.toasts[0], true, late);
+        assert_eq!(t.toasts[0].remaining(late), Some(HOVER_REVIVE));
+        assert!((t.toasts[0].alpha(late, motion::BASE, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_hidden_repeat_becomes_the_newest() {
+        let mut t = Toasts::default();
+        let now = Instant::now();
+        for i in 0..4 {
+            post(&mut t, now, &format!("w{i}"), Level::Warning);
+        }
+        // w0 waits behind the chip, paused.
+        set_hover(&mut t.toasts[0], true, now);
+        t.toasts[0].hidden = true;
+        let later = now + Duration::from_secs(20);
+        t.expire(later);
+        assert_eq!(
+            t.toasts.len(),
+            1,
+            "the shown ones timed out, the hidden one waited"
+        );
+        post(&mut t, later, "w1", Level::Warning);
+        post(&mut t, later, "w0", Level::Warning);
+        assert_eq!(
+            t.toasts.last().map(|x| (x.text.as_str(), x.count)),
+            Some(("w0", 2))
+        );
+        assert_eq!(fmt_age(Duration::from_secs(12)), "12s");
+        assert_eq!(fmt_age(Duration::from_secs(250)), "4m");
+        assert_eq!(fmt_age(Duration::from_secs(7300)), "2h");
     }
 }

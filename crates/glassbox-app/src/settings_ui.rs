@@ -66,6 +66,8 @@ pub struct SettingsCx<'a> {
     pub fps: usize,
     /// Where settings are saved.
     pub settings_path: &'a Path,
+    /// Recent notices, listed under Diagnostics.
+    pub notices: &'a crate::toasts::Toasts,
 }
 
 /// What the app must do after the window changed something.
@@ -330,6 +332,8 @@ pub fn settings_window(
                             )
                             .selectable(true),
                         );
+                        ui.add_space(6.0);
+                        cx.notices.diagnostics_ui(ui, std::time::Instant::now());
                     });
                     ui.add_space(6.0);
                 });

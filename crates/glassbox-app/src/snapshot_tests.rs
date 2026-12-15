@@ -482,6 +482,20 @@ fn settings_and_toasts_render() {
         shortcut_in_view(&h),
         "the shortcuts section is scrolled into view"
     );
+    // Diagnostics lists the recent notices (where the "+N more" chip leads).
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::OpenSettingsAt(crate::settings_ui::SettingsSection::Diagnostics),
+    );
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "settings_diagnostics_360x260");
+    assert!(
+        h.query_by_label_contains("preview server failed to start")
+            .is_some(),
+        "the error is listed under Diagnostics"
+    );
 }
 
 /// True when the "Shortcuts" section heading lies inside the settings window's visible body
@@ -665,9 +679,10 @@ fn assert_idle_model(mut h: Harness<'static, GlassBoxApp>) {
     assert_eq!(delay, Some(Duration::MAX), "no repaint was requested");
 }
 
-/// After the demo finishes, every animation (typing, build-out, pulses, the live dot) winds down
-/// within the live window plus a second, and the app stops asking for frames. Checked without a
-/// graphics device and, when there is one, with the 3D build-out.
+/// After the demo finishes, every animation (typing, build-out, pulses, the live dot) winds down,
+/// and 61 s after the last event (on a simulated clock) the status bar's activity sparkline has
+/// emptied too, so the app stops asking for frames. Checked without a graphics device and, when
+/// there is one, with the 3D build-out.
 #[test]
 fn demo_goes_idle_after_live_window() {
     let data = tempfile::tempdir().expect("tempdir");
@@ -680,6 +695,12 @@ fn demo_goes_idle_after_live_window() {
 
 fn assert_demo_goes_idle(mut h: Harness<'static, GlassBoxApp>) {
     play_demo(&mut h, Scenario::All, 1);
+    h.step();
+    assert!(
+        h.state().test_pending_frame().is_some(),
+        "the sparkline ticks while it holds events"
+    );
+    h.state_mut().test_skip_time(Duration::from_secs(61));
     let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(1);
     loop {
         h.step();
@@ -764,6 +785,11 @@ fn measure_system_font_provider() {
 struct StatusScene {
     bar: crate::status::StatusBar,
     toasts: crate::toasts::Toasts,
+    /// The scene's simulated clock: toasts were posted at `t0`, and frame `n` draws at
+    /// `t0 + 1 s + n × 50 ms`, independent of how fast the machine renders.
+    t0: Instant,
+    /// Frames drawn so far.
+    frames: u32,
     now_ms: u64,
     ipc_error: Option<&'static str>,
     opacity: f32,
@@ -816,8 +842,9 @@ fn draw_status_scene(ui: &mut egui::Ui, scene: &mut StatusScene) {
         theme::caption(),
         theme::FAINT,
     );
-    let now = Instant::now();
-    let mut clock = crate::motion::AnimClock::new(now, scene.now_ms);
+    let at = scene.t0 + Duration::from_secs(1) + Duration::from_millis(50) * scene.frames;
+    scene.frames += 1;
+    let mut clock = crate::motion::AnimClock::new(at, scene.now_ms);
     let cx = crate::status::StatusCx {
         ipc_error: scene.ipc_error,
         received: Some(1234),
@@ -880,9 +907,7 @@ fn status_bar_and_toasts_render() {
         "the sparkline ticks while it has events"
     );
     let mut toasts = crate::toasts::Toasts::default();
-    let posted = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
+    let posted = t0;
     for i in 0..2 {
         toasts.push_at(
             posted,
@@ -915,6 +940,8 @@ fn status_bar_and_toasts_render() {
     let scene = StatusScene {
         bar,
         toasts,
+        t0,
+        frames: 0,
         now_ms,
         ipc_error: None,
         opacity: 1.0,
@@ -945,6 +972,16 @@ fn status_bar_and_toasts_render() {
             h.step();
         }
         save(&mut h, name);
+        // Toasts keep the panels' title row and the timeline (the bottom 56 px of the central
+        // area) clear.
+        let central_top = crate::theme::HEADER_H + crate::theme::GAP;
+        let central_bottom = ht / ppp - crate::theme::STATUS_H - crate::theme::GAP;
+        for r in crate::toasts::drawn_rects(&h.ctx) {
+            assert!(
+                r.min.y >= central_top + crate::theme::TITLE_H && r.max.y <= central_bottom - 56.0,
+                "{name}: toast at {r:?}"
+            );
+        }
         if w >= 800.0 {
             assert!(
                 h.query_by_label_contains(" more").is_some(),

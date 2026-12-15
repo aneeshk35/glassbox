@@ -136,7 +136,7 @@ struct Vitals {
     ended_ms: Option<u64>,
     /// Prompts sent in it.
     prompts: usize,
-    /// Files changed (in the filtered session, or in all) and their lines added and removed.
+    /// Files the shown session changed and their lines added and removed.
     files: usize,
     added: u32,
     removed: u32,
@@ -146,52 +146,42 @@ struct Vitals {
 }
 
 impl Vitals {
-    /// The vitals of the filtered session (else the most recently active one).
+    /// The vitals of the filtered session (else the most recently active one). Files count only
+    /// the ones that session's tool calls changed.
     fn of(model: &Model, filter: Option<&SessionKey>) -> Vitals {
         let mut v = Vitals::default();
         let session = match filter {
             Some(k) => model.sessions().get(k),
             None => model.active_session(),
         };
-        if let Some(s) = session {
-            v.started_ms = Some(s.started_ms);
-            v.ended_ms = s.ended.then_some(s.last_ms);
-            v.prompts = model
-                .turns()
-                .iter()
-                .filter(|t| t.session == s.key && !t.implicit)
-                .count();
-            v.failed = s.error_count;
-            v.newest_failed = model
-                .tool_calls()
-                .iter()
-                .rev()
-                .find(|t| t.session == s.key && t.ok == Some(false))
-                .map(|t| t.id.clone());
-        }
-        let mut count = |added: u32, removed: u32| {
-            if added > 0 || removed > 0 {
-                v.files += 1;
-                v.added = v.added.saturating_add(added);
-                v.removed = v.removed.saturating_add(removed);
-            }
+        let Some(s) = session else {
+            return v;
         };
-        match filter {
-            Some(k) => {
-                let keys: HashSet<&str> = model
-                    .tool_calls()
-                    .iter()
-                    .filter(|t| t.session == *k && t.diffstat.is_some())
-                    .filter_map(|t| t.target_key.as_deref())
-                    .collect();
-                for f in keys.into_iter().filter_map(|key| model.files().get(key)) {
-                    count(f.total_added, f.total_removed);
-                }
-            }
-            None => {
-                for f in model.files().values() {
-                    count(f.total_added, f.total_removed);
-                }
+        v.started_ms = Some(s.started_ms);
+        v.ended_ms = s.ended.then_some(s.last_ms);
+        v.prompts = model
+            .turns()
+            .iter()
+            .filter(|t| t.session == s.key && !t.implicit)
+            .count();
+        v.failed = s.error_count;
+        v.newest_failed = model
+            .tool_calls()
+            .iter()
+            .rev()
+            .find(|t| t.session == s.key && t.ok == Some(false))
+            .map(|t| t.id.clone());
+        let keys: HashSet<&str> = model
+            .tool_calls()
+            .iter()
+            .filter(|t| t.session == s.key && t.diffstat.is_some())
+            .filter_map(|t| t.target_key.as_deref())
+            .collect();
+        for f in keys.into_iter().filter_map(|key| model.files().get(key)) {
+            if f.total_added > 0 || f.total_removed > 0 {
+                v.files += 1;
+                v.added = v.added.saturating_add(f.total_added);
+                v.removed = v.removed.saturating_add(f.total_removed);
             }
         }
         v
@@ -323,10 +313,6 @@ impl StatusBar {
     /// sparkline, refreshes the vitals when the model or the session filter changed, and asks for
     /// a tick on the next whole second while the sparkline has events. Call once per frame with
     /// the live model (not a replay) before [`StatusBar::ui`].
-    #[allow(
-        dead_code,
-        reason = "called by app.rs once the B2 integration wires the status vitals in"
-    )]
     pub fn observe(
         &mut self,
         model: &Model,
@@ -363,6 +349,7 @@ impl StatusBar {
 
     /// Draws the bar into `rect`. Returns what a click asked for (opening Diagnostics, jumping to
     /// the newest failed tool call).
+    #[must_use = "a click on the bar asks the app for an action"]
     pub fn ui(&self, ui: &mut egui::Ui, rect: Rect, cx: &StatusCx) -> Option<UiAction> {
         let painter = ui.painter_at(rect);
         painter.rect_filled(
@@ -415,7 +402,10 @@ impl StatusBar {
                 egui::WidgetInfo::labeled(egui::Role::Button, true, "Not connected: Diagnostics")
             });
         }
-        let resp = resp.on_hover_text(self.connection_tip(cx));
+        // The tooltip text is only built while it shows.
+        let resp = resp.on_hover_ui(|ui| {
+            ui.label(self.connection_tip(cx));
+        });
         if resp.clicked() {
             action = Some(UiAction::OpenSettingsAt(SettingsSection::Diagnostics));
         }
