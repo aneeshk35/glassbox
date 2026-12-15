@@ -16,6 +16,10 @@ use crate::theme;
 /// Shortest time an automatically chosen tab stays before following newer activity.
 pub const MIN_DWELL_MS: u64 = 1500;
 
+/// How long the active-tab underline takes to slide to a newly chosen tab (the BASE motion
+/// duration of the design system).
+const TAB_SLIDE_S: f32 = 0.18;
+
 /// A cheap fingerprint of each panel's data, so changes can be noticed without diffing.
 pub fn signature(model: &Model, id: PanelId) -> u64 {
     match id {
@@ -153,7 +157,11 @@ pub fn slot_frame(
     opacity: f32,
 ) -> SlotChrome {
     let painter = ui.painter_at(rect);
-    theme::card(&painter, rect, opacity);
+    if ui.rect_contains_pointer(rect) {
+        theme::card_focused(&painter, rect, opacity);
+    } else {
+        theme::card(&painter, rect, opacity);
+    }
     let title_h = theme::TITLE_H.min(rect.height());
     let title = Rect::from_min_size(rect.min, vec2(rect.width(), title_h));
     let content = Rect::from_min_max(pos2(rect.min.x, title.max.y), rect.max);
@@ -171,19 +179,24 @@ pub fn slot_frame(
 
     let mut x = inner.min.x;
     if slot.panels.len() <= 1 {
+        let icon_c = if tabs.unseen(active) {
+            theme::panel_color(active)
+        } else {
+            theme::FAINT_DECOR
+        };
         let g = clip.text(
             pos2(x + 2.0, title.center().y),
             egui::Align2::LEFT_CENTER,
             theme::panel_icon(active),
             theme::icon_font(),
-            theme::panel_color(active),
+            icon_c,
         );
         let t = clip.text(
             g.right_center() + vec2(7.0, 0.0),
             egui::Align2::LEFT_CENTER,
             active.title(),
-            theme::title(),
-            theme::TEXT,
+            theme::label(),
+            theme::DIM,
         );
         x = t.max.x;
     } else {
@@ -194,6 +207,8 @@ pub fn slot_frame(
             .map(|p| tab_width(&clip, *p, true))
             .sum::<f32>();
         let labels = full_w <= inner.width() * 0.72;
+        // Horizontal extent of the active tab's underline, if the tab fits.
+        let mut underline = None;
         for p in &slot.panels {
             let w = tab_width(&clip, *p, labels);
             let r = Rect::from_min_size(pos2(x, title.min.y + 4.0), vec2(w, title_h - 8.0));
@@ -222,9 +237,9 @@ pub fn slot_frame(
             }
             let color = theme::panel_color(*p);
             let (icon_c, text_c) = if is_active {
-                (color, theme::TEXT)
+                (theme::DIM, theme::TEXT)
             } else {
-                (theme::FAINT, theme::DIM)
+                (theme::FAINT_DECOR, theme::FAINT)
             };
             let ig = clip.text(
                 pos2(r.min.x + 8.0, r.center().y),
@@ -238,18 +253,12 @@ pub fn slot_frame(
                     ig.right_center() + vec2(6.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     p.title(),
-                    theme::body(),
+                    theme::label(),
                     text_c,
                 );
             }
             if is_active {
-                clip.line_segment(
-                    [
-                        pos2(r.min.x + 6.0, title.max.y - 1.5),
-                        pos2(r.max.x - 6.0, title.max.y - 1.5),
-                    ],
-                    Stroke::new(2.0, color),
-                );
+                underline = Some((r.min.x + 6.0, r.max.x - 6.0));
             } else if tabs.unseen(*p) {
                 clip.circle_filled(ig.right_top() + vec2(1.0, 2.0), 3.0, color);
                 clip.circle_stroke(
@@ -262,6 +271,20 @@ pub fn slot_frame(
                 clicked = Some(*p);
             }
             x = r.max.x + 2.0;
+        }
+        if let Some((x0, x1)) = underline {
+            // Slides between tabs; keyed per slot so each slot animates on its own.
+            let id = ui.scope_id().with(("slot_tab_underline", &slot.panels));
+            let ctx = ui.ctx();
+            let x0 = ctx.animate_value_with_time(id.with(0), x0, TAB_SLIDE_S);
+            let x1 = ctx.animate_value_with_time(id.with(1), x1, TAB_SLIDE_S);
+            clip.line_segment(
+                [
+                    pos2(x0, title.max.y - 1.5),
+                    pos2(x1.max(x0), title.max.y - 1.5),
+                ],
+                Stroke::new(2.0, theme::ACCENT),
+            );
         }
     }
     let bar = Rect::from_min_max(
@@ -278,7 +301,7 @@ pub fn slot_frame(
 fn tab_width(painter: &egui::Painter, p: PanelId, label: bool) -> f32 {
     if label {
         painter
-            .layout_no_wrap(p.title().to_owned(), theme::body(), Color32::WHITE)
+            .layout_no_wrap(p.title().to_owned(), theme::label(), Color32::WHITE)
             .size()
             .x
             + 16.0

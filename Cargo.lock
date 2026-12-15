@@ -1515,6 +1515,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "skrifa",
  "tempfile",
  "tiny_http",
  "webbrowser",

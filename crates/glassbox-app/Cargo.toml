@@ -30,6 +30,8 @@ getrandom = "0.4.4"
 raw-window-handle = "0.6.2"
 # Icon font; the `subset` feature embeds only the glyphs the UI uses (see theme.rs).
 egui-phosphor = { version = "0.15.0", default-features = false, features = ["subset"] }
+# Validates system font files before egui parses them (already in the tree via epaint).
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
