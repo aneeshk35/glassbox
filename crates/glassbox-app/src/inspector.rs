@@ -664,9 +664,11 @@ fn text_well(ui: &mut egui::Ui, text: &str, color: Color32, opacity: f32) {
         });
 }
 
-/// A row with `path` (ellipsised) and a "Show in Code" button: true when the button was clicked.
-fn path_row(ui: &mut egui::Ui, id: egui::Id, path: &str) -> bool {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+/// A row with `path` and a "Show in Code" button: true when the button was clicked. It shows
+/// `shown` (the call's short path, as the feed row does, else `path`) shortened in the middle so
+/// the file name stays; the full path is in its tooltip.
+fn path_row(ui: &mut egui::Ui, id: egui::Id, path: &str, shown: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     if !ui.is_rect_visible(r) {
         return false;
     }
@@ -692,12 +694,15 @@ fn path_row(ui: &mut egui::Ui, id: egui::Id, path: &str) -> bool {
     let p = ui.painter_at(r);
     let max_w = r.width() - bw - 10.0;
     if max_w > 16.0 {
-        let g = activity::one_line(&p, path.to_owned(), theme::mono(), theme::TEXT, max_w);
-        p.galley(
-            pos2(r.min.x, r.center().y - g.size().y / 2.0),
-            g,
-            theme::TEXT,
-        );
+        let shown = if shown.is_empty() { path } else { shown };
+        let font = theme::mono();
+        let text = activity::middle_ellipsis(&p, shown, &font, max_w);
+        let g = activity::one_line(&p, text, font, theme::TEXT, max_w);
+        let text_r = Rect::from_min_size(pos2(r.min.x, r.center().y - g.size().y / 2.0), g.size());
+        p.galley(text_r.min, g, theme::TEXT);
+        if ui.rect_contains_pointer(text_r) {
+            resp.on_hover_text(path);
+        }
     }
     clicked
 }
@@ -812,7 +817,8 @@ impl Inspector {
     }
 
     /// Draws the inspector of call `selected` into `rect` (a docked card's inside, or the feed's
-    /// slot when `drill_in`, which adds a way back). `replaying` stops a running call's timer.
+    /// slot when `drill_in`, which adds a way back). `replaying` (the live model, while `view` is
+    /// a replay's) stops a running call's timer and tells a call the replay has not reached.
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -821,7 +827,7 @@ impl Inspector {
         view: &Model,
         selected: &str,
         drill_in: bool,
-        replaying: bool,
+        replaying: Option<&Model>,
         fx: &mut FrameCtx,
     ) {
         if rect.width() < 40.0 || rect.height() < 24.0 {
@@ -837,17 +843,26 @@ impl Inspector {
             top = r.max.y;
         }
         let Some(call) = view.tool(selected) else {
+            // Missing from a replay but live: the replay has not reached it yet.
+            let (title, body) = if replaying.is_some_and(|live| live.tool(selected).is_some()) {
+                ("Not started yet", "This call starts later in the replay.")
+            } else {
+                (
+                    "Not in memory",
+                    "This call is older than what GlassBox keeps.",
+                )
+            };
             let painter = ui.painter_at(rect);
             theme::empty_state(
                 &painter,
                 Rect::from_min_max(pos2(rect.min.x, top), rect.max),
                 theme::icon::CLOCK,
-                "Not in memory",
-                "This call is older than what GlassBox keeps.",
+                title,
+                body,
             );
             return;
         };
-        let now_ms = (!replaying).then_some(fx.now_ms);
+        let now_ms = replaying.is_none().then_some(fx.now_ms);
         let Some(cached) = self.cached(view, call) else {
             return;
         };
@@ -1039,7 +1054,7 @@ fn body_ui(ui: &mut egui::Ui, rect: Rect, call: &ToolCall, cached: &Cached, fx: 
                     fx,
                 ),
                 DetailBody::Edit { path, .. } => {
-                    if path_row(ui, id, path) {
+                    if path_row(ui, id, path, &call.summary) {
                         fx.actions.extend(open_file(path));
                     }
                     if cached.diff.is_empty() {
@@ -1053,7 +1068,7 @@ fn body_ui(ui: &mut egui::Ui, rect: Rect, call: &ToolCall, cached: &Cached, fx: 
                     bytes,
                     new_file,
                 } => {
-                    if path_row(ui, id, path) {
+                    if path_row(ui, id, path, &call.summary) {
                         fx.actions.extend(open_file(path));
                     }
                     let what = if *new_file { "New file" } else { "Overwritten" };
@@ -1207,7 +1222,7 @@ fn mcp_args_ui(ui: &mut egui::Ui, server: &str, tool: &str, args: &[(String, Str
 }
 
 /// The terminal well: `$ cmd`, the output's tail, the exit chip and duration, and copy buttons
-/// for the command and the output.
+/// for the command (beside it) and the output (on the exit row).
 fn bash_well(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -1223,7 +1238,11 @@ fn bash_well(
         bottom: 8,
     };
     let mut cmd_rect = Rect::NOTHING;
-    let mut out_top = None;
+    let mut exit_rect = Rect::NOTHING;
+    // The output as the Terminal shows it: without the `Exit code N` line the chip repeats.
+    let stdout = panels::without_exit_line(stdout, exit);
+    let stderr = panels::without_exit_line(stderr, exit);
+    let mut any = false;
     let out = egui::Frame::NONE
         .fill(theme::with_opacity(WELL, fx.opacity))
         .corner_radius(CornerRadius::same(theme::CONTROL_ROUNDING))
@@ -1245,7 +1264,6 @@ fn bash_well(
                 .rect;
             ui.add_space(4.0);
             let streams = [(stdout, theme::DIM), (stderr, theme::tint(theme::ERR, 0.9))];
-            let mut any = false;
             for (text, color) in streams {
                 if text.trim().is_empty() {
                     continue;
@@ -1261,21 +1279,18 @@ fn bash_well(
                         .selectable(false),
                     );
                 }
-                let r = ui
-                    .add(
-                        egui::Label::new(
-                            egui::RichText::new(glassbox_core::normalize::truncate_chars(
-                                tail.trim_end(),
-                                20_000,
-                            ))
-                            .font(theme::mono())
-                            .color(color),
-                        )
-                        .selectable(true)
-                        .wrap(),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(glassbox_core::normalize::truncate_chars(
+                            tail.trim_end(),
+                            20_000,
+                        ))
+                        .font(theme::mono())
+                        .color(color),
                     )
-                    .rect;
-                out_top.get_or_insert(r.min.y);
+                    .selectable(true)
+                    .wrap(),
+                );
                 any = true;
             }
             if !any {
@@ -1294,7 +1309,7 @@ fn bash_well(
                 );
             }
             ui.add_space(4.0);
-            exit_row(ui, call, exit, interrupted, dur);
+            exit_rect = exit_row(ui, call, exit, interrupted, dur);
         });
     let well = out.response.rect;
     if ui.is_rect_visible(well) {
@@ -1309,7 +1324,7 @@ fn bash_well(
                 fx,
             );
         }
-        if let Some(y) = out_top {
+        if any && exit_rect.is_positive() {
             let text = match (stdout.trim_end(), stderr.trim_end()) {
                 (o, "") => o.to_owned(),
                 ("", e) => e.to_owned(),
@@ -1317,7 +1332,7 @@ fn bash_well(
             };
             panels::copy_button(
                 ui,
-                pos2(x, (y + 9.0).max(cmd_rect.max.y + 14.0)),
+                pos2(x, exit_rect.center().y.max(cmd_rect.max.y + 14.0)),
                 id.with("copy_out"),
                 &text,
                 "Copy output",
@@ -1327,26 +1342,27 @@ fn bash_well(
     }
 }
 
-/// The well's last row: the exit chip (`exit 0`, `exit 1`, `interrupted`) and the duration.
+/// The well's last row: the exit chip (`exit 0`, `exit 1`, `interrupted`; as the Terminal's
+/// block says it) and the duration. Returns the row.
 fn exit_row(
     ui: &mut egui::Ui,
     call: &ToolCall,
     exit: Option<i32>,
     interrupted: bool,
     dur: Option<u64>,
-) {
+) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     if !ui.is_rect_visible(r) {
-        return;
+        return r;
     }
     let p = ui.painter_at(r);
-    let (text, c) = match (interrupted, exit, call.ok) {
-        (true, ..) => ("interrupted".to_owned(), theme::WARN),
-        (_, Some(0), _) => ("exit 0".to_owned(), theme::OK),
-        (_, Some(code), _) => (format!("exit {code}"), theme::ERR),
-        (_, None, Some(true)) => ("ok".to_owned(), theme::OK),
-        (_, None, Some(false)) => ("failed".to_owned(), theme::ERR),
-        (_, None, None) => ("running".to_owned(), theme::ACCENT),
+    let result = panels::command_result(exit, interrupted, call.ended_ms.is_some(), call.ok);
+    let (text, c) = match result {
+        panels::BlockResult::Running => ("running".to_owned(), theme::ACCENT),
+        panels::BlockResult::Ok => ("exit 0".to_owned(), theme::OK),
+        panels::BlockResult::Failed(text) if interrupted => (text, theme::WARN),
+        panels::BlockResult::Failed(text) => (text, theme::ERR),
+        panels::BlockResult::Lost => ("no result".to_owned(), theme::FAINT),
     };
     let chip = theme::chip(
         &p,
@@ -1364,6 +1380,7 @@ fn exit_row(
             theme::FAINT,
         );
     }
+    r
 }
 
 /// The keycap footer: `j/k move · O open · C copy · Esc close`, dropping what does not fit.

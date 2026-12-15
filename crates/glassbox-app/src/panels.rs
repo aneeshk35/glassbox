@@ -70,7 +70,7 @@ fn block_collapsed(index: usize, total: usize, failed: bool) -> bool {
 
 /// How a shell command ended.
 #[derive(Clone, Debug, PartialEq)]
-enum BlockResult {
+pub(crate) enum BlockResult {
     /// Still running.
     Running,
     /// Succeeded.
@@ -86,14 +86,26 @@ enum BlockResult {
 /// unknown). Claude Code reports a non-zero exit as a failed call, so a successful call is
 /// exit 0 even when the output carries no code.
 fn block_result(t: &TerminalEntry, call_ok: Option<bool>) -> BlockResult {
-    if t.interrupted {
+    command_result(t.exit_code, t.interrupted, t.ended_ms.is_some(), call_ok)
+}
+
+/// [`block_result`] from its parts: the command's `exit_code`, whether it was `interrupted` or
+/// has `ended`, and whether its call succeeded. The inspector's exit chip agrees with the
+/// Terminal's through it.
+pub(crate) fn command_result(
+    exit_code: Option<i32>,
+    interrupted: bool,
+    ended: bool,
+    call_ok: Option<bool>,
+) -> BlockResult {
+    if interrupted {
         return BlockResult::Failed("interrupted".to_owned());
     }
-    match (t.exit_code, call_ok, t.ended_ms) {
+    match (exit_code, call_ok, ended) {
         (Some(0), ..) => BlockResult::Ok,
         (Some(code), ..) => BlockResult::Failed(format!("exit {code}")),
         (None, Some(false), _) => BlockResult::Failed("failed".to_owned()),
-        (None, None, None) => BlockResult::Running,
+        (None, None, false) => BlockResult::Running,
         (None, ..) => BlockResult::Ok,
     }
 }
@@ -532,7 +544,7 @@ fn output_text(t: &TerminalEntry) -> String {
 
 /// `text` without a leading `Exit code N` line when `N` is the command's exit code: the header's
 /// chip already says it.
-fn without_exit_line(text: &str, exit_code: Option<i32>) -> &str {
+pub(crate) fn without_exit_line(text: &str, exit_code: Option<i32>) -> &str {
     let Some(code) = exit_code else { return text };
     let trimmed = text.trim_start_matches(['\r', '\n']);
     let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
@@ -563,6 +575,12 @@ struct TermClock {
 /// scroll), so it scrolls once per selection.
 fn scrolled_key() -> egui::Id {
     egui::Id::unique("glassbox_term_scrolled_to")
+}
+
+/// Key of a flag set while a selected block holds the terminal still (new commands do not
+/// scroll it away); when the selection ends, the terminal goes back to following the newest.
+fn held_key() -> egui::Id {
+    egui::Id::unique("glassbox_term_held")
 }
 
 /// Lays out one block (header, and the body when open) and paints it. `collapsed` is its
@@ -941,10 +959,17 @@ pub fn terminal_ui(
         ui.new_child(egui::UiBuilder::new().max_rect(content.shrink2(vec2(theme::PAD, 6.0))));
     child.set_clip_rect(content.shrink(1.0).intersect(ui.clip_rect()));
     let mut spinning = false;
+    // A selected command's block stays in view while newer ones arrive (it is the inspector's);
+    // once the selection ends, the terminal follows the newest again.
+    let hold = fx.selected.is_some_and(|id| wanted.contains(id));
+    let was_held = ui.data(|d| d.get_temp::<bool>(held_key())).unwrap_or(false);
+    if hold != was_held {
+        ui.data_mut(|d| d.insert_temp(held_key(), hold));
+    }
     egui::ScrollArea::vertical()
         .id_salt("terminal_scroll")
         .auto_shrink([false, false])
-        .stick_to_bottom(true)
+        .stick_to_bottom(!hold)
         .show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if skip > 0 {
@@ -976,6 +1001,9 @@ pub fn terminal_ui(
                 placed.push(block_ui(ui, t, call, collapsed, clock, &mut spinning, fx));
             }
             ui.add_space(4.0);
+            if was_held && !hold {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+            }
             sticky_header(ui, &placed, &calls, clock, &mut spinning, fx);
         });
     if spinning {

@@ -633,16 +633,6 @@ fn settings_and_toasts_render() {
         2,
         "both toasts can be dismissed"
     );
-    let bash = h
-        .state()
-        .test_tool_index("Bash")
-        .expect("demo runs a Bash command");
-    h.state_mut().test_open_tool_detail(bash);
-    for _ in 0..6 {
-        h.step();
-    }
-    save(&mut h, "tool_detail_desktop");
-    h.state_mut().test_close_tool_detail();
     h.state_mut().test_open_settings();
     for _ in 0..6 {
         h.step();
@@ -3369,10 +3359,15 @@ fn inspector_docks_by_window_shape() {
         .get_by_label("Show this file in the code panel (O)")
         .rect();
     assert!(show.min.x > 1440.0 - 480.0, "docked on the right: {show:?}");
+    let follow = h
+        .query_by_role_and_label(
+            egui::Role::CheckBox,
+            "Follow the most recently changed file",
+        )
+        .map(|n| n.rect());
     assert!(
-        h.query_by_role_and_label(egui::Role::Tab, "Code").is_some()
-            || h.query_by_label_contains("Code").is_some(),
-        "the code panel is still on screen"
+        follow.is_some_and(|r| r.max.x < 1440.0 - 360.0 && r.max.x < show.min.x),
+        "the code panel is still on screen, left of the inspector: {follow:?}"
     );
     assert!(
         h.query_by_label("Back to activity").is_none(),
@@ -3388,7 +3383,13 @@ fn inspector_docks_by_window_shape() {
         h.step();
     }
     save(&mut h, "inspector_bash_desktop_1440x900");
-    assert!(h.query_by_label("Copy command").is_some());
+    let cmd = h.get_by_label("Copy command").rect();
+    if let Some(out) = h.query_by_label("Copy output") {
+        assert!(
+            out.rect().min.y > cmd.max.y + 8.0,
+            "output's copy sits on the exit row, below the command's"
+        );
+    }
 
     resize(&mut h, shape("vertical_1080x1920"));
     for _ in 0..6 {
@@ -3539,4 +3540,218 @@ fn live_tail_holds_the_view_while_paused() {
         }
         save(&mut h, &format!("live_tail_{name}"));
     }
+}
+
+/// While the "Clear the session?" dialog is open, the feed's selection keys leave it alone: `j`
+/// does not move the selection behind it and `Esc` closes the dialog (the selection stays).
+/// Runs without a graphics device.
+#[test]
+fn selection_keys_leave_dialogs_alone() {
+    use crate::actions::UiAction;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    let bash = h
+        .state()
+        .test_tool_index("Bash")
+        .expect("the demo runs a command");
+    h.state_mut().test_open_tool_detail(bash);
+    for _ in 0..3 {
+        h.step();
+    }
+    let selected = h.state().test_selected().map(str::to_owned);
+    assert!(selected.is_some());
+    let ctx = h.ctx.clone();
+    h.state_mut().test_set_undo_limit(0);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_clear_dialog_open());
+    h.key_press(egui::Key::J);
+    for _ in 0..2 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_selected(),
+        selected.as_deref(),
+        "j does not move the selection behind the dialog"
+    );
+    h.key_press(egui::Key::Escape);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_clear_dialog_open(), "Esc closed the dialog");
+    assert_eq!(
+        h.state().test_selected(),
+        selected.as_deref(),
+        "and left the selection alone"
+    );
+    // With the dialog gone, Esc clears the selection again.
+    h.key_press(egui::Key::Escape);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None);
+}
+
+/// Scrolled up inside a running turn, its newest calls land below the view: the Resume pill
+/// points down and sits at the bottom of the feed, clear of the rows at the top.
+#[test]
+fn resume_pill_points_down_in_a_running_card() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let session = "pill-down";
+    let t0 = glassbox_core::now_ms().saturating_sub(120_000);
+    send_hook(
+        &h,
+        session,
+        "UserPromptSubmit",
+        json!({"prompt": "Check every crate"}),
+        t0,
+    );
+    for i in 0..120u64 {
+        send_call(
+            &h,
+            session,
+            &format!("c{i}"),
+            ("Bash", json!({"command": format!("cargo check -p c{i}")})),
+            t0 + 10 + i * 100,
+            Some((50, None)),
+        );
+    }
+    wait_ingest(&mut h);
+    for _ in 0..30 {
+        h.step();
+    }
+    // Scroll up, away from the running card's newest rows.
+    let row = h.get_by_label("Bash cargo check -p c119").rect();
+    h.hover_at(row.center());
+    for _ in 0..6 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.event(egui::Event::PointerGone);
+    for _ in 0..20 {
+        h.step();
+    }
+    send_call(
+        &h,
+        session,
+        "later",
+        ("Bash", json!({"command": "cargo fmt"})),
+        t0 + 13_000,
+        Some((100, None)),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    save(&mut h, "resume_pill_down_desktop_1440x900");
+    let pill = h
+        .get_by_label_contains("\u{2193} 1 new \u{b7} Resume")
+        .rect();
+    assert!(
+        pill.min.y > 900.0 / 2.0,
+        "at the bottom of the feed: {pill:?}"
+    );
+    h.get_by_label_contains("Resume").click();
+    for _ in 0..30 {
+        h.step();
+    }
+    let newest = h.get_by_label_contains("Bash cargo fmt").rect();
+    assert!(
+        h.ctx.content_rect().contains_rect(newest),
+        "back at the live edge: {newest:?}"
+    );
+}
+
+/// The selected command's Terminal block stays put while newer commands arrive (it is the one
+/// the inspector shows); when the selection ends, the Terminal follows the newest again. Runs
+/// without a graphics device.
+#[test]
+fn terminal_holds_the_selected_block() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let session = "term-hold";
+    let t0 = glassbox_core::now_ms().saturating_sub(60_000);
+    send_hook(
+        &h,
+        session,
+        "UserPromptSubmit",
+        json!({"prompt": "Check"}),
+        t0,
+    );
+    let batch = |h: &Harness<'static, GlassBoxApp>, prefix: &str, at: u64| {
+        for i in 0..12u64 {
+            send_call(
+                h,
+                session,
+                &format!("{prefix}{i}"),
+                (
+                    "Bash",
+                    json!({"command": format!("cargo check -p {prefix}{i}")}),
+                ),
+                at + i * 100,
+                Some((50, None)),
+            );
+        }
+    };
+    batch(&h, "c", t0 + 10);
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::SelectTool("c9".into()));
+    for _ in 0..20 {
+        h.step();
+    }
+    let top = h
+        .get_by_role_and_label(egui::Role::Tab, "Terminal")
+        .rect()
+        .max
+        .y;
+    let block = |h: &Harness<'static, GlassBoxApp>, cmd: &str| {
+        h.get_by_label(&format!("cargo check -p {cmd}, exit 0"))
+            .rect()
+    };
+    let before = block(&h, "c9");
+    assert!(
+        before.min.y >= top,
+        "the selected block is in view: {before:?}"
+    );
+    batch(&h, "d", t0 + 5_000);
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    let after = block(&h, "c9");
+    assert!(
+        (after.min.y - before.min.y).abs() < 1.0,
+        "held while newer commands arrive: {before:?} → {after:?}"
+    );
+    h.key_press(egui::Key::Escape);
+    for _ in 0..40 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None);
+    let newest = block(&h, "d11");
+    assert!(
+        newest.min.y >= top && h.ctx.content_rect().contains_rect(newest),
+        "following the newest again: {newest:?}"
+    );
 }

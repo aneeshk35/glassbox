@@ -117,6 +117,8 @@ const BURST_WINDOW: Duration = Duration::from_millis(250);
 const BURST_RATE: usize = 30;
 /// Height of the "N new · Resume" pill.
 const RESUME_PILL_H: f32 = 24.0;
+/// Height of the band fading the rows behind the Resume pill.
+const RESUME_FADE_H: f32 = 32.0;
 
 /// The turn a card shows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1554,13 +1556,44 @@ fn is_burst(recent: &VecDeque<Instant>, now: Instant) -> bool {
 }
 
 /// The pill that leads back to the live edge: `↑ 37 new · Resume`, or `↑ Resume` with nothing
-/// new.
-fn new_pill_text(new: usize) -> String {
+/// new; `↓` when the edge is `below` the view (a running card grows down past it).
+fn new_pill_text(new: usize, below: bool) -> String {
+    let arrow = if below { '\u{2193}' } else { '\u{2191}' };
     if new == 0 {
-        "\u{2191} Resume".to_owned()
+        format!("{arrow} Resume")
     } else {
-        format!("\u{2191} {new} new \u{b7} Resume")
+        format!("{arrow} {new} new \u{b7} Resume")
     }
+}
+
+/// The [`item_keys`] key of the tool call `t`'s own row.
+fn tool_row_key(t: &ToolCall) -> u64 {
+    let mut h = DefaultHasher::new();
+    ("t", &t.session, &t.id).hash(&mut h);
+    h.finish()
+}
+
+/// How many of the rows in `items` (keyed by `keys`, see [`item_keys`]) are new since the feed
+/// was keyed `old`: tool rows, merged rows and folded agent groups, and turn headers (a prompt).
+/// A merged row that took over its first call's row is not new.
+fn fresh_rows(old: &HashSet<u64>, items: &[FeedItem], keys: &[u64], model: &Model) -> usize {
+    items
+        .iter()
+        .zip(keys)
+        .filter(|(item, key)| {
+            !old.contains(key)
+                && match item {
+                    FeedItem::Tool(_)
+                    | FeedItem::AgentGroup { .. }
+                    | FeedItem::TurnHeader { .. } => true,
+                    FeedItem::Merged { tools, .. } => tools
+                        .first()
+                        .and_then(|i| model.tool_calls().get(*i))
+                        .is_none_or(|t| !old.contains(&tool_row_key(t))),
+                    _ => false,
+                }
+        })
+        .count()
 }
 
 /// The offset that keeps the paused view's `anchor` (its key, its top and the offset then) in
@@ -1632,7 +1665,7 @@ fn item_keys(items: &[FeedItem], cards: &[Card], model: &Model) -> Vec<u64> {
                 FeedItem::Trimmed { .. } => ("x", card).hash(&mut h),
                 FeedItem::Tool(i) => {
                     if let Some(t) = calls.get(*i) {
-                        ("t", &t.session, &t.id).hash(&mut h);
+                        return tool_row_key(t);
                     }
                 }
                 FeedItem::Merged { tools, .. } => {
@@ -1713,7 +1746,12 @@ pub(crate) fn one_line(
 }
 
 /// `text` shortened in the middle (`src/…/main.rs`) to fit `max_w`; unchanged if it fits.
-fn middle_ellipsis(painter: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
+pub(crate) fn middle_ellipsis(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_w: f32,
+) -> String {
     let width = |s: &str| {
         painter
             .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
@@ -2001,9 +2039,25 @@ impl ActivityView {
             density: fx.density,
         };
         let rebuilt = key != self.key;
+        // Rows that new data put in the feed (not a new filter, mode or density): what the
+        // paused feed's pill counts.
+        let mut fresh = 0;
         if rebuilt {
+            let same_view = replay.is_none()
+                && key.filter == self.key.filter
+                && key.failures_only == self.key.failures_only
+                && key.density == self.key.density
+                && self.key.replay.is_none();
+            let old: HashSet<u64> = if same_view {
+                self.item_keys.iter().copied().collect()
+            } else {
+                HashSet::new()
+            };
             let loop_of = alert.as_ref().filter(|_| self.failures_only.is_some());
             self.rebuild(model, filter, loop_of, !compact);
+            if !old.is_empty() {
+                fresh = fresh_rows(&old, &self.items, &self.item_keys, model);
+            }
             self.key = key;
         }
         // The live tail: paused or following, and what landed since the last frame.
@@ -2016,7 +2070,7 @@ impl ActivityView {
             self.resume(fx.selected, hovered, fx.reduce_motion);
             paused = false;
         }
-        self.scan(model, filter, live, !paused, now);
+        self.scan(model, filter, live, !paused, fresh, now);
         self.tail.paused = paused;
         self.tail.paused_since_ms = if paused {
             Some(self.tail.paused_since_ms.unwrap_or(now_ms))
@@ -2036,28 +2090,36 @@ impl ActivityView {
                 running += 1;
             }
         }
-        let mut meta = match (tools, running) {
+        let meta = match (tools, running) {
             (0, _) => String::new(),
             (_, 0) => format!("{tools} tools"),
             _ => format!("{tools} tools · {running} running"),
         };
-        if paused {
-            meta = format!("{}  {meta}", theme::icon::PAUSE);
-        }
-        let meta_w = if meta.is_empty() {
-            0.0
+        // Paused: a warm "⏸ paused" left of the counts (the glyph alone when it does not fit).
+        let pause = if paused {
+            format!("{} paused", theme::icon::PAUSE)
         } else {
-            ui.painter()
-                .layout_no_wrap(meta.clone(), theme::caption(), theme::FAINT)
-                .size()
-                .x
-                + 10.0
+            String::new()
         };
+        let width = |text: &str| {
+            if text.is_empty() {
+                0.0
+            } else {
+                ui.painter()
+                    .layout_no_wrap(text.to_owned(), theme::caption(), theme::FAINT)
+                    .size()
+                    .x
+                    + 10.0
+            }
+        };
+        let meta_w = width(&meta) + width(&pause);
         if bar.width() < TOGGLE_MIN_BAR_W {
-            crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+            let x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+            pause_meta(ui, bar, x, paused);
         } else if bar.width() >= meta_w + TOGGLE_W + 4.0 {
-            let right_x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
-            density_toggle(ui, bar, right_x, compact, fx.actions);
+            let x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+            let x = pause_meta(ui, bar, x, paused);
+            density_toggle(ui, bar, x, compact, fx.actions);
         } else {
             // A narrow bar (beside tabs): the toggle matters more than counts the header repeats.
             density_toggle(ui, bar, bar.max.x - 2.0, compact, fx.actions);
@@ -2358,7 +2420,12 @@ impl ActivityView {
         if live
             && paused
             && (self.tail.new_rows > 0 || self.unfollowed)
-            && resume_pill(ui, feed, self.tail.new_rows)
+            && resume_pill(
+                ui,
+                feed,
+                self.tail.new_rows,
+                self.edge_target > offset + 0.5,
+            )
         {
             self.resume(fx.selected, true, fx.reduce_motion);
         }
@@ -2427,15 +2494,17 @@ impl ActivityView {
         }
     }
 
-    /// Looks at the events that arrived since the last frame (live only): counts new rows while
-    /// paused, and while following lands new tool calls (the burst rule picks which animate) and
-    /// pops the checks of calls that just succeeded.
+    /// Looks at the events that arrived since the last frame (live only): while paused adds the
+    /// `fresh` rows they put in the feed ([`fresh_rows`]) to the count, and while following lands
+    /// new tool calls (the burst rule picks which animate) and pops the checks of calls that
+    /// just succeeded.
     fn scan(
         &mut self,
         model: &Model,
         filter: Option<&SessionKey>,
         live: bool,
         following: bool,
+        fresh: usize,
         now: Instant,
     ) {
         let t = &mut self.tail;
@@ -2450,11 +2519,13 @@ impl ActivityView {
             }
         };
         t.seen_seq = Some(last);
-        if !following {
+        if following {
+            t.new_rows = 0;
+        } else {
             t.arrivals.clear();
             t.completions.clear();
-        } else {
-            t.new_rows = 0;
+            t.new_rows += fresh;
+            return;
         }
         let mut landed: Vec<&str> = Vec::new();
         let fresh = model
@@ -2465,15 +2536,8 @@ impl ActivityView {
             .filter(|e| filter.is_none_or(|f| *f == e.session));
         for e in fresh {
             match &e.kind {
-                EventKind::ToolStart { id, .. } => {
-                    if following {
-                        landed.push(id);
-                    } else {
-                        t.new_rows += 1;
-                    }
-                }
-                EventKind::UserPrompt { .. } if !following => t.new_rows += 1,
-                EventKind::ToolEnd { id, ok: true, .. } if following => {
+                EventKind::ToolStart { id, .. } => landed.push(id),
+                EventKind::ToolEnd { id, ok: true, .. } => {
                     if t.completions.len() >= MAX_TOGGLES {
                         t.completions.clear();
                     }
@@ -2582,13 +2646,14 @@ impl ActivityView {
     /// The selection keys: `j` / `↓` and `k` / `↑` move it over the drawn tool rows (from the
     /// top of the view when nothing is selected), `Enter` / `O` open the call's file or command,
     /// `C` copies its command, path or input, `Esc` clears it. Never while a text field has the
-    /// keyboard; without a selection only while the feed is under the pointer (or fills the
-    /// window) this frame.
+    /// keyboard or `blocked` (a dialog, Settings or a popup is open and owns them); without a
+    /// selection only while the feed is under the pointer (or fills the window) this frame.
     pub fn selection_keys(
         &mut self,
         ctx: &egui::Context,
         model: &Model,
         selected: Option<&str>,
+        blocked: bool,
         actions: &mut Vec<UiAction>,
     ) {
         #[derive(Clone, Copy)]
@@ -2599,7 +2664,7 @@ impl ActivityView {
             Clear,
         }
         let hot = std::mem::take(&mut self.hot);
-        if ctx.egui_wants_keyboard_input() || (selected.is_none() && !hot) {
+        if blocked || ctx.egui_wants_keyboard_input() || (selected.is_none() && !hot) {
             return;
         }
         let some = selected.is_some();
@@ -4330,25 +4395,58 @@ fn resume_key(ui: &egui::Ui) -> bool {
     })
 }
 
-/// The floating `↑ 37 new · Resume` pill at the top of the `feed`; true when it was clicked.
-fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize) -> bool {
-    let text = new_pill_text(new);
+/// The title bar's pause mark left of `right_x` while `paused`: `⏸ paused` in the warning colour
+/// (or the glyph alone when the words do not fit), with a tooltip. Returns the x left of it.
+fn pause_meta(ui: &egui::Ui, bar: Rect, right_x: f32, paused: bool) -> f32 {
+    if !paused {
+        return right_x;
+    }
+    let words = format!("{} paused", theme::icon::PAUSE);
+    let mut x = crate::chrome::bar_meta(ui, bar, right_x, &words, theme::WARN);
+    if x >= right_x {
+        x = crate::chrome::bar_meta(ui, bar, right_x, theme::icon::PAUSE, theme::WARN);
+    }
+    if x < right_x {
+        let r = Rect::from_min_max(pos2(x + 10.0, bar.min.y), pos2(right_x, bar.max.y));
+        ui.interact(r, ui.scope_id().with("activity_paused"), Sense::hover())
+            .on_hover_text(
+                "Paused: the feed holds its view while new calls arrive (End or L resumes)",
+            );
+    }
+    x
+}
+
+/// The floating `↑ 37 new · Resume` pill on the `feed`'s edge towards the live edge: at the top,
+/// or at the bottom when the edge is `below` the view. A band fading from the card's surface sits
+/// behind it, so the rows it floats over read as dimmed. True when it was clicked.
+fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize, below: bool) -> bool {
+    let text = new_pill_text(new, below);
     let p = ui.painter_at(feed);
     let g = p.layout_no_wrap(text.clone(), theme::small(), theme::TEXT);
     let w = (g.size().x + 24.0).min(feed.width() - 8.0);
     if w < 40.0 || feed.height() < RESUME_PILL_H + 16.0 {
         return false;
     }
-    let r = Rect::from_center_size(
-        pos2(feed.center().x, feed.min.y + 8.0 + RESUME_PILL_H / 2.0),
-        vec2(w, RESUME_PILL_H),
-    );
+    let inset = 8.0 + RESUME_PILL_H / 2.0;
+    let y = if below {
+        feed.max.y - inset
+    } else {
+        feed.min.y + inset
+    };
+    let r = Rect::from_center_size(pos2(feed.center().x, y), vec2(w, RESUME_PILL_H));
+    let band_h = RESUME_FADE_H.min(feed.height() / 2.0);
+    let band = if below {
+        Rect::from_min_max(pos2(feed.min.x, feed.max.y - band_h), feed.max)
+    } else {
+        Rect::from_min_max(feed.min, pos2(feed.max.x, feed.min.y + band_h))
+    };
+    fade_band(&p, band, below);
     let resp = ui.interact(r, ui.scope_id().with("activity_resume"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
     let resp = resp.on_hover_text("Back to the live edge (End or L)");
     let radius = CornerRadius::same(theme::PILL_ROUNDING);
     p.add(theme::ELEV_RAISED.as_shape(r, radius));
-    p.rect_filled(
+    p.rect(
         r,
         radius,
         if resp.hovered() {
@@ -4356,10 +4454,30 @@ fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize) -> bool {
         } else {
             theme::SURFACE_3
         },
+        Stroke::new(1.0, theme::BORDER_STRONG),
+        egui::StrokeKind::Inside,
     );
     let g = one_line(&p, text, theme::small(), theme::TEXT, r.width() - 16.0);
     p.galley(r.center() - g.size() / 2.0, g, theme::TEXT);
     resp.clicked()
+}
+
+/// A band over `rect` fading from the card's surface (at its bottom edge when `solid_bottom`,
+/// else at its top) to transparent.
+fn fade_band(p: &egui::Painter, rect: Rect, solid_bottom: bool) {
+    let (top, bottom) = if solid_bottom {
+        (Color32::TRANSPARENT, theme::PANEL)
+    } else {
+        (theme::PANEL, Color32::TRANSPARENT)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
 }
 
 /// `]` (forward) or `[` (back), Shift or not ([`nav_allowed`]).
@@ -6619,7 +6737,7 @@ mod tests {
             let rect = ui.max_rect();
             v.ui(ui, rect, Rect::NOTHING, m, None, None, &mut fx);
             // The keys need the feed to be hot: the window is all feed.
-            v.selection_keys(ui.ctx(), m, selected, fx.actions);
+            v.selection_keys(ui.ctx(), m, selected, false, fx.actions);
         });
         out.textures_delta.clear();
         actions
@@ -6724,36 +6842,76 @@ mod tests {
         let mut m = Model::new(1000);
         m.push(prompt(1_000, "go"));
         let mut v = ActivityView::default();
-        v.scan(&m, None, true, true, now);
+        v.scan(&m, None, true, true, 0, now);
         for k in 0..5 {
             m.push(ev(1_010 + k, call(&format!("c{k}"), "Bash", json!({}))));
         }
-        v.scan(&m, None, true, true, now);
+        v.scan(&m, None, true, true, 0, now);
         assert_eq!(v.tail.arrivals.keys().collect::<Vec<_>>(), ["c4"]);
     }
 
     #[test]
+    fn the_pill_points_at_the_live_edge() {
+        assert_eq!(new_pill_text(37, false), "\u{2191} 37 new \u{b7} Resume");
+        assert_eq!(new_pill_text(0, false), "\u{2191} Resume");
+        // A running card grows down past the view: its newest rows land below.
+        assert_eq!(new_pill_text(3, true), "\u{2193} 3 new \u{b7} Resume");
+        assert_eq!(new_pill_text(0, true), "\u{2193} Resume");
+    }
+
+    #[test]
     fn the_pill_counts_what_landed_while_paused() {
-        assert_eq!(new_pill_text(37), "\u{2191} 37 new \u{b7} Resume");
-        assert_eq!(new_pill_text(0), "\u{2191} Resume");
         let mut m = Model::new(1000);
         m.push(prompt(1_000, "go"));
         let mut v = ActivityView::default();
         let now = Instant::now();
-        v.scan(&m, None, true, false, now);
+        v.rebuild(&m, None, None, true);
+        v.scan(&m, None, true, false, 0, now);
         assert_eq!(v.tail.new_rows, 0, "the first look counts nothing");
+        let old: HashSet<u64> = v.item_keys.iter().copied().collect();
         m.push(prompt(2_000, "more"));
         for k in 0..39 {
             m.push(ev(2_010 + k, call(&format!("c{k}"), "Bash", json!({}))));
             m.push(ev(2_011 + k, end(&format!("c{k}"), "Bash", true, "", 1)));
         }
-        v.scan(&m, None, true, false, now);
-        assert_eq!(v.tail.new_rows, 40, "a prompt and 39 calls");
+        // A subagent's calls fold into one group row.
+        m.push(ev(
+            2_100,
+            call(
+                "task",
+                "Task",
+                json!({"subagent_type": "Explore", "description": "Survey"}),
+            ),
+        ));
+        m.push(ev(
+            2_110,
+            EventKind::SubagentStart {
+                agent_id: "ag1".into(),
+                agent_type: Some("Explore".into()),
+            },
+        ));
+        for k in 0..5 {
+            let mut e = ev(
+                2_120 + k,
+                call(&format!("a{k}"), "Read", json!({"file_path": "x"})),
+            );
+            e.agent = Some("ag1".into());
+            m.push(e);
+        }
+        v.rebuild(&m, None, None, true);
+        let fresh = fresh_rows(&old, &v.items, &v.item_keys, &m);
+        assert_eq!(
+            fresh, 41,
+            "a prompt, 39 calls and the agent's group: {:?}",
+            v.items
+        );
+        v.scan(&m, None, true, false, fresh, now);
+        assert_eq!(v.tail.new_rows, 41);
         assert!(v.tail.arrivals.is_empty(), "nothing lands while paused");
         // Following again starts the count over; a replay forgets where it was.
-        v.scan(&m, None, true, true, now);
+        v.scan(&m, None, true, true, 0, now);
         assert_eq!(v.tail.new_rows, 0);
-        v.scan(&m, None, false, true, now);
+        v.scan(&m, None, false, true, 0, now);
         assert_eq!(v.tail.seen_seq, None);
     }
 }

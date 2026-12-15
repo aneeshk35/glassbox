@@ -74,6 +74,8 @@ pub const MIN_INNER_SIZE: Vec2 = vec2(120.0, 64.0);
 const RESTORE_MIN_SIZE: Vec2 = vec2(360.0, 260.0);
 /// Width of the draggable seam left of the docked inspector.
 const SEAM_W: f32 = 6.0;
+/// Height of the grip line painted on the hovered inspector seam.
+const SEAM_GRIP_H: f32 = 48.0;
 /// A HUD drag ends when the window has not moved for this long (where the button's release
 /// cannot be read: the OS move loop may swallow it).
 const DRAG_SETTLE: Duration = Duration::from_millis(150);
@@ -2001,6 +2003,18 @@ impl eframe::App for GlassBoxApp {
                                         Settings::clamp_inspector_w(w - resp.drag_delta().x);
                                     self.settings_dirty = Some(Instant::now());
                                 }
+                                // Hovered or dragged, the seam shows where it is: a short grip.
+                                if resp.hovered() || resp.dragged() {
+                                    let grip = Rect::from_center_size(
+                                        seam.center(),
+                                        vec2(2.0, (seam.height() - 16.0).clamp(0.0, SEAM_GRIP_H)),
+                                    );
+                                    ui.painter().rect_filled(
+                                        grip,
+                                        CornerRadius::ZERO,
+                                        theme::BORDER_STRONG,
+                                    );
+                                }
                                 docked = Some((r, true));
                             }
                             DockMode::Bottom => {
@@ -2085,7 +2099,7 @@ impl eframe::App for GlassBoxApp {
                                             view,
                                             id,
                                             true,
-                                            replay_seq.is_some(),
+                                            replay_seq.map(|_| &self.model),
                                             &mut fx,
                                         );
                                     } else {
@@ -2153,12 +2167,17 @@ impl eframe::App for GlassBoxApp {
                                 view,
                                 id,
                                 false,
-                                replay_seq.is_some(),
+                                replay_seq.map(|_| &self.model),
                                 &mut fx,
                             );
                         }
+                        // An open dialog, Settings or popup owns the keys (Enter, Esc, arrows).
+                        let blocked = self.clear_confirm
+                            || self.settings_ui.open
+                            || egui::Popup::is_any_open(&ctx)
+                            || ctx.memory(|m| m.top_modal_layer().is_some());
                         self.activity
-                            .selection_keys(&ctx, view, fx.selected, fx.actions);
+                            .selection_keys(&ctx, view, fx.selected, blocked, fx.actions);
                         // A panel to focus that is not on screen at this size: forget it.
                         self.focus_panel = None;
                     }
@@ -2296,11 +2315,6 @@ impl GlassBoxApp {
     /// Test hook: index of the first tool call named `tool`.
     pub(crate) fn test_tool_index(&self, tool: &str) -> Option<usize> {
         self.model.tool_calls().iter().position(|t| t.tool == tool)
-    }
-
-    /// Test hook: clears the selection (the inspector closes).
-    pub(crate) fn test_close_tool_detail(&mut self) {
-        self.selected = None;
     }
 
     /// Test hook: the selected tool call id.
