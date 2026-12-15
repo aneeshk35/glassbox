@@ -1393,6 +1393,9 @@ mod tests {
         assert!(!expected_nonzero("git -C dir status", Some(1)));
     }
 
+    /// Time limit for one `update` over 2,000 calls in a debug build (see the test).
+    const UPDATE_BUDGET_MS: u128 = 250;
+
     #[test]
     fn update_is_cached_and_fast() {
         let mut m = Model::default();
@@ -1431,7 +1434,9 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(idx.update(&m, None, &th));
         let took = start.elapsed();
-        assert!(took.as_millis() < 50, "update took {took:?}");
+        // Well under 50 ms in a debug build on a desktop; the bound is loose because shared CI
+        // runners are several times slower. A quadratic regression would take seconds.
+        assert!(took.as_millis() < UPDATE_BUDGET_MS, "update took {took:?}");
         assert_eq!(idx.revision(), 1);
         assert!(idx.problems().len() <= MAX_PROBLEMS);
         // Same last_seq and filter: no work.
@@ -1442,7 +1447,10 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(idx.update(&m, None, &th));
         let took = start.elapsed();
-        assert!(took.as_millis() < 50, "second update took {took:?}");
+        assert!(
+            took.as_millis() < UPDATE_BUDGET_MS,
+            "second update took {took:?}"
+        );
         assert_eq!(idx.revision(), 2);
     }
 }
