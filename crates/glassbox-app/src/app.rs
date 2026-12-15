@@ -579,13 +579,17 @@ impl GlassBoxApp {
             UiAction::ClearSelection => self.selected = None,
             UiAction::RetryPreview => self.open_preview(),
             UiAction::SetZoom(z) => self.set_ui_scale(z),
+            UiAction::JumpToTool(id) => {
+                // The row flashes once the feed draws it, so bring the feed on screen.
+                self.focus_panel = Some(PanelId::Activity);
+                self.activity.jump_to(&id);
+            }
+            UiAction::DismissLoop(key) => self.activity.dismiss_loop(key),
             // Declared for features that land later.
             UiAction::ConfirmClear
             | UiAction::UndoClear
             | UiAction::ToggleDnd
-            | UiAction::JumpToTool(_)
-            | UiAction::PillClicked
-            | UiAction::DismissLoop(_) => {}
+            | UiAction::PillClicked => {}
         }
     }
 

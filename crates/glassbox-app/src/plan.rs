@@ -9,7 +9,7 @@ use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::model::{DONE_FADES_AFTER_MS, Plan, PlanItem, PlanStatus};
 
 use crate::actions::UiAction;
-use crate::activity::{compact_duration, one_line, one_line_job};
+use crate::activity::{SPIN_LIMIT_MS, compact_duration, one_line, one_line_job};
 use crate::motion::{Class, FrameCtx};
 use crate::theme;
 
@@ -21,8 +21,45 @@ const COMPACT_H: f32 = 18.0;
 const ITEM_H: f32 = 20.0;
 /// Share of the panel height the expanded list may take.
 const LIST_SHARE: f32 = 0.45;
+/// Space below the expanded list, with a hairline across its middle.
+const LIST_GAP: f32 = 7.0;
 /// How long a completed step's check takes to stroke in, seconds.
 const CHECK_STROKE_S: f32 = 0.22;
+
+/// What the plan strip keeps between frames.
+#[derive(Clone, Debug, Default)]
+pub struct PlanState {
+    /// The list is expanded.
+    pub expanded: bool,
+    /// The step the list last scrolled to (so it scrolls once per change of the current step).
+    scrolled_to: Option<String>,
+}
+
+/// What the plan strip needs to know about its surroundings.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanEnv {
+    /// "Now" for the plan: the wall clock live, the newest replayed event in replay.
+    pub now_ms: u64,
+    /// The plan's session is working live, so the step in progress spins and its timer ticks.
+    pub live: bool,
+    /// Tallest the expanded list may be (see [`max_list_height`]).
+    pub max_list_h: f32,
+}
+
+/// Tallest the expanded list may be in a panel of `panel_h` with `free_h` left below the banner:
+/// [`LIST_SHARE`] of the panel, minus the strip, keeping `keep_h` for the feed below.
+pub fn max_list_height(panel_h: f32, free_h: f32, keep_h: f32) -> f32 {
+    (panel_h * LIST_SHARE).min(free_h - STRIP_H - 2.0 - LIST_GAP - keep_h)
+}
+
+/// How many whole steps of `n` the list shows within `max_h`: 0 (only the strip) when fewer
+/// than two would fit (one for a single-step plan).
+pub fn list_rows(n: usize, max_h: f32) -> usize {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fit = (max_h / ITEM_H).floor().max(0.0) as usize;
+    let rows = fit.min(n);
+    if rows < n.min(2) { 0 } else { rows }
+}
 
 /// Colour of a status's segment in the progress bar.
 pub fn segment_color(status: PlanStatus) -> Color32 {
@@ -111,10 +148,11 @@ pub fn plan_strip(
     ui: &mut egui::Ui,
     rect: Rect,
     plan: &Plan,
-    expanded: &mut bool,
+    state: &mut PlanState,
+    env: PlanEnv,
     fx: &mut FrameCtx,
 ) -> f32 {
-    if !visible(plan, fx.now_ms) || rect.width() < 40.0 || rect.height() < COMPACT_H {
+    if !visible(plan, env.now_ms) || rect.width() < 40.0 || rect.height() < COMPACT_H {
         return 0.0;
     }
     let p = ui.painter_at(rect);
@@ -133,7 +171,8 @@ pub fn plan_strip(
 
     let head = Rect::from_min_size(rect.min, vec2(rect.width(), STRIP_H));
     let resp = ui.interact(head, ui.scope_id().with("plan_strip"), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, *expanded, "Plan"));
+    let expanded = state.expanded;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, expanded, "Plan"));
     if resp.hovered() {
         p.rect_filled(
             head,
@@ -147,7 +186,7 @@ pub fn plan_strip(
         plan,
     );
     let cy = head.min.y + 3.0 + (STRIP_H - 3.0) / 2.0;
-    let caret = if *expanded {
+    let caret = if expanded {
         theme::icon::CARET_DOWN
     } else {
         theme::icon::CARET_RIGHT
@@ -172,45 +211,62 @@ pub fn plan_strip(
         head.max.x - 20.0 - x,
     );
     p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
-    let tip = if *expanded {
+    let tip = if expanded {
         "Hide the plan"
     } else {
         "Show the plan"
     };
     if resp.on_hover_text(tip).clicked() {
-        *expanded = !*expanded;
+        state.expanded = !expanded;
     }
-    if !*expanded {
+    if !state.expanded {
+        state.scrolled_to = None;
         return STRIP_H;
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let full = plan.items.len() as f32 * ITEM_H;
-    let list_h = full
-        .min((rect.height() * LIST_SHARE).max(ITEM_H))
-        .min(rect.height() - STRIP_H - 2.0);
-    if list_h < ITEM_H / 2.0 {
+    let max_h = env.max_list_h.min(rect.height() - STRIP_H - 2.0 - LIST_GAP);
+    let rows = list_rows(plan.items.len(), max_h);
+    if rows == 0 {
         return STRIP_H;
     }
+    #[allow(clippy::cast_precision_loss)]
+    let list_h = rows as f32 * ITEM_H;
     let list = Rect::from_min_size(
         pos2(rect.min.x, head.max.y + 2.0),
         vec2(rect.width(), list_h),
     );
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("plan_list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    // Opens on (and follows) the current step rather than the finished ones above it, centred
+    // and on whole rows.
+    if let Some((k, item)) = current(plan)
+        && state.scrolled_to.as_deref() != Some(item.id.as_str())
+    {
+        let first = (k - 1)
+            .saturating_sub(rows / 2)
+            .min(plan.items.len() - rows);
+        #[allow(clippy::cast_precision_loss)]
+        let offset = first as f32 * ITEM_H;
+        area = area.vertical_scroll_offset(offset);
+        state.scrolled_to = Some(item.id.clone());
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
     child.set_clip_rect(list.intersect(ui.clip_rect()));
     let (mut spins, mut ticks) = (false, false);
-    egui::ScrollArea::vertical()
-        .id_salt("plan_list")
-        .max_height(list_h)
-        .auto_shrink([false, false])
-        .show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for item in &plan.items {
-                let out = item_row(ui, item, fx);
-                spins |= out.0;
-                ticks |= out.1;
-            }
-        });
+    area.show(&mut child, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for item in &plan.items {
+            let (s, t) = item_row(ui, item, &env, fx);
+            spins |= s;
+            ticks |= t;
+        }
+    });
+    // Keeps the list apart from the feed below it.
+    let y = list.max.y + LIST_GAP / 2.0;
+    ui.painter_at(rect)
+        .hline(rect.x_range(), y, Stroke::new(1.0, theme::BORDER));
     if spins && !fx.reduce_motion {
         fx.clock
             .want_in(std::time::Duration::ZERO, Class::Indicator);
@@ -218,7 +274,7 @@ pub fn plan_strip(
     if ticks {
         fx.clock.want_in(std::time::Duration::ZERO, Class::Ticker);
     }
-    STRIP_H + 2.0 + list_h
+    STRIP_H + 2.0 + list_h + LIST_GAP
 }
 
 /// The segmented progress bar: one segment per step with a 2px gap (less when crowded).
@@ -246,8 +302,10 @@ fn paint_segments(p: &egui::Painter, bar: Rect, plan: &Plan) {
     }
 }
 
-/// One step of the expanded list. Returns (a spinner shows, a timer ticks).
-fn item_row(ui: &mut egui::Ui, item: &PlanItem, fx: &mut FrameCtx) -> (bool, bool) {
+/// One step of the expanded list. Returns (a spinner turns, a timer ticks): the step in progress
+/// spins and its timer ticks only while the session works live, and for at most
+/// [`SPIN_LIMIT_MS`] (its end was probably lost after that).
+fn item_row(ui: &mut egui::Ui, item: &PlanItem, env: &PlanEnv, fx: &mut FrameCtx) -> (bool, bool) {
     let replay = item.started_seq;
     let sense = if replay.is_some() {
         Sense::click()
@@ -269,6 +327,11 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, fx: &mut FrameCtx) -> (bool, boo
     if !ui.is_rect_visible(rect) {
         return (false, false);
     }
+    let stale = item.status == PlanStatus::InProgress
+        && item
+            .started_ms
+            .is_some_and(|s| env.now_ms.saturating_sub(s) >= SPIN_LIMIT_MS);
+    let animate = env.live && !stale;
     let p = ui.painter_at(rect);
     if resp.hovered() && replay.is_some() {
         p.rect_filled(
@@ -291,15 +354,17 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, fx: &mut FrameCtx) -> (bool, boo
             );
         }
         PlanStatus::InProgress => {
-            let t = if fx.reduce_motion {
+            // A still arc once nothing moves (idle, replay, or long past any plausible end).
+            let t = if fx.reduce_motion || !animate {
                 0.0
             } else {
                 fx.time_s.fract()
             };
             #[allow(clippy::cast_possible_truncation)]
             let t = t as f32;
-            theme::state_glyph(&p, gc, 5.0, theme::StateGlyph::Spinner { t }, theme::ACCENT);
-            spins = true;
+            let c = if animate { theme::ACCENT } else { theme::DIM };
+            theme::state_glyph(&p, gc, 5.0, theme::StateGlyph::Spinner { t }, c);
+            spins = animate;
         }
         PlanStatus::Completed => paint_check_progress(&p, gc, 5.0, stroke, theme::OK),
     }
@@ -307,10 +372,10 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, fx: &mut FrameCtx) -> (bool, boo
     // Elapsed at the right.
     let elapsed = match (item.status, item.started_ms, item.done_ms) {
         (PlanStatus::Completed, Some(s), Some(d)) => Some(d.saturating_sub(s)),
-        (PlanStatus::InProgress, Some(s), _) => Some(fx.now_ms.saturating_sub(s)),
+        (PlanStatus::InProgress, Some(s), _) if !stale => Some(env.now_ms.saturating_sub(s)),
         _ => None,
     };
-    let ticks = item.status == PlanStatus::InProgress && elapsed.is_some();
+    let ticks = animate && item.status == PlanStatus::InProgress && elapsed.is_some();
     let mut right = rect.max.x - 4.0;
     if let Some(ms) = elapsed.filter(|ms| *ms >= 1000 && rect.width() >= 160.0) {
         let g = p.text(
@@ -424,6 +489,22 @@ mod tests {
         assert!(is_compact(259.0, 500.0));
         assert!(is_compact(600.0, 119.0));
         assert!(!is_compact(260.0, 120.0));
+    }
+
+    #[test]
+    fn list_keeps_room_for_the_feed() {
+        // A tall panel: the share of the panel caps the list.
+        assert!((max_list_height(900.0, 850.0, 110.0) - 405.0).abs() < 0.01);
+        // A short one: the feed's reserve does.
+        let h = max_list_height(300.0, 260.0, 110.0);
+        assert!((h - (260.0 - STRIP_H - 2.0 - LIST_GAP - 110.0)).abs() < 0.01);
+        // Whole steps only, and at least two (or the strip alone).
+        assert_eq!(list_rows(64, 405.0), 20);
+        assert_eq!(list_rows(3, 405.0), 3);
+        assert_eq!(list_rows(64, 39.0), 0);
+        assert_eq!(list_rows(64, 40.0), 2);
+        assert_eq!(list_rows(1, 20.0), 1);
+        assert_eq!(list_rows(5, -30.0), 0);
     }
 
     #[test]

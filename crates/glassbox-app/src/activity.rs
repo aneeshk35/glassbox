@@ -13,7 +13,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, CornerRadius, FontId, Galley, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use glassbox_core::event::{EventKind, Level, SessionKey};
 use glassbox_core::loopwatch::{self, LoopAlert, LoopKind, ProblemIndex, Thresholds};
-use glassbox_core::model::{Model, Speaker, TerminalEntry, ToolCall};
+use glassbox_core::model::{Model, RunKind, Speaker, TerminalEntry, ToolCall};
 use glassbox_core::normalize::truncate_chars;
 use serde_json::Value;
 
@@ -50,7 +50,15 @@ const BANNER_LINE_H: f32 = 22.0;
 /// Below this panel height the loop banner shrinks to one line.
 const BANNER_LINE_BELOW: f32 = 160.0;
 /// The density toggle shows only in title bars at least this wide.
-const TOGGLE_MIN_BAR_W: f32 = 220.0;
+const TOGGLE_MIN_BAR_W: f32 = 56.0;
+/// Width of the density toggle (two segments).
+const TOGGLE_W: f32 = 48.0;
+/// Feed height the pinned plan list leaves free (about four rows).
+const FEED_KEEP_H: f32 = 4.0 * theme::ROW_COMFORT;
+/// Space kept right of the rows for the scrollbar's error ticks.
+const TICK_GUTTER: f32 = 6.0;
+/// Height of a scrollbar error tick.
+const TICK_H: f32 = 6.0;
 
 /// One feed row (indices refer to the model the rows were built from).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +341,52 @@ fn relative_time(ms: u64) -> String {
     format!("+{}", compact_duration(ms))
 }
 
+/// Local time of day of a Unix timestamp in ms, e.g. `14:03:27.120`; in UTC, so marked, where the
+/// local zone is unknown.
+fn clock_time(ms: u64) -> String {
+    match local_hms(ms) {
+        Some((h, m, s, milli)) => format!("{h:02}:{m:02}:{s:02}.{milli:03}"),
+        None => utc_time(ms),
+    }
+}
+
+/// Local (hour, minute, second, millisecond) of a Unix timestamp in ms, with the daylight
+/// saving rule of that date.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn local_hms(ms: u64) -> Option<(u16, u16, u16, u16)> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    /// Milliseconds from 1601-01-01 (the `FILETIME` epoch) to the Unix epoch.
+    const EPOCH_GAP_MS: u64 = 11_644_473_600_000;
+    let ticks = ms.checked_add(EPOCH_GAP_MS)?.checked_mul(10_000)?;
+    let ft = FILETIME {
+        dwLowDateTime: u32::try_from(ticks & 0xffff_ffff).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: both calls only read and write the stack values passed by reference; a null zone
+    // means the current one.
+    let ok = unsafe {
+        FileTimeToSystemTime(&raw const ft, &raw mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc, &raw mut local)
+                != 0
+    };
+    ok.then_some((
+        local.wHour,
+        local.wMinute,
+        local.wSecond,
+        local.wMilliseconds,
+    ))
+}
+
+/// Elsewhere the tooltip shows UTC.
+#[cfg(not(windows))]
+fn local_hms(_ms: u64) -> Option<(u16, u16, u16, u16)> {
+    None
+}
+
 /// Wall-clock time of day (UTC) of a Unix timestamp in ms, e.g. `14:03:27.120 UTC`.
 fn utc_time(ms: u64) -> String {
     let day_ms = ms % 86_400_000;
@@ -357,6 +411,68 @@ fn banner_text(alert: &LoopAlert, since_ms: u64, cost_usd: Option<f64>) -> Strin
         s.push_str(&format!(" · ~${c:.2} since first failure"));
     }
     s
+}
+
+/// The loop banner's words, in the forms narrower banners fall back to.
+#[derive(Clone, Debug, PartialEq)]
+struct BannerText {
+    /// The whole message on one line ([`banner_text`]).
+    full: String,
+    /// What is looping (the first line of the two-line form).
+    label: String,
+    /// The second line of the two-line form, longest first: `failed 3× in a row · 01:05 ·
+    /// ~$0.42`, then shorter.
+    details: [String; 3],
+    /// What follows a cut label in the one-line form: ` failed 3× · 01:05`.
+    tail: String,
+}
+
+impl BannerText {
+    fn new(alert: &LoopAlert, since_ms: u64, cost_usd: Option<f64>) -> BannerText {
+        let n = alert.count;
+        let t = clock_mmss(since_ms);
+        let cost = cost_usd.map(|c| format!(" · ~${c:.2}")).unwrap_or_default();
+        BannerText {
+            full: banner_text(alert, since_ms, cost_usd),
+            label: alert.label.clone(),
+            details: [
+                format!("failed {n}\u{d7} in a row · {t}{cost}"),
+                format!("failed {n}\u{d7} · {t}{cost}"),
+                format!("failed {n}\u{d7} · {t}"),
+            ],
+            tail: format!(" failed {n}\u{d7} · {t}"),
+        }
+    }
+}
+
+/// A loop the user dismissed, as it was then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dismissal {
+    /// Its latest failure when dismissed.
+    last_ms: u64,
+    /// Its count when dismissed.
+    count: u32,
+}
+
+impl Dismissal {
+    fn of(alert: &LoopAlert) -> Dismissal {
+        Dismissal {
+            last_ms: alert.last_ms,
+            count: alert.count,
+        }
+    }
+
+    /// Whether this dismissal still hides `alert`: the same run (begun by the dismissed
+    /// failure) that has not grown well past what the user saw (twice the count, and at least
+    /// three more). A new run of the same command shows the banner again.
+    fn hides(&self, alert: &LoopAlert) -> bool {
+        alert.first_ms <= self.last_ms
+            && alert.count
+                < self
+                    .count
+                    .saturating_mul(2)
+                    .max(self.count.saturating_add(3))
+    }
 }
 
 /// Per-row facts worked out when the rows are rebuilt.
@@ -393,12 +509,14 @@ pub struct ActivityView {
     scroll_to: Option<String>,
     /// Call to flash, and when the flash started (set on its first frame).
     flash: Option<(String, Option<Instant>)>,
-    /// Loops the user dismissed (by key).
-    dismissed: HashSet<u64>,
+    /// Loops the user dismissed, by key.
+    dismissed: HashMap<u64, Dismissal>,
+    /// Loops dismissed elsewhere (`DismissLoop`), recorded once their alert is seen here.
+    dismiss_pending: HashSet<u64>,
     /// Key of the loop whose failures alone are shown.
     failures_only: Option<u64>,
-    /// The plan strip is expanded.
-    plan_expanded: bool,
+    /// The plan strip's state.
+    plan: crate::plan::PlanState,
     /// Tool call shown in the details window.
     pub detail: Option<ToolDetail>,
 }
@@ -564,6 +682,15 @@ impl ActivityView {
         self.flash = Some((id.to_owned(), None));
     }
 
+    /// Hides the loop banner of `key` (from `DismissLoop`, wherever it was dismissed) until the
+    /// loop grows well past its current count or starts over.
+    pub fn dismiss_loop(&mut self, key: u64) {
+        if self.dismiss_pending.len() >= 64 {
+            self.dismiss_pending.clear();
+        }
+        self.dismiss_pending.insert(key);
+    }
+
     /// Rebuilds the rows and their facts.
     fn rebuild(&mut self, model: &Model, filter: Option<&SessionKey>, loop_of: Option<&LoopAlert>) {
         let terms: HashMap<(&SessionKey, &str), &TerminalEntry> = model
@@ -601,7 +728,8 @@ impl ActivityView {
                     .rev()
                     .find(|u| u.session == t.session && u.prompt_ts <= t.started_ms)
                     .or_else(|| model.current_turn(&t.session))
-                    .map(|u| u.prompt_ts);
+                    .map(|u| u.prompt_ts)
+                    .filter(|ts| *ts <= t.started_ms);
             } else if loop_of.is_some() {
                 continue;
             }
@@ -674,13 +802,19 @@ impl ActivityView {
         let compact = fx.density == Density::Compact;
         self.problems.update(model, filter, &Thresholds::default());
         self.stats.update(model, filter);
-        let alert = if replay.is_some() {
+        let active = if replay.is_some() {
             self.problems.active_loop()
         } else {
             self.problems.active_loop_at(now_ms)
+        };
+        for key in self.dismiss_pending.drain() {
+            if let Some(a) = active.filter(|a| a.key == key) {
+                self.dismissed.insert(key, Dismissal::of(a));
+            }
         }
-        .filter(|a| !self.dismissed.contains(&a.key))
-        .cloned();
+        let alert = active
+            .filter(|a| !self.dismissed.get(&a.key).is_some_and(|d| d.hides(a)))
+            .cloned();
         if self.failures_only != alert.as_ref().map(|a| a.key) {
             self.failures_only = None;
         }
@@ -711,17 +845,28 @@ impl ActivityView {
                 running += 1;
             }
         }
-        let mut right_x = bar.max.x;
-        if tools > 0 {
-            let meta = if running > 0 {
-                format!("{tools} tools · {running} running")
-            } else {
-                format!("{tools} tools")
-            };
-            right_x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
-        }
-        if bar.width() >= TOGGLE_MIN_BAR_W {
+        let meta = match (tools, running) {
+            (0, _) => String::new(),
+            (_, 0) => format!("{tools} tools"),
+            _ => format!("{tools} tools · {running} running"),
+        };
+        let meta_w = if meta.is_empty() {
+            0.0
+        } else {
+            ui.painter()
+                .layout_no_wrap(meta.clone(), theme::caption(), theme::FAINT)
+                .size()
+                .x
+                + 10.0
+        };
+        if bar.width() < TOGGLE_MIN_BAR_W {
+            crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+        } else if bar.width() >= meta_w + TOGGLE_W + 4.0 {
+            let right_x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
             density_toggle(ui, bar, right_x, compact, fx.actions);
+        } else {
+            // A narrow bar (beside tabs): the toggle matters more than counts the header repeats.
+            density_toggle(ui, bar, bar.max.x - 2.0, compact, fx.actions);
         }
 
         let painter = ui.painter_at(content);
@@ -750,14 +895,18 @@ impl ActivityView {
                 pos2(content.max.x - side, (top + h).min(content.max.y)),
             );
             if r.height() >= 12.0 && r.width() >= 60.0 {
-                let since = if replay.is_some() {
-                    a.last_ms.saturating_sub(a.first_ms)
-                } else {
-                    now_ms.saturating_sub(a.first_ms)
-                };
-                let usage = model.usage_between(a.first_ms, now_ms.max(a.last_ms), filter);
+                // The timer runs only while Claude works live; otherwise it stops at the last
+                // failure (a paused replay, or a loop that ended without a success).
+                let working = replay.is_none()
+                    && matches!(
+                        model.global_run_state(filter, now_ms).0.kind,
+                        RunKind::Working | RunKind::Quiet
+                    );
+                let until = if working { now_ms } else { a.last_ms };
+                let since = until.saturating_sub(a.first_ms);
+                let usage = model.usage_between(a.first_ms, until.max(a.last_ms), filter);
                 let cost = (usage.requests > 0).then_some(usage.cost_usd);
-                let text = banner_text(a, since, cost);
+                let text = BannerText::new(a, since, cost);
                 let out = loop_banner(ui, r, &text, self.failures_only.is_some());
                 if out.toggle {
                     self.failures_only = match self.failures_only {
@@ -766,23 +915,47 @@ impl ActivityView {
                     };
                 }
                 if out.dismiss {
-                    self.dismissed.insert(a.key);
+                    self.dismissed.insert(a.key, Dismissal::of(a));
                     self.failures_only = None;
                     fx.actions.push(UiAction::DismissLoop(a.key));
                 }
-                fx.clock.want_in(std::time::Duration::ZERO, Class::Ticker);
+                if working {
+                    fx.clock.want_in(std::time::Duration::ZERO, Class::Ticker);
+                }
                 top = r.max.y + 4.0;
             }
         }
         let plan = filter
-            .and_then(|f| model.plan(f))
-            .or_else(|| model.active_session().and_then(|s| model.plan(&s.key)));
-        if let Some(plan) = plan {
+            .and_then(|f| model.plan(f).map(|p| (f, p)))
+            .or_else(|| {
+                model
+                    .active_session()
+                    .and_then(|s| model.plan(&s.key).map(|p| (&s.key, p)))
+            });
+        if let Some((key, plan)) = plan {
             let r = Rect::from_min_max(
                 pos2(content.min.x + side, top),
                 pos2(content.max.x - side, content.max.y),
             );
-            let h = crate::plan::plan_strip(ui, r, plan, &mut self.plan_expanded, fx);
+            // In replay, "now" is the replayed moment, and nothing moves.
+            let env = crate::plan::PlanEnv {
+                now_ms: if replay.is_some() {
+                    model.events().back().map_or(now_ms, |e| e.ts_ms)
+                } else {
+                    now_ms
+                },
+                live: replay.is_none()
+                    && matches!(
+                        model.run_state(key, now_ms).kind,
+                        RunKind::Working | RunKind::Quiet
+                    ),
+                max_list_h: crate::plan::max_list_height(
+                    content.height(),
+                    content.max.y - top,
+                    FEED_KEEP_H,
+                ),
+            };
+            let h = crate::plan::plan_strip(ui, r, plan, &mut self.plan, env, fx);
             if h > 0.0 {
                 top += h + 4.0;
             }
@@ -830,11 +1003,16 @@ impl ActivityView {
         let stats = &self.stats;
         let scroll_to = self.scroll_to.as_deref();
         let failures_only = self.failures_only.is_some();
+        let gutter = !self.failed_rows.is_empty();
         let out = egui::ScrollArea::vertical()
             .id_salt("activity_scroll")
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing.y = if compact { 0.0 } else { 1.0 };
+                if gutter {
+                    // Room for the error ticks, so they never touch a row's status glyph.
+                    ui.set_max_width((ui.available_width() - TICK_GUTTER).max(1.0));
+                }
                 let origin = ui.min_rect().min.y;
                 if failures_only && rows.is_empty() {
                     ui.label(
@@ -929,15 +1107,17 @@ impl ActivityView {
         self.content_h = out.content_size.y;
         self.scroll_to = None;
 
-        // Error ticks on the scrollbar track.
+        // Error ticks on the scrollbar track; ticks closer than 3px merge into one mark.
         let track = out.inner_rect;
         if self.content_h > track.height() + 1.0 && track.height() > 12.0 {
             let p = ui.painter_at(feed);
-            for (row, _) in &self.failed_rows {
+            let ys = self.failed_rows.iter().map(|(row, _)| {
                 let y = self.row_y.get(*row).copied().unwrap_or(0.0) / self.content_h;
-                let y = track.min.y + y.clamp(0.0, 1.0) * (track.height() - 6.0);
+                track.min.y + y.clamp(0.0, 1.0) * (track.height() - TICK_H)
+            });
+            for (y0, y1) in merge_ticks(ys, 3.0) {
                 p.rect_filled(
-                    Rect::from_min_size(pos2(track.max.x - 2.0, y), vec2(2.0, 6.0)),
+                    Rect::from_min_max(pos2(track.max.x - 2.0, y0), pos2(track.max.x, y1 + TICK_H)),
                     CornerRadius::ZERO,
                     theme::ERR,
                 );
@@ -1074,6 +1254,18 @@ impl ActivityView {
     }
 }
 
+/// Groups tick positions (ascending) that are less than `gap` apart: (first, last) of each group.
+fn merge_ticks(ys: impl Iterator<Item = f32>, gap: f32) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for y in ys {
+        match out.last_mut() {
+            Some((_, last)) if y - *last < gap => *last = last.max(y),
+            _ => out.push((y, y)),
+        }
+    }
+    out
+}
+
 /// `E` (forward) or `Shift+E` (back), when no text field has focus and the pointer is over the
 /// feed or the feed fills most of the window.
 fn nav_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
@@ -1169,7 +1361,7 @@ struct BannerOut {
 
 /// The pinned doom-loop banner: amber wash, a triangle, the message and [Show failures]
 /// [Dismiss] buttons (an × when narrow).
-fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &str, failures_only: bool) -> BannerOut {
+fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: bool) -> BannerOut {
     let p = ui.painter_at(rect);
     p.rect_filled(
         rect,
@@ -1240,11 +1432,48 @@ fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &str, failures_only: bool) -
         right = r.min.x - 6.0;
     }
     let x = rect.min.x + 24.0;
-    if right - x > 16.0 {
-        let g = one_line(&p, text.to_owned(), theme::small(), theme::TEXT, right - x);
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+    let w = right - x;
+    if w > 16.0 {
+        banner_words(&p, pos2(x, cy), w, text, !small);
     }
     BannerOut { toggle, dismiss }
+}
+
+/// The banner's message left-centred at `at` in `w` points: the sentence when it fits, else (in
+/// a full-height banner) the label over a shorter count-and-timer line, else one line with the
+/// label cut so the count and the timer stay.
+fn banner_words(p: &egui::Painter, at: egui::Pos2, w: f32, text: &BannerText, two_lines: bool) {
+    let fits =
+        |s: &str, font: FontId| p.layout_no_wrap(s.to_owned(), font, theme::TEXT).size().x <= w;
+    if fits(&text.full, theme::small()) {
+        let g = one_line(p, text.full.clone(), theme::small(), theme::TEXT, w);
+        p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, theme::TEXT);
+    } else if two_lines {
+        let detail = text
+            .details
+            .iter()
+            .find(|d| fits(d, theme::num(11.0)))
+            .unwrap_or(&text.details[2]);
+        let g1 = one_line(p, text.label.clone(), theme::small(), theme::TEXT, w);
+        let g2 = one_line(p, detail.clone(), theme::num(11.0), theme::DIM, w);
+        let y0 = at.y - (g1.size().y + 1.0 + g2.size().y) / 2.0;
+        let y1 = y0 + g1.size().y + 1.0;
+        p.galley(pos2(at.x, y0), g1, theme::TEXT);
+        p.galley(pos2(at.x, y1), g2, theme::DIM);
+    } else {
+        let tail = p.layout_no_wrap(text.tail.clone(), theme::small(), theme::TEXT);
+        let label_w = w - tail.size().x;
+        if label_w >= 24.0 {
+            let g = one_line(p, text.label.clone(), theme::small(), theme::TEXT, label_w);
+            let tx = at.x + g.size().x;
+            p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, theme::TEXT);
+            p.galley(pos2(tx, at.y - tail.size().y / 2.0), tail, theme::TEXT);
+        } else {
+            let all = format!("{}{}", text.label, text.tail);
+            let g = one_line(p, all, theme::small(), theme::TEXT, w);
+            p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, theme::TEXT);
+        }
+    }
 }
 
 /// A flat text button on the loop banner; returns whether it was clicked.
@@ -1416,7 +1645,11 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &look.name));
     let p = ui.painter_at(rect);
     if env.compact && env.odd {
-        p.rect_filled(rect, CornerRadius::ZERO, theme::tint(theme::SURFACE_2, 0.3));
+        p.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            theme::tint(theme::SURFACE_3, 0.45),
+        );
     }
     if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_2);
@@ -1518,22 +1751,31 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             right = g.min.x - 6.0;
         }
     } else if let Some(dur) = call_duration(t).filter(|_| cols.duration) {
-        if dur >= MIN_SHOWN_DURATION_MS {
+        let shown = dur >= MIN_SHOWN_DURATION_MS;
+        let slow = shown && env.median.is_some_and(|m| is_slow(dur, m));
+        let dur_right = right;
+        if shown {
+            // Without a bar column, an unusually slow call's duration itself turns amber.
             p.text(
                 pos2(right, cy),
                 egui::Align2::RIGHT_CENTER,
                 format_duration(dur),
                 theme::num(11.0),
-                theme::FAINT,
+                if slow && !cols.bar {
+                    theme::WARN
+                } else {
+                    theme::FAINT
+                },
             );
         }
         right -= DUR_W + 6.0;
         if cols.bar {
-            if dur >= MIN_SHOWN_DURATION_MS {
-                let slow = env.median.is_some_and(|m| is_slow(dur, m));
-                let x0 = right - BAR_W;
+            if shown {
                 p.rect_filled(
-                    Rect::from_min_size(pos2(x0, cy - 0.75), vec2(duration_bar_px(dur), 1.5)),
+                    Rect::from_min_size(
+                        pos2(right - BAR_W, cy - 0.75),
+                        vec2(duration_bar_px(dur), 1.5),
+                    ),
                     CornerRadius::ZERO,
                     if slow {
                         theme::WARN
@@ -1541,24 +1783,12 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                         theme::FAINT_DECOR
                     },
                 );
-                let hit = Rect::from_min_max(pos2(x0, row.min.y), pos2(right, row.max.y));
-                if hover.is_some_and(|h| hit.contains(h)) {
-                    tip = Some(match env.median {
-                        Some(m) if m > 0 => {
-                            #[allow(clippy::cast_precision_loss)]
-                            let x = dur as f64 / m as f64;
-                            format!(
-                                "p50 for {}: {} · this call {} ({x:.1}×)",
-                                look.name,
-                                compact_duration(m),
-                                compact_duration(dur)
-                            )
-                        }
-                        _ => format!("this call {}", compact_duration(dur)),
-                    });
-                }
             }
             right -= BAR_W + 8.0;
+        }
+        let hit = Rect::from_min_max(pos2(right, row.min.y), pos2(dur_right, row.max.y));
+        if shown && hover.is_some_and(|h| hit.contains(h)) {
+            tip = Some(duration_tip(&look.name, dur, env.median));
         }
     }
 
@@ -1575,7 +1805,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             );
             let hit = Rect::from_min_max(pos2(x, row.min.y), pos2(x + TIME_W, row.max.y));
             if hover.is_some_and(|h| hit.contains(h)) {
-                tip = Some(format!("Started {}", utc_time(t.started_ms)));
+                tip = Some(format!("Started {}", clock_time(t.started_ms)));
             }
         }
         x += TIME_W + 4.0;
@@ -1629,13 +1859,13 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 .then_some(t.diffstat)
                 .flatten()
                 .map(|(a, r)| (a, r, cols.diff_squares && !t.new_file));
+            // A new file shows `new +N`: its `−0` would only be noise.
             let diff_w = diff.map_or(0.0, |(a, r, sq)| {
-                diffstat_width(&p, a, r, sq)
-                    + if t.new_file {
-                        new_chip_w(&p) + 6.0
-                    } else {
-                        0.0
-                    }
+                if t.new_file {
+                    new_chip_w(&p) + 6.0 + added_width(&p, a)
+                } else {
+                    diffstat_width(&p, a, r, sq)
+                }
             });
             let avail = text_right - sx - 8.0 - if diff.is_some() { diff_w + 8.0 } else { 0.0 };
             if !summary.is_empty() && avail > 24.0 {
@@ -1652,7 +1882,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             if let Some((a, r, squares)) = diff
                 && sx + 8.0 + diff_w <= text_right
             {
-                let mut dx = sx + 8.0;
+                let dx = sx + 8.0;
                 if t.new_file {
                     let c = theme::chip(
                         &p,
@@ -1661,9 +1891,16 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                         theme::FILE,
                         theme::tint(theme::FILE, theme::TINT_CHIP),
                     );
-                    dx = c.max.x + 6.0;
+                    p.text(
+                        pos2(c.max.x + 6.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("+{a}"),
+                        theme::num(11.0),
+                        theme::OK,
+                    );
+                } else {
+                    theme::diffstat(&p, pos2(dx, cy), a, r, squares);
                 }
-                theme::diffstat(&p, pos2(dx, cy), a, r, squares);
             }
         }
     }
@@ -1689,6 +1926,22 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     out
 }
 
+/// The duration tooltip: `p50 for Bash: 1.8s · this call 14.2s (7.9×)`.
+fn duration_tip(tool: &str, dur: u64, median: Option<u64>) -> String {
+    match median {
+        Some(m) if m > 0 => {
+            #[allow(clippy::cast_precision_loss)]
+            let x = dur as f64 / m as f64;
+            format!(
+                "p50 for {tool}: {} · this call {} ({x:.1}\u{d7})",
+                compact_duration(m),
+                compact_duration(dur)
+            )
+        }
+        _ => format!("this call {}", compact_duration(dur)),
+    }
+}
+
 /// Width [`theme::diffstat`] takes for these numbers.
 fn diffstat_width(p: &egui::Painter, added: u32, removed: u32, squares: bool) -> f32 {
     let w = |s: String| p.layout_no_wrap(s, theme::num(11.0), theme::OK).size().x;
@@ -1696,6 +1949,13 @@ fn diffstat_width(p: &egui::Painter, added: u32, removed: u32, squares: bool) ->
         + 4.0
         + w(format!("\u{2212}{removed}"))
         + if squares { 6.0 + 5.0 * 8.0 - 1.0 } else { 0.0 }
+}
+
+/// Width of a new file's `+N`.
+fn added_width(p: &egui::Painter, added: u32) -> f32 {
+    p.layout_no_wrap(format!("+{added}"), theme::num(11.0), theme::OK)
+        .size()
+        .x
 }
 
 /// Width of the `new` chip.
@@ -1919,6 +2179,27 @@ mod tests {
         assert_eq!(clock_mmss(4_000_000), "66:40");
         assert_eq!(relative_time(12_400), "+12.4s");
         assert_eq!(utc_time(86_400_000 + 3_723_004), "01:02:03.004 UTC");
+        // Local time where the zone is known (`hh:mm:ss.mmm`), else marked UTC.
+        let t = clock_time(1_700_000_000_123);
+        assert!(t.len() == 12 || t.ends_with(" UTC"), "{t}");
+        assert!(t.contains(".123"), "{t}");
+        assert_eq!(clock_time(u64::MAX), utc_time(u64::MAX), "out of range");
+    }
+
+    #[test]
+    fn duration_tooltip() {
+        assert_eq!(
+            duration_tip("Bash", 14_200, Some(1_800)),
+            "p50 for Bash: 1.8s · this call 14.2s (7.9\u{d7})"
+        );
+        assert_eq!(duration_tip("Bash", 900, None), "this call 900ms");
+    }
+
+    #[test]
+    fn error_ticks_merge_when_close() {
+        let got = merge_ticks([10.0, 11.0, 12.5, 20.0, 40.0, 42.9].into_iter(), 3.0);
+        assert_eq!(got, vec![(10.0, 12.5), (20.0, 20.0), (40.0, 42.9)]);
+        assert!(merge_ticks(std::iter::empty(), 3.0).is_empty());
     }
 
     #[test]
@@ -2206,6 +2487,51 @@ mod tests {
             banner_text(&alert, 0, Some(0.314)),
             "npm test has failed 3 times in a row · 00:00 · ~$0.31 since first failure"
         );
+        let t = BannerText::new(&alert, 65_000, Some(0.42));
+        assert_eq!(t.label, "npm test");
+        assert_eq!(t.details[0], "failed 3\u{d7} in a row · 01:05 · ~$0.42");
+        assert_eq!(t.details[2], "failed 3\u{d7} · 01:05");
+        assert_eq!(t.tail, " failed 3\u{d7} · 01:05");
+    }
+
+    #[test]
+    fn dismissals_hold_for_the_same_run_only() {
+        let alert = |first_ms, last_ms, count| LoopAlert {
+            key: 7,
+            label: "npm test".into(),
+            count,
+            first_ms,
+            last_ms,
+            kind: LoopKind::Repeat,
+        };
+        let d = Dismissal::of(&alert(100, 300, 3));
+        assert!(d.hides(&alert(100, 300, 3)));
+        assert!(
+            d.hides(&alert(100, 500, 5)),
+            "the same run, a little longer"
+        );
+        assert!(
+            !d.hides(&alert(100, 900, 6)),
+            "twice the count shows it again"
+        );
+        assert!(
+            !d.hides(&alert(4_000, 4_200, 3)),
+            "a new run shows it again"
+        );
+        let d = Dismissal::of(&alert(0, 10, 1));
+        assert!(d.hides(&alert(0, 20, 3)));
+        assert!(!d.hides(&alert(0, 20, 4)), "at least three more");
+    }
+
+    #[test]
+    fn dismiss_loop_requests_are_bounded() {
+        let mut v = ActivityView::default();
+        v.dismiss_loop(7);
+        assert!(v.dismiss_pending.contains(&7));
+        for k in 0..100 {
+            v.dismiss_loop(1_000 + k);
+        }
+        assert!(v.dismiss_pending.len() <= 64);
     }
 
     #[test]

@@ -690,6 +690,62 @@ fn assert_demo_goes_idle(mut h: Harness<'static, GlassBoxApp>) {
     }
 }
 
+/// An expanded plan whose step started an hour ago (Claude exited mid-step) neither spins nor
+/// ticks: once ingestion's own animations end, the app asks for no frames. Runs without a
+/// graphics device.
+#[test]
+fn stale_expanded_plan_requests_no_frames() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let t0 = glassbox_core::now_ms().saturating_sub(3_600_000);
+    send_hook(
+        &h,
+        "stale-plan",
+        "UserPromptSubmit",
+        json!({"prompt": "Write the parser"}),
+        t0,
+    );
+    let todos = json!([
+        {"content": "Read the grammar", "activeForm": "Reading the grammar", "status": "completed"},
+        {"content": "Write the parser", "activeForm": "Writing the parser", "status": "in_progress"},
+        {"content": "Test it", "activeForm": "Testing it", "status": "pending"},
+    ]);
+    send_call(
+        &h,
+        "stale-plan",
+        "plan",
+        ("TodoWrite", json!({"todos": todos})),
+        t0 + 10,
+        Some((5, None)),
+    );
+    wait_ingest(&mut h);
+    h.get_by_role_and_label(egui::Role::Button, "Plan").click();
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a stale plan keeps asking for frames: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        h.query_by_role_and_label(egui::Role::Button, "Write the parser")
+            .is_some(),
+        "the expanded list shows the started step"
+    );
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(h.state().test_pending_frame(), None);
+    }
+}
+
 /// The UI zoom setting is applied and a zoomed desktop window renders.
 #[test]
 fn renders_zoomed_ui() {
