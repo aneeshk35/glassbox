@@ -72,7 +72,7 @@ pub struct SettingsCx<'a> {
     /// Recent notices, listed under Diagnostics.
     pub notices: &'a crate::toasts::Toasts,
     /// The usage receiver's state.
-    pub usage: UsageReceiver,
+    pub usage: UsageReceiver<'a>,
     /// Events received in the last second.
     pub ev_per_s: usize,
     /// GlassBox's memory use, bytes.
@@ -81,7 +81,7 @@ pub struct SettingsCx<'a> {
 
 /// The usage (OpenTelemetry) receiver's state, for the status line under its toggle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageReceiver {
+pub enum UsageReceiver<'a> {
     /// Turned off.
     Off,
     /// Listening; `batches` log batches received so far.
@@ -90,7 +90,10 @@ pub enum UsageReceiver {
         batches: u64,
     },
     /// Turned on, but the port could not be opened.
-    Failed,
+    Failed {
+        /// The error opening it, when known.
+        error: Option<&'a str>,
+    },
 }
 
 /// What the app must do after the window changed something.
@@ -378,6 +381,8 @@ fn vitals(cx: &SettingsCx) -> String {
 
 /// The usage receiver's status line: a dot and what it is doing.
 fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
+    /// Characters of the bind error shown.
+    const MAX_ERROR_CHARS: usize = 160;
     let (dot, color, text) = match state {
         UsageReceiver::Off => (
             theme::FAINT_DECOR,
@@ -399,7 +404,15 @@ fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
             theme::TEXT,
             format!("Receiving \u{b7} {batches} batches"),
         ),
-        UsageReceiver::Failed => (
+        UsageReceiver::Failed { error: Some(e) } => (
+            theme::ERR,
+            theme::ERR,
+            format!(
+                "Cannot listen on {DEFAULT_ADDR}: {}",
+                glassbox_core::normalize::truncate_chars(e, MAX_ERROR_CHARS)
+            ),
+        ),
+        UsageReceiver::Failed { error: None } => (
             theme::ERR,
             theme::ERR,
             format!(
@@ -429,6 +442,9 @@ const TELEMETRY_ENV: [(&str, &str); 4] = [
     ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
     ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
 ];
+
+/// Opacity of the setup snippet's sideways scroll bar at rest.
+const SNIPPET_BAR_OPACITY: f32 = 0.3;
 
 /// How long a copy button reads "Copied".
 const COPIED_FOR: Duration = Duration::from_millis(1200);
@@ -486,6 +502,22 @@ impl SetupTarget {
         }
     }
 
+    /// The snippet as shown: one statement per line, so the block never wraps inside a token.
+    /// Each line works when pasted on its own, as do the lines together.
+    fn display(self) -> String {
+        let each = |f: fn(&str, &str) -> String| -> Vec<String> {
+            TELEMETRY_ENV.iter().map(|(k, v)| f(k, v)).collect()
+        };
+        match self {
+            SetupTarget::PowerShell => each(|k, v| format!("$env:{k}='{v}'")).join("\n"),
+            SetupTarget::Cmd => each(|k, v| format!("set \"{k}={v}\"")).join("\n"),
+            SetupTarget::Bash => {
+                format!("export {}", each(|k, v| format!("{k}={v}")).join(" \\\n  "))
+            }
+            SetupTarget::SettingsJson => self.snippet(),
+        }
+    }
+
     /// What to do with the snippet.
     fn hint(self) -> &'static str {
         match self {
@@ -526,28 +558,54 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&snippet)
-                        .font(theme::mono())
-                        .color(theme::TEXT),
-                )
-                .wrap()
-                .selectable(true),
-            );
+            // Never wrapped: a narrow window scrolls the block sideways instead, with a thin
+            // bar that stays visible so the cut-off line reads as scrollable.
+            ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                foreground_color: true,
+                dormant_handle_opacity: SNIPPET_BAR_OPACITY,
+                dormant_background_opacity: 0.0,
+                ..egui::style::ScrollStyle::thin()
+            };
+            egui::ScrollArea::horizontal()
+                .id_salt("settings_telemetry_snippet")
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(target.display())
+                                .font(theme::mono())
+                                .color(theme::TEXT),
+                        )
+                        .extend()
+                        .selectable(true),
+                    );
+                });
         });
     let now = clock.now();
     let copied: Option<(SetupTarget, Instant)> = ui.data(|d| d.get_temp(copied_id));
     let copied_at = copied
         .filter(|(t, at)| *t == target && now.saturating_duration_since(*at) < COPIED_FOR)
         .map(|(_, at)| at);
-    ui.horizontal_wrapped(|ui| {
-        let text = match copied_at {
-            Some(_) => format!("Copied {}", theme::icon::CHECK),
-            None => format!("{}  Copy", theme::icon::COPY),
-        };
+    ui.horizontal(|ui| {
+        let copy = format!("{}  Copy", theme::icon::COPY);
+        let done = format!("Copied {}", theme::icon::CHECK);
+        // As wide as its wider label, so the hint beside it stays put when it flips.
+        let pad = 2.0 * ui.spacing().button_padding.x;
+        let min_w = [&copy, &done]
+            .into_iter()
+            .map(|t| {
+                ui.painter()
+                    .layout_no_wrap(t.clone(), theme::small(), theme::TEXT)
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max)
+            + pad;
+        let text = if copied_at.is_some() { done } else { copy };
         if ui
-            .button(egui::RichText::new(text).size(theme::FONT_SMALL))
+            .add(
+                egui::Button::new(egui::RichText::new(text).size(theme::FONT_SMALL))
+                    .min_size(vec2(min_w, 0.0)),
+            )
             .on_hover_text(format!("Copy the {} setup", target.label()))
             .clicked()
         {
@@ -555,7 +613,14 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
             ui.data_mut(|d| d.insert_temp(copied_id, (target, now)));
             clock.want(now + COPIED_FOR, Class::Afterglow);
         }
-        hint(ui, target.hint());
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(target.hint())
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::FAINT),
+            )
+            .wrap(),
+        );
     });
     if let Some(at) = copied_at {
         clock.want(at + COPIED_FOR, Class::Afterglow);
@@ -584,6 +649,15 @@ fn setup_tab(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
         );
     } else if resp.hovered() {
         painter.rect_filled(r, radius, theme::SURFACE_3);
+    }
+    if resp.has_focus() {
+        let ring = r.expand(if on { 1.0 } else { 0.0 });
+        painter.rect_stroke(
+            ring,
+            radius,
+            Stroke::new(1.0, theme::BORDER_STRONG),
+            egui::StrokeKind::Inside,
+        );
     }
     let color = if on { theme::TEXT } else { theme::DIM };
     let galley = ui
@@ -686,5 +760,40 @@ mod tests {
             "the endpoint is the receiver's address"
         );
         assert_eq!(json["env"].as_object().map(serde_json::Map::len), Some(4));
+    }
+
+    #[test]
+    fn setup_display_has_one_statement_per_line() {
+        assert_eq!(
+            SetupTarget::PowerShell.display(),
+            "$env:CLAUDE_CODE_ENABLE_TELEMETRY='1'\n$env:OTEL_LOGS_EXPORTER='otlp'\n\
+             $env:OTEL_EXPORTER_OTLP_PROTOCOL='http/json'\n\
+             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'"
+        );
+        assert_eq!(
+            SetupTarget::Cmd.display(),
+            "set \"CLAUDE_CODE_ENABLE_TELEMETRY=1\"\nset \"OTEL_LOGS_EXPORTER=otlp\"\n\
+             set \"OTEL_EXPORTER_OTLP_PROTOCOL=http/json\"\n\
+             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\""
+        );
+        assert_eq!(
+            SetupTarget::Bash.display(),
+            "export CLAUDE_CODE_ENABLE_TELEMETRY=1 \\\n  OTEL_LOGS_EXPORTER=otlp \\\n  \
+             OTEL_EXPORTER_OTLP_PROTOCOL=http/json \\\n  \
+             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318"
+        );
+        assert_eq!(
+            SetupTarget::SettingsJson.display(),
+            SetupTarget::SettingsJson.snippet()
+        );
+        // Each shown line sets one variable (and the copy is still one line).
+        for t in [SetupTarget::PowerShell, SetupTarget::Cmd, SetupTarget::Bash] {
+            let shown = t.display();
+            assert_eq!(shown.lines().count(), TELEMETRY_ENV.len(), "{}", t.label());
+            for ((k, _), line) in TELEMETRY_ENV.iter().zip(shown.lines()) {
+                assert!(line.contains(k), "{}: {line}", t.label());
+            }
+            assert_eq!(t.snippet().lines().count(), 1);
+        }
     }
 }

@@ -187,6 +187,8 @@ pub struct GlassBoxApp {
     preview: Option<PreviewServer>,
     last_preview_gen: u64,
     otel: Option<OtelReceiver>,
+    /// Why the usage receiver could not start.
+    otel_error: Option<String>,
     session_filter: Option<SessionKey>,
     code: CodeView,
     activity: ActivityView,
@@ -333,6 +335,7 @@ impl GlassBoxApp {
             preview: None,
             last_preview_gen: 0,
             otel: None,
+            otel_error: None,
             session_filter: None,
             activity: ActivityView::default(),
             tabs: crate::chrome::Tabs::default(),
@@ -476,16 +479,21 @@ impl GlassBoxApp {
             ) {
                 Ok(r) => {
                     self.otel = Some(r);
+                    self.otel_error = None;
                     self.reply("usage receiver listening on 127.0.0.1:4318");
                 }
-                Err(e) => self.notice(
-                    format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
-                    Level::Error,
-                    Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
-                ),
+                Err(e) => {
+                    self.otel_error = Some(e.to_string());
+                    self.notice(
+                        format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
+                        Level::Error,
+                        Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
+                    );
+                }
             }
         } else if !on {
             self.otel = None;
+            self.otel_error = None;
         }
     }
 
@@ -1169,7 +1177,9 @@ impl GlassBoxApp {
                 Some(o) => UsageReceiver::Listening {
                     batches: o.stats().accepted.load(Ordering::Relaxed),
                 },
-                None if self.settings.usage_receiver_enabled => UsageReceiver::Failed,
+                None if self.settings.usage_receiver_enabled => UsageReceiver::Failed {
+                    error: self.otel_error.as_deref(),
+                },
                 None => UsageReceiver::Off,
             },
             ev_per_s: self.stats.events_per_sec(Instant::now()),
@@ -1381,6 +1391,7 @@ impl eframe::App for GlassBoxApp {
                 dnd: self.settings.dnd,
                 glance: replay_glance.as_ref().unwrap_or(&self.glance),
                 problems: &self.problems,
+                usage_listening: self.otel.is_some(),
             };
             let mut fx = FrameCtx {
                 now_ms,

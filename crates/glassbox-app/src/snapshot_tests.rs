@@ -1823,6 +1823,11 @@ fn cost_meter_renders() {
         "the meter shows the cost"
     );
     assert!(
+        h.query_by_label_contains("-minute trend \u{b7} $")
+            .is_some(),
+        "from 900pt the meter shows the sparkline and the hourly rate"
+    );
+    assert!(
         h.query_by_label_contains("Cost tracking is off").is_none(),
         "no `$ –` chip with data"
     );
@@ -1838,6 +1843,21 @@ fn cost_meter_renders() {
         let s = SHAPES.iter().find(|s| s.name == name).expect("known shape");
         resize(&mut h, s);
         save(&mut h, &format!("cost_meter_{name}"));
+        let trend = h.query_by_label_contains("-minute trend").is_some();
+        let rate = h
+            .query_by_label_contains("-minute trend \u{b7} $")
+            .is_some();
+        match name {
+            "small_800x500" => assert!(trend && !rate, "{name}: sparkline, no rate"),
+            "tall_narrow_480x1000" | "side_strip_360x900" | "tiny_320x240" => {
+                assert!(!trend, "{name}: the value alone");
+                assert!(
+                    h.query_all_by_role(egui::Role::ComboBox).count() > 0,
+                    "{name}: the session picker stays beside the meter"
+                );
+            }
+            _ => {}
+        }
     }
     h.state_mut().test_set_hud(true);
     for name in ["desktop_1440x900", "4k_hidpi_3840x2160_x2"] {
@@ -1942,4 +1962,47 @@ fn cost_meter_off_without_telemetry() {
             .is_some(),
         "the chip opens the usage setup"
     );
+}
+
+/// Usage reported more than 20 minutes ago still shows its total, but the meter's sparkline is
+/// empty, so it asks for no frames: once the status bar's sparkline empties too, the app is idle.
+/// Runs without a graphics device.
+#[test]
+fn cost_meter_without_recent_spend_requests_no_frames() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let long_ago = glassbox_core::now_ms().saturating_sub(25 * 60_000);
+    for (i, cost) in [0.3, 0.2].into_iter().enumerate() {
+        h.state().test_send(usage_report(
+            "old-spend",
+            long_ago + i as u64 * 1_000,
+            cost,
+            "claude-opus-4-5",
+        ));
+    }
+    wait_ingest(&mut h);
+    h.step();
+    assert!(
+        h.query_by_label_contains("Cost ~$0.50").is_some(),
+        "the meter shows the total"
+    );
+    // The status bar's events-per-second sparkline ticks for a minute after events arrive.
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "old spend keeps asking for frames: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(h.state().test_pending_frame(), None);
+    }
 }
