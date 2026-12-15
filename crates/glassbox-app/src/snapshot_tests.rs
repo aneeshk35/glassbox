@@ -1923,3 +1923,106 @@ fn timeline_tells_the_story() {
     );
     save(&mut h, "timeline_replay_desktop_1440x900");
 }
+
+/// A three-minute build and a test run still going after two and a half quiet minutes keep their
+/// time on the track (no idle break inside them), the running lane reaches the live edge, and the
+/// track holds still when a chapter click switches the right label to the replay offset.
+#[test]
+fn timeline_long_running_call() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let now = glassbox_core::now_ms();
+    let t0 = now.saturating_sub(420_000);
+    let s = "long-run";
+    send_hook(
+        &h,
+        s,
+        "UserPromptSubmit",
+        json!({"prompt": "Build the workspace and run the tests"}),
+        t0,
+    );
+    for i in 0..12u64 {
+        let call = if i % 3 == 0 {
+            (
+                "Edit",
+                json!({"file_path": "C:\\work\\parser\\src\\lib.rs", "old_string": "a", "new_string": "b"}),
+            )
+        } else {
+            (
+                "Read",
+                json!({"file_path": format!("C:\\work\\parser\\src\\m{i}.rs")}),
+            )
+        };
+        send_call(
+            &h,
+            s,
+            &format!("toolu_long_a{i}"),
+            call,
+            t0 + 1_000 + i * 1_500,
+            Some((300, None)),
+        );
+    }
+    // A three-minute build with nothing else happening, then a 40 s pause.
+    send_call(
+        &h,
+        s,
+        "toolu_long_build",
+        ("Bash", json!({"command": "cargo build --release"})),
+        t0 + 20_000,
+        Some((180_000, None)),
+    );
+    let t1 = t0 + 240_000;
+    send_hook(
+        &h,
+        s,
+        "UserPromptSubmit",
+        json!({"prompt": "Now run the whole test suite"}),
+        t1,
+    );
+    // Still running, two and a half minutes in.
+    send_call(
+        &h,
+        s,
+        "toolu_long_test",
+        ("Bash", json!({"command": "cargo test --workspace"})),
+        now.saturating_sub(150_000),
+        None,
+    );
+    wait_ingest(&mut h);
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "timeline_long_running_desktop_1440x900");
+    let track = h.get_by_label("Timeline").rect();
+    assert!(track.width() > 600.0, "{track:?}");
+
+    // Hover over the running lane: the readout names the running call.
+    h.hover_at(egui::pos2(track.max.x - 80.0, track.center().y));
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "timeline_long_running_hover_desktop_1440x900");
+
+    // Clicking a chapter replays without rescaling the track under the pointer.
+    h.get_by_label_contains("Replay from prompt: Now run")
+        .click();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(
+        h.get_by_label("Timeline").rect(),
+        track,
+        "the track holds still"
+    );
+    save(&mut h, "timeline_long_running_replay_desktop_1440x900");
+
+    for name in ["side_strip_360x900", "4k_hidpi_3840x2160_x2"] {
+        let shape = SHAPES.iter().find(|sh| sh.name == name).expect("shape");
+        resize(&mut h, shape);
+        save(&mut h, &format!("timeline_long_running_{name}"));
+    }
+}

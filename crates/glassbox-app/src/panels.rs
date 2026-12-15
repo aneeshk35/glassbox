@@ -1283,8 +1283,21 @@ const FAMILY_COLORS: [Color32; FAMILIES] = [
 const BUCKET_W: f32 = 2.0;
 /// Idle gaps longer than this collapse to a break on the track.
 const GAP_COMPRESS_MS: u64 = 20_000;
-/// Width of a collapsed idle gap.
+/// Width of a collapsed idle gap's break mark.
 const BREAK_W: f32 = 6.0;
+/// Clear track either side of a break, so the chapter that usually follows a pause stays legible.
+const BREAK_PAD: f32 = 3.0;
+/// Density bars are scaled against at least this many tool starts per bucket, so a lone call is
+/// about half height and bursts stand out.
+const PEAK_FLOOR: u32 = 4;
+/// Hovering snaps to tool starts and failures this close to the pointer.
+const SNAP_PX: f32 = 6.0;
+/// Releasing a scrub this close to the track's right end goes live.
+const GO_LIVE_PX: f32 = 6.0;
+/// The right label's slot grows in steps of this, so ticking digits don't rescale the track.
+const LABEL_STEP: f32 = 16.0;
+/// Calls covering the hovered time listed in the readout.
+const MAX_SPANS: usize = 2;
 /// Below this width the timeline drops the speed button, right label, chapters and captions.
 const NARROW_W: f32 = 420.0;
 /// Below this track width the density bars are one colour.
@@ -1325,20 +1338,41 @@ pub fn family(tool: &str) -> usize {
 }
 
 /// Maps event time to x on the timeline track (0 at its left end) and back. Time runs linearly,
-/// except that idle gaps over 20 s collapse to a [`BREAK_W`] break, so a session with a long
-/// pause still shows its work.
+/// except that idle gaps over 20 s (no events and no tool call running) collapse to a
+/// [`BREAK_W`] break with [`BREAK_PAD`] of clearance either side, so a session with a long pause
+/// still shows its work.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimeMap {
     /// (time, x) knots, strictly increasing in both; at least two.
     knots: Vec<(u64, f32)>,
-    /// x ranges of the breaks, left to right.
+    /// x ranges of the drawn breaks, left to right.
     breaks: Vec<(f32, f32)>,
+    /// (start, end) times of the collapsed gaps, matching `breaks`.
+    gaps: Vec<(u64, u64)>,
+}
+
+/// Parts of the gap `a..b` that no interval of `busy` (sorted, disjoint) covers.
+fn uncovered(a: u64, b: u64, busy: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut cursor = a;
+    let first = busy.partition_point(|(_, e)| *e <= a);
+    for &(s, e) in busy[first..].iter().take_while(|(s, _)| *s < b) {
+        if s > cursor {
+            out.push((cursor, s));
+        }
+        cursor = cursor.max(e);
+    }
+    if b > cursor {
+        out.push((cursor, b));
+    }
+    out
 }
 
 impl TimeMap {
-    /// The map of a `width` track over the events at `timestamps` (any order). When gaps are too
-    /// many to all fit as breaks, only the longest collapse.
-    pub fn new(mut timestamps: Vec<u64>, width: f32) -> TimeMap {
+    /// The map of a `width` track over the events at `timestamps` (any order). Gaps overlapping
+    /// an `active` (start, end) interval, a tool call that was running, stay linear where the
+    /// call ran. When gaps are too many to all fit as breaks, only the longest collapse.
+    pub fn new(mut timestamps: Vec<u64>, active: &[(u64, u64)], width: f32) -> TimeMap {
         timestamps.sort_unstable();
         timestamps.dedup();
         let width = width.max(1.0);
@@ -1347,14 +1381,31 @@ impl TimeMap {
         let linear = TimeMap {
             knots: vec![(t0, 0.0), (t1, width)],
             breaks: Vec::new(),
+            gaps: Vec::new(),
         };
+        // Running calls, clipped to the span and merged.
+        let mut busy: Vec<(u64, u64)> = active
+            .iter()
+            .map(|&(a, b)| (a.max(t0), b.min(t1)))
+            .filter(|(a, b)| a < b)
+            .collect();
+        busy.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(busy.len());
+        for (a, b) in busy {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
         let mut gaps: Vec<(u64, u64)> = timestamps
             .windows(2)
             .filter(|w| w[1] - w[0] > GAP_COMPRESS_MS)
-            .map(|w| (w[0], w[1]))
+            .flat_map(|w| uncovered(w[0], w[1], &merged))
+            .filter(|(a, b)| b - a > GAP_COMPRESS_MS)
             .collect();
+        let slot = BREAK_W + 2.0 * BREAK_PAD;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let max_breaks = (width * 0.4 / BREAK_W) as usize;
+        let max_breaks = (width * 0.4 / slot) as usize;
         if gaps.len() > max_breaks {
             gaps.sort_unstable_by_key(|(a, b)| std::cmp::Reverse(b - a));
             gaps.truncate(max_breaks);
@@ -1363,7 +1414,7 @@ impl TimeMap {
         let gap_ms: u64 = gaps.iter().map(|(a, b)| b - a).sum();
         let active_ms = (t1 - t0).saturating_sub(gap_ms);
         #[allow(clippy::cast_precision_loss)]
-        let room = width - gaps.len() as f32 * BREAK_W;
+        let room = width - gaps.len() as f32 * slot;
         if gaps.is_empty() || active_ms == 0 || room < 1.0 {
             return linear;
         }
@@ -1374,13 +1425,13 @@ impl TimeMap {
         let mut knots = vec![(t0, 0.0)];
         let mut breaks = Vec::with_capacity(gaps.len());
         let (mut t, mut x) = (t0, 0.0);
-        for (a, b) in gaps {
+        for &(a, b) in &gaps {
             if a > t {
                 x += px(a - t);
                 knots.push((a, x));
             }
-            breaks.push((x, x + BREAK_W));
-            x += BREAK_W;
+            breaks.push((x + BREAK_PAD, x + BREAK_PAD + BREAK_W));
+            x += slot;
             knots.push((b, x));
             t = b;
         }
@@ -1389,7 +1440,11 @@ impl TimeMap {
         } else if let Some(last) = knots.last_mut() {
             last.1 = width;
         }
-        TimeMap { knots, breaks }
+        TimeMap {
+            knots,
+            breaks,
+            gaps,
+        }
     }
 
     /// x of time `ts` (clamped to the mapped span).
@@ -1448,6 +1503,15 @@ impl TimeMap {
             .iter()
             .any(|(a, b)| x >= a - margin && x <= b + margin)
     }
+
+    /// The collapsed gap (start and end time) whose break, clearance included, covers `x`.
+    fn gap_at(&self, x: f32) -> Option<(u64, u64)> {
+        self.breaks
+            .iter()
+            .zip(&self.gaps)
+            .find(|((a, b), _)| x >= a - BREAK_PAD && x <= b + BREAK_PAD)
+            .map(|(_, g)| *g)
+    }
 }
 
 /// A real failure on the timeline (see [`loud_failure`]).
@@ -1500,10 +1564,38 @@ struct TrackCache {
     map: TimeMap,
     /// Tool starts per [`family`], one bucket per [`BUCKET_W`] of track.
     buckets: Vec<[u16; FAMILIES]>,
-    /// Largest bucket total (at least 1).
+    /// Largest bucket total (at least [`PEAK_FLOOR`]).
     peak: u32,
-    /// Real failures, oldest first.
+    /// Real failures within the window, oldest first.
     notches: Vec<Notch>,
+    /// Finished calls that ran longer than an idle gap, as (start, end, [`family`]), so the
+    /// quiet stretch they kept linear is explained.
+    long_calls: Vec<(u64, u64, usize)>,
+}
+
+/// A call's label on the timeline: its summary's first line (a shell command), else its tool.
+fn call_label(c: &ToolCall) -> String {
+    let summary = c.summary.lines().next().unwrap_or("").trim();
+    if summary.is_empty() {
+        crate::activity::display_tool_name(&c.tool)
+    } else {
+        truncate_chars(summary, 40)
+    }
+}
+
+/// When `c` stopped running as far as the track is concerned: its end; for a call still
+/// running, the track's right end `edge` (unless it started over
+/// [`crate::activity::SPIN_LIMIT_MS`] earlier and probably lost its end); else its start.
+fn call_end(c: &ToolCall, edge: u64) -> u64 {
+    match c.ended_ms {
+        Some(end) => end,
+        None if c.ok.is_none()
+            && edge.saturating_sub(c.started_ms) < crate::activity::SPIN_LIMIT_MS =>
+        {
+            edge.max(c.started_ms)
+        }
+        None => c.started_ms,
+    }
 }
 
 impl TrackCache {
@@ -1512,49 +1604,96 @@ impl TrackCache {
         let width = key.width as f32;
         let events = model.events();
         let ends = events.iter().map(|e| e.ts_ms).chain([key.window.1]);
-        let map = TimeMap::new(ends.collect(), width);
+        // Time a call spends running is not idle, however quiet the events are.
+        let active: Vec<(u64, u64)> = model
+            .tool_calls()
+            .iter()
+            .map(|c| (c.started_ms, call_end(c, key.window.1)))
+            .filter(|(a, b)| b.saturating_sub(*a) > GAP_COMPRESS_MS)
+            .collect();
+        let map = TimeMap::new(ends.collect(), &active, width);
+        let long_calls = model
+            .tool_calls()
+            .iter()
+            .filter_map(|c| {
+                let end = c.ended_ms?;
+                (end.saturating_sub(c.started_ms) > GAP_COMPRESS_MS
+                    && end >= key.window.0
+                    && c.started_ms <= key.window.1)
+                    .then(|| (c.started_ms, end, family(&c.tool)))
+            })
+            .collect();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let n = ((width / BUCKET_W).ceil() as usize).max(1);
-        let mut buckets = vec![[0u16; FAMILIES]; n];
+        let mut cache = TrackCache {
+            key,
+            map,
+            buckets: vec![[0u16; FAMILIES]; n],
+            peak: PEAK_FLOOR,
+            notches: Vec::new(),
+            long_calls,
+        };
         for e in events {
             if let EventKind::ToolStart { tool, .. } = &e.kind {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let i = ((map.x_of(e.ts_ms) / BUCKET_W) as usize).min(n - 1);
-                let slot = &mut buckets[i][family(tool)];
+                let i = cache.bucket_of(e.ts_ms);
+                let slot = &mut cache.buckets[i][family(tool)];
                 *slot = slot.saturating_add(1);
             }
         }
-        let peak = buckets
+        cache.peak = cache
+            .buckets
             .iter()
             .map(|b| b.iter().map(|v| u32::from(*v)).sum::<u32>())
             .max()
             .unwrap_or(0)
-            .max(1);
+            .max(PEAK_FLOOR);
         let terms: HashMap<&str, &TerminalEntry> = model
             .terminal()
             .iter()
             .map(|t| (t.id.as_str(), t))
             .collect();
-        let notches = model
+        let window = key.window.0..=key.window.1;
+        cache.notches = model
             .tool_calls()
             .iter()
             .filter(|c| loud_failure(c, terms.get(c.id.as_str()).copied()))
             .map(|c| Notch {
                 ts: c.ended_ms.unwrap_or(c.started_ms),
-                label: if c.summary.trim().is_empty() {
-                    crate::activity::display_tool_name(&c.tool)
-                } else {
-                    truncate_chars(c.summary.lines().next().unwrap_or("").trim(), 40)
-                },
+                label: call_label(c),
             })
+            .filter(|n| window.contains(&n.ts))
             .collect();
-        TrackCache {
-            key,
-            map,
-            buckets,
-            peak,
-            notches,
-        }
+        cache
+    }
+
+    /// The density bucket of time `ts`.
+    fn bucket_of(&self, ts: u64) -> usize {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let i = (self.map.x_of(ts) / BUCKET_W) as usize;
+        i.min(self.buckets.len().saturating_sub(1))
+    }
+
+    /// Whether bucket `i` holds tool starts or failures.
+    fn busy_bucket(&self, i: usize) -> bool {
+        self.buckets
+            .get(i)
+            .is_some_and(|b| b.iter().any(|v| *v > 0))
+            || self.notches.iter().any(|n| self.bucket_of(n.ts) == i)
+    }
+
+    /// The bucket the hover readout describes at `x`: the nearest within [`SNAP_PX`] that holds
+    /// tool starts or failures.
+    fn snap(&self, x: f32) -> Option<usize> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let at = (x.max(0.0) / BUCKET_W) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let reach = (SNAP_PX / BUCKET_W).ceil() as usize;
+        (0..=reach).find_map(|d| {
+            [at.checked_sub(d), at.checked_add(d)]
+                .into_iter()
+                .flatten()
+                .find(|i| *i < self.buckets.len() && self.busy_bucket(*i))
+        })
     }
 }
 
@@ -1616,7 +1755,8 @@ fn captions(map: &TimeMap, now_ms: u64) -> Vec<(f32, String)> {
             continue;
         }
         let mut picks: Vec<(f32, String)> = Vec::new();
-        let mut ago = step_ms;
+        // Nothing is placed after the track's end, so start at the first mark on it.
+        let mut ago = now_ms.saturating_sub(t1).div_ceil(step_ms).max(1) * step_ms;
         let mut crowded = false;
         while let Some(ts) = now_ms.checked_sub(ago) {
             if ts < t0 {
@@ -1644,15 +1784,23 @@ fn captions(map: &TimeMap, now_ms: u64) -> Vec<(f32, String)> {
 }
 
 /// The hover readout of the track: when, what started there and what failed, e.g.
-/// `2m 10s ago · 3 Edit, 1 Bash (failed: cargo build)`.
-fn readout_text(ago_ms: u64, counts: &[(String, u32)], failed: &[&str]) -> String {
+/// `2m 10s ago · 3 Edit, 1 Bash (failed: cargo build)`, then one line per call running across
+/// that time (`spans`).
+fn readout_text(
+    ago_ms: u64,
+    counts: &[(String, u32)],
+    failed: &[&str],
+    spans: &[String],
+) -> String {
     let mut s = if ago_ms < 1000 {
         "now".to_owned()
     } else {
         format!("{} ago", crate::activity::format_duration(ago_ms))
     };
     if counts.is_empty() {
-        s.push_str(" \u{b7} no tool calls");
+        if spans.is_empty() {
+            s.push_str(" \u{b7} no tool calls");
+        }
     } else {
         let shown: Vec<String> = counts
             .iter()
@@ -1671,41 +1819,85 @@ fn readout_text(ago_ms: u64, counts: &[(String, u32)], failed: &[&str]) -> Strin
         [one] => s.push_str(&format!(" (failed: {one})")),
         [.., last] => s.push_str(&format!(" ({} failed, last: {last})", failed.len())),
     }
+    for span in spans {
+        s.push('\n');
+        s.push_str(span);
+    }
     s
 }
 
-/// The hover readout at `x` on the track (see [`readout_text`]): tool calls started and real
-/// failures within a bucket either side; over a collapsed gap, how long it lasted.
-fn readout(model: &Model, cache: &TrackCache, x: f32, now_ms: u64) -> String {
+/// The hover readout at `x` on the track (see [`readout_text`]) and where its ghost cursor
+/// goes: snapped to the nearest bucket with tool starts or failures (within [`SNAP_PX`]), it
+/// reads that bucket's counts, so it always agrees with the bar under the cursor, plus the calls
+/// running across it. Over a collapsed gap it says how long the pause lasted.
+fn readout(model: &Model, cache: &TrackCache, x: f32, now_ms: u64) -> (f32, String) {
     let map = &cache.map;
-    if let Some((a, b)) = map.breaks().iter().find(|(a, b)| (*a..=*b).contains(&x)) {
-        let (from, to) = (map.ts_of(*a), map.ts_of(*b));
-        return format!(
+    if let Some((from, to)) = map.gap_at(x) {
+        let text = format!(
             "Idle for {}, until {} ago",
             crate::activity::format_duration(to - from),
             crate::activity::format_duration(now_ms.saturating_sub(to))
         );
+        return (x, text);
     }
-    let range = map.ts_of(x - BUCKET_W)..=map.ts_of(x + BUCKET_W);
+    let bucket = cache.snap(x);
+    #[allow(clippy::cast_precision_loss)]
+    let cursor = bucket.map_or(x, |i| ((i as f32 + 0.5) * BUCKET_W).min(map.width()));
+    let ts = map.ts_of(cursor);
+    let here = bucket.unwrap_or_else(|| cache.bucket_of(ts));
     let mut counts: Vec<(String, u32)> = Vec::new();
-    for c in model.tool_calls() {
-        if !range.contains(&c.started_ms) {
-            continue;
-        }
-        let name = crate::activity::display_tool_name(&c.tool);
-        match counts.iter_mut().find(|(n, _)| *n == name) {
-            Some(entry) => entry.1 += 1,
-            None => counts.push((name, 1)),
+    if bucket.is_some() {
+        for e in model.events() {
+            let EventKind::ToolStart { tool, .. } = &e.kind else {
+                continue;
+            };
+            if cache.bucket_of(e.ts_ms) != here {
+                continue;
+            }
+            let name = crate::activity::display_tool_name(tool);
+            match counts.iter_mut().find(|(n, _)| *n == name) {
+                Some(entry) => entry.1 += 1,
+                None => counts.push((name, 1)),
+            }
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let failed: Vec<&str> = cache
         .notches
         .iter()
-        .filter(|n| range.contains(&n.ts))
+        .filter(|n| bucket.is_some() && cache.bucket_of(n.ts) == here)
         .map(|n| n.label.as_str())
         .collect();
-    readout_text(now_ms.saturating_sub(map.ts_of(x)), &counts, &failed)
+    // Calls that started earlier and were still running at `ts`, newest first.
+    let edge = cache.key.window.1;
+    let spans: Vec<String> = model
+        .tool_calls()
+        .iter()
+        .rev()
+        .filter(|c| {
+            c.started_ms <= ts && call_end(c, edge) >= ts && cache.bucket_of(c.started_ms) != here
+        })
+        .take(MAX_SPANS)
+        .map(|c| {
+            if c.ended_ms.is_none() {
+                format!(
+                    "running: {} \u{b7} {}",
+                    call_label(c),
+                    crate::activity::format_duration(now_ms.saturating_sub(c.started_ms))
+                )
+            } else {
+                format!(
+                    "during: {} ({})",
+                    call_label(c),
+                    crate::activity::format_duration(
+                        call_end(c, edge).saturating_sub(c.started_ms)
+                    )
+                )
+            }
+        })
+        .collect();
+    let text = readout_text(now_ms.saturating_sub(ts), &counts, &failed, &spans);
+    (cursor, text)
 }
 
 /// Hover text of a prompt's chapter diamond: the prompt's start and how the turn went.
@@ -1774,8 +1966,8 @@ struct TrackView<'a> {
     opacity: f32,
 }
 
-/// Paints the track (density, breaks, running lanes, notches, chapters, playhead, hover cursor)
-/// and handles scrubbing and chapter clicks.
+/// Paints the track (density, breaks, running and long-call lanes, notches, chapters, playhead,
+/// hover cursor) and handles scrubbing and chapter clicks.
 #[allow(clippy::too_many_lines)]
 fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<TrackAction> {
     let TrackView { track, model, .. } = *v;
@@ -1823,7 +2015,8 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
         }
     }
 
-    // Collapsed idle gaps: the track is cut by a zig-zag.
+    // Collapsed idle gaps: the track is cut, and two short slashes mark the cut.
+    let mid_y = track.center().y;
     for (a, b) in map.breaks() {
         let (x0, x1) = (track.min.x + a, track.min.x + b);
         painter.rect_filled(
@@ -1831,32 +2024,36 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
             CornerRadius::ZERO,
             theme::with_opacity(theme::PANEL, v.opacity),
         );
-        let mut points = Vec::new();
-        let mut y = track.min.y;
-        let mut left = true;
-        while y <= track.max.y {
-            points.push(pos2(if left { x0 + 1.0 } else { x1 - 1.0 }, y));
-            left = !left;
-            y += 3.0;
+        let half = (x1 - x0) / 2.0;
+        for dx in [0.5, half + 0.5] {
+            painter.line_segment(
+                [
+                    pos2(x0 + dx, mid_y + 4.0),
+                    pos2(x0 + dx + half - 1.0, mid_y - 4.0),
+                ],
+                egui::Stroke::new(1.2, theme::FAINT_DECOR),
+            );
         }
-        painter.add(egui::Shape::line(
-            points,
-            egui::Stroke::new(1.0, theme::FAINT_DECOR),
-        ));
     }
 
-    // Running calls: a lane from their start to the live edge.
-    for c in &v.running {
+    // Long finished calls: a faint, thinner lane across the time they kept on the track.
+    for &(a, b, f) in &cache.long_calls {
         painter.rect_filled(
-            Rect::from_min_max(
-                pos2(
-                    at(c.started_ms).min(track.max.x - 2.0),
-                    track.max.y - LANE_H,
-                ),
-                track.max,
-            ),
+            Rect::from_min_max(pos2(at(a), track.max.y - 2.0), pos2(at(b), track.max.y)),
             CornerRadius::ZERO,
-            FAMILY_COLORS[family(&c.tool)].gamma_multiply(0.7),
+            FAMILY_COLORS[f].gamma_multiply(0.3),
+        );
+    }
+
+    // Running calls: a lane from their start to the live edge, faded past a replay's playhead
+    // like the bars.
+    for c in &v.running {
+        let x0 = at(c.started_ms).min(track.max.x - 2.0);
+        let alpha = if !v.live && x0 > head_x { 0.3 } else { 0.7 };
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x0, track.max.y - LANE_H), track.max),
+            CornerRadius::ZERO,
+            FAMILY_COLORS[family(&c.tool)].gamma_multiply(alpha),
         );
     }
 
@@ -1894,8 +2091,14 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
         );
     }
 
-    // Playhead.
-    let head_color = if v.live { theme::OK } else { theme::WARN };
+    // Playhead: amber in a replay; live, the accent while calls run (it is their moving edge).
+    let head_color = if !v.live {
+        theme::WARN
+    } else if v.running.is_empty() {
+        theme::OK
+    } else {
+        theme::ACCENT
+    };
     painter.line_segment(
         [
             pos2(head_x, track.min.y - 2.0),
@@ -1903,7 +2106,11 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
         ],
         egui::Stroke::new(2.0, head_color),
     );
-    painter.circle_filled(pos2(head_x, track.min.y - 2.0), 3.0, head_color);
+    // On a chapter the diamond, in the playhead's colour, stands in for the knob.
+    let on_chapter = |x: f32| (x - head_x).abs() < 5.0;
+    if !chapters.iter().any(|(x, _)| on_chapter(*x)) {
+        painter.circle_filled(pos2(head_x, track.min.y - 2.0), 3.0, head_color);
+    }
 
     let mut action = None;
     let resp = ui.interact(
@@ -1912,11 +2119,12 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
         Sense::click_and_drag(),
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Timeline"));
+    let go_live_zone = |x: f32| x >= track.width() - GO_LIVE_PX;
     if (resp.dragged() || resp.clicked())
         && let Some(p) = resp.interact_pointer_pos()
     {
         let x = p.x - track.min.x;
-        action = Some(if x >= track.width() - 2.0 {
+        action = Some(if go_live_zone(x) {
             TrackAction::GoLive
         } else {
             let ts = map.ts_of(x);
@@ -1932,13 +2140,19 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
     if resp.hovered()
         && let Some(p) = resp.hover_pos()
     {
-        painter.vline(
-            p.x,
-            track.y_range(),
-            egui::Stroke::new(1.0, theme::TEXT.gamma_multiply(0.4)),
-        );
-        let text = readout(model, cache, p.x - track.min.x, v.now_ms);
-        resp.on_hover_text_at_pointer(format!("{text}\nClick or drag to replay"));
+        let x = p.x - track.min.x;
+        let text = if go_live_zone(x) {
+            "Click to go live".to_owned()
+        } else {
+            let (cursor, text) = readout(model, cache, x, v.now_ms);
+            painter.vline(
+                track.min.x + cursor,
+                track.y_range(),
+                egui::Stroke::new(1.0, theme::TEXT.gamma_multiply(0.4)),
+            );
+            format!("{text}\nClick or drag to replay \u{b7} drag to the right end to go live")
+        };
+        resp.on_hover_text_at_pointer(text);
     }
 
     // Chapter diamonds, over the scrubber so they take the pointer.
@@ -1961,6 +2175,11 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
             )
         });
         let s = if resp.hovered() { 4.0 } else { 3.0 };
+        let color = if on_chapter(x) {
+            head_color
+        } else {
+            theme::TEXT
+        };
         painter.add(egui::Shape::convex_polygon(
             vec![
                 c + vec2(0.0, -s),
@@ -1968,7 +2187,7 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
                 c + vec2(0.0, s),
                 c + vec2(-s, 0.0),
             ],
-            theme::TEXT,
+            color,
             egui::Stroke::NONE,
         ));
         if resp.on_hover_text(chapter_tip(t)).clicked() {
@@ -2009,6 +2228,10 @@ pub struct Timeline {
     clock_ms: f64,
     /// The track's contents, kept until events arrive or the track resizes.
     cache: Option<TrackCache>,
+    /// Width of the right label's slot, and the strip width (whole points) it was sized for. It
+    /// only grows while the strip keeps its width, so the track never rescales under the
+    /// pointer as the label changes.
+    label_slot: Option<(u32, f32)>,
 }
 
 impl Timeline {
@@ -2243,15 +2466,27 @@ impl Timeline {
             } else {
                 String::new()
             };
-            if !label.is_empty() {
-                let g = painter.text(
-                    pos2(right, cy),
-                    egui::Align2::RIGHT_CENTER,
-                    label,
-                    theme::num(11.0),
-                    if live { theme::FAINT } else { theme::WARN },
-                );
-                right = g.min.x - 10.0;
+            let color = if live { theme::FAINT } else { theme::WARN };
+            let galley = painter.layout_no_wrap(label, theme::num(11.0), color);
+            // The slot fits the live label and the longest replay label alike.
+            let replay =
+                painter.layout_no_wrap("\u{2212}000m 00s".to_owned(), theme::num(11.0), color);
+            let need = (galley.size().x.max(replay.size().x) / LABEL_STEP).ceil() * LABEL_STEP;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let strip_w = inner.width().round() as u32;
+            let slot = match self.label_slot {
+                Some((w, slot)) if w == strip_w => slot.max(need),
+                _ => need,
+            };
+            self.label_slot = Some((strip_w, slot));
+            // Only when the track keeps most of the strip.
+            if slot <= inner.width() * 0.4 {
+                if !galley.is_empty() {
+                    // Level with the track, which sits above its captions.
+                    let y = cy - 5.5 - galley.size().y / 2.0;
+                    painter.galley(pos2(right - galley.size().x, y), galley, color);
+                }
+                right -= slot + 10.0;
             }
         }
 
@@ -2646,15 +2881,19 @@ mod tests {
         let mut ts: Vec<u64> = (0..=10).map(|s| s * 1_000).collect();
         ts.extend((100..=110).map(|s| s * 1_000));
         ts.extend((125..=130).map(|s| s * 1_000));
-        let map = TimeMap::new(ts.clone(), 506.0);
+        let map = TimeMap::new(ts.clone(), &[], 512.0);
         assert_eq!(map.span(), (0, 130_000));
         assert_eq!(map.breaks().len(), 1);
+        // A 6 px break, with clear track either side of it.
         let (a, b) = map.breaks()[0];
         assert!((b - a - BREAK_W).abs() < 1e-3);
-        assert!((map.x_of(100_000) - map.x_of(10_000) - BREAK_W).abs() < 1e-3);
+        assert!((a - map.x_of(10_000) - BREAK_PAD).abs() < 1e-3);
+        assert!((map.x_of(100_000) - b - BREAK_PAD).abs() < 1e-3);
+        assert_eq!(map.gap_at(a - 1.0), Some((10_000, 100_000)));
+        assert_eq!(map.gap_at(b + 4.0), None);
         // The 40 s of activity (the 15 s pause included) share the other 500 px linearly.
         assert!((map.x_of(10_000) - 125.0).abs() < 0.01);
-        assert!((map.x_of(130_000) - 506.0).abs() < 1e-3);
+        assert!((map.x_of(130_000) - 512.0).abs() < 1e-3);
         assert!((map.x_of(125_000) - map.x_of(110_000) - 187.5).abs() < 0.01);
         // Monotonic, and x -> ts -> x round-trips within a pixel.
         let mut prev = -1.0;
@@ -2664,7 +2903,7 @@ mod tests {
             prev = x;
         }
         let mut x = 0.0;
-        while x <= 506.0 {
+        while x <= 512.0 {
             assert!(
                 (map.x_of(map.ts_of(x)) - x).abs() <= 1.0,
                 "round trip at {x}"
@@ -2672,18 +2911,124 @@ mod tests {
             x += 0.5;
         }
         // Clamped outside the span; unordered input is fine.
-        assert!(map.x_of(500_000) <= 506.0);
+        assert!(map.x_of(500_000) <= 512.0);
         ts.reverse();
-        assert_eq!(TimeMap::new(ts, 506.0), map);
+        assert_eq!(TimeMap::new(ts.clone(), &[], 512.0), map);
         // No gaps, or no events: linear.
-        let lin = TimeMap::new(vec![0, 10_000], 100.0);
+        let lin = TimeMap::new(vec![0, 10_000], &[], 100.0);
         assert!(lin.breaks().is_empty() && (lin.x_of(5_000) - 50.0).abs() < 1e-3);
-        assert_eq!(TimeMap::new(Vec::new(), 100.0).span(), (0, 1));
+        assert_eq!(TimeMap::new(Vec::new(), &[], 100.0).span(), (0, 1));
         // More gaps than fit as breaks: only the longest collapse.
         let many: Vec<u64> = (0..100u64).map(|i| i * 30_000 + i * i).collect();
-        let narrow = TimeMap::new(many, 60.0);
+        let narrow = TimeMap::new(many, &[], 120.0);
         assert_eq!(narrow.breaks().len(), 4);
-        assert!((narrow.width() - 60.0).abs() < 1e-3);
+        assert!((narrow.width() - 120.0).abs() < 1e-3);
+
+        // A call running through the pause keeps it linear; one covering only part of it leaves
+        // the rest to collapse when that is still over 20 s.
+        let busy = TimeMap::new(ts.clone(), &[(10_000, 100_000)], 512.0);
+        assert!(busy.breaks().is_empty());
+        let part = TimeMap::new(ts.clone(), &[(10_000, 40_000)], 512.0);
+        assert_eq!(part.gap_at(part.breaks()[0].0), Some((40_000, 100_000)));
+        let most = TimeMap::new(ts, &[(15_000, 95_000)], 512.0);
+        assert!(
+            most.breaks().is_empty(),
+            "5 s either side is not idle enough"
+        );
+    }
+
+    #[test]
+    fn long_running_call_keeps_its_lane() {
+        // A shell call starts, then nothing for two minutes while it runs.
+        let mut m = Model::new(100);
+        m.push(tool_start(1_000, "a", "Read"));
+        m.push(tool_start(2_000, "b", "Bash"));
+        let mut t = Timeline::default();
+        t.refresh_cache(&m, 600.0, Some(122_000));
+        let cache = t.cache.as_ref().expect("built");
+        assert!(cache.map.breaks().is_empty(), "running is not idle");
+        let lane = cache.map.width() - cache.map.x_of(2_000);
+        assert!(lane > 500.0, "the lane shows the two minutes: {lane}");
+        // The readout over the lane names the call, not an idle gap.
+        let (_, text) = readout(&m, cache, 400.0, 122_000);
+        assert!(text.contains("running: Bash"), "{text}");
+        assert!(!text.contains("Idle"), "{text}");
+        // Once it has run past the spin limit it probably lost its end: no lane, no live edge,
+        // and the quiet two minutes collapse after all.
+        assert!(running_calls(&m, 2_000 + crate::activity::SPIN_LIMIT_MS - 1).len() == 1);
+        assert!(running_calls(&m, 2_000 + crate::activity::SPIN_LIMIT_MS).is_empty());
+        m.push(tool_start(
+            2_000 + crate::activity::SPIN_LIMIT_MS + 60_000,
+            "c",
+            "Read",
+        ));
+        t.refresh_cache(&m, 600.0, None);
+        let cache = t.cache.as_ref().expect("built");
+        assert_eq!(cache.map.breaks().len(), 1);
+    }
+
+    /// Draws `t` once in a 1200 px strip at `now_ms`; returns the frame it asked for and the
+    /// track width its cache was built for.
+    fn draw_timeline(t: &mut Timeline, m: &Model, now_ms: u64) -> (Option<Class>, u32) {
+        let ctx = egui::Context::default();
+        let mut clock = motion::AnimClock::new(std::time::Instant::now(), now_ms);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 48.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut fx = FrameCtx {
+                    now_ms,
+                    time_s: 0.0,
+                    clock: &mut clock,
+                    reduce_motion: false,
+                    last_event_at: None,
+                    density: crate::settings::Density::default(),
+                    opacity: 1.0,
+                    selected: None,
+                    actions: &mut actions,
+                };
+                let rect = ui.max_rect();
+                t.ui(ui, rect, m, &mut fx);
+            },
+        );
+        out.textures_delta.clear();
+        let width = t.cache.as_ref().map_or(0, |c| c.key.width);
+        (clock.pending().map(|(_, c)| c), width)
+    }
+
+    #[test]
+    fn running_calls_tick_until_the_spin_limit() {
+        let mut m = Model::new(100);
+        m.push(tool_start(1_000, "a", "Bash"));
+        let mut t = Timeline::default();
+        let (wants, _) = draw_timeline(&mut t, &m, 61_000);
+        assert_eq!(wants, Some(Class::Ticker), "the lane grows once a second");
+        // A call that ran past the spin limit probably lost its end: no more frames.
+        let lost = 1_000 + crate::activity::SPIN_LIMIT_MS;
+        assert_eq!(draw_timeline(&mut t, &m, lost).0, None);
+        assert_eq!(draw_timeline(&mut t, &m, lost + 3_600_000).0, None);
+    }
+
+    #[test]
+    fn track_keeps_its_width_across_labels() {
+        let mut m = Model::new(100);
+        for i in 0..40u64 {
+            m.push(tool_start(1_000 + i * 9_000, &format!("c{i}"), "Read"));
+        }
+        let mut t = Timeline::default();
+        let (_, live) = draw_timeline(&mut t, &m, 400_000);
+        assert!(live > 600, "{live}");
+        // Replaying (a short label) and the live label ticking keep the track still.
+        t.start_replay(&m, 3);
+        assert_eq!(draw_timeline(&mut t, &m, 400_000).1, live);
+        t.start_replay(&m, 39);
+        assert_eq!(draw_timeline(&mut t, &m, 400_000).1, live);
+        t.go_live();
+        m.push(tool_start(1_000_000, "d", "Read"));
+        assert_eq!(draw_timeline(&mut t, &m, 1_000_000).1, live);
     }
 
     #[test]
@@ -2729,17 +3074,22 @@ mod tests {
             readout_text(
                 130_000,
                 &[("Edit".into(), 3), ("Bash".into(), 1)],
-                &["cargo build"]
+                &["cargo build"],
+                &[]
             ),
             "2m 10s ago \u{b7} 3 Edit, 1 Bash (failed: cargo build)"
         );
-        assert_eq!(readout_text(200, &[], &[]), "now \u{b7} no tool calls");
+        assert_eq!(readout_text(200, &[], &[], &[]), "now \u{b7} no tool calls");
+        assert_eq!(
+            readout_text(200, &[], &[], &["running: cargo test \u{b7} 2m 40s".into()]),
+            "now\nrunning: cargo test \u{b7} 2m 40s"
+        );
         let many: Vec<(String, u32)> = ["A", "B", "C", "D", "E"]
             .iter()
             .map(|n| ((*n).to_owned(), 2))
             .collect();
         assert_eq!(
-            readout_text(5_000, &many, &["x", "y"]),
+            readout_text(5_000, &many, &["x", "y"], &[]),
             "5.0 s ago \u{b7} 2 A, 2 B, 2 C, 4 more (2 failed, last: y)"
         );
     }
@@ -2760,7 +3110,7 @@ mod tests {
     fn captions_avoid_breaks_and_crowding() {
         // Ten minutes of steady work ending now.
         let ts: Vec<u64> = (0..=600).map(|s| 1_000_000 + s * 1_000).collect();
-        let map = TimeMap::new(ts, 600.0);
+        let map = TimeMap::new(ts, &[], 600.0);
         let caps = captions(&map, 1_600_000);
         let texts: Vec<&str> = caps.iter().map(|(_, t)| t.as_str()).collect();
         assert_eq!(texts.first(), Some(&"now"));
