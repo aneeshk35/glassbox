@@ -167,6 +167,16 @@ fn make_harness(
     ppp: f32,
     data_dir: &std::path::Path,
 ) -> Harness<'static, GlassBoxApp> {
+    make_harness_with(w, h, ppp, data_dir, Settings::default())
+}
+
+fn make_harness_with(
+    w: f32,
+    h: f32,
+    ppp: f32,
+    data_dir: &std::path::Path,
+    settings: Settings,
+) -> Harness<'static, GlassBoxApp> {
     let settings_path = data_dir.join("settings.json");
     Harness::builder()
         .with_size(vec2(w, h))
@@ -182,7 +192,7 @@ fn make_harness(
             GlassBoxApp::new(
                 cc,
                 StartOptions {
-                    settings: Settings::default(),
+                    settings,
                     settings_path,
                     hud: false,
                     pinned: false,
@@ -372,10 +382,13 @@ fn settings_and_toasts_render() {
         "preview server failed to start: address in use",
         glassbox_core::event::Level::Error,
     );
-    h.state_mut().test_notice(
+    h.state_mut().test_notice_with(
         "hotkey Ctrl+Alt+H is taken by another app",
         glassbox_core::event::Level::Warning,
+        Some(crate::toasts::NoticeAction::ChangeShortcut),
     );
+    // Toasts arrive on the wall clock: let the slide-in finish.
+    std::thread::sleep(crate::motion::BASE + Duration::from_millis(60));
     for _ in 0..12 {
         h.step();
     }
@@ -412,6 +425,29 @@ fn settings_and_toasts_render() {
         resize(&mut h, &s);
         save(&mut h, s.name);
     }
+    // A toast's "Change" button opens the settings scrolled to the shortcuts.
+    resize(
+        &mut h,
+        &Shape {
+            name: "settings_small_360x260",
+            w: 360.0,
+            h: 260.0,
+            ppp: 1.0,
+        },
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::OpenSettingsAt(crate::settings_ui::SettingsSection::Hotkeys),
+    );
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "settings_at_hotkeys_360x260");
+    assert!(
+        h.query_by_label_contains("F11").is_some(),
+        "the shortcuts section is in view"
+    );
 }
 
 /// Hostile content: thousands of tool calls, very long and non-Latin names, a huge file, a failed
@@ -550,6 +586,82 @@ fn survives_extreme_content() {
     h.step();
     h.step();
     save(&mut h, "stress_detail");
+}
+
+/// With no events nothing animates: the frame clock wants no frame and egui gets no repaint
+/// request, so an idle window costs ~0 CPU.
+#[test]
+fn idle_model_requests_no_frames() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    // egui's own start-up frames (font atlas, sizing passes) settle first.
+    assert!(h.run_ok().is_some(), "the empty app settles");
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(h.state().test_pending_frame(), None);
+    }
+    let delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay);
+    assert_eq!(delay, Some(Duration::MAX), "no repaint was requested");
+}
+
+/// After the demo finishes, every animation (typing, build-out, pulses, the live dot) winds down
+/// within the live window plus a second, and the app stops asking for frames.
+#[test]
+fn demo_goes_idle_after_live_window() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::All, 1);
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(1);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still wants frames after the live window: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The UI zoom setting is applied and a zoomed desktop window renders.
+#[test]
+fn renders_zoomed_ui() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        ui_scale: 1.4,
+        ..Settings::default()
+    };
+    let mut h = make_harness_with(1440.0, 900.0, 1.0, data.path(), settings);
+    play_demo(&mut h, Scenario::All, 1);
+    assert!((h.state().test_zoom_applied() - 1.4).abs() < 1e-6);
+    assert!(
+        (h.ctx.zoom_factor() - 1.4).abs() < 1e-3,
+        "egui got the zoom"
+    );
+    // The same 1440×900 physical window, now 1.4× larger.
+    h.set_size(vec2(1440.0, 900.0) / 1.4);
+    for _ in 0..6 {
+        h.step();
+    }
+    let got = h.ctx.content_rect().size() * h.ctx.pixels_per_point();
+    assert!(
+        (got.x - 1440.0).abs() < 2.0 && (got.y - 900.0).abs() < 2.0,
+        "rendered {got:?}"
+    );
+    save(&mut h, "zoom_1_4_desktop_1440x900");
 }
 
 /// Measures what the on-demand system font fallback costs (run with `--ignored --nocapture`).

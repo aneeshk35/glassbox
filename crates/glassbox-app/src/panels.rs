@@ -5,7 +5,9 @@ use glassbox_core::event::SessionKey;
 use glassbox_core::model::{DiffKind, Model, TerminalEntry};
 use glassbox_core::normalize::truncate_chars;
 
+use crate::actions::UiAction;
 use crate::code_panel::file_name;
+use crate::motion::{self, Class, FrameCtx};
 use crate::theme;
 
 /// Terminal entries rendered (newest).
@@ -41,13 +43,15 @@ fn mono(text: impl Into<String>, color: Color32) -> egui::RichText {
         .color(color)
 }
 
-/// Draws the terminal panel into `content`; counts go into the slot's title `bar`.
+/// Draws the terminal panel into `content`; counts go into the slot's title `bar`. Nothing in
+/// it animates yet, so it does not use the frame context.
 pub fn terminal_ui(
     ui: &mut egui::Ui,
     content: Rect,
     bar: Rect,
     model: &Model,
     filter: Option<&SessionKey>,
+    _fx: &mut FrameCtx,
 ) {
     let painter = ui.painter_at(content);
     let entries: Vec<&TerminalEntry> = model
@@ -155,16 +159,17 @@ pub fn terminal_ui(
         });
 }
 
-/// Draws the files panel into `content`; returns a path the user clicked (to focus in the code
-/// panel).
+/// Draws the files panel into `content`; a path the user clicks is focused in the code panel
+/// (through [`UiAction::FocusFile`]).
 pub fn files_ui(
     ui: &mut egui::Ui,
     content: Rect,
     bar: Rect,
     model: &Model,
     selected: Option<&str>,
-    now_ms: u64,
-) -> Option<String> {
+    fx: &mut FrameCtx,
+) {
+    let now_ms = fx.now_ms;
     let painter = ui.painter_at(content);
     let files = model.files_by_recency();
     if files.is_empty() {
@@ -175,7 +180,7 @@ pub fn files_ui(
             "No files touched yet",
             "Every file Claude writes or edits is listed here with its last diff.",
         );
-        return None;
+        return;
     }
     let meta = if files.len() == 1 {
         "1 file".to_owned()
@@ -189,7 +194,6 @@ pub fn files_ui(
     let list_h = (content.height() * 0.45).clamp(60.0_f32.min(content.height()), 400.0);
     let list_rect = Rect::from_min_size(content.min, vec2(content.width(), list_h));
     let diff_rect = Rect::from_min_max(pos2(content.min.x, list_rect.max.y), content.max);
-    let mut clicked = None;
 
     let mut child = ui
         .new_child(egui::UiBuilder::new().max_rect(list_rect.shrink2(vec2(theme::PAD - 4.0, 6.0))));
@@ -259,7 +263,7 @@ pub fn files_ui(
                     );
                 }
                 if resp.on_hover_text(&f.path).clicked() {
-                    clicked = Some(f.path.clone());
+                    fx.actions.push(UiAction::FocusFile(f.path.clone()));
                 }
             }
         });
@@ -269,7 +273,7 @@ pub fn files_ui(
         .and_then(|s| model.files().get(s))
         .or_else(|| files.first().copied());
     if diff_rect.height() < 30.0 {
-        return clicked;
+        return;
     }
     painter.line_segment(
         [
@@ -314,7 +318,6 @@ pub fn files_ui(
                 }
             });
     }
-    clicked
 }
 
 /// Longest directory prefix shared by all `paths` (ends at a separator boundary).
@@ -360,13 +363,6 @@ pub struct Timeline {
     clock_ms: f64,
 }
 
-/// What the timeline asks the app to do.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct TimelineOutput {
-    /// Keep repainting (playback running).
-    pub animate: bool,
-}
-
 impl Timeline {
     /// Leaves replay mode.
     pub fn go_live(&mut self) {
@@ -407,7 +403,8 @@ impl Timeline {
         }
     }
 
-    fn start_replay(&mut self, model: &Model, seq: u64) {
+    /// Enters replay mode at `seq` (paused unless already playing).
+    pub(crate) fn start_replay(&mut self, model: &Model, seq: u64) {
         self.replay_seq = Some(seq);
         let ts = model
             .events()
@@ -425,24 +422,21 @@ impl Timeline {
     }
 
     /// Draws the timeline strip: live toggle, play/pause, speed, and a time-based scrubber whose
-    /// track is the activity histogram of everything recorded.
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        model: &Model,
-        now_ms: u64,
-        opacity: f32,
-    ) -> TimelineOutput {
+    /// track is the activity histogram of everything recorded. Playback and the live pulse ask
+    /// the frame clock for their frames.
+    pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, model: &Model, fx: &mut FrameCtx) {
         let painter = ui.painter_at(rect);
-        theme::card(&painter, rect, opacity);
-        let mut out = TimelineOutput::default();
+        theme::card(&painter, rect, fx.opacity);
         if self.speed == 0 {
             self.speed = 1;
         }
         let inner = rect.shrink2(vec2(theme::PAD - 2.0, 0.0));
+        if self.playing {
+            fx.clock
+                .want_in(std::time::Duration::ZERO, Class::Afterglow);
+        }
         if inner.width() < 40.0 || inner.height() < 16.0 {
-            return out;
+            return;
         }
         let cy = rect.center().y;
         let live = self.replay_seq.is_none();
@@ -467,23 +461,24 @@ impl Timeline {
                 (theme::DIM, theme::SURFACE_2, theme::FAINT)
             };
             theme::pill(&painter, pos2(x, cy), text, fg, bg, Some(dot));
-            if live && has_events {
-                // Soft pulse ring while events are flowing.
-                let t = ui.input(|i| i.time);
-                #[allow(clippy::cast_possible_truncation)]
-                let phase = (t.rem_euclid(1.6) / 1.6) as f32;
-                if model
-                    .events()
-                    .back()
-                    .is_some_and(|e| now_ms.saturating_sub(e.ts_ms) < 5_000)
-                {
-                    painter.circle_stroke(
-                        pos2(r.min.x + 11.0, cy),
-                        3.5 + phase * 5.0,
-                        egui::Stroke::new(1.0, theme::OK.gamma_multiply(0.6 * (1.0 - phase))),
-                    );
-                    out.animate = true;
-                }
+            // Soft pulse ring after the newest event: a few cycles, then steady (never with
+            // Reduce Motion).
+            let age = model
+                .events()
+                .back()
+                .map(|e| std::time::Duration::from_millis(fx.now_ms.saturating_sub(e.ts_ms)));
+            if live
+                && has_events
+                && !fx.reduce_motion
+                && let Some(phase) = age.and_then(motion::pulse_phase)
+            {
+                painter.circle_stroke(
+                    pos2(r.min.x + 11.0, cy),
+                    3.5 + phase * 5.0,
+                    egui::Stroke::new(1.0, theme::OK.gamma_multiply(0.6 * (1.0 - phase))),
+                );
+                fx.clock
+                    .want_in(std::time::Duration::ZERO, Class::Indicator);
             }
             if resp.clicked() {
                 self.go_live();
@@ -506,6 +501,10 @@ impl Timeline {
                     self.start_replay(model, first);
                 }
                 self.playing = !self.playing;
+                if self.playing {
+                    fx.clock
+                        .want_in(std::time::Duration::ZERO, Class::Afterglow);
+                }
             }
             x += theme::CONTROL_H + 4.0;
         }
@@ -574,8 +573,7 @@ impl Timeline {
         // Scrubber.
         let track = Rect::from_min_max(pos2(x + 4.0, cy - 11.0), pos2(right - 4.0, cy + 11.0));
         if track.width() < 30.0 {
-            out.animate |= self.playing;
-            return out;
+            return;
         }
         painter.rect_filled(track, CornerRadius::same(5), theme::SURFACE_2);
         if !has_events {
@@ -586,7 +584,7 @@ impl Timeline {
                 theme::caption(),
                 theme::FAINT,
             );
-            return out;
+            return;
         }
         #[allow(clippy::cast_precision_loss)]
         let span = (t1 - t0) as f32;
@@ -675,8 +673,6 @@ impl Timeline {
                 self.start_replay(model, seq);
             }
         }
-        out.animate |= self.playing;
-        out
     }
 }
 

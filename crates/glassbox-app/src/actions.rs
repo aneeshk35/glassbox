@@ -1,0 +1,68 @@
+//! Deferred UI requests.
+//!
+//! Drawing never mutates app state directly (the model being drawn may be borrowed); panels push
+//! [`UiAction`]s that the app applies after the frame's panels are drawn.
+
+use glassbox_core::layout::PanelId;
+
+use crate::hotkeys::HotkeyAction;
+use crate::settings::{Density, QualitySetting};
+use crate::settings_ui::SettingsSection;
+
+/// Deferred UI requests.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "some variants are declared now for features that land later; until then the app \
+              applies them as no-ops"
+)]
+pub enum UiAction {
+    /// Same as the hotkey.
+    Hotkey(HotkeyAction),
+    /// Cycle the quality tier.
+    CycleQuality,
+    /// Toggle the about/settings window.
+    ToggleAbout,
+    /// Leave replay mode.
+    GoLive,
+    /// The code panel's follow toggle changed.
+    FollowChanged(bool),
+    /// Focus a file in the code panel (from the files panel).
+    FocusFile(String),
+    /// Enter or leave fullscreen.
+    ToggleFullscreen,
+    /// The user asked to clear everything.
+    RequestClear,
+    /// The user confirmed clearing everything.
+    ConfirmClear,
+    /// Bring back what the last clear removed.
+    UndoClear,
+    /// Toggle do-not-disturb.
+    ToggleDnd,
+    /// Set the 3D quality tier.
+    SetQuality(QualitySetting),
+    /// Select a tool call (by id).
+    SelectTool(String),
+    /// Clear the selection.
+    ClearSelection,
+    /// Scroll the feed to a tool call (by id).
+    JumpToTool(String),
+    /// Replay history from a sequence number.
+    ReplayFrom(u64),
+    /// Put text on the clipboard.
+    CopyText(String),
+    /// Open the settings window at a section.
+    OpenSettingsAt(SettingsSection),
+    /// Set the row density.
+    SetDensity(Density),
+    /// Show a panel (picks its tab where it shares a slot).
+    FocusPanel(PanelId),
+    /// The state pill was clicked.
+    PillClicked,
+    /// Dismiss a detected loop (by the sequence number it was detected at).
+    DismissLoop(u64),
+    /// Try starting the preview server again.
+    RetryPreview,
+    /// Set the UI zoom.
+    SetZoom(f32),
+}

@@ -8,6 +8,7 @@ use glassbox_core::event::{EventKind, Level, SessionKey};
 use glassbox_core::model::{Model, Speaker, ToolCall};
 use glassbox_core::normalize::truncate_chars;
 
+use crate::motion::{Class, FrameCtx};
 use crate::theme;
 
 /// Most rows rendered.
@@ -209,8 +210,8 @@ impl ActivityView {
         *self = ActivityView::default();
     }
 
-    /// Draws the feed into `content` and its counts into the slot's title `bar`. Returns true if
-    /// a running tool spinner is visible (repaint at 10 fps).
+    /// Draws the feed into `content` and its counts into the slot's title `bar`. A visible
+    /// running-tool spinner asks the frame clock for 10 fps (a still glyph with Reduce Motion).
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -220,8 +221,9 @@ impl ActivityView {
         model: &Model,
         filter: Option<&SessionKey>,
         replay: Option<u64>,
-        now_ms: u64,
-    ) -> bool {
+        fx: &mut FrameCtx,
+    ) {
+        let now_ms = fx.now_ms;
         let painter = ui.painter_at(content);
         let key = RowsKey {
             last_seq: model.last_seq(),
@@ -265,10 +267,10 @@ impl ActivityView {
                 "No activity yet",
                 "Run `glassbox demo`, or start working in Claude Code or Claude Desktop.",
             );
-            return false;
+            return;
         }
 
-        let time_s = ui.input(|i| i.time);
+        let time_s = if fx.reduce_motion { 0.0 } else { fx.time_s };
         let mut spinning = false;
         let mut open_detail = None;
         let mut toggle_expand = None;
@@ -351,7 +353,10 @@ impl ActivityView {
         if let Some(i) = open_detail.and_then(|i| model.tool_calls().get(i)) {
             self.detail = Some(ToolDetail::from_call(i));
         }
-        spinning
+        if spinning && !fx.reduce_motion {
+            fx.clock
+                .want_in(std::time::Duration::ZERO, Class::Indicator);
+        }
     }
 
     /// Shows the tool details window, if open. Refreshes it from `model` when the call finished.

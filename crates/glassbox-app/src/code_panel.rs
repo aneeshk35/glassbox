@@ -7,7 +7,9 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use glassbox_core::model::{DiffKind, FileState, Model};
 
+use crate::actions::UiAction;
 use crate::hlcache::{LineIndex, MAX_HIGHLIGHT_LINE_BYTES};
+use crate::motion::{Class, FrameCtx};
 use crate::theme;
 use crate::typing::TypingAnim;
 
@@ -89,7 +91,7 @@ impl CodeView {
         self.anim = None;
     }
 
-    /// True while the typing animation runs (the app keeps repainting).
+    /// True while the typing animation runs (it asks the frame clock for frames).
     pub fn animating(&self) -> bool {
         self.anim.is_some()
     }
@@ -105,8 +107,9 @@ impl CodeView {
     }
 
     /// Draws the panel: file tabs and the focused file into `content`, the follow toggle and the
-    /// file's path into the slot's title `bar`. `replaying` disables the animation. Returns the
-    /// new follow state when the user changed it (so the app can persist it).
+    /// file's path into the slot's title `bar`. `replaying` (and Reduce Motion) disables the
+    /// typing animation, which otherwise asks the frame clock for up to 60 fps. A follow change
+    /// is reported as [`UiAction::FollowChanged`] (so the app can persist it).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -114,6 +117,25 @@ impl CodeView {
         bar: Rect,
         model: &Model,
         replaying: bool,
+        fx: &mut FrameCtx,
+    ) {
+        if let Some(f) = self.draw(ui, content, bar, model, replaying || fx.reduce_motion) {
+            fx.actions.push(UiAction::FollowChanged(f));
+        }
+        if self.animating() {
+            fx.clock.want_in(std::time::Duration::ZERO, Class::Typing);
+        }
+    }
+
+    /// [`CodeView::ui`] without the frame context; `still` disables the typing animation. Returns
+    /// the new follow state when the user changed it.
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        content: Rect,
+        bar: Rect,
+        model: &Model,
+        still: bool,
     ) -> Option<bool> {
         let painter = ui.painter_at(content);
         let mut follow_changed = None;
@@ -222,7 +244,7 @@ impl CodeView {
             ],
             Stroke::new(1.0, theme::BORDER),
         );
-        self.update_caches(ui, model, file, replaying);
+        self.update_caches(ui, model, file, still);
         self.draw_body(ui, body.shrink2(vec2(0.0, 2.0)), file);
         follow_changed
     }
