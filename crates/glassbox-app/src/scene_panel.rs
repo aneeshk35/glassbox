@@ -31,12 +31,21 @@ const CAPTION_HOLD: Duration = Duration::from_secs(4);
 const NARRATION_WINDOW_MS: u64 = 10_000;
 /// Longest narration shown in a caption (characters, before the chip's own truncation).
 const MAX_NARRATION_CHARS: usize = 80;
+/// Narrower than this, a caption drops its narration rather than show a stub of it.
+const MIN_NARRATION_W: f32 = 60.0;
 /// Skipped-op messages listed in the warning chip's tooltip; the rest are counted.
 const MAX_LISTED_ERRORS: usize = 12;
 /// Longest skipped-op message listed in the tooltip (characters).
 const MAX_ERROR_CHARS: usize = 160;
 /// Height of the caption and warning chips.
 const STAGE_CHIP_H: f32 = 24.0;
+/// Horizontal padding inside a stage chip.
+const CHIP_PAD_X: f32 = 8.0;
+/// Width of a stage chip's glyph, and the gap after it.
+const CHIP_GLYPH_W: f32 = 14.0;
+const CHIP_GLYPH_GAP: f32 = 6.0;
+/// Stages shorter than this show the warning chip as a glyph and a count only.
+const COMPACT_STAGE_H: f32 = 160.0;
 /// The viewport draws its axis gizmo in the bottom-left corner of views at least this large.
 const GIZMO_MIN: f32 = 80.0;
 /// Distance from the viewport's left edge to the right of the axis gizmo (plus a gap).
@@ -54,19 +63,75 @@ struct StageState {
     scene_seq: Option<u64>,
     /// The caption on show, if any.
     caption: Option<Caption>,
-    /// The user orbited, panned or zoomed since the last Fit: the bar offers Fit.
+    /// The user orbited, panned or zoomed since the view was last fitted: the bar offers Fit.
     camera_moved: bool,
+    /// The frames the stage asked for during its last draw (for tests).
+    #[cfg(test)]
+    wakes: Vec<(Duration, Class)>,
 }
 
 /// A build caption and when its batch landed.
 #[derive(Clone, Debug, PartialEq)]
 struct Caption {
-    /// The whole caption, narration first.
+    /// The whole caption, narration first (also its accessible label).
     text: String,
-    /// The counts alone, shown when the whole caption does not fit.
-    short: String,
-    /// Producer timestamp of the batch's `Scene` event (wall clock, ms).
+    /// The narration that introduced the batch, if any (first line, bounded).
+    narration: Option<String>,
+    /// What the batch did: "Built +8 · updated 2".
+    counts: String,
+    /// The scene's size after it: "39 objects".
+    total: String,
+    /// When the stage first saw the batch (local wall clock, ms).
     at_ms: u64,
+}
+
+impl Caption {
+    /// The caption for a batch: "Built +8 · updated 2 · 39 objects", after the narration that
+    /// introduced it when there is one ("Raising downtown · Built +8 · …").
+    fn new(s: &ApplySummary, narration: Option<&str>, at_ms: u64) -> Caption {
+        let mut parts = Vec::new();
+        if s.added > 0 {
+            parts.push(format!("built +{}", human_count(s.added as u64)));
+        }
+        if s.updated > 0 {
+            parts.push(format!("updated {}", human_count(s.updated as u64)));
+        }
+        if s.removed > 0 {
+            parts.push(format!("removed {}", human_count(s.removed as u64)));
+        }
+        if parts.is_empty() {
+            parts.push(if s.errors.is_empty() {
+                "scene updated".to_owned()
+            } else {
+                "no changes".to_owned()
+            });
+        }
+        let counts = capitalize(&parts.join(" \u{b7} "));
+        let total = if s.total_objects == 1 {
+            "1 object".to_owned()
+        } else {
+            format!("{} objects", human_count(s.total_objects as u64))
+        };
+        let narration = narration
+            .and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|n| truncate_chars(n, MAX_NARRATION_CHARS));
+        let text = match &narration {
+            Some(n) => format!("{n} \u{b7} {counts} \u{b7} {total}"),
+            None => format!("{counts} \u{b7} {total}"),
+        };
+        Caption {
+            text,
+            narration,
+            counts,
+            total,
+            at_ms,
+        }
+    }
+}
+
+/// The stage's memory in egui's temporary data.
+fn stage_id() -> egui::Id {
+    egui::Id::unique("glassbox_scene_stage")
 }
 
 /// Draws the scene panel into `content` and its object count (and the Fit button) into the
@@ -83,11 +148,16 @@ pub fn ui(
     animate: bool,
     fx: &mut FrameCtx,
 ) {
-    let id = egui::Id::unique("glassbox_scene_stage");
+    let id = stage_id();
     let mut st = ui
         .ctx()
         .data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<StageState>(id)));
-    track_batches(&mut st, view, animate, fx.now_ms);
+    #[cfg(test)]
+    st.wakes.clear();
+    let arrived_ago = fx
+        .last_event_at
+        .map(|t| fx.clock.now().saturating_duration_since(t));
+    track_batches(&mut st, view, animate, fx.now_ms, arrived_ago);
     let fit = stage(
         viewport,
         quality,
@@ -109,10 +179,28 @@ pub fn ui(
             vp.reset_camera();
             st.camera_moved = false;
             // The viewport eases to the new framing from the next frame on.
-            fx.clock.want_in(Duration::ZERO, Class::Arrival);
+            want(fx, &mut st, Duration::ZERO, Class::Arrival);
         }
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
+}
+
+/// Asks the frame clock for a frame `d` from now (and, in tests, notes it).
+#[cfg_attr(not(test), allow(unused_variables))]
+fn want(fx: &mut FrameCtx, st: &mut StageState, d: Duration, class: Class) {
+    fx.clock.want_in(d, class);
+    #[cfg(test)]
+    st.wakes.push((d, class));
+}
+
+/// The frames the scene stage asked for during its last draw.
+#[cfg(test)]
+pub(crate) fn test_stage_wakes(ctx: &egui::Context) -> Vec<(Duration, Class)> {
+    ctx.data(|d| {
+        d.get_temp::<StageState>(stage_id())
+            .map(|st| st.wakes)
+            .unwrap_or_default()
+    })
 }
 
 /// Draws the panel content; returns whether the bar should offer Fit.
@@ -145,14 +233,21 @@ fn stage(
         return false;
     };
     let clip = inner.intersect(ui.clip_rect());
+    let summary = view.last_scene_summary();
     if view.scene().is_empty() {
         // No objects: skip the viewport entirely (no render pass, no GPU work).
         st.camera_moved = false;
         st.caption = None;
         empty_grid(&painter.with_clip_rect(clip), inner);
+        // A batch whose every op was skipped leaves the stage empty: the warning chip says so,
+        // and the card moves down out of its way.
+        let mut area = inner;
+        if summary.is_some_and(|s| !s.errors.is_empty()) {
+            area.min.y += STAGE_CHIP_H + 2.0 * theme::GAP;
+        }
         let card = Rect::from_center_size(
-            inner.center(),
-            vec2(inner.width().min(320.0), inner.height().min(110.0)),
+            area.center(),
+            vec2(area.width().min(320.0), area.height().min(110.0)),
         );
         if card.width() > 120.0 && card.height() > 60.0 {
             painter.rect_filled(
@@ -161,15 +256,16 @@ fn stage(
                 theme::with_opacity(theme::PANEL, 0.86),
             );
         }
-        theme::empty_state(
-            &painter,
-            card,
-            theme::icon::CUBE,
-            "No 3D scene yet",
-            "Claude builds here with the scene_apply tool.",
-        );
-        // A batch whose every op was skipped leaves the stage empty: say so.
-        skipped_chip(ui, inner, view.last_scene_summary(), fx.opacity);
+        if card.height() > 0.0 {
+            theme::empty_state(
+                &painter,
+                card,
+                theme::icon::CUBE,
+                "No 3D scene yet",
+                "Claude builds here with the scene_apply tool.",
+            );
+        }
+        skipped_chip(ui, inner, summary, fx.opacity);
         return false;
     }
     let opts = ViewportOptions {
@@ -184,44 +280,55 @@ fn stage(
     child.set_clip_rect(clip);
     let resp = vp.ui(&mut child, view.scene(), &opts);
     if resp.needs_repaint {
-        fx.clock.want_in(Duration::ZERO, Class::Arrival);
+        want(fx, st, Duration::ZERO, Class::Arrival);
     }
     if resp.user_moved_camera {
         st.camera_moved = true;
     }
+    if resp.fit_requested {
+        // A double-click or F / Home fitted the view itself: nothing left for Fit to do.
+        st.camera_moved = false;
+    }
     // Hovering an object: the viewport itself shows its id as a tooltip at the pointer.
 
     let gizmo = inner.width() >= GIZMO_MIN && inner.height() >= GIZMO_MIN;
-    let caption_done = match &st.caption {
-        Some(c) => {
-            let age = Duration::from_millis(fx.now_ms.saturating_sub(c.at_ms));
-            let fade = if fx.reduce_motion {
-                motion::FAST
-            } else {
-                motion::SLOW
-            };
-            let (alpha, wake) = caption_phase(age, fade);
-            if let Some(w) = wake {
-                fx.clock.want_in(w, Class::Afterglow);
-            }
-            if alpha > 0.0 {
-                caption_chip(ui, inner, gizmo, c, alpha, fx.opacity);
-            }
-            wake.is_none()
+    if let Some(c) = st.caption.clone() {
+        let age = Duration::from_millis(fx.now_ms.saturating_sub(c.at_ms));
+        let fade = if fx.reduce_motion {
+            motion::FAST
+        } else {
+            motion::SLOW
+        };
+        let (alpha, wake) = caption_phase(age, fade);
+        match wake {
+            Some(w) => want(fx, st, w, Class::Afterglow),
+            None => st.caption = None,
         }
-        None => false,
-    };
-    if caption_done {
-        st.caption = None;
+        if alpha > 0.0 {
+            caption_chip(ui, inner, gizmo, &c, alpha, fx.opacity);
+        }
     }
-    skipped_chip(ui, inner, view.last_scene_summary(), fx.opacity);
+    skipped_chip(ui, inner, summary, fx.opacity);
     st.camera_moved
 }
 
 /// Notices a new `scene_apply` batch in `model` and, live (`animate`) and fresh, starts its
 /// caption. Scans only the events added since the last frame (the whole log after a replay
-/// scrubbed backwards or a clear).
-fn track_batches(st: &mut StageState, model: &Model, animate: bool, now_ms: u64) {
+/// scrubbed backwards or a clear). `arrived_ago` is how long ago the app last received an event.
+///
+/// A batch is fresh when events arrived moments ago and the batch is among the newest of them
+/// (by the producer's own clock, so a producer whose clock is off still gets captions).
+fn track_batches(
+    st: &mut StageState,
+    model: &Model,
+    animate: bool,
+    now_ms: u64,
+    arrived_ago: Option<Duration>,
+) {
+    if !animate {
+        // Replaying: no captions, not even one that was on show when replay began.
+        st.caption = None;
+    }
     let last = model.last_seq();
     if last == st.scanned_seq {
         return;
@@ -249,13 +356,14 @@ fn track_batches(st: &mut StageState, model: &Model, animate: bool, now_ms: u64)
     st.scene_seq = Some(seq);
     // Only a batch that landed moments ago gets a caption (not one found in an old log, or when
     // the panel is shown again later).
-    let fresh = now_ms.saturating_sub(ts) < duration_ms(CAPTION_HOLD);
+    let hold = duration_ms(CAPTION_HOLD);
+    let latest_ts = model.events().back().map_or(ts, |e| e.ts_ms);
+    let fresh =
+        arrived_ago.is_some_and(|d| d < CAPTION_HOLD) && latest_ts.saturating_sub(ts) < hold;
     st.caption = match model.last_scene_summary() {
-        Some(s) if animate && fresh && !model.scene().is_empty() => Some(Caption {
-            text: caption_text(s, narration_before(model, ts)),
-            short: caption_text(s, None),
-            at_ms: ts.min(now_ms),
-        }),
+        Some(s) if animate && fresh && !model.scene().is_empty() => {
+            Some(Caption::new(s, narration_before(model, ts), now_ms))
+        }
         _ => None,
     };
 }
@@ -267,45 +375,12 @@ fn narration_before(model: &Model, ts_ms: u64) -> Option<&str> {
         .tool_calls()
         .iter()
         .rev()
-        .filter(|t| t.started_ms <= ts_ms && ts_ms - t.started_ms <= NARRATION_WINDOW_MS)
+        // Calls are kept in start order: everything older than the window is out of it too.
+        .take_while(|t| t.started_ms.saturating_add(NARRATION_WINDOW_MS) >= ts_ms)
+        .filter(|t| t.started_ms <= ts_ms)
         .filter(|t| t.ok != Some(false) && !t.summary.trim().is_empty())
         .find(|t| crate::activity::tool_look(&t.tool).narration)
         .map(|t| t.summary.as_str())
-}
-
-/// The caption for a batch: "Built +8 · updated 2 · 39 objects", after the narration that
-/// introduced it when there is one ("Raising downtown · Built +8 · …").
-fn caption_text(s: &ApplySummary, narration: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    if s.added > 0 {
-        parts.push(format!("built +{}", human_count(s.added as u64)));
-    }
-    if s.updated > 0 {
-        parts.push(format!("updated {}", human_count(s.updated as u64)));
-    }
-    if s.removed > 0 {
-        parts.push(format!("removed {}", human_count(s.removed as u64)));
-    }
-    if parts.is_empty() {
-        parts.push(if s.errors.is_empty() {
-            "scene updated".to_owned()
-        } else {
-            "no changes".to_owned()
-        });
-    }
-    parts.push(if s.total_objects == 1 {
-        "1 object".to_owned()
-    } else {
-        format!("{} objects", human_count(s.total_objects as u64))
-    });
-    let body = capitalize(&parts.join(" \u{b7} "));
-    let narration = narration
-        .and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty()))
-        .map(|n| truncate_chars(n, MAX_NARRATION_CHARS));
-    match narration {
-        Some(n) => format!("{n} \u{b7} {body}"),
-        None => body,
-    }
 }
 
 /// `s` with its first character upper-cased.
@@ -317,12 +392,43 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// The warning chip's text ("2 ops skipped"), or `None` when the batch applied cleanly.
+/// How many of the batch's problems skipped an op, and how many only adjusted one.
+fn problem_counts(s: &ApplySummary) -> (usize, usize) {
+    let adjusted = s.adjusted.min(s.errors.len());
+    (s.errors.len() - adjusted, adjusted)
+}
+
+/// The warning chip's text ("2 ops skipped", "4 skipped · 2 adjusted"), or `None` when the batch
+/// applied cleanly.
 fn skipped_text(s: &ApplySummary) -> Option<String> {
-    match s.errors.len() {
-        0 => None,
-        1 => Some("1 op skipped".to_owned()),
-        n => Some(format!("{} ops skipped", human_count(n as u64))),
+    match problem_counts(s) {
+        (0, 0) => None,
+        (skipped, 0) => Some(format!("{} skipped", plural_ops(skipped))),
+        (0, adjusted) => Some(format!("{} adjusted", plural_ops(adjusted))),
+        (skipped, adjusted) => Some(format!(
+            "{} skipped \u{b7} {} adjusted",
+            human_count(skipped as u64),
+            human_count(adjusted as u64)
+        )),
+    }
+}
+
+/// The first line of the warning chip's tooltip.
+fn skipped_heading(s: &ApplySummary) -> String {
+    match problem_counts(s) {
+        (skipped, 0) => format!(
+            "The last scene_apply batch skipped {}:",
+            plural_ops(skipped)
+        ),
+        (0, adjusted) => format!(
+            "The last scene_apply batch applied {} with a fallback:",
+            plural_ops(adjusted)
+        ),
+        (skipped, adjusted) => format!(
+            "The last scene_apply batch skipped {} and applied {} with a fallback:",
+            plural_ops(skipped),
+            human_count(adjusted as u64)
+        ),
     }
 }
 
@@ -363,35 +469,25 @@ fn fit_line(
     painter.layout_job(job)
 }
 
-/// Paints a stage chip at `pos` (left-centre): `glyph` in `accent`, then `text` (or, when that
-/// does not fit `max_w`, `short`, cut to fit) on a raised surface. Returns its rect, or `None`
-/// when there is no room for it.
-#[allow(clippy::too_many_arguments)]
+/// Room for text in a stage chip at most `max_w` wide, or `None` when there is too little.
+fn chip_text_max(max_w: f32) -> Option<f32> {
+    let w = max_w - 2.0 * CHIP_PAD_X - CHIP_GLYPH_W - CHIP_GLYPH_GAP;
+    (w >= 12.0).then_some(w)
+}
+
+/// Paints a stage chip at `pos` (left-centre): `glyph` in `accent`, then the `texts` side by
+/// side, on a raised surface. Returns its rect.
 fn stage_chip(
     painter: &egui::Painter,
     pos: egui::Pos2,
-    max_w: f32,
     glyph: &str,
     accent: Color32,
-    text: &str,
-    short: Option<&str>,
+    texts: &[Arc<Galley>],
     fill: Color32,
     alpha: f32,
-) -> Option<Rect> {
-    const PAD_X: f32 = 8.0;
-    const GLYPH_W: f32 = 14.0;
-    let text_max = max_w - 2.0 * PAD_X - GLYPH_W - 6.0;
-    if text_max < 24.0 {
-        return None;
-    }
-    let fg = theme::with_opacity(theme::TEXT, alpha);
-    let mut galley = fit_line(painter, text.to_owned(), theme::small(), fg, text_max);
-    if let Some(short) = short
-        && galley.elided
-    {
-        galley = fit_line(painter, short.to_owned(), theme::small(), fg, text_max);
-    }
-    let w = 2.0 * PAD_X + GLYPH_W + 6.0 + galley.size().x;
+) -> Rect {
+    let text_w: f32 = texts.iter().map(|g| g.size().x).sum();
+    let w = 2.0 * CHIP_PAD_X + CHIP_GLYPH_W + CHIP_GLYPH_GAP + text_w;
     let r = Rect::from_min_size(
         pos2(pos.x, pos.y - STAGE_CHIP_H / 2.0),
         vec2(w, STAGE_CHIP_H),
@@ -408,21 +504,51 @@ fn stage_chip(
         StrokeKind::Inside,
     );
     painter.text(
-        pos2(r.min.x + PAD_X + GLYPH_W / 2.0, r.center().y),
+        pos2(r.min.x + CHIP_PAD_X + CHIP_GLYPH_W / 2.0, r.center().y),
         egui::Align2::CENTER_CENTER,
         glyph,
         FontId::proportional(13.0),
         theme::with_opacity(accent, alpha),
     );
-    painter.galley(
-        pos2(
-            r.min.x + PAD_X + GLYPH_W + 6.0,
-            r.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        fg,
-    );
-    Some(r)
+    let mut x = r.min.x + CHIP_PAD_X + CHIP_GLYPH_W + CHIP_GLYPH_GAP;
+    for g in texts {
+        let size = g.size();
+        painter.galley(
+            pos2(x, r.center().y - size.y / 2.0),
+            Arc::clone(g),
+            theme::TEXT,
+        );
+        x += size.x;
+    }
+    r
+}
+
+/// The caption's text laid out to fit `max_w`: the whole caption when it fits; else the
+/// narration cut with `…` before the counts (dropping the object count, which the panel bar
+/// shows); else the counts alone.
+fn caption_galleys(
+    painter: &egui::Painter,
+    c: &Caption,
+    max_w: f32,
+    color: Color32,
+) -> Vec<Arc<Galley>> {
+    let line = |text: String, w: f32| fit_line(painter, text, theme::small(), color, w);
+    let full = line(c.text.clone(), max_w);
+    if !full.elided {
+        return vec![full];
+    }
+    if let Some(n) = &c.narration {
+        let tail = line(format!(" \u{b7} {}", c.counts), max_w);
+        let room = max_w - tail.size().x;
+        if !tail.elided && room >= MIN_NARRATION_W {
+            return vec![line(n.clone(), room), tail];
+        }
+    }
+    let counts = line(format!("{} \u{b7} {}", c.counts, c.total), max_w);
+    if !counts.elided {
+        return vec![counts];
+    }
+    vec![line(c.counts.clone(), max_w)]
 }
 
 /// The build caption, bottom-left (right of the axis gizmo when the viewport draws one).
@@ -438,21 +564,22 @@ fn caption_chip(ui: &egui::Ui, inner: Rect, gizmo: bool, c: &Caption, alpha: f32
     if cy - STAGE_CHIP_H / 2.0 < inner.min.y {
         return;
     }
-    let painter = ui.painter_at(inner);
-    let fill = theme::with_opacity(theme::SURFACE_2, 0.9 * opacity.max(0.6));
-    let Some(r) = stage_chip(
-        &painter,
-        pos2(x, cy),
-        inner.max.x - theme::GAP - x,
-        theme::icon::CUBE,
-        theme::SCENE,
-        &c.text,
-        Some(&c.short),
-        fill,
-        alpha,
-    ) else {
+    let Some(text_max) = chip_text_max(inner.max.x - theme::GAP - x) else {
         return;
     };
+    let painter = ui.painter_at(inner);
+    let fg = theme::with_opacity(theme::TEXT, alpha);
+    let texts = caption_galleys(&painter, c, text_max, fg);
+    let fill = theme::with_opacity(theme::SURFACE_2, 0.9 * opacity.max(0.6));
+    let r = stage_chip(
+        &painter,
+        pos2(x, cy),
+        theme::icon::CUBE,
+        theme::SCENE,
+        &texts,
+        fill,
+        alpha,
+    );
     let resp = ui.interact(
         r,
         egui::Id::unique("glassbox_scene_caption"),
@@ -461,8 +588,8 @@ fn caption_chip(ui: &egui::Ui, inner: Rect, gizmo: bool, c: &Caption, alpha: f32
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &c.text));
 }
 
-/// The persistent "N ops skipped" chip (top-left) while the latest batch had errors, listing
-/// them in its tooltip.
+/// The persistent warning chip (top-left) while the latest batch had ops skipped or adjusted,
+/// listing them in its tooltip. On a short stage it shows only a glyph and the count.
 fn skipped_chip(ui: &egui::Ui, inner: Rect, summary: Option<&ApplySummary>, opacity: f32) {
     let Some(s) = summary else { return };
     let Some(text) = skipped_text(s) else { return };
@@ -470,25 +597,30 @@ fn skipped_chip(ui: &egui::Ui, inner: Rect, summary: Option<&ApplySummary>, opac
     if top + STAGE_CHIP_H > inner.max.y {
         return;
     }
+    let Some(text_max) = chip_text_max(inner.width() - 2.0 * theme::GAP) else {
+        return;
+    };
     let painter = ui.painter_at(inner);
+    let shown = if inner.height() < COMPACT_STAGE_H {
+        human_count(s.errors.len() as u64)
+    } else {
+        text.clone()
+    };
+    let galley = fit_line(&painter, shown, theme::small(), theme::TEXT, text_max);
     let fill = theme::lerp_color(
         theme::with_opacity(theme::SURFACE_2, 0.94 * opacity.max(0.6)),
         theme::WARN,
         theme::TINT_CHIP,
     );
-    let Some(r) = stage_chip(
+    let r = stage_chip(
         &painter,
         pos2(inner.min.x + theme::GAP, top + STAGE_CHIP_H / 2.0),
-        inner.width() - 2.0 * theme::GAP,
         theme::icon::WARNING,
         theme::WARN,
-        &text,
-        None,
+        &[galley],
         fill,
         1.0,
-    ) else {
-        return;
-    };
+    );
     let resp = ui.interact(
         r,
         egui::Id::unique("glassbox_scene_ops_skipped"),
@@ -498,13 +630,7 @@ fn skipped_chip(ui: &egui::Ui, inner: Rect, summary: Option<&ApplySummary>, opac
     // The tooltip is the chip's whole point; the response itself is not needed.
     let _ = resp.on_hover_ui(|ui| {
         ui.set_max_width(420.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "The last scene_apply batch skipped or clamped {}:",
-                plural_ops(s.errors.len())
-            ))
-            .color(theme::TEXT),
-        );
+        ui.label(egui::RichText::new(skipped_heading(s)).color(theme::TEXT));
         for e in s.errors.iter().take(MAX_LISTED_ERRORS) {
             ui.label(
                 egui::RichText::new(truncate_chars(e, MAX_ERROR_CHARS))
@@ -626,8 +752,16 @@ mod tests {
             removed,
             total_objects: total,
             errors: Vec::new(),
+            adjusted: 0,
         }
     }
+
+    fn caption_text(s: &ApplySummary, narration: Option<&str>) -> String {
+        Caption::new(s, narration, 0).text
+    }
+
+    /// Arrival of the latest event, moments ago.
+    const JUST_NOW: Option<Duration> = Some(Duration::from_millis(5));
 
     #[test]
     fn caption_text_from_summary_and_narration() {
@@ -669,13 +803,73 @@ mod tests {
     }
 
     #[test]
+    fn caption_parts_for_narrow_stages() {
+        let c = Caption::new(&summary(14, 0, 0, 35), Some("Adding the district"), 7);
+        assert_eq!(c.narration.as_deref(), Some("Adding the district"));
+        assert_eq!(
+            (c.counts.as_str(), c.total.as_str()),
+            ("Built +14", "35 objects")
+        );
+        assert_eq!(c.at_ms, 7);
+        let c = Caption::new(&summary(0, 2, 1, 1), None, 0);
+        assert_eq!(c.narration, None);
+        assert_eq!(
+            (c.counts.as_str(), c.total.as_str()),
+            ("Updated 2 \u{b7} removed 1", "1 object")
+        );
+    }
+
+    #[test]
     fn skipped_chip_only_with_errors() {
         let mut s = summary(3, 0, 0, 3);
         assert_eq!(skipped_text(&s), None);
         s.errors.push("update: unknown id 'a'".into());
         assert_eq!(skipped_text(&s).as_deref(), Some("1 op skipped"));
+        assert_eq!(
+            skipped_heading(&s),
+            "The last scene_apply batch skipped 1 op:"
+        );
         s.errors.push("remove: unknown id 'b'".into());
         assert_eq!(skipped_text(&s).as_deref(), Some("2 ops skipped"));
+        // Ops that applied with a fallback are not counted as skipped.
+        s.errors
+            .push("unknown colour 'x'; kept previous colour".into());
+        s.adjusted = 1;
+        assert_eq!(
+            skipped_text(&s).as_deref(),
+            Some("2 skipped \u{b7} 1 adjusted")
+        );
+        assert_eq!(
+            skipped_heading(&s),
+            "The last scene_apply batch skipped 2 ops and applied 1 with a fallback:"
+        );
+        let mut s = summary(1, 0, 0, 1);
+        s.errors
+            .push("unknown colour 'x'; kept previous colour".into());
+        s.adjusted = 1;
+        assert_eq!(skipped_text(&s).as_deref(), Some("1 op adjusted"));
+        // A count larger than the list never underflows.
+        s.adjusted = 9;
+        assert_eq!(skipped_text(&s).as_deref(), Some("1 op adjusted"));
+    }
+
+    #[test]
+    fn core_reports_adjusted_ops_apart_from_skipped_ones() {
+        let mut m = Model::new(100);
+        scene(
+            &mut m,
+            1_000,
+            json!([
+                {"op": "add", "id": "a", "shape": {"kind": "box", "size": [1, 1, 1]}, "color": "not-a-colour"},
+                {"op": "update", "id": "ghost", "color": "red"}
+            ]),
+        );
+        let s = m.last_scene_summary().expect("applied");
+        assert_eq!(s.added, 1);
+        assert_eq!(
+            skipped_text(s).as_deref(),
+            Some("1 skipped \u{b7} 1 adjusted")
+        );
     }
 
     #[test]
@@ -755,14 +949,14 @@ mod tests {
         call(&mut m, t0 + 100, "r1", "Read", "src/main.rs");
         scene(&mut m, t0 + 200, json!([add("a"), add("b")]));
         let mut st = StageState::default();
-        track_batches(&mut st, &m, true, t0 + 300);
+        track_batches(&mut st, &m, true, t0 + 300, JUST_NOW);
         assert_eq!(
             st.caption.as_ref().map(|c| c.text.as_str()),
             Some("Laying out the street grid \u{b7} Built +2 \u{b7} 2 objects")
         );
         // Unchanged model: nothing rescanned, the caption stays.
         let before = st.caption.clone();
-        track_batches(&mut st, &m, true, t0 + 400);
+        track_batches(&mut st, &m, true, t0 + 400, JUST_NOW);
         assert_eq!(st.caption, before);
 
         // A note more than 10 s before the next batch does not title it; the MCP-prefixed name
@@ -779,7 +973,7 @@ mod tests {
             t0 + 12_000,
             json!([{"op": "update", "id": "a", "color": "red"}]),
         );
-        track_batches(&mut st, &m, true, t0 + 12_100);
+        track_batches(&mut st, &m, true, t0 + 12_100, JUST_NOW);
         assert_eq!(
             st.caption.as_ref().map(|c| c.text.as_str()),
             Some("Updated 1 \u{b7} 2 objects")
@@ -792,7 +986,7 @@ mod tests {
             "Fresh note",
         );
         scene(&mut m, t0 + 13_000, json!([add("c")]));
-        track_batches(&mut st, &m, true, t0 + 13_000);
+        track_batches(&mut st, &m, true, t0 + 13_000, JUST_NOW);
         assert_eq!(
             st.caption.as_ref().map(|c| c.text.as_str()),
             Some("Fresh note \u{b7} Built +1 \u{b7} 3 objects")
@@ -804,27 +998,81 @@ mod tests {
         let t0 = 1_700_000_000_000;
         let mut m = Model::new(1000);
         scene(&mut m, t0, json!([add("a")]));
-        // Seen long after it landed (an old log, or a panel shown later): no caption.
+        // Seen long after it arrived (an old log, or a panel shown later): no caption.
         let mut st = StageState::default();
-        track_batches(&mut st, &m, true, t0 + 60_000);
+        track_batches(
+            &mut st,
+            &m,
+            true,
+            t0 + 60_000,
+            Some(Duration::from_secs(60)),
+        );
         assert_eq!(st.caption, None);
         assert!(st.scene_seq.is_some());
+        let mut st = StageState::default();
+        track_batches(&mut st, &m, true, t0 + 60_000, None);
+        assert_eq!(st.caption, None, "nothing ever arrived live");
         // Replaying: no caption either.
         let mut st = StageState::default();
-        track_batches(&mut st, &m, false, t0 + 10);
+        track_batches(&mut st, &m, false, t0 + 10, JUST_NOW);
         assert_eq!(st.caption, None);
-        // Live and fresh.
+        // Live and fresh; the caption's clock is the stage's own.
         let mut st = StageState::default();
-        track_batches(&mut st, &m, true, t0 + 10);
-        assert!(st.caption.is_some());
+        track_batches(&mut st, &m, true, t0 + 10, JUST_NOW);
+        assert_eq!(st.caption.as_ref().map(|c| c.at_ms), Some(t0 + 10));
         // Other events do not restart it.
         push(&mut m, t0 + 20, EventKind::UserPrompt { text: "hi".into() });
         let before = st.caption.clone();
-        track_batches(&mut st, &m, true, t0 + 30);
+        track_batches(&mut st, &m, true, t0 + 30, JUST_NOW);
         assert_eq!(st.caption, before);
-        // A clear (or a replay before the first batch) forgets it.
+        // Replay entered at the newest event (same last_seq): the caption goes at once.
+        track_batches(&mut st, &m, false, t0 + 40, JUST_NOW);
+        assert_eq!(st.caption, None, "no caption while replaying");
+        // A clear (or a replay before the first batch) forgets the batch.
         m.clear();
-        track_batches(&mut st, &m, true, t0 + 40);
+        track_batches(&mut st, &m, true, t0 + 50, JUST_NOW);
         assert_eq!((st.caption.clone(), st.scene_seq), (None, None));
+    }
+
+    #[test]
+    fn freshness_does_not_trust_the_producer_clock() {
+        // The producer's clock runs a minute behind ours: the batch just arrived all the same.
+        let t0 = 1_700_000_000_000;
+        let mut m = Model::new(1000);
+        scene(&mut m, t0 - 60_000, json!([add("a")]));
+        let mut st = StageState::default();
+        track_batches(&mut st, &m, true, t0, JUST_NOW);
+        assert!(
+            st.caption.is_some(),
+            "a skewed producer still gets captions"
+        );
+        // A batch well before the newest event (by the producer's clock) is old news.
+        scene(&mut m, t0 - 50_000, json!([add("b")]));
+        push(
+            &mut m,
+            t0 - 40_000,
+            EventKind::UserPrompt { text: "hi".into() },
+        );
+        let mut st = StageState::default();
+        track_batches(&mut st, &m, true, t0, JUST_NOW);
+        assert_eq!(st.caption, None);
+    }
+
+    #[test]
+    fn narration_lookup_stops_at_the_window() {
+        let t0 = 1_700_000_000_000;
+        let mut m = Model::new(1000);
+        call(&mut m, t0, "n1", "status_note", "Too early");
+        for i in 0..50u64 {
+            call(
+                &mut m,
+                t0 + 20_000 + i * 10,
+                &format!("r{i}"),
+                "Read",
+                "a.rs",
+            );
+        }
+        assert_eq!(narration_before(&m, t0 + 21_000), None);
+        assert_eq!(narration_before(&m, t0 + 5_000), Some("Too early"));
     }
 }
