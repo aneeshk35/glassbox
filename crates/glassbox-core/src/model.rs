@@ -153,7 +153,9 @@ pub const DONE_FADES_AFTER_MS: u64 = 10 * 60_000;
 /// [`DONE_FADES_AFTER_MS`], so such a session goes straight to idle.
 pub const SPIN_LIMIT_MS: u64 = DONE_FADES_AFTER_MS;
 /// An implicit turn of a session that never sends a turn end (MCP client, proxied server) reads
-/// as done once no tool runs and nothing happened for this long.
+/// as done once no tool runs and nothing happened for this long. A call open for
+/// [`SPIN_LIMIT_MS`] or more counts as lost and does not hold the turn open, so a genuine call
+/// longer than that reads as done until its end arrives.
 pub const IMPLICIT_SETTLE_MS: u64 = 15_000;
 /// Above this many bytes (old plus new content), a `Write`'s diffstat comes from trimming the
 /// common leading and trailing lines instead of a full line diff, both live and in replays.
@@ -1453,7 +1455,11 @@ impl Model {
                     && (matches!(
                         s.state,
                         RunState::Done { .. } | RunState::Idle | RunState::Error { .. }
-                    ) || (t.implicit && t.end_ms.is_none() && s.open_tools == 0))
+                    ) || (t.implicit
+                        && t.end_ms.is_none()
+                        // The settle rule's own test: a call hung past the spin limit does not
+                        // keep the turn open, or later calls would join a turn that reads done.
+                        && (s.open_tools == 0 || !self.has_running_tool(&ev.session, ev.ts_ms))))
             }
         };
         if implicit {
@@ -4077,6 +4083,13 @@ mod tests {
         assert!(!m.has_running_tool(&key("mcp:42"), hung + SPIN_LIMIT_MS));
         let v = m.run_state(&key("mcp:42"), hung + SPIN_LIMIT_MS);
         assert_eq!((v.kind, v.since_ms), (RunKind::Done, late + 100));
+        // A call long after the turn reads done opens a new turn: the hung call is not part of it.
+        let next = late + 100 + IMPLICIT_TURN_GAP_MS + 1;
+        m.push(mcp(next, tool_call("n5", note, json!({}))));
+        let turn = m.current_turn(&key("mcp:42")).expect("a new turn");
+        assert_eq!((turn.prompt_ts, turn.tools), (next, 1));
+        let v = m.run_state(&key("mcp:42"), next + 1);
+        assert_eq!((v.kind, v.since_ms), (RunKind::Working, next));
 
         // Claude Code sends its TurnEnd: an implicit turn there goes quiet, not done.
         let mut m = Model::default();
