@@ -184,7 +184,10 @@ impl TypingAnim {
             return Some(h);
         }
         let region = content.get(self.start_byte..self.end_byte)?;
-        let end = region.strip_suffix('\n').unwrap_or(region);
+        // Before the line ending, `\r\n` included: line ranges stop before both.
+        let end = region
+            .strip_suffix('\n')
+            .map_or(region, |r| r.strip_suffix('\r').unwrap_or(r));
         Some(self.start_byte + end.len())
     }
 
@@ -315,6 +318,10 @@ mod tests {
         assert_eq!(anim.cursor_byte(content, 0.0), Some(3));
         assert_eq!(anim.cursor_byte(content, 9.0), Some(5));
         assert_eq!(anim.cursor_byte("", 9.0), None);
+        // CRLF: the cursor rests before the `\r`, where the line's range ends.
+        let content = "ab\r\ncd\r\n";
+        let anim = TypingAnim::start("f", 1, content, Some((2, 2)), 0.0).unwrap();
+        assert_eq!(anim.cursor_byte(content, 9.0), Some(6));
     }
 
     #[test]

@@ -1808,17 +1808,29 @@ fn live_code_renders() {
         h.step();
     }
     save(&mut h, "code_edit_ghosts_live");
+    assert!(
+        h.query_by_label_contains("Removed line").is_some(),
+        "the edit's removed line shows as a ghost row"
+    );
     // The glow fades and the live ghosts go.
     for _ in 0..150 {
         h.step();
     }
     save(&mut h, "code_edit_settled");
+    assert!(
+        h.query_by_label_contains("Removed line").is_none(),
+        "live ghost rows went with the glow"
+    );
 
     h.get_by_label("Keep the removed lines in view").click();
     for _ in 0..3 {
         h.step();
     }
     save(&mut h, "code_diff_desktop_1440x900");
+    assert!(
+        h.query_by_label_contains("Removed line").is_some(),
+        "Diff pins the ghost rows"
+    );
     for name in [
         "side_strip_360x900",
         "tiny_320x240",
@@ -1843,4 +1855,21 @@ fn live_code_renders() {
     h.state_mut().test_set_hud(false);
     resize(&mut h, &SHAPES[4]);
     save(&mut h, "code_diff_after_demo");
+
+    // Then nothing asks for frames: once the live window (the status bar's sparkline) has
+    // passed, the app, the code panel's pinned ghost rows included, is idle.
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(1);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still wants frames after the demo: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

@@ -41,6 +41,12 @@ const STATIC_GLOW_ALPHA: f32 = 0.10;
 const GHOST_ALPHA: f32 = 0.10;
 /// Fill of a line the last change added (the static diff marker).
 const ADDED_ALPHA: f32 = 0.09;
+/// See-through HUD panels: row fills are this much stronger so they still read against the
+/// desktop behind.
+const TRANSLUCENT_FILL_BOOST: f32 = 1.5;
+/// A press in the code body becomes a text selection (which pauses following) once the pointer
+/// has moved this far (points) with the button down.
+const SELECT_DRAG_PX: f32 = 4.0;
 /// Live ghost rows wait until the user has not scrolled for this long before they go.
 const GHOST_SCROLL_QUIET_S: f64 = 2.0;
 /// Following pauses for this long after the user scrolls.
@@ -361,27 +367,30 @@ impl Glow {
         (self.alpha / GLOW_ALPHA).min(1.0)
     }
 
-    /// Colour and alpha of a row's fill. On lines the diff marks added the glow fades into the
-    /// static added-line tint, so nothing pops when it ends.
-    fn fill(self, added: bool) -> (Color32, f32) {
+    /// A row's fills (colour, alpha), painted in order. On lines the diff marks added the glow
+    /// ends in the static added-line tint, so nothing pops: a green glow settles onto it, and an
+    /// accent glow crossfades (the green fading in underneath as the accent fades out) rather
+    /// than passing through a muddy in-between hue.
+    fn fills(self, added: bool) -> [(Color32, f32); 2] {
         if !added || self.steady {
-            return (self.color, self.alpha);
+            [(self.color, self.alpha), (self.color, 0.0)]
+        } else if self.color == theme::OK {
+            [(theme::OK, self.alpha.max(ADDED_ALPHA)), (theme::OK, 0.0)]
+        } else {
+            let under = ADDED_ALPHA * (1.0 - self.strength());
+            [(theme::OK, under), (self.color, self.alpha)]
         }
-        let k = ((self.alpha - ADDED_ALPHA) / (GLOW_ALPHA - ADDED_ALPHA)).clamp(0.0, 1.0);
-        (
-            theme::OK.lerp_to_gamma(self.color, k),
-            self.alpha.max(ADDED_ALPHA),
-        )
     }
 
-    /// Colour of the gutter bar, fading into the static marker's on added lines.
-    fn bar(self, added: bool) -> Color32 {
+    /// Colour of the gutter bar, painted over the static marker's (`None`: the marker's own
+    /// bar already says it).
+    fn bar(self, added: bool) -> Option<Color32> {
         if self.steady {
-            self.color
-        } else if added {
-            theme::OK.lerp_to_gamma(self.color, self.strength())
+            Some(self.color)
+        } else if added && self.color == theme::OK {
+            None
         } else {
-            theme::tint(self.color, self.strength())
+            Some(theme::tint(self.color, self.strength()))
         }
     }
 }
@@ -405,6 +414,8 @@ struct Motion {
     reduce: bool,
     /// egui input time, seconds.
     now_s: f64,
+    /// The panels are see-through (HUD): row fills are drawn stronger.
+    translucent: bool,
 }
 
 impl Motion {
@@ -432,12 +443,20 @@ pub struct CodeView {
     spring: Option<Spring>,
     /// When the user last scrolled the code, egui seconds.
     last_scroll_s: f64,
-    /// The last press landed in the code body, so a text selection is the panel's.
+    /// The last press landed in the code body.
     press_in_body: bool,
+    /// That press went on to select text (a drag, or a double or triple click). A plain click
+    /// leaves a collapsed selection behind in egui, which must not pause following.
+    selected_by_hand: bool,
+    /// The user holds a text selection in the code; following and live ghost removal wait.
+    selecting: bool,
     /// Following is paused while the user scrolls or selects; the toggle shows off.
     paused: bool,
     /// What last frame showed: file, revision and whether ghost rows were in.
     last_rows: Option<(String, u64, bool)>,
+    /// Blank rows kept below the last line after live ghost rows went while the view was at the
+    /// end, so the shorter content does not clamp the view (which would move every row).
+    pad_rows: usize,
     /// Measured advance of a mono digit, and the pixels-per-point it was measured at.
     char_w: Option<(f32, f32)>,
 }
@@ -459,8 +478,11 @@ impl CodeView {
             spring: None,
             last_scroll_s: f64::NEG_INFINITY,
             press_in_body: false,
+            selected_by_hand: false,
+            selecting: false,
             paused: false,
             last_rows: None,
+            pad_rows: 0,
             char_w: None,
         }
     }
@@ -507,6 +529,7 @@ impl CodeView {
             replaying,
             reduce: fx.reduce_motion,
             now_s: fx.time_s,
+            translucent: fx.opacity < 0.999,
         };
         if let Some(f) = self.draw(ui, content, bar, model, m) {
             fx.actions.push(UiAction::FollowChanged(f));
@@ -526,8 +549,9 @@ impl CodeView {
             } else if l.glowing(now_s) {
                 // The fading tint (and the blinking cursor inside it).
                 out.push((0.0, Class::Afterglow));
-            } else if l.ghosts {
-                // Ghost rows wait for the user to stop scrolling.
+            } else if l.ghosts && !self.selecting {
+                // Ghost rows wait for the user to stop scrolling (and, with no frame needed, for
+                // a selection to end: that comes with input).
                 out.push((
                     self.last_scroll_s + GHOST_SCROLL_QUIET_S - now_s,
                     Class::Afterglow,
@@ -548,6 +572,8 @@ impl CodeView {
     fn resume(&mut self) {
         self.last_scroll_s = f64::NEG_INFINITY;
         self.press_in_body = false;
+        self.selected_by_hand = false;
+        self.selecting = false;
         self.paused = false;
     }
 
@@ -583,9 +609,11 @@ impl CodeView {
         let mut follow_changed = None;
 
         // Follow toggle at the right of the title row, the Diff toggle left of it.
+        // Both toggles carry their label, or neither does.
+        let labels = bar.width() > 300.0;
         let mut right = bar.max.x;
         if bar.width() > 80.0 {
-            let label = if bar.width() > 260.0 { "Follow" } else { "" };
+            let label = if labels { "Follow" } else { "" };
             let tip = "Follow the most recently changed file";
             let on = self.follow && !self.paused;
             let r = toolbar_toggle(ui, bar, right, theme::icon::EYE, label, on, tip);
@@ -603,7 +631,7 @@ impl CodeView {
             right = r.rect.min.x - 6.0;
         }
         if bar.width() > 150.0 {
-            let label = if bar.width() > 300.0 { "Diff" } else { "" };
+            let label = if labels { "Diff" } else { "" };
             let tip = "Keep the removed lines in view";
             let diff = self.mode == CodeMode::Diff;
             let r = toolbar_toggle(ui, bar, right, theme::icon::GIT_DIFF, label, diff, tip);
@@ -711,6 +739,7 @@ impl CodeView {
         self.live = None;
         self.spring = None;
         self.paused = false;
+        self.selecting = false;
     }
 
     fn update_caches(&mut self, model: &Model, file: &FileState, m: Motion) {
@@ -786,36 +815,49 @@ impl CodeView {
 
         // The user's hand: scrolling, and whether a text selection is theirs in this panel.
         let pointer_in = ui.rect_contains_pointer(body);
-        let (pressed, wheel, dragging) = ui.input(|i| {
+        let (pressed, wheel, dragging, moved, multi_click) = ui.input(|i| {
+            let p = &i.pointer;
+            let moved = p
+                .press_origin()
+                .zip(p.interact_pos())
+                .is_some_and(|(a, b)| a.distance(b) > SELECT_DRAG_PX);
             (
-                i.pointer.any_pressed(),
+                p.any_pressed(),
                 i.smooth_scroll_delta != Vec2::ZERO,
-                i.pointer.primary_down(),
+                p.primary_down(),
+                moved,
+                p.button_double_clicked(egui::PointerButton::Primary)
+                    || p.button_triple_clicked(egui::PointerButton::Primary),
             )
         });
         if pressed {
             self.press_in_body = pointer_in;
+            self.selected_by_hand = false;
+        }
+        if self.press_in_body && ((dragging && moved) || multi_click) {
+            self.selected_by_hand = true;
         }
         if pointer_in && wheel {
             self.last_scroll_s = now_s;
+            self.pad_rows = 0;
         }
-        let selecting = self.press_in_body
+        self.selecting = self.selected_by_hand
             && ui
                 .ctx()
                 .plugin_opt::<LabelSelectionState>()
                 .is_some_and(|p| p.lock().has_selection());
-        self.paused = selecting || now_s - self.last_scroll_s < FOLLOW_SCROLL_PAUSE_S;
+        self.paused = self.selecting || now_s - self.last_scroll_s < FOLLOW_SCROLL_PAUSE_S;
         if self.paused {
             self.spring = None;
             self.scroll_to_line = None;
         }
 
         // Live ghost rows go in one frame once the glow is over, but never under a scrolling
-        // hand; the change is then done.
+        // hand or a selection (its rows would move); the change is then done.
         if let Some(l) = &mut self.live
             && !l.glowing(now_s)
         {
-            if l.ghosts && now_s - self.last_scroll_s >= GHOST_SCROLL_QUIET_S {
+            if l.ghosts && !self.selecting && now_s - self.last_scroll_s >= GHOST_SCROLL_QUIET_S {
                 l.ghosts = false;
             }
             if !l.ghosts {
@@ -836,7 +878,7 @@ impl CodeView {
         let rows = rev.ghost_rows.as_deref().filter(|_| ghosts_on);
         let ghost_lines = rev.ghost_lines.as_slice();
         let n_lines = idx.line_count();
-        let n_rows = rows.map_or(n_lines, <[VRow]>::len);
+        let base_rows = rows.map_or(n_lines, <[VRow]>::len);
         // Row of current line `line`; `above` also counts the ghost rows sitting right on it.
         let row_of = |line: usize, above: bool| {
             if ghosts_on {
@@ -849,9 +891,17 @@ impl CodeView {
         // Ghost rows appearing or going (same revision) would shift everything below them: keep
         // the line at the top of the view where it is.
         let mut set_offset = None;
-        if let Some((p, r, was_on)) = &self.last_rows
-            && *p == file.path
-            && *r == file.revision
+        let same_rev = self
+            .last_rows
+            .as_ref()
+            .is_some_and(|(p, r, _)| *p == file.path && *r == file.revision);
+        if !same_rev {
+            self.pad_rows = 0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let max_without_pad = (base_rows as f32 * row_h - view_h).max(0.0);
+        if let Some((_, _, was_on)) = &self.last_rows
+            && same_rev
             && *was_on != ghosts_on
         {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -872,9 +922,25 @@ impl CodeView {
                     s.pos += delta;
                     s.target += delta;
                 }
-                None => set_offset = Some((self.last_offset + delta).max(0.0)),
+                None => {
+                    let to = (self.last_offset + delta).max(0.0);
+                    set_offset = Some(to);
+                    if !ghosts_on && to > max_without_pad + 0.5 {
+                        // The view sits at the end: blank rows stand in for the ghosts below.
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let pad = ((to - max_without_pad) / row_h).ceil() as usize;
+                        self.pad_rows = pad.min(ghost_lines.len());
+                    }
+                }
             }
         }
+        // Blank rows go as soon as the view no longer needs them.
+        let at = set_offset.unwrap_or(self.last_offset);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let needed = ((at - max_without_pad) / row_h).ceil().max(0.0) as usize;
+        self.pad_rows = self.pad_rows.min(needed);
+        let pad_rows = self.pad_rows;
+        let n_rows = base_rows + pad_rows;
         if self
             .last_rows
             .as_ref()
@@ -941,16 +1007,20 @@ impl CodeView {
             }
         }
 
-        let glow = if m.reduce {
-            file.changed_lines.map(|_| STATIC_GLOW_ALPHA)
+        // Reduce Motion's steady tint is the added-line green whatever the change was, and like
+        // the live glow it does not show while a replay scrubs.
+        let glow = if m.replaying {
+            None
+        } else if m.reduce {
+            file.changed_lines.map(|_| (theme::OK, STATIC_GLOW_ALPHA))
         } else {
             self.live
                 .as_ref()
-                .map(|l| afterglow_alpha(now_s - l.done_s))
+                .map(|l| (rev.glow, afterglow_alpha(now_s - l.done_s)))
         }
-        .filter(|a| *a > 0.0)
-        .map(|alpha| Glow {
-            color: rev.glow,
+        .filter(|(_, a)| *a > 0.0)
+        .map(|(color, alpha)| Glow {
+            color,
             alpha,
             steady: m.reduce,
         });
@@ -972,6 +1042,13 @@ impl CodeView {
             anim,
             head,
             cursor,
+            fill_boost: if m.translucent {
+                TRANSLUCENT_FILL_BOOST
+            } else {
+                1.0
+            },
+            translucent: m.translucent,
+            row_id: ui.scope_id().with(("code_line", file.path.as_str())),
         };
 
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(2.0, 1.0))));
@@ -986,10 +1063,17 @@ impl CodeView {
         let out = area.show_rows(&mut child, row_h, n_rows, |ui, range| {
             let min_w = ui.available_width();
             for r in range {
-                match rows.and_then(|v| v.get(r)).copied() {
+                let row = match rows {
+                    Some(v) => v.get(r).copied(),
+                    None => (r < n_lines).then_some(VRow::Real(r)),
+                };
+                match row {
                     Some(VRow::Ghost(d)) => rp.ghost(ui, d, min_w),
                     Some(VRow::Real(i)) => rp.line(ui, i, min_w),
-                    None => rp.line(ui, r, min_w),
+                    // A blank row kept after ghost rows went (see `pad_rows`).
+                    None => {
+                        ui.allocate_exact_size(vec2(min_w, row_h), Sense::hover());
+                    }
                 }
             }
         });
@@ -1036,6 +1120,13 @@ struct RowPainter<'a> {
     head: Option<usize>,
     /// Byte offset of the cursor when it shows this frame.
     cursor: Option<usize>,
+    /// Row fills are multiplied by this (stronger on see-through HUD panels).
+    fill_boost: f32,
+    /// The panels are see-through: ghost rows draw brighter.
+    translucent: bool,
+    /// Base of the code rows' widget ids. A row's id follows its file and line, not its place in
+    /// the view, so a text selection stays on its text when ghost rows come or go.
+    row_id: egui::Id,
 }
 
 impl RowPainter<'_> {
@@ -1071,13 +1162,14 @@ impl RowPainter<'_> {
         );
         let galley = ui.painter().layout_job(job);
         let w = (self.gutter_w + galley.size().x + 24.0).max(min_w);
-        let (row, resp) = ui.allocate_exact_size(vec2(w, self.row_h), Sense::click_and_drag());
+        let (row, _) = ui.allocate_exact_size(vec2(w, self.row_h), Sense::hover());
         if !ui.is_rect_visible(row) {
             return;
         }
+        let resp = ui.interact(row, self.row_id.with(i), Sense::click_and_drag());
         let p = ui.painter();
         let n = i + 1;
-        // Lines not typed out yet carry no marks.
+        // Lines not typed out yet carry no marks, not even their number.
         let revealed = visible_len != Some(0);
         let marker = self.markers.get(&n).filter(|_| revealed);
         let added = marker == Some(&Marker::Added);
@@ -1086,27 +1178,27 @@ impl RowPainter<'_> {
             .changed_lines
             .is_some_and(|(a, b)| (a..=b).contains(&n));
         let glow = self.glow.filter(|_| changed && revealed);
-        match glow {
-            Some(g) => {
-                let (c, a) = g.fill(added);
-                p.rect_filled(row, CornerRadius::ZERO, theme::tint(c, a));
-            }
-            None if added => {
-                p.rect_filled(row, CornerRadius::ZERO, theme::tint(theme::OK, ADDED_ALPHA));
-            }
-            None => {}
+        let fills = match glow {
+            Some(g) => g.fills(added),
+            None if added => [(theme::OK, ADDED_ALPHA), (theme::OK, 0.0)],
+            None => [(theme::OK, 0.0); 2],
+        };
+        for (c, a) in fills.into_iter().filter(|(_, a)| *a > 0.0) {
+            p.rect_filled(row, CornerRadius::ZERO, theme::tint(c, a * self.fill_boost));
         }
-        p.text(
-            pos2(row.min.x + self.gutter_w - 12.0, row.center().y),
-            egui::Align2::RIGHT_CENTER,
-            n.to_string(),
-            self.font.clone(),
-            if marker.is_some() || glow.is_some() {
-                theme::DIM
-            } else {
-                theme::FAINT_DECOR.gamma_multiply(0.8)
-            },
-        );
+        if revealed {
+            p.text(
+                pos2(row.min.x + self.gutter_w - 12.0, row.center().y),
+                egui::Align2::RIGHT_CENTER,
+                n.to_string(),
+                self.font.clone(),
+                if marker.is_some() || glow.is_some() {
+                    theme::DIM
+                } else {
+                    theme::FAINT_DECOR.gamma_multiply(0.8)
+                },
+            );
+        }
         let gutter_bar = Rect::from_min_size(
             pos2(row.min.x + self.gutter_w - 7.0, row.min.y),
             vec2(3.0, self.row_h),
@@ -1129,7 +1221,9 @@ impl RowPainter<'_> {
             row.center().y - galley.size().y / 2.0,
         );
         if let Some(g) = glow {
-            p.rect_filled(gutter_bar, CornerRadius::ZERO, g.bar(added));
+            if let Some(c) = g.bar(added) {
+                p.rect_filled(gutter_bar, CornerRadius::ZERO, c);
+            }
             // The words the change rewrote glow stronger.
             let word_tint = theme::tint(g.color, WORD_GLOW_ALPHA * g.strength());
             for r in self.words.get(&n).into_iter().flatten() {
@@ -1190,13 +1284,19 @@ impl RowPainter<'_> {
     fn ghost(&self, ui: &mut egui::Ui, d: usize, min_w: f32) {
         let text = self.file.last_diff.get(d).map_or("", |l| l.text.as_str());
         let cut = floor_char_boundary(text, text.len().min(MAX_RENDER_LINE_BYTES));
+        // On see-through panels the faint text and its strike would vanish into the desktop.
+        let (color, strike) = if self.translucent {
+            (theme::DIM, theme::tint(theme::ERR, 0.6))
+        } else {
+            (theme::FAINT, theme::FAINT)
+        };
         let plain = TextFormat {
             font_id: self.font.clone(),
-            color: theme::FAINT,
+            color,
             ..Default::default()
         };
         let struck = TextFormat {
-            strikethrough: Stroke::new(1.0, theme::FAINT),
+            strikethrough: Stroke::new(1.0, strike),
             ..plain.clone()
         };
         // The indentation is not struck through, only the code.
@@ -1210,15 +1310,18 @@ impl RowPainter<'_> {
         }
         let galley = ui.painter().layout_job(job);
         let w = (self.gutter_w + galley.size().x + 24.0).max(min_w);
-        let (row, _) = ui.allocate_exact_size(vec2(w, self.row_h), Sense::hover());
+        let (row, resp) = ui.allocate_exact_size(vec2(w, self.row_h), Sense::hover());
         if !ui.is_rect_visible(row) {
             return;
         }
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Removed line: {code}"))
+        });
         let p = ui.painter();
         p.rect_filled(
             row,
             CornerRadius::ZERO,
-            theme::tint(theme::ERR, GHOST_ALPHA),
+            theme::tint(theme::ERR, GHOST_ALPHA * self.fill_boost),
         );
         p.text(
             pos2(row.min.x + self.gutter_w - 12.0, row.center().y),
@@ -1231,7 +1334,7 @@ impl RowPainter<'_> {
             row.min.x + self.gutter_w,
             row.center().y - galley.size().y / 2.0,
         );
-        p.galley(text_pos, galley, theme::FAINT);
+        p.galley(text_pos, galley, color);
     }
 }
 
@@ -1563,6 +1666,26 @@ mod tests {
         assert!(afterglow_alpha(motion::CODE_AFTERGLOW.as_secs_f64()).abs() < 1e-6);
         assert!(afterglow_alpha(1e9).abs() < 1e-6);
         assert!(afterglow_alpha(f64::NAN).abs() < 1e-6);
+
+        // A write's accent glow crossfades into the added-line green: never both at full.
+        let glow = |alpha| Glow {
+            color: theme::ACCENT,
+            alpha,
+            steady: false,
+        };
+        let [(c0, a0), (c1, a1)] = glow(GLOW_ALPHA).fills(true);
+        assert_eq!((c0, c1), (theme::OK, theme::ACCENT));
+        assert!(a0.abs() < 1e-6 && (a1 - GLOW_ALPHA).abs() < 1e-6);
+        let [(_, a0), (_, a1)] = glow(0.0).fills(true);
+        assert!((a0 - ADDED_ALPHA).abs() < 1e-6 && a1.abs() < 1e-6);
+        assert_eq!(glow(0.0).bar(true), Some(Color32::TRANSPARENT));
+        // An edit's green glow settles onto the static tint; its bar is the marker's.
+        let edit = Glow {
+            color: theme::OK,
+            ..glow(0.05)
+        };
+        assert_eq!(edit.fills(true)[0], (theme::OK, ADDED_ALPHA));
+        assert_eq!(edit.bar(true), None);
     }
 
     #[test]
@@ -1635,12 +1758,25 @@ mod tests {
         t: f64,
         reduce: bool,
     ) -> Option<(Instant, Class)> {
+        frame_with(ctx, view, model, t, reduce, Vec::new())
+    }
+
+    /// [`frame`] with input `events`.
+    fn frame_with(
+        ctx: &egui::Context,
+        view: &mut CodeView,
+        model: &Model,
+        t: f64,
+        reduce: bool,
+        events: Vec<egui::Event>,
+    ) -> Option<(Instant, Class)> {
         let now = Instant::now();
         let mut clock = AnimClock::new(now, 0);
         let mut actions = Vec::new();
         let input = egui::RawInput {
             time: Some(t),
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 300.0))),
+            events,
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
@@ -1735,6 +1871,195 @@ mod tests {
         frame(&ctx, &mut view, &model, 7.1, false);
         assert!(!view.paused);
         assert!(view.wakes(7.1).is_empty());
+    }
+
+    /// A point inside the code body of [`frame`]'s layout.
+    const IN_BODY: egui::Pos2 = pos2(300.0, 150.0);
+
+    fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn has_selection(ctx: &egui::Context) -> bool {
+        ctx.plugin_opt::<LabelSelectionState>()
+            .is_some_and(|p| p.lock().has_selection())
+    }
+
+    /// Runs frames at 30 fps from `from` until `to` seconds.
+    fn run_until(ctx: &egui::Context, view: &mut CodeView, model: &Model, from: f64, to: f64) {
+        let mut t = from;
+        while t < to {
+            t += 1.0 / 30.0;
+            frame(ctx, view, model, t, false);
+        }
+    }
+
+    /// A plain click in the code (egui leaves a collapsed selection behind) neither pauses
+    /// following nor holds the live ghost rows, and the next change is still followed.
+    #[test]
+    fn a_click_does_not_pause_following() {
+        let mut model = edited_model();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut view = CodeView::new(true);
+        frame(&ctx, &mut view, &model, 1.0, false);
+        // A click while the change types out.
+        let at = vec![egui::Event::PointerMoved(IN_BODY), press(IN_BODY, true)];
+        frame_with(&ctx, &mut view, &model, 1.05, false, at);
+        assert!(!view.paused && !view.selecting);
+        frame_with(
+            &ctx,
+            &mut view,
+            &model,
+            1.1,
+            false,
+            vec![press(IN_BODY, false)],
+        );
+        assert!(!view.paused && !view.selecting);
+        run_until(&ctx, &mut view, &model, 1.1, 6.0);
+        assert!(view.live.is_none(), "the ghosts went with the glow");
+        assert!(!view.paused && view.follow);
+        assert!(view.wakes(6.1).is_empty());
+
+        // A click on the settled code.
+        frame_with(
+            &ctx,
+            &mut view,
+            &model,
+            6.1,
+            false,
+            vec![press(IN_BODY, true)],
+        );
+        frame_with(
+            &ctx,
+            &mut view,
+            &model,
+            6.2,
+            false,
+            vec![press(IN_BODY, false)],
+        );
+        frame(&ctx, &mut view, &model, 6.3, false);
+        assert!(has_selection(&ctx), "egui keeps a collapsed selection");
+        assert!(!view.paused && !view.selecting);
+        assert!(view.wakes(6.3).is_empty());
+
+        // The next change near the end of the file is followed there.
+        let ev = |ts, kind| Event::new(ts, Origin::ClaudeCode, SessionKey::new("s"), kind);
+        model.push(ev(
+            3,
+            EventKind::FileEdit {
+                path: "src/a.rs".into(),
+                edits: vec![TextEdit {
+                    old: "let v38 = 38;\n".into(),
+                    new: "let v38 = 3800;\n".into(),
+                    replace_all: false,
+                }],
+                language: "rust".into(),
+            },
+        ));
+        let before = view.last_offset;
+        frame(&ctx, &mut view, &model, 6.4, false);
+        assert!(view.live.is_some() && !view.paused);
+        run_until(&ctx, &mut view, &model, 6.4, 7.0);
+        assert!(view.last_offset > before + 100.0, "scrolled to the change");
+    }
+
+    /// Dragging out a selection pauses following and keeps the live ghost rows (without asking
+    /// for frames) until the selection ends.
+    #[test]
+    fn a_selection_pauses_following() {
+        let model = edited_model();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut view = CodeView::new(true);
+        frame(&ctx, &mut view, &model, 1.0, false);
+        let at = vec![egui::Event::PointerMoved(IN_BODY), press(IN_BODY, true)];
+        frame_with(&ctx, &mut view, &model, 1.1, false, at);
+        let to = pos2(520.0, 190.0);
+        let drag = vec![egui::Event::PointerMoved(to)];
+        frame_with(&ctx, &mut view, &model, 1.15, false, drag);
+        frame_with(&ctx, &mut view, &model, 1.2, false, vec![press(to, false)]);
+        assert!(has_selection(&ctx));
+        assert!(view.selecting && view.paused);
+        run_until(&ctx, &mut view, &model, 1.2, 6.0);
+        assert!(view.paused, "still selecting");
+        assert!(
+            view.live.as_ref().is_some_and(|l| l.ghosts),
+            "ghost rows wait for the selection"
+        );
+        assert!(view.wakes(6.0).is_empty(), "no frames while it waits");
+        // Escape drops the selection: following resumes and the ghosts go.
+        let esc = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        frame_with(&ctx, &mut view, &model, 6.05, false, esc);
+        frame(&ctx, &mut view, &model, 6.1, false);
+        assert!(!has_selection(&ctx));
+        assert!(!view.paused && view.live.is_none());
+    }
+
+    /// The mouse wheel (through real input) pauses following; at the end of the file the live
+    /// ghost rows then go without moving a single row on screen.
+    #[test]
+    fn wheel_pauses_and_ghosts_go_without_a_jump() {
+        let model = edited_model();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut view = CodeView::new(true);
+        frame(&ctx, &mut view, &model, 1.0, false);
+        let wheel = vec![
+            egui::Event::PointerMoved(IN_BODY),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        frame_with(&ctx, &mut view, &model, 1.1, false, wheel);
+        assert!(view.paused && view.spring.is_none());
+        assert!((view.last_scroll_s - 1.1).abs() < 1e-9);
+        // Let the smooth scroll land at the end, glow still on.
+        let mut t = 1.1;
+        while t < 2.0 {
+            t += 1.0 / 30.0;
+            frame(&ctx, &mut view, &model, t, false);
+        }
+        let row_h = theme::CODE_ROW_H;
+        let ghosts_on = view.last_rows.as_ref().is_some_and(|r| r.2);
+        assert!(ghosts_on && view.live.as_ref().is_some_and(|l| l.ghosts));
+        // Last line (index 38) sits two ghost rows further down while they show.
+        let before = 40.0 * row_h - view.last_offset;
+        assert!(view.last_offset > 0.0);
+        run_until(&ctx, &mut view, &model, t, t + 4.0);
+        assert!(view.live.is_none(), "the ghosts went once the hand rested");
+        let after = 38.0 * row_h - view.last_offset;
+        assert!(
+            (before - after).abs() < 0.5,
+            "the last line moved from {before} to {after}"
+        );
+        assert!(view.pad_rows > 0, "blank rows hold the view");
+        // Scrolling up again needs no blank rows.
+        let up = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        frame_with(&ctx, &mut view, &model, t + 4.1, false, up);
+        run_until(&ctx, &mut view, &model, t + 4.1, t + 5.0);
+        assert_eq!(view.pad_rows, 0);
     }
 
     fn file_with_diff(diff: Vec<DiffLine>) -> FileState {
