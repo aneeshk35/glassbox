@@ -76,6 +76,9 @@ enum BlockResult {
     Ok,
     /// Failed; the chip text (`exit 2`, `interrupted`, ...).
     Failed(String),
+    /// Started over [`crate::activity::SPIN_LIMIT_MS`] ago with no result: its end was probably
+    /// lost (a crashed session, a missed hook), so it no longer spins.
+    Lost,
 }
 
 /// The result of `t`, given whether its tool call succeeded (`call_ok`, `None` while running or
@@ -94,6 +97,19 @@ fn block_result(t: &TerminalEntry, call_ok: Option<bool>) -> BlockResult {
     }
 }
 
+/// [`block_result`] at `now_ms`: a command running for [`crate::activity::SPIN_LIMIT_MS`] or more
+/// is [`BlockResult::Lost`], like the activity feed's stale rows.
+fn current_result(t: &TerminalEntry, call: Option<&ToolCall>, now_ms: u64) -> BlockResult {
+    match block_result(t, call.and_then(|c| c.ok)) {
+        BlockResult::Running
+            if now_ms.saturating_sub(t.started_ms) >= crate::activity::SPIN_LIMIT_MS =>
+        {
+            BlockResult::Lost
+        }
+        r => r,
+    }
+}
+
 /// What a block header shows at its right.
 #[derive(Clone, Debug, PartialEq)]
 struct BlockChips {
@@ -104,6 +120,35 @@ struct BlockChips {
     tests: Option<(String, bool)>,
     /// Started with `run_in_background`.
     background: bool,
+}
+
+impl BlockChips {
+    /// Text of the result chip; `None` for the running spinner, and for a background command
+    /// that started fine (its process is still running, so "exit 0" would be wrong).
+    fn result_text(&self) -> Option<&str> {
+        match &self.result {
+            BlockResult::Running => None,
+            BlockResult::Ok if self.background => None,
+            BlockResult::Ok => Some("exit 0"),
+            BlockResult::Lost => Some("no result"),
+            BlockResult::Failed(text) => Some(text),
+        }
+    }
+
+    /// The accessible label of a header for `command` (its first line): the command, then the
+    /// result, tests and background state the chips paint.
+    fn label(&self, command: &str) -> String {
+        let mut parts = vec![truncate_chars(command, 200)];
+        if self.result == BlockResult::Running {
+            parts.push("running".to_owned());
+        }
+        parts.extend(self.result_text().map(str::to_owned));
+        parts.extend(self.tests.as_ref().map(|(text, _)| text.clone()));
+        if self.background {
+            parts.push("in background".to_owned());
+        }
+        parts.join(", ")
+    }
 }
 
 /// The test chip for a command's output: `3 passed`, or `1 failed · 2 passed`. `None` unless
@@ -120,25 +165,26 @@ fn test_chip(stdout: &str, stderr: &str) -> Option<(String, bool)> {
     })
 }
 
-/// Builds the header chips of `t`; `call` is its tool call when still retained.
+/// Builds the header chips of `t` at `now_ms`; `call` is its tool call when still retained.
 fn block_chips(t: &TerminalEntry, call: Option<&ToolCall>, now_ms: u64) -> BlockChips {
-    let result = block_result(t, call.and_then(|c| c.ok));
-    let duration = if result == BlockResult::Running {
-        Some(now_ms.saturating_sub(t.started_ms))
-    } else {
-        call.and_then(|c| c.duration_ms)
+    let result = current_result(t, call, now_ms);
+    let duration = match result {
+        BlockResult::Running => Some(now_ms.saturating_sub(t.started_ms)),
+        // Hours of "elapsed" would only measure how long ago the end was lost.
+        BlockResult::Lost => None,
+        _ => call
+            .and_then(|c| c.duration_ms)
             .filter(|d| *d > 0)
             .or_else(|| {
                 t.ended_ms
                     .or_else(|| call.and_then(|c| c.ended_ms))
                     .filter(|end| *end > t.started_ms)
                     .map(|end| end - t.started_ms)
-            })
+            }),
     };
-    let tests = if result == BlockResult::Running {
-        None
-    } else {
-        test_chip(&t.stdout, &t.stderr)
+    let tests = match result {
+        BlockResult::Running | BlockResult::Lost => None,
+        _ => test_chip(&t.stdout, &t.stderr),
     };
     let background = call.is_some_and(|c| {
         c.input
@@ -195,9 +241,12 @@ fn fit_middle(painter: &egui::Painter, s: &str, font: &FontId, max_w: f32) -> St
     middle_truncate(&s, lo)
 }
 
-/// A painter that draws nothing, for measuring painted components before placing them.
+/// A painter that draws nothing (its shapes become no-ops), for measuring painted components
+/// before placing them.
 fn measuring(painter: &egui::Painter) -> egui::Painter {
-    painter.with_clip_rect(Rect::NOTHING)
+    let mut m = painter.clone();
+    m.set_invisible();
+    m
 }
 
 /// One item at the right of a block header.
@@ -206,26 +255,45 @@ enum Item<'a> {
     Spinner,
     /// A chip: text, foreground, background.
     Chip(&'a str, Color32, Color32),
-    /// A plain number (the duration).
+    /// A plain number (the duration), padded at its right like a chip's text so every right-hand
+    /// label ends on one edge.
     Text(&'a str),
 }
 
-/// Paints a block header into `r`. `reserve` is width kept free at its right (for the hover
-/// copy button); `spin_t` is the spinner phase of a running command.
-#[allow(clippy::too_many_arguments)]
+/// Horizontal padding of a chip's text (see [`theme::chip`]).
+const CHIP_TEXT_PAD: f32 = 6.0;
+
+/// How a block header is drawn, besides its content.
+struct HeaderLook {
+    /// The body is shown below (only the top corners are rounded).
+    open: bool,
+    hovered: bool,
+    /// Spinner phase of a running command.
+    spin_t: f32,
+    /// Width kept free at the right (for the hover copy button).
+    reserve: f32,
+    /// Panel opacity (below 1 in see-through HUD mode).
+    opacity: f32,
+}
+
+/// The first non-empty line of `command`, and how many lines follow it.
+fn command_head(command: &str) -> (&str, usize) {
+    let command = command.trim();
+    let first = command.lines().next().unwrap_or("").trim_end();
+    (first, command.lines().count().saturating_sub(1))
+}
+
+/// Paints a block header for `command` into `r`.
 fn paint_block_header(
     painter: &egui::Painter,
     r: Rect,
     command: &str,
     chips: &BlockChips,
-    open: bool,
-    hovered: bool,
-    spin_t: f32,
-    reserve: f32,
+    look: &HeaderLook,
 ) {
     let p = painter.with_clip_rect(r.intersect(painter.clip_rect()));
     let round = theme::CONTROL_ROUNDING;
-    let radius = if open {
+    let radius = if look.open {
         CornerRadius {
             nw: round,
             ne: round,
@@ -235,15 +303,12 @@ fn paint_block_header(
     } else {
         CornerRadius::same(round)
     };
-    p.rect_filled(
-        r,
-        radius,
-        if hovered {
-            theme::SURFACE_3
-        } else {
-            theme::SURFACE_2
-        },
-    );
+    let fill = if look.hovered {
+        theme::SURFACE_3
+    } else {
+        theme::SURFACE_2
+    };
+    p.rect_filled(r, radius, theme::with_opacity(fill, look.opacity));
     let cy = r.center().y;
     let dollar = p.text(
         pos2(r.min.x + 10.0, cy),
@@ -263,14 +328,18 @@ fn paint_block_header(
             m.layout_no_wrap((*text).to_owned(), theme::num(11.0), theme::FAINT)
                 .size()
                 .x
+                + CHIP_TEXT_PAD
         }
     };
-    let result = match &chips.result {
-        BlockResult::Running => Item::Spinner,
-        BlockResult::Ok => Item::Chip("exit 0", theme::FAINT, Color32::TRANSPARENT),
-        BlockResult::Failed(text) => {
-            Item::Chip(text, theme::ERR, theme::tint(theme::ERR, theme::TINT_CHIP))
-        }
+    let result = match (&chips.result, chips.result_text()) {
+        (BlockResult::Running, _) => Some(Item::Spinner),
+        (BlockResult::Failed(_), Some(text)) => Some(Item::Chip(
+            text,
+            theme::ERR,
+            theme::tint(theme::ERR, theme::TINT_CHIP),
+        )),
+        (_, Some(text)) => Some(Item::Chip(text, theme::FAINT, Color32::TRANSPARENT)),
+        (_, None) => None,
     };
     let tests = chips.tests.as_ref().map(|(text, failed)| {
         let c = if *failed { theme::ERR } else { theme::OK };
@@ -281,8 +350,8 @@ fn paint_block_header(
         .background
         .then_some(Item::Chip("bg", theme::DIM, theme::SURFACE_3));
     // Shown left to right as: bg, tests, result, duration.
-    let mut slots: [Option<Item<'_>>; 4] = [background, tests, Some(result), duration];
-    let right = r.max.x - 8.0 - reserve;
+    let mut slots: [Option<Item<'_>>; 4] = [background, tests, result, duration];
+    let right = r.max.x - 8.0 - look.reserve;
     let mut room = right - (cmd_x + MIN_COMMAND_W);
     for i in [2, 1, 3, 0] {
         let Some(item) = &slots[i] else { continue };
@@ -302,7 +371,7 @@ fn paint_block_header(
                 &p,
                 pos2(x - w / 2.0, cy),
                 5.5,
-                theme::StateGlyph::Spinner { t: spin_t },
+                theme::StateGlyph::Spinner { t: look.spin_t },
                 theme::ACCENT,
             ),
             Item::Chip(text, fg, bg) => {
@@ -321,7 +390,7 @@ fn paint_block_header(
         x -= w + 6.0;
     }
 
-    let first = command.lines().next().unwrap_or("").trim_end();
+    let (first, more) = command_head(command);
     if first.is_empty() {
         p.text(
             pos2(cmd_x, cy),
@@ -330,14 +399,43 @@ fn paint_block_header(
             theme::caption(),
             theme::FAINT,
         );
+        return;
+    }
+    // A multi-line command (a heredoc, `&&` continuations) says how much more there is.
+    let suffix = (more > 0).then(|| {
+        if more == 1 {
+            " +1 line".to_owned()
+        } else {
+            format!(" +{more} lines")
+        }
+    });
+    let suffix_w = suffix.as_ref().map_or(0.0, |s| {
+        m.layout_no_wrap(s.clone(), theme::caption(), theme::FAINT)
+            .size()
+            .x
+    });
+    let avail = x - cmd_x;
+    let suffix = suffix.filter(|_| avail - suffix_w >= MIN_COMMAND_W / 2.0);
+    let cmd_w = if suffix.is_some() {
+        avail - suffix_w
     } else {
-        let text = fit_middle(&p, first, &theme::mono(), (x - cmd_x).max(8.0));
+        avail
+    };
+    let text = fit_middle(&p, first, &theme::mono(), cmd_w.max(8.0));
+    let shown = p.text(
+        pos2(cmd_x, cy),
+        egui::Align2::LEFT_CENTER,
+        text,
+        theme::mono(),
+        theme::TEXT,
+    );
+    if let Some(s) = suffix {
         p.text(
-            pos2(cmd_x, cy),
+            pos2(shown.max.x, cy),
             egui::Align2::LEFT_CENTER,
-            text,
-            theme::mono(),
-            theme::TEXT,
+            s,
+            theme::caption(),
+            theme::FAINT,
         );
     }
 }
@@ -431,11 +529,39 @@ fn output_text(t: &TerminalEntry) -> String {
     }
 }
 
+/// `text` without a leading `Exit code N` line when `N` is the command's exit code: the header's
+/// chip already says it.
+fn without_exit_line(text: &str, exit_code: Option<i32>) -> &str {
+    let Some(code) = exit_code else { return text };
+    let trimmed = text.trim_start_matches(['\r', '\n']);
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    if first.trim_end() == format!("Exit code {code}") {
+        rest
+    } else {
+        text
+    }
+}
+
 /// Where a block landed in the scroll area.
 struct Placed<'a> {
     entry: &'a TerminalEntry,
     head: Rect,
     block: Rect,
+}
+
+/// The terminal's notion of now.
+#[derive(Clone, Copy)]
+struct TermClock {
+    /// Unix ms: the wall clock live, the playhead's event time in a replay.
+    now_ms: u64,
+    /// Live (not replaying): running commands spin and their elapsed time ticks.
+    live: bool,
+}
+
+/// Key of the selected block's id once it was scrolled into view (or clicked, which needs no
+/// scroll), so it scrolls once per selection.
+fn scrolled_key() -> egui::Id {
+    egui::Id::unique("glassbox_term_scrolled_to")
 }
 
 /// Lays out one block (header, and the body when open) and paints it. `collapsed` is its
@@ -445,6 +571,7 @@ fn block_ui<'a>(
     t: &'a TerminalEntry,
     call: Option<&ToolCall>,
     collapsed: bool,
+    clock: TermClock,
     spinning: &mut bool,
     fx: &mut FrameCtx,
 ) -> Placed<'a> {
@@ -454,14 +581,9 @@ fn block_ui<'a>(
         .unwrap_or(!collapsed);
     let w = ui.available_width();
     let (head, head_resp) = ui.allocate_exact_size(vec2(w, BLOCK_HEADER_H), Sense::click());
-    let first_line = t.command.lines().next().unwrap_or("");
     head_resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            true,
-            open,
-            truncate_chars(first_line, 200),
-        )
+        let label = block_chips(t, call, clock.now_ms).label(command_head(&t.command).0);
+        egui::WidgetInfo::selected(egui::Role::Button, true, open, label)
     });
     let head_resp = head_resp.on_hover_text(if open {
         "Collapse this command"
@@ -469,11 +591,16 @@ fn block_ui<'a>(
         "Expand this command"
     });
 
-    let has_output = !t.stdout.trim().is_empty() || !t.stderr.trim().is_empty();
-    let failed = matches!(
-        block_result(t, call.and_then(|c| c.ok)),
-        BlockResult::Failed(_)
-    );
+    let result = current_result(t, call, clock.now_ms);
+    let failed = matches!(result, BlockResult::Failed(_));
+    let streams = [
+        (without_exit_line(&t.stdout, t.exit_code), theme::DIM),
+        (
+            without_exit_line(&t.stderr, t.exit_code),
+            theme::ERR.gamma_multiply(0.85),
+        ),
+    ];
+    let has_output = streams.iter().any(|(s, _)| !s.trim().is_empty());
     let body = open.then(|| {
         let margin = egui::Margin {
             left: 12,
@@ -482,7 +609,10 @@ fn block_ui<'a>(
             bottom: 8,
         };
         egui::Frame::NONE
-            .fill(theme::SURFACE_2.gamma_multiply(0.35))
+            .fill(theme::with_opacity(
+                theme::SURFACE_2.gamma_multiply(0.35),
+                fx.opacity,
+            ))
             .corner_radius(CornerRadius {
                 nw: 0,
                 ne: 0,
@@ -504,10 +634,7 @@ fn block_ui<'a>(
                         .truncate(),
                     );
                 }
-                for (text, color) in [
-                    (&t.stdout, theme::DIM),
-                    (&t.stderr, theme::ERR.gamma_multiply(0.85)),
-                ] {
+                for (text, color) in streams {
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -529,7 +656,7 @@ fn block_ui<'a>(
                     );
                 }
                 if !has_output {
-                    let none = if t.ended_ms.is_none() && !failed {
+                    let none = if result == BlockResult::Running {
                         "Running\u{2026}"
                     } else {
                         "No output"
@@ -558,12 +685,16 @@ fn block_ui<'a>(
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Select command"));
         if resp.clicked() {
             fx.actions.push(UiAction::SelectTool(t.id.clone()));
+            // Already in view where it was clicked: scrolling would only jump (and unstick the
+            // view from new output).
+            ui.data_mut(|d| d.insert_temp(scrolled_key(), t.id.clone()));
         }
     }
     if head_resp.clicked() {
         ui.data_mut(|d| d.insert_temp(open_key, !open));
     }
 
+    let clip = ui.clip_rect();
     if ui.is_rect_visible(block) {
         let hovered = ui.rect_contains_pointer(block);
         let copy_cmd = egui::Id::unique(("glassbox_term_copy_cmd", t.id.as_str()));
@@ -574,17 +705,20 @@ fn block_ui<'a>(
             0.0
         };
         if ui.is_rect_visible(head) {
-            let chips = block_chips(t, call, fx.now_ms);
-            *spinning |= chips.result == BlockResult::Running;
+            let chips = block_chips(t, call, clock.now_ms);
+            *spinning |= clock.live && chips.result == BlockResult::Running;
             paint_block_header(
                 ui.painter(),
                 head,
                 &t.command,
                 &chips,
-                open,
-                head_resp.hovered(),
-                spin_phase(fx),
-                reserve,
+                &HeaderLook {
+                    open,
+                    hovered: head_resp.hovered(),
+                    spin_t: spin_phase(fx, clock),
+                    reserve,
+                    opacity: fx.opacity,
+                },
             );
         }
         if reserve > 0.0 {
@@ -601,9 +735,14 @@ fn block_ui<'a>(
             && has_output
             && let Some(b) = body
         {
+            // Below the pinned header while the body's top is scrolled away, so long output (the
+            // case that needs copying most) can still be copied.
+            let y = (b.min.y + 16.0)
+                .max(clip.min.y + BLOCK_HEADER_H + 14.0)
+                .min(b.max.y - 14.0);
             copy_button(
                 ui,
-                pos2(b.max.x - 6.0, b.min.y + 16.0),
+                pos2(b.max.x - 6.0, y),
                 egui::Id::unique(("glassbox_term_copy_out", t.id.as_str())),
                 &output_text(t),
                 "Copy output",
@@ -611,13 +750,6 @@ fn block_ui<'a>(
             );
         }
         let p = ui.painter();
-        if failed {
-            p.rect_filled(
-                Rect::from_min_max(block.min, pos2(block.min.x + 2.0, block.max.y)),
-                CornerRadius::same(1),
-                theme::ERR,
-            );
-        }
         if fx.selected == Some(t.id.as_str()) {
             p.rect_stroke(
                 block,
@@ -626,14 +758,32 @@ fn block_ui<'a>(
                 egui::StrokeKind::Inside,
             );
         }
-    }
-    // The selected block scrolls into view once per selection.
-    if fx.selected == Some(t.id.as_str()) {
-        let key = egui::Id::unique("glassbox_term_scrolled_to");
-        if ui.data(|d| d.get_temp::<String>(key)).as_deref() != Some(t.id.as_str()) {
-            ui.scroll_to_rect(block, None);
-            ui.data_mut(|d| d.insert_temp(key, t.id.clone()));
+        // Over the ring's left edge (no orange-and-red double line), inset to clear the rounded
+        // corners.
+        if failed {
+            let inset = f32::from(theme::CONTROL_ROUNDING);
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(block.min.x, block.min.y + inset),
+                    pos2(
+                        block.min.x + 2.0,
+                        (block.max.y - inset).max(block.min.y + inset),
+                    ),
+                ),
+                CornerRadius::same(1),
+                theme::ERR,
+            );
         }
+    }
+    // The selected block scrolls into view once per selection, unless it is already in view.
+    if fx.selected == Some(t.id.as_str())
+        && ui.data(|d| d.get_temp::<String>(scrolled_key())).as_deref() != Some(t.id.as_str())
+    {
+        let seen = clip.intersect(block).height().max(0.0);
+        if seen < 0.5 * block.height().min(clip.height()) {
+            ui.scroll_to_rect(block, None);
+        }
+        ui.data_mut(|d| d.insert_temp(scrolled_key(), t.id.clone()));
     }
     Placed {
         entry: t,
@@ -642,9 +792,10 @@ fn block_ui<'a>(
     }
 }
 
-/// Spinner phase for running commands: one turn a second, still under Reduce Motion.
-fn spin_phase(fx: &FrameCtx) -> f32 {
-    if fx.reduce_motion {
+/// Spinner phase for running commands: one turn a second, still under Reduce Motion and in a
+/// replay.
+fn spin_phase(fx: &FrameCtx, clock: TermClock) -> f32 {
+    if fx.reduce_motion || !clock.live {
         0.0
     } else {
         #[allow(clippy::cast_possible_truncation)]
@@ -654,19 +805,20 @@ fn spin_phase(fx: &FrameCtx) -> f32 {
 }
 
 /// Pins the header of the block whose header scrolled above the viewport while its body is still
-/// visible, painted over the blocks with a raised shadow. Clicking it scrolls to the block start.
-/// Sets `spinning` when the pinned command is running.
+/// visible, painted over the blocks with a raised shadow; the block's end pushes it up and out.
+/// Clicking it scrolls to the block start. Sets `spinning` when the pinned command is running.
 fn sticky_header(
     ui: &egui::Ui,
     placed: &[Placed<'_>],
     calls: &HashMap<&str, &ToolCall>,
+    clock: TermClock,
     spinning: &mut bool,
     fx: &mut FrameCtx,
 ) {
     let clip = ui.clip_rect();
     let Some(pl) = placed
         .iter()
-        .find(|p| p.head.min.y < clip.min.y && p.block.max.y > clip.min.y + BLOCK_HEADER_H)
+        .find(|p| p.head.min.y < clip.min.y && p.block.max.y > clip.min.y + 4.0)
     else {
         return;
     };
@@ -674,26 +826,38 @@ fn sticky_header(
     let top = clip.min.y.min(pl.block.max.y - BLOCK_HEADER_H);
     let r = Rect::from_min_size(pos2(pl.head.min.x, top), pl.head.size());
     let t = pl.entry;
+    let call = calls.get(t.id.as_str()).copied();
+    let chips = block_chips(t, call, clock.now_ms);
     let resp = ui.interact(
         r,
         egui::Id::unique(("glassbox_term_sticky", t.id.as_str())),
         Sense::click(),
     );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Scroll to command"));
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Scroll to {}", chips.label(command_head(&t.command).0)),
+        )
+    });
     let resp = resp.on_hover_text("Scroll to the start of this command");
     let painter = ui.painter().with_clip_rect(clip);
     painter.add(theme::ELEV_RAISED.as_shape(r, CornerRadius::same(theme::CONTROL_ROUNDING)));
-    let chips = block_chips(t, calls.get(t.id.as_str()).copied(), fx.now_ms);
-    *spinning |= chips.result == BlockResult::Running;
+    *spinning |= clock.live && chips.result == BlockResult::Running;
     paint_block_header(
         &painter,
         r,
         &t.command,
         &chips,
-        false,
-        resp.hovered(),
-        spin_phase(fx),
-        0.0,
+        &HeaderLook {
+            open: false,
+            hovered: resp.hovered(),
+            spin_t: spin_phase(fx, clock),
+            reserve: 0.0,
+            // Raised over the output: opaque even in see-through mode, so the lines under it
+            // do not show through.
+            opacity: 1.0,
+        },
     );
     if resp.clicked() {
         ui.scroll_to_rect(pl.head, Some(egui::Align::TOP));
@@ -702,13 +866,15 @@ fn sticky_header(
 
 /// Draws the terminal panel into `content`: one block per shell command (newest last), with a
 /// header of chips, the output below and the older successful ones collapsed. Counts go into the
-/// slot's title `bar`.
+/// slot's title `bar`. `replaying` is set while `model` is a timeline replay: running commands
+/// then show their elapsed time at the playhead and do not spin.
 pub fn terminal_ui(
     ui: &mut egui::Ui,
     content: Rect,
     bar: Rect,
     model: &Model,
     filter: Option<&SessionKey>,
+    replaying: bool,
     fx: &mut FrameCtx,
 ) {
     let painter = ui.painter_at(content);
@@ -717,8 +883,9 @@ pub fn terminal_ui(
         .iter()
         .filter(|t| filter.is_none_or(|f| *f == t.session))
         .collect();
-    if fx.selected.is_none() {
-        ui.data_mut(|d| d.remove_temp::<String>(egui::Id::unique("glassbox_term_scrolled_to")));
+    // A new selection (from any panel) may scroll again.
+    if ui.data(|d| d.get_temp::<String>(scrolled_key())).as_deref() != fx.selected {
+        ui.data_mut(|d| d.remove_temp::<String>(scrolled_key()));
     }
     if entries.is_empty() {
         theme::empty_state(
@@ -737,6 +904,14 @@ pub fn terminal_ui(
         format!("{n} commands")
     };
     crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+    let clock = TermClock {
+        now_ms: if replaying {
+            model.events().back().map_or(fx.now_ms, |e| e.ts_ms)
+        } else {
+            fx.now_ms
+        },
+        live: !replaying,
+    };
 
     let skip = n.saturating_sub(MAX_TERMINAL_RENDER);
     // Tool calls of the rendered commands, found in one pass (newest call wins).
@@ -797,10 +972,10 @@ pub fn terminal_ui(
                 let call = calls.get(t.id.as_str()).copied();
                 let failed = block_result(t, call.and_then(|c| c.ok)) != BlockResult::Ok;
                 let collapsed = block_collapsed(i, n, failed);
-                placed.push(block_ui(ui, t, call, collapsed, &mut spinning, fx));
+                placed.push(block_ui(ui, t, call, collapsed, clock, &mut spinning, fx));
             }
             ui.add_space(4.0);
-            sticky_header(ui, &placed, &calls, &mut spinning, fx);
+            sticky_header(ui, &placed, &calls, clock, &mut spinning, fx);
         });
     if spinning {
         if fx.reduce_motion {
@@ -824,26 +999,30 @@ const DIFF_MIN_H: f32 = 30.0;
 const DIFFSTAT_SQUARES_MIN_W: f32 = 280.0;
 
 /// Height of the files list for `rows` rows in a panel `content_h` tall: just enough for the rows,
-/// at most 45% of the panel (the rest is the last-diff view). When the diff view would be too
-/// short to draw, the list may use the whole panel.
+/// at most 45% of the panel (the rest is the last-diff view), snapped down to whole rows so none is
+/// cut by the diff view's divider (at least one row shows). When the diff view would be too short
+/// to draw, the list may use the whole panel.
 fn files_list_h(rows: usize, content_h: f32) -> f32 {
     #[allow(clippy::cast_precision_loss)]
     let want = rows as f32 * FILE_ROW_PITCH + FILE_LIST_PAD;
     let content_h = content_h.max(0.0);
-    let cap = if content_h * 0.55 < DIFF_MIN_H {
-        content_h
-    } else {
-        content_h * 0.45
-    };
-    want.min(cap)
+    if content_h * 0.55 < DIFF_MIN_H {
+        return want.min(content_h);
+    }
+    let cap = content_h * 0.45;
+    if want <= cap {
+        return want;
+    }
+    let whole = ((cap - FILE_LIST_PAD) / FILE_ROW_PITCH).floor().max(1.0);
+    (FILE_LIST_PAD + whole * FILE_ROW_PITCH).min(content_h)
 }
 
-/// The badge of a file: `A` when it was added (written at least once, and its first change was a
-/// write), `M` when modified. `first_tool` is the tool of the earliest retained call that changed
-/// it; without one, a file never edited counts as added.
-fn file_badge(writes: u32, edits: u32, first_tool: Option<&str>) -> &'static str {
-    let first_is_write = first_tool.map_or(edits == 0, |t| t == "Write");
-    if writes >= 1 && first_is_write {
+/// The badge of a file: `A` when it was added (written at least once, and the earliest retained
+/// call that changed it wrote a file GlassBox had not seen, [`ToolCall::new_file`]), `M` when
+/// modified. `first_new` is that call's `new_file`; without a retained call, a file never edited
+/// counts as added.
+fn file_badge(writes: u32, edits: u32, first_new: Option<bool>) -> &'static str {
+    if writes >= 1 && first_new.unwrap_or(edits == 0) {
         "A"
     } else {
         "M"
@@ -884,11 +1063,12 @@ pub fn files_ui(
     };
     crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
 
-    // The tool of the earliest retained call that changed each file (keyed by `file_key`).
-    let mut first_tool: HashMap<&str, &str> = HashMap::new();
+    // Whether the earliest retained call that changed each file created it (keyed by
+    // `file_key`).
+    let mut first_new: HashMap<&str, bool> = HashMap::new();
     for c in model.tool_calls() {
         if let Some(k) = &c.target_key {
-            first_tool.entry(k.as_str()).or_insert(c.tool.as_str());
+            first_new.entry(k.as_str()).or_insert(c.new_file);
         }
     }
 
@@ -903,7 +1083,13 @@ pub fn files_ui(
         egui::UiBuilder::new()
             .max_rect(list_rect.shrink2(vec2(theme::PAD - 4.0, FILE_LIST_PAD / 2.0))),
     );
-    child.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+    // Clipped to the rows' own area: the scroll area's clip margin would otherwise show a sliver
+    // of the next row in the padding.
+    child.set_clip_rect(
+        list_rect
+            .shrink2(vec2(0.0, FILE_LIST_PAD / 2.0))
+            .intersect(ui.clip_rect()),
+    );
     egui::ScrollArea::vertical()
         .id_salt("files_scroll")
         .auto_shrink([false, false])
@@ -937,7 +1123,7 @@ pub fn files_ui(
                 let badge = file_badge(
                     f.writes,
                     f.edits,
-                    first_tool
+                    first_new
                         .get(glassbox_core::model::file_key(&f.path).as_str())
                         .copied(),
                 );
@@ -1549,6 +1735,71 @@ mod tests {
         let c = block_chips(&entry("", Some(0), Some(1_250)), None, 9_000);
         assert_eq!(c.result, BlockResult::Ok);
         assert_eq!(c.duration.as_deref(), Some("250 ms"));
+        assert_eq!(c.result_text(), Some("exit 0"));
+
+        // Running past the spin limit: its end was lost; no spinner, no runaway elapsed time.
+        let limit = crate::activity::SPIN_LIMIT_MS;
+        let c = block_chips(&entry("", None, None), None, 1_000 + limit);
+        assert_eq!(c.result, BlockResult::Lost);
+        assert_eq!(c.duration, None);
+        assert_eq!(c.result_text(), Some("no result"));
+        assert_eq!(
+            block_chips(&entry("", None, None), None, 999 + limit).result,
+            BlockResult::Running
+        );
+
+        // A background command that started fine is still running: no "exit 0".
+        let bg_ok = call(
+            Some(true),
+            serde_json::json!({"command": "npm run dev", "run_in_background": true}),
+        );
+        let c = block_chips(&entry("", None, Some(2_000)), Some(&bg_ok), 9_000);
+        assert_eq!(c.result, BlockResult::Ok);
+        assert_eq!(c.result_text(), None);
+        assert_eq!(c.label("npm run dev"), "npm run dev, in background");
+    }
+
+    #[test]
+    fn header_labels() {
+        const CARGO_FAIL: &str = "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let failed = call(Some(false), serde_json::json!({}));
+        let c = block_chips(
+            &entry(CARGO_FAIL, Some(101), Some(2_000)),
+            Some(&failed),
+            9_000,
+        );
+        assert_eq!(
+            c.label("cargo test"),
+            "cargo test, exit 101, 1 failed \u{b7} 2 passed"
+        );
+        let c = block_chips(&entry("", None, None), None, 2_000);
+        assert_eq!(c.label("sleep 30"), "sleep 30, running");
+    }
+
+    #[test]
+    fn command_heads_and_exit_lines() {
+        assert_eq!(command_head("ls"), ("ls", 0));
+        assert_eq!(
+            command_head("\ncat <<EOF > a.txt\nhello\nEOF\n"),
+            ("cat <<EOF > a.txt", 2)
+        );
+        assert_eq!(command_head("  "), ("", 0));
+        // The header's chip already says the exit code.
+        assert_eq!(
+            without_exit_line("Exit code 101\nrunning 3 tests\n", Some(101)),
+            "running 3 tests\n"
+        );
+        assert_eq!(without_exit_line("Exit code 101", Some(101)), "");
+        // Only a matching code, and only as the first line.
+        assert_eq!(
+            without_exit_line("Exit code 2\nx", Some(101)),
+            "Exit code 2\nx"
+        );
+        assert_eq!(
+            without_exit_line("x\nExit code 1", Some(1)),
+            "x\nExit code 1"
+        );
+        assert_eq!(without_exit_line("Exit code 1\nx", None), "Exit code 1\nx");
     }
 
     #[test]
@@ -1563,8 +1814,13 @@ mod tests {
     fn files_list_height() {
         // Sized to the rows when they fit in 45% of the panel.
         assert!((files_list_h(3, 1000.0) - (3.0 * 25.0 + 12.0)).abs() < 1e-3);
-        // Capped at 45% otherwise; the rest goes to the diff view.
-        assert!((files_list_h(100, 1000.0) - 450.0).abs() < 1e-3);
+        // Capped at 45% otherwise (the rest goes to the diff view), in whole rows: 17 rows fit
+        // in 450.
+        assert!((files_list_h(100, 1000.0) - (17.0 * 25.0 + 12.0)).abs() < 1e-3);
+        // 45% of 190 is 85.5: two whole rows, not two and a half.
+        assert!((files_list_h(5, 190.0) - (2.0 * 25.0 + 12.0)).abs() < 1e-3);
+        // At least one row, even when 45% is less than that.
+        assert!((files_list_h(5, 70.0) - 37.0).abs() < 1e-3);
         // Too short for a diff view: the list may use the whole panel.
         assert!((files_list_h(1, 40.0) - 37.0).abs() < 1e-3);
         assert!((files_list_h(10, 40.0) - 40.0).abs() < 1e-3);
@@ -1573,10 +1829,12 @@ mod tests {
 
     #[test]
     fn badges() {
-        assert_eq!(file_badge(1, 0, Some("Write")), "A");
-        assert_eq!(file_badge(1, 3, Some("Write")), "A");
-        assert_eq!(file_badge(1, 3, Some("Edit")), "M");
-        assert_eq!(file_badge(0, 2, Some("Edit")), "M");
+        assert_eq!(file_badge(1, 0, Some(true)), "A");
+        assert_eq!(file_badge(1, 3, Some(true)), "A");
+        // Read, then rewritten with Write: the file existed, so modified.
+        assert_eq!(file_badge(1, 0, Some(false)), "M");
+        assert_eq!(file_badge(1, 3, Some(false)), "M");
+        assert_eq!(file_badge(0, 2, Some(false)), "M");
         // The first call was evicted: never edited means added.
         assert_eq!(file_badge(2, 0, None), "A");
         assert_eq!(file_badge(1, 1, None), "M");

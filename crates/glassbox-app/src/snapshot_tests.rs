@@ -677,7 +677,12 @@ fn terminal_blocks_render() {
             "TAP version 13\nok 1 - adds\nok 2 - removes\nok 3 - totals\n1..3\n# tests 3\n# pass 3\n# fail 0\n",
             false,
         ),
-        ("b5", "ls -la src", "cart.js\nindex.js\n", false),
+        (
+            "b5",
+            "ls src &&\n  wc -l src/*.js",
+            "cart.js\nindex.js\n",
+            false,
+        ),
     ];
     for (id, command, stdout, bg) in ok_runs {
         let input =
@@ -723,10 +728,34 @@ fn terminal_blocks_render() {
     for _ in 0..20 {
         h.step();
     }
+    // Headers carry what their chips paint, for screen readers and for these checks.
+    let header = |h: &Harness<'static, GlassBoxApp>, label: &str| {
+        use egui_kittest::kittest::NodeT;
+        h.query_all_by_label_contains(label)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+            .map(|n| n.accesskit_node().toggled())
+    };
+    assert_eq!(
+        header(
+            &h,
+            "cargo test --workspace, exit 101, 1 failed \u{b7} 2 passed"
+        ),
+        Some(Some(egui::accesskit::Toggled::True)),
+        "the failed command stays open with its exit code and test chip"
+    );
+    assert_eq!(
+        header(&h, "test/cart.test.js, exit 0, 3 passed"),
+        Some(Some(egui::accesskit::Toggled::True)),
+        "the TAP run reads 3 passed"
+    );
+    assert_eq!(
+        header(&h, "npm run dev, in background"),
+        Some(Some(egui::accesskit::Toggled::False)),
+        "an older successful command is collapsed; a background one shows no exit code"
+    );
     assert!(
-        h.query_by_label_contains("cargo test --workspace")
-            .is_some(),
-        "the failed command's header is laid out"
+        header(&h, "sleep 30, running").is_some(),
+        "the running command says so"
     );
     save(&mut h, "terminal_blocks_desktop_1440x900");
     for s in SHAPES.iter().filter(|s| {
