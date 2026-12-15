@@ -6,9 +6,13 @@
 //! across lines). Both are cached per file revision and updated incrementally: unchanged leading
 //! lines keep their states, and re-highlighting stops as soon as the state converges with the old
 //! state in the unchanged tail.
+//!
+//! A line is highlighted once per frame; [`clip_spans`] cuts its spans to a byte range, so the
+//! code panel can colour a typing tail character by character without highlighting it again.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use glassbox_core::highlight::{LineState, Span, TokenKind, highlight_line};
 
@@ -53,6 +57,31 @@ fn line_starts(content: &str) -> Vec<usize> {
         v.pop();
     }
     v
+}
+
+/// Number of lines [`LineIndex::build`] finds in `content` (a trailing newline does not start a
+/// line of its own), without building an index.
+pub fn count_lines(content: &str) -> usize {
+    let newlines = content.bytes().filter(|b| *b == b'\n').count();
+    if newlines > 0 && content.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+/// The parts of `spans` that overlap the byte range `range`, cut to it. Spans are those of one
+/// line ([`LineIndex::spans`]: ordered, on char boundaries); `range` ends must be char
+/// boundaries of the same line.
+pub fn clip_spans(spans: &[Span], range: Range<usize>) -> impl Iterator<Item = Span> + '_ {
+    spans
+        .iter()
+        .filter(move |s| s.start < range.end && s.end > range.start)
+        .map(move |s| Span {
+            start: s.start.max(range.start),
+            end: s.end.min(range.end),
+            kind: s.kind,
+        })
 }
 
 /// Byte range of line `i` (per `starts`) without its newline and one trailing `\r`.
@@ -281,6 +310,39 @@ mod tests {
         assert_eq!(idx.line_count(), 1);
         idx.update("z\n", "python", 4);
         assert_eq!(idx.language, "python");
+    }
+
+    #[test]
+    fn line_counts_match_the_index() {
+        for c in ["", "\n", "a", "a\n", "a\nb", "a\nb\n", "\n\n", "a\r\n\r\nb"] {
+            assert_eq!(
+                count_lines(c),
+                LineIndex::build(c, "text", 1).line_count(),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spans_clip_to_a_range() {
+        let line = "let héllo = 1;";
+        let idx = LineIndex::build(line, "rust", 1);
+        let spans = idx.spans(line, 0);
+        // Cutting at any char boundary and gluing the halves back gives the line.
+        for (cut, _) in line.char_indices() {
+            let mut glued = String::new();
+            let mut kinds = Vec::new();
+            for s in clip_spans(&spans, 0..cut).chain(clip_spans(&spans, cut..line.len())) {
+                glued.push_str(&line[s.start..s.end]);
+                kinds.push(s.kind);
+            }
+            assert_eq!(glued, line);
+            assert!(kinds.len() <= spans.len() + 1);
+        }
+        let tail: Vec<Span> = clip_spans(&spans, 4..10).collect();
+        assert_eq!(tail.first().map(|s| s.start), Some(4));
+        assert_eq!(tail.last().map(|s| s.end), Some(10));
+        assert_eq!(clip_spans(&spans, 3..3).count(), 0);
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! changed line to the end of the last) is revealed character by character with a block cursor at
 //! the reveal head. The rate is chosen so the whole region finishes within [`MAX_DURATION_S`], but
 //! never slower than [`MIN_CHARS_PER_FRAME`] characters per 60 Hz frame. Files larger than
-//! [`INSTANT_BYTES`] are shown instantly.
+//! [`INSTANT_BYTES`] are shown instantly. The last [`TAIL_CHARS`] revealed characters fade in
+//! like wet ink ([`tail_alpha`]), and the cursor blinks for a few seconds after the reveal
+//! finishes ([`TypingAnim::cursor_visible`]).
 
 /// Longest an animation may run, in seconds.
 pub const MAX_DURATION_S: f64 = 1.2;
@@ -14,6 +16,26 @@ pub const MIN_CHARS_PER_FRAME: f64 = 30.0;
 pub const REFERENCE_FPS: f64 = 60.0;
 /// Files larger than this are never animated.
 pub const INSTANT_BYTES: usize = 200 * 1024;
+/// How many of the most recently revealed characters fade in (see [`tail_alpha`]).
+pub const TAIL_CHARS: usize = 24;
+/// Opacity of the character revealed last.
+const TAIL_MIN_ALPHA: f32 = 0.15;
+/// The cursor blinks with this period once the reveal finishes (on for the first half).
+pub const CURSOR_BLINK_S: f64 = 0.53;
+/// How long the cursor keeps blinking after the reveal finishes.
+pub const CURSOR_LINGER_S: f64 = 3.0;
+
+/// Opacity of a revealed character `chars_behind_head` characters behind the reveal head (0 = the
+/// character revealed last): a linear ramp over the last [`TAIL_CHARS`] characters from 0.15 up
+/// to fully opaque.
+pub fn tail_alpha(chars_behind_head: usize) -> f32 {
+    if chars_behind_head >= TAIL_CHARS {
+        return 1.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let t = chars_behind_head as f32 / TAIL_CHARS as f32;
+    TAIL_MIN_ALPHA + (1.0 - TAIL_MIN_ALPHA) * t
+}
 
 /// Reveal rate in characters per second for a region of `total_chars` characters.
 pub fn chars_per_second(total_chars: usize) -> f64 {
@@ -77,6 +99,8 @@ pub struct TypingAnim {
     pub total_chars: usize,
     /// Animation start time, seconds (egui input time).
     pub started_s: f64,
+    /// When the whole region is revealed, seconds (egui input time).
+    pub finished_at_s: f64,
 }
 
 impl TypingAnim {
@@ -101,6 +125,8 @@ impl TypingAnim {
         if total_chars == 0 {
             return None;
         }
+        #[allow(clippy::cast_precision_loss)]
+        let duration = total_chars as f64 / chars_per_second(total_chars);
         Some(TypingAnim {
             path: path.to_string(),
             revision,
@@ -108,12 +134,17 @@ impl TypingAnim {
             end_byte,
             total_chars,
             started_s: now_s,
+            finished_at_s: now_s + duration,
         })
     }
 
     /// Characters revealed at `now_s`.
     pub fn revealed(&self, now_s: f64) -> usize {
-        revealed_chars(self.total_chars, now_s - self.started_s)
+        if now_s >= self.finished_at_s {
+            self.total_chars
+        } else {
+            revealed_chars(self.total_chars, now_s - self.started_s)
+        }
     }
 
     /// True once everything is revealed.
@@ -134,6 +165,30 @@ impl TypingAnim {
             .nth(n)
             .map_or(region.len(), |(i, _)| i);
         Some(self.start_byte + offset)
+    }
+
+    /// Whether the cursor shows at `now_s`: solid while revealing, then blinking with a
+    /// [`CURSOR_BLINK_S`] period for [`CURSOR_LINGER_S`], then gone.
+    pub fn cursor_visible(&self, now_s: f64) -> bool {
+        let since = now_s - self.finished_at_s;
+        if since < 0.0 {
+            return true;
+        }
+        since < CURSOR_LINGER_S && since.rem_euclid(CURSOR_BLINK_S) < CURSOR_BLINK_S / 2.0
+    }
+
+    /// Byte offset of the cursor in `content` at `now_s`: the reveal head while revealing, then
+    /// the end of the region's last line. `None` when `content` no longer matches the region.
+    pub fn cursor_byte(&self, content: &str, now_s: f64) -> Option<usize> {
+        if let Some(h) = self.head_byte(content, now_s) {
+            return Some(h);
+        }
+        let region = content.get(self.start_byte..self.end_byte)?;
+        // Before the line ending, `\r\n` included: line ranges stop before both.
+        let end = region
+            .strip_suffix('\n')
+            .map_or(region, |r| r.strip_suffix('\r').unwrap_or(r));
+        Some(self.start_byte + end.len())
     }
 
     /// How much of the line spanning bytes `[line_start, line_end)` is visible when the head is at
@@ -212,6 +267,61 @@ mod tests {
                 assert!(content.is_char_boundary(h));
             }
         }
+    }
+
+    #[test]
+    fn tail_alpha_is_monotonic_and_clamped() {
+        assert!((tail_alpha(0) - TAIL_MIN_ALPHA).abs() < 1e-6);
+        let mut prev = 0.0;
+        for behind in 0..TAIL_CHARS * 2 {
+            let a = tail_alpha(behind);
+            assert!((TAIL_MIN_ALPHA..=1.0).contains(&a), "{behind}: {a}");
+            assert!(a >= prev, "monotonic at {behind}");
+            prev = a;
+        }
+        assert!(
+            tail_alpha(TAIL_CHARS - 1) < 1.0,
+            "the last 24 characters fade"
+        );
+        assert!((tail_alpha(TAIL_CHARS) - 1.0).abs() < f32::EPSILON);
+        assert!((tail_alpha(usize::MAX) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cursor_timeline() {
+        let content = "x".repeat(900);
+        let anim = TypingAnim::start("f", 1, &content, None, 10.0).unwrap();
+        // 900 characters at the minimum rate (1800/s) take half a second.
+        assert!((anim.finished_at_s - 10.5).abs() < 1e-9);
+        assert!(!anim.finished(10.49) && anim.finished(10.5));
+        assert_eq!(anim.revealed(anim.finished_at_s), 900);
+        // Solid while revealing.
+        for i in 0..50 {
+            assert!(anim.cursor_visible(10.0 + f64::from(i) * 0.01));
+        }
+        // Blinking for three seconds after: on, then off, then on again.
+        assert!(anim.cursor_visible(10.5 + 0.1));
+        assert!(!anim.cursor_visible(10.5 + 0.4));
+        assert!(anim.cursor_visible(10.5 + 0.6));
+        assert!(!anim.cursor_visible(10.5 + CURSOR_LINGER_S + 0.01));
+        assert!(!anim.cursor_visible(1e9));
+        let shown = (0..300)
+            .filter(|i| anim.cursor_visible(10.5 + f64::from(*i) * 0.01))
+            .count();
+        assert!(
+            (130..=170).contains(&shown),
+            "on about half the time: {shown}"
+        );
+        // After the reveal the cursor rests at the end of the region's last line.
+        let content = "ab\ncd\nef\n";
+        let anim = TypingAnim::start("f", 1, content, Some((2, 2)), 0.0).unwrap();
+        assert_eq!(anim.cursor_byte(content, 0.0), Some(3));
+        assert_eq!(anim.cursor_byte(content, 9.0), Some(5));
+        assert_eq!(anim.cursor_byte("", 9.0), None);
+        // CRLF: the cursor rests before the `\r`, where the line's range ends.
+        let content = "ab\r\ncd\r\n";
+        let anim = TypingAnim::start("f", 1, content, Some((2, 2)), 0.0).unwrap();
+        assert_eq!(anim.cursor_byte(content, 9.0), Some(6));
     }
 
     #[test]
