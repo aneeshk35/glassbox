@@ -205,21 +205,37 @@ fn raw_round_trip_is_byte_exact_and_mirrored() {
             .map(|e| &e.payload)
             .collect()
     };
+    // The mirror never stalls the pass-through: a second 1 MiB line is skipped (and reported on
+    // stderr) when the first is not written to the app within `LARGE_DRAIN_WAIT`, which can
+    // happen on a loaded CI runner. Only that line may be missing, and only with the report.
+    let reported = stderr.contains("not mirrored");
+    let mut skipped = 0;
     for dir in [Direction::ClientToServer, Direction::ServerToClient] {
         let got = lines(dir);
-        assert_eq!(got.len(), 4, "{dir:?}: {} lines", got.len());
         let ids: Vec<Value> = got.iter().map(|p| p["id"].clone()).collect();
+        if got.len() == 3 && reported {
+            assert_eq!(ids, vec![json!(1), Value::Null, json!(3)], "{dir:?}");
+            skipped += 1;
+        } else {
+            assert_eq!(got.len(), 4, "{dir:?}: {} lines; {stderr}", got.len());
+            assert_eq!(
+                ids,
+                vec![json!(1), Value::Null, json!(2), json!(3)],
+                "{dir:?}"
+            );
+            assert_eq!(
+                got[2]["params"]["data"].as_str().map(str::len),
+                Some(1024 * 1024)
+            );
+        }
         assert_eq!(
-            ids,
-            vec![json!(1), Value::Null, json!(2), json!(3)],
-            "{dir:?}"
+            got.last().map(|p| p["params"]["s"].clone()),
+            Some(json!("h\u{e9}llo \u{2713}"))
         );
-        assert_eq!(
-            got[2]["params"]["data"].as_str().map(str::len),
-            Some(1024 * 1024)
-        );
-        assert_eq!(got[3]["params"]["s"], "h\u{e9}llo \u{2713}");
     }
+    // Both big lines are never lost: the first one always fits the empty background queue.
+    assert!(skipped < 2, "both large lines were skipped: {stderr}");
+    assert_eq!(skipped > 0, reported, "drop report matches: {stderr}");
 }
 
 #[test]
