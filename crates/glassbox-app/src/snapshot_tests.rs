@@ -3835,6 +3835,14 @@ fn scene_stage_captions_the_city_build() {
         h.query_by_label(caption).is_some(),
         "the caption names the batch after its narration"
     );
+    // Checked at once: the caption holds for four seconds of real time, which the resizes
+    // below can use up on a slow machine.
+    assert!(
+        crate::scene_panel::test_stage_wakes(&h.ctx)
+            .iter()
+            .any(|(_, class)| *class == Class::Afterglow),
+        "the caption on show wakes the stage when its fade is due"
+    );
     for name in [
         "side_strip_360x900",
         "tiny_320x240",
@@ -3858,12 +3866,6 @@ fn scene_stage_captions_the_city_build() {
     );
     resize(&mut h, shape("desktop_1440x900"));
     focus_scene(&mut h);
-    assert!(
-        crate::scene_panel::test_stage_wakes(&h.ctx)
-            .iter()
-            .any(|(_, class)| *class == Class::Afterglow),
-        "the caption on show wakes the stage when its fade is due"
-    );
 
     // Five seconds after the batch: no caption, and the stage asks for no frames at all
     // (neither the caption's fade nor the viewport's build-out).
