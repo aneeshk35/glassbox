@@ -218,6 +218,13 @@ fn build_harness(
     settings: Settings,
     gpu: bool,
 ) -> Harness<'static, GlassBoxApp> {
+    // "Follow system" would read the host's animation setting (off on CI's Windows Server
+    // runners), so renders and timing would depend on the machine. Tests about reduced motion
+    // ask for it explicitly.
+    let mut settings = settings;
+    if settings.reduce_motion == crate::settings::ReduceMotionSetting::Auto {
+        settings.reduce_motion = crate::settings::ReduceMotionSetting::Off;
+    }
     let settings_path = data_dir.join("settings.json");
     let builder = Harness::builder()
         .with_size(vec2(w, h))
