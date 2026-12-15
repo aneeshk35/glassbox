@@ -6,7 +6,7 @@
 //! pub struct ViewportOptions { pub quality: Quality, pub now_ms: u64, pub animate: bool,
 //!                              pub show_grid: bool, pub transparent_background: bool }
 //! pub struct ViewportResponse { pub needs_repaint: bool, pub hovered: Option<String>,
-//!                               pub user_moved_camera: bool }
+//!                               pub user_moved_camera: bool, pub fit_requested: bool }
 //! pub struct Viewport;
 //! Viewport::new(render_state: &eframe::egui_wgpu::RenderState) -> Viewport
 //! Viewport::ui(&mut self, ui: &mut egui::Ui, scene: &glassbox_core::scene::SceneState,
@@ -117,6 +117,8 @@ pub struct ViewportResponse {
     pub hovered: Option<String>,
     /// The user orbited/panned/zoomed this frame (the app stops auto-framing).
     pub user_moved_camera: bool,
+    /// The user asked the view to fit the scene this frame (double-click, or F / Home).
+    pub fit_requested: bool,
 }
 
 /// After the user moves the camera, automatic framing stays off for this long.
@@ -248,6 +250,7 @@ impl Viewport {
         }
         if response.double_clicked() || (response.contains_pointer() && frame_key) {
             self.goal = Some(self.fit_pose(scene));
+            out.fit_requested = true;
         }
 
         // --- automatic framing

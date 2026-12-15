@@ -391,6 +391,10 @@ pub struct ApplySummary {
     /// Human-readable problems (unknown ids, limits hit, invalid colours). Ops with errors are
     /// skipped or clamped; the rest of the batch still applies.
     pub errors: Vec<String>,
+    /// How many of [`errors`](Self::errors) are about ops that still applied with a fallback (an
+    /// unknown colour, a truncated outline); the others were skipped.
+    #[serde(default)]
+    pub adjusted: usize,
 }
 
 /// The scene: ordered objects, selection, lights, camera hint and grid.
@@ -709,7 +713,11 @@ impl SceneState {
                     .and_then(|c| {
                         let rgba = c.to_rgba();
                         if rgba.is_none() {
-                            s.errors.push(format!("light '{id}': unknown colour"));
+                            s.errors.push(format!(
+                                "light '{id}': unknown colour {}; using warm white",
+                                color_label(c)
+                            ));
+                            s.adjusted += 1;
                         }
                         rgba
                     })
@@ -785,7 +793,11 @@ impl SceneState {
             .filter_map(|c| {
                 let rgba = c.to_rgba();
                 if rgba.is_none() {
-                    s.errors.push(format!("array '{id}': unknown colour {c:?}"));
+                    s.errors.push(format!(
+                        "array '{id}': unknown colour {}; left out of the palette",
+                        color_label(c)
+                    ));
+                    s.adjusted += 1;
                 }
                 rgba
             })
@@ -898,6 +910,21 @@ fn valid_id(id: &str, s: &mut ApplySummary) -> Option<String> {
     Some(id.to_string())
 }
 
+/// Longest colour text quoted in an error message (characters).
+const MAX_COLOR_LABEL_CHARS: usize = 40;
+
+/// A colour as written, for error messages: `'not-a-colour'` or `[1, 0, 0]`.
+fn color_label(c: &ColorSpec) -> String {
+    match c {
+        ColorSpec::Text(t) => format!(
+            "'{}'",
+            crate::normalize::truncate_chars(t, MAX_COLOR_LABEL_CHARS)
+        ),
+        ColorSpec::Rgb(v) => format!("{v:?}"),
+        ColorSpec::Rgba(v) => format!("{v:?}"),
+    }
+}
+
 fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
 }
@@ -943,11 +970,13 @@ fn sanitize_shape(shape: &Shape, s: &mut ApplySummary) -> Shape {
                     "extrude: {} points truncated to {MAX_EXTRUDE_POINTS}",
                     pts.len()
                 ));
+                s.adjusted += 1;
                 pts.truncate(MAX_EXTRUDE_POINTS);
             }
             if pts.len() < 3 {
                 s.errors
                     .push("extrude: needs at least 3 points; using a unit square".into());
+                s.adjusted += 1;
                 pts = vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
             }
             Shape::Extrude {
@@ -974,9 +1003,13 @@ fn apply_style(m: &mut Material, style: &Style, s: &mut ApplySummary) {
     if let Some(c) = &style.color {
         match c.to_rgba() {
             Some(rgba) => m.color = [rgba[0], rgba[1], rgba[2], m.color[3].min(rgba[3])],
-            None => s
-                .errors
-                .push(format!("unknown colour {c:?}; kept previous colour")),
+            None => {
+                s.errors.push(format!(
+                    "unknown colour {}; kept previous colour",
+                    color_label(c)
+                ));
+                s.adjusted += 1;
+            }
         }
     }
     if let Some(o) = style.opacity {
@@ -1090,6 +1123,14 @@ mod tests {
         );
         assert_eq!(sum.added, 2);
         assert_eq!(sum.errors.len(), 3, "{:?}", sum.errors);
+        // The extrude and the colour fell back to defaults; the unknown id was skipped.
+        assert_eq!(sum.adjusted, 2, "{:?}", sum.errors);
+        assert!(
+            sum.errors
+                .contains(&"unknown colour 'not-a-colour'; kept previous colour".to_owned()),
+            "{:?}",
+            sum.errors
+        );
         match &s.get("c").unwrap().shape {
             Shape::Cylinder { segments, .. } => assert_eq!(*segments, Some(64)),
             other => panic!("unexpected {other:?}"),
