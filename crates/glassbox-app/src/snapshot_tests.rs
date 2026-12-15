@@ -862,11 +862,15 @@ fn survives_extreme_content() {
         resize(&mut h, s);
         save(&mut h, &format!("stress_{}", s.name));
     }
-    let write = h.state().test_tool_index("Write").expect("write");
-    h.state_mut().test_open_tool_detail(write);
-    h.step();
-    h.step();
+    // The failing command's full body, drilled in at the smallest shape.
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::SelectTool("b1".into()));
+    for _ in 0..4 {
+        h.step();
+    }
     save(&mut h, "stress_detail");
+    assert!(h.query_by_label("Copy command").is_some(), "the Bash body");
 }
 
 /// Terminal blocks: successes collapse behind the newest three, a failed `cargo test` keeps a
@@ -3340,4 +3344,199 @@ fn alert_and_hud_settings_are_editable() {
         crate::settings::Corner::BottomLeft
     );
     assert!(!h.state().test_hud_free(), "picking a corner docks the HUD");
+}
+
+/// The inspector docks by window shape: a right-hand column on the desktop (the code panel stays
+/// on screen), a bottom pane on a tall window and in place of the feed (with a way back) when
+/// small. It shows an edit as a diff and a command as a terminal well; `Esc` closes it.
+#[test]
+fn inspector_docks_by_window_shape() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    let edit = h
+        .state()
+        .test_tool_index("Edit")
+        .expect("the demo edits a file");
+    h.state_mut().test_open_tool_detail(edit);
+    for _ in 0..8 {
+        h.step();
+    }
+    save(&mut h, "inspector_desktop_1440x900");
+    let show = h
+        .get_by_label("Show this file in the code panel (O)")
+        .rect();
+    assert!(show.min.x > 1440.0 - 480.0, "docked on the right: {show:?}");
+    assert!(
+        h.query_by_role_and_label(egui::Role::Tab, "Code").is_some()
+            || h.query_by_label_contains("Code").is_some(),
+        "the code panel is still on screen"
+    );
+    assert!(
+        h.query_by_label("Back to activity").is_none(),
+        "docked, not drilled in"
+    );
+
+    let bash = h
+        .state()
+        .test_tool_index("Bash")
+        .expect("the demo runs a command");
+    h.state_mut().test_open_tool_detail(bash);
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "inspector_bash_desktop_1440x900");
+    assert!(h.query_by_label("Copy command").is_some());
+
+    resize(&mut h, shape("vertical_1080x1920"));
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "inspector_tall_1080x1920");
+    let copy = h.get_by_label("Copy command").rect();
+    assert!(
+        copy.min.y > 1920.0 * 0.45,
+        "docked along the bottom: {copy:?}"
+    );
+
+    for name in [
+        "side_strip_360x900",
+        "tiny_320x240",
+        "4k_hidpi_3840x2160_x2",
+    ] {
+        resize(&mut h, shape(name));
+        for _ in 0..8 {
+            h.step();
+        }
+        save(&mut h, &format!("inspector_{name}"));
+        if name != "4k_hidpi_3840x2160_x2" {
+            assert!(
+                h.query_by_label("Back to activity").is_some(),
+                "{name}: drilled in, with a way back"
+            );
+        }
+    }
+    // HUD mode has no inspector; nothing breaks while a call is selected.
+    resize(&mut h, shape("desktop_1440x900"));
+    enter_hud(&mut h);
+    save(&mut h, "inspector_hud_capsule");
+    hover_expand(&mut h);
+    save(&mut h, "inspector_hud_expanded");
+    h.event(egui::Event::PointerGone);
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, shape("desktop_1440x900"));
+    for _ in 0..6 {
+        h.step();
+    }
+    // Esc closes the inspector.
+    h.key_press(egui::Key::Escape);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None, "Esc cleared the selection");
+}
+
+/// Paused (a row is selected), the feed holds its view while a new turn lands above it: the row
+/// at the top keeps its place on screen and a pill counts what arrived. The pill resumes.
+#[test]
+fn live_tail_holds_the_view_while_paused() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let session = "live-tail";
+    let t0 = glassbox_core::now_ms().saturating_sub(300_000);
+    send_hook(
+        &h,
+        session,
+        "UserPromptSubmit",
+        json!({"prompt": "Check every module"}),
+        t0,
+    );
+    for i in 0..30u64 {
+        send_call(
+            &h,
+            session,
+            &format!("m{i}"),
+            ("Bash", json!({"command": format!("cargo check -p m{i}")})),
+            t0 + 10 + i * 100,
+            Some((50, None)),
+        );
+    }
+    send_hook(&h, session, "Stop", json!({}), t0 + 5_000);
+    wait_ingest(&mut h);
+    for _ in 0..30 {
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::SelectTool("m4".into()));
+    for _ in 0..12 {
+        h.step();
+    }
+    let row =
+        |h: &Harness<'static, GlassBoxApp>, label: &str| h.query_by_label(label).map(|n| n.rect());
+    let before = row(&h, "Bash cargo check -p m2").expect("the row is drawn");
+    assert!(h.ctx.content_rect().contains_rect(before), "in view");
+    save(&mut h, "live_tail_before_desktop_1440x900");
+    // A new turn lands above it: a prompt and 39 calls (its previous card would fold 10 s after
+    // the new turn starts, but not while the feed is paused).
+    let t1 = glassbox_core::now_ms().saturating_sub(5_000);
+    send_hook(
+        &h,
+        session,
+        "UserPromptSubmit",
+        json!({"prompt": "Now the tests"}),
+        t1,
+    );
+    for i in 0..39u64 {
+        send_call(
+            &h,
+            session,
+            &format!("n{i}"),
+            ("Bash", json!({"command": format!("cargo test -p n{i}")})),
+            t1 + 10 + i * 100,
+            Some((50, None)),
+        );
+    }
+    wait_ingest(&mut h);
+    for _ in 0..12 {
+        h.step();
+    }
+    save(&mut h, "live_tail_paused_desktop_1440x900");
+    let after = row(&h, "Bash cargo check -p m2").expect("still drawn");
+    assert!(
+        (after.min.y - before.min.y).abs() < 0.5,
+        "the row stayed put: {before:?} → {after:?}"
+    );
+    let pill = h.get_by_label_contains("40 new");
+    assert!(
+        pill.rect().center().x > 0.0,
+        "the pill counts a prompt and 39 calls"
+    );
+    pill.click();
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "live_tail_resumed_desktop_1440x900");
+    assert!(
+        h.query_by_label_contains("new \u{b7} Resume").is_none(),
+        "the pill is gone"
+    );
+    let newest = row(&h, "Bash cargo test -p n38").expect("the newest call is drawn");
+    assert!(
+        h.ctx.content_rect().contains_rect(newest),
+        "back at the live edge: {newest:?}"
+    );
+    for name in ["side_strip_360x900", "tiny_320x240"] {
+        resize(&mut h, shape(name));
+        for _ in 0..6 {
+            h.step();
+        }
+        save(&mut h, &format!("live_tail_{name}"));
+    }
 }

@@ -31,6 +31,7 @@ use crate::header::{HeaderInfo, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::hud::{self, HudOut, Tier};
 use crate::ingest::{Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
+use crate::inspector::{DockMode, Inspector};
 use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
 use crate::onboarding::{self, OnboardingInputs};
 use crate::otel::OtelReceiver;
@@ -71,6 +72,8 @@ pub const DEFAULT_INNER_SIZE: Vec2 = vec2(1280.0, 760.0);
 pub const MIN_INNER_SIZE: Vec2 = vec2(120.0, 64.0);
 /// The smallest size the window gets back when it leaves HUD mode.
 const RESTORE_MIN_SIZE: Vec2 = vec2(360.0, 260.0);
+/// Width of the draggable seam left of the docked inspector.
+const SEAM_W: f32 = 6.0;
 /// A HUD drag ends when the window has not moved for this long (where the button's release
 /// cannot be read: the OS move loop may swallow it).
 const DRAG_SETTLE: Duration = Duration::from_millis(150);
@@ -243,6 +246,11 @@ pub struct GlassBoxApp {
     settings_ui: SettingsUiState,
     /// The selected tool call id.
     selected: Option<String>,
+    /// The inspector of the selected call.
+    inspector: Inspector,
+    /// The selection the inspector last showed in place of the feed (a new one brings the feed's
+    /// slot forward).
+    drilled: Option<String>,
     /// A panel to bring forward in its slot on the next layout.
     focus_panel: Option<PanelId>,
     clock: AnimClock,
@@ -431,6 +439,8 @@ impl GlassBoxApp {
             status: StatusBar::default(),
             settings_ui: SettingsUiState::default(),
             selected: None,
+            inspector: Inspector::default(),
+            drilled: None,
             focus_panel: None,
             clock: AnimClock::new(Instant::now(), glassbox_core::now_ms()),
             os_motion: OsMotionPref::default(),
@@ -889,6 +899,7 @@ impl GlassBoxApp {
         self.tabs.reset();
         self.files_selected = None;
         self.selected = None;
+        self.inspector.reset();
         self.focus_panel = None;
         self.last_preview_gen = 0;
         self.session_filter = None;
@@ -1422,7 +1433,8 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        if f11 || (esc && fullscreen) {
+        // Esc clears a selection first (the feed's keys); only then does it leave fullscreen.
+        if f11 || (esc && fullscreen && self.selected.is_none()) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
         }
         // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
@@ -1956,6 +1968,62 @@ impl eframe::App for GlassBoxApp {
                             &mut fx,
                         );
                     if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
+                        // The selected call's inspector: a column on the right of wide windows,
+                        // a pane along the bottom of tall ones, else in place of the feed.
+                        let dock = match &self.selected {
+                            Some(_) => {
+                                crate::inspector::dock_mode(central.width(), central.height())
+                            }
+                            None => DockMode::None,
+                        };
+                        let mut docked = None;
+                        match dock {
+                            DockMode::Right => {
+                                let w = Settings::clamp_inspector_w(self.settings.inspector_w);
+                                let r = Rect::from_min_max(
+                                    pos2(central.max.x - w, central.min.y),
+                                    central.max,
+                                );
+                                central.max.x = r.min.x - margin;
+                                let seam = Rect::from_center_size(
+                                    pos2(r.min.x - margin / 2.0, r.center().y),
+                                    vec2(SEAM_W, r.height()),
+                                );
+                                let resp = ui
+                                    .interact(
+                                        seam,
+                                        egui::Id::unique("glassbox_inspector_seam"),
+                                        egui::Sense::drag(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                                if resp.dragged() && resp.drag_delta().x != 0.0 {
+                                    self.settings.inspector_w =
+                                        Settings::clamp_inspector_w(w - resp.drag_delta().x);
+                                    self.settings_dirty = Some(Instant::now());
+                                }
+                                docked = Some((r, true));
+                            }
+                            DockMode::Bottom => {
+                                let h = (central.height() * crate::inspector::BOTTOM_SHARE).round();
+                                let r = Rect::from_min_max(
+                                    pos2(central.min.x, central.max.y - h),
+                                    central.max,
+                                );
+                                central.max.y = r.min.y - margin;
+                                docked = Some((r, false));
+                            }
+                            DockMode::DrillIn => {
+                                // A new selection brings the feed's slot (where it shows) forward.
+                                if self.drilled != self.selected {
+                                    self.drilled.clone_from(&self.selected);
+                                    self.focus_panel = Some(PanelId::Activity);
+                                }
+                            }
+                            DockMode::None => {}
+                        }
+                        if dock != DockMode::DrillIn {
+                            self.drilled = None;
+                        }
                         let input = LayoutInput {
                             width: central.width(),
                             height: central.height(),
@@ -2008,15 +2076,29 @@ impl eframe::App for GlassBoxApp {
                                     );
                                 }
                                 PanelId::Activity => {
-                                    self.activity.ui(
-                                        ui,
-                                        content,
-                                        bar,
-                                        view,
-                                        filter.as_ref(),
-                                        replay_seq,
-                                        &mut fx,
-                                    );
+                                    if dock == DockMode::DrillIn
+                                        && let Some(id) = fx.selected
+                                    {
+                                        self.inspector.ui(
+                                            ui,
+                                            content,
+                                            view,
+                                            id,
+                                            true,
+                                            replay_seq.is_some(),
+                                            &mut fx,
+                                        );
+                                    } else {
+                                        self.activity.ui(
+                                            ui,
+                                            content,
+                                            bar,
+                                            view,
+                                            filter.as_ref(),
+                                            replay_seq,
+                                            &mut fx,
+                                        );
+                                    }
                                 }
                                 PanelId::Terminal => {
                                     panels::terminal_ui(
@@ -2061,10 +2143,25 @@ impl eframe::App for GlassBoxApp {
                                 self.timeline.ui(ui, rect, &self.model, &mut fx);
                             }
                         }
+                        if let Some((r, left)) = docked
+                            && let Some(id) = fx.selected
+                        {
+                            crate::inspector::dock_card(ui.painter(), r, left, opacity);
+                            self.inspector.ui(
+                                ui,
+                                r,
+                                view,
+                                id,
+                                false,
+                                replay_seq.is_some(),
+                                &mut fx,
+                            );
+                        }
+                        self.activity
+                            .selection_keys(&ctx, view, fx.selected, fx.actions);
                         // A panel to focus that is not on screen at this size: forget it.
                         self.focus_panel = None;
                     }
-                    self.activity.detail_window(&ctx, view);
                     let clicked = self.toasts.ui(ui, central, &mut fx);
                     fx.actions.extend(clicked);
                 }
@@ -2191,10 +2288,9 @@ impl GlassBoxApp {
         self.hud_alpha
     }
 
-    /// Test hook: opens the settings window.
-    /// Test hook: opens the detail window of the tool call at `index`.
+    /// Test hook: selects the tool call at `index` (its inspector opens).
     pub(crate) fn test_open_tool_detail(&mut self, index: usize) {
-        self.activity.open_detail_at(&self.model, index);
+        self.selected = self.model.tool_calls().get(index).map(|t| t.id.clone());
     }
 
     /// Test hook: index of the first tool call named `tool`.
@@ -2202,11 +2298,17 @@ impl GlassBoxApp {
         self.model.tool_calls().iter().position(|t| t.tool == tool)
     }
 
-    /// Test hook: closes the tool detail window.
+    /// Test hook: clears the selection (the inspector closes).
     pub(crate) fn test_close_tool_detail(&mut self) {
-        self.activity.detail = None;
+        self.selected = None;
     }
 
+    /// Test hook: the selected tool call id.
+    pub(crate) fn test_selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Test hook: opens the settings window.
     pub(crate) fn test_open_settings(&mut self) {
         self.settings_ui.open = true;
     }

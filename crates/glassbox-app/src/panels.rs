@@ -469,7 +469,7 @@ fn copy_button_size(painter: &egui::Painter, label: &str) -> egui::Vec2 {
 
 /// A copy button whose right edge centre is `right`: puts `text` on the clipboard and reads
 /// "Copied ✓" for a moment.
-fn copy_button(
+pub(crate) fn copy_button(
     ui: &egui::Ui,
     right: Pos2,
     key: egui::Id,
@@ -1073,6 +1073,11 @@ pub fn files_ui(
         }
     }
 
+    // The file of the selected `Edit` / `Write` call (the inspector's), ringed in the list.
+    let inspected = fx
+        .selected
+        .and_then(|id| model.tool(id))
+        .and_then(|t| t.target_key.as_deref());
     // Folder shown per row, relative to the folder all files share.
     let common = common_dir(files.iter().map(|f| f.path.as_str()));
     let rows = files.len().min(MAX_FILES_RENDER);
@@ -1115,6 +1120,14 @@ pub fn files_ui(
                         } else {
                             theme::SURFACE_2
                         },
+                    );
+                }
+                if inspected.is_some_and(|k| k == glassbox_core::model::file_key(&f.path)) {
+                    p.rect_stroke(
+                        r,
+                        CornerRadius::same(theme::CONTROL_ROUNDING),
+                        egui::Stroke::new(1.0, theme::ACCENT),
+                        egui::StrokeKind::Inside,
                     );
                 }
                 let heat = theme::heat_color(now_ms.saturating_sub(f.last_change_ms));

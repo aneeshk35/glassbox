@@ -10,12 +10,17 @@
 //! loud (a red rail, a red wash and the line that explains them) and stay visible in folded
 //! cards. A doom loop pins a banner above the feed, Claude's plan sits below it, `E` / `Shift+E`
 //! walk the failed rows and `[` / `]` the cards.
+//!
+//! Clicking a row selects it for the inspector; `j` / `k` move the selection. The feed follows
+//! the live edge until it pauses (the user scrolled away, selected a row or rests the pointer on
+//! it): it then holds the row at the top of the view in place while rows land above it, and a
+//! "↑ 37 new · Resume" pill leads back. Rows that land while it follows ease in with a wash.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, CornerRadius, FontId, Galley, Rect, Sense, Stroke, Vec2, pos2, vec2};
@@ -41,7 +46,7 @@ pub const MAX_ROWS: usize = 300;
 const COLLAPSED_LINES: usize = 3;
 /// Running tools older than this stop spinning (their end was probably lost).
 pub const SPIN_LIMIT_MS: u64 = 10 * 60_000;
-/// Largest pretty-printed input shown in the details window.
+/// Largest pretty-printed input shown in the inspector.
 pub const MAX_DETAIL_BYTES: usize = 64 * 1024;
 /// A running call turns amber with a "long-running" caption after this long.
 pub const LONG_RUNNING_MS: u64 = 60_000;
@@ -97,6 +102,21 @@ const MAX_PROMPT_CHARS: usize = 4_000;
 const HUD_FILL: f32 = 0.55;
 /// Failures listed in a copied turn summary.
 const MAX_COPIED_FAILURES: usize = 10;
+/// Resting the pointer on the feed this long pauses the live tail.
+const HOVER_PAUSE: Duration = Duration::from_millis(300);
+/// Most item pitches remembered for anchoring the paused view.
+const MAX_PITCHES: usize = 512;
+/// How far a landing row slides down into place.
+const ARRIVAL_SLIDE: f32 = 6.0;
+/// The landing wash with Reduce Motion: a static tint this long.
+const REDUCED_WASH: Duration = Duration::from_secs(1);
+/// The burst rule: this many arrivals within [`BURST_WINDOW`], or more than [`BURST_RATE`] in a
+/// second, and only the newest row animates.
+const BURST_COUNT: usize = 4;
+const BURST_WINDOW: Duration = Duration::from_millis(250);
+const BURST_RATE: usize = 30;
+/// Height of the "N new · Resume" pill.
+const RESUME_PILL_H: f32 = 24.0;
 
 /// The turn a card shows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1470,66 +1490,176 @@ pub struct ActivityView {
     failures_only: Option<u64>,
     /// The plan strip's state.
     plan: crate::plan::PlanState,
-    /// Tool call shown in the details window.
-    pub detail: Option<ToolDetail>,
+    /// Stable keys of the items ([`item_keys`]), for anchoring the paused view.
+    item_keys: Vec<u64>,
+    /// Each item key's pitch (its top to the next item's top) as last drawn.
+    pitches: HashMap<u64, f32>,
+    /// The tool rows drawn last frame, top to bottom, with their tops: what `j` / `k` walk.
+    tool_rows: Vec<(String, f32)>,
+    /// The feed's keys apply (it is under the pointer or fills the window), as of the last draw.
+    hot: bool,
+    /// Call to scroll into view without centring it (a keyboard selection).
+    scroll_near: Option<String>,
+    /// The live edge's offset and the view's height in the last frame (where Resume goes).
+    edge_target: f32,
+    view_h: f32,
+    /// The live tail.
+    tail: LiveTail,
 }
 
-/// Cached content of the tool details window.
-pub struct ToolDetail {
-    /// Tool call id.
-    pub id: String,
-    /// Pretty-printed (truncated) input.
-    pub input: String,
-    /// Output preview.
-    pub output: String,
-    /// Status line.
-    pub status: String,
-    /// Tool name (for the icon and colour).
-    pub tool: String,
-    /// Outcome: `None` while running.
-    pub ok: Option<bool>,
-    /// One-line summary of the call.
-    pub summary: String,
+/// The live tail: whether the feed follows the live edge, what arrived while it did not, and the
+/// rows landing while it does.
+#[derive(Default)]
+struct LiveTail {
+    /// Last sequence number looked at (`None`: not yet, or in a replay).
+    seen_seq: Option<u64>,
+    /// Rows (tool calls and prompts) that arrived while paused.
+    new_rows: usize,
+    /// When the pointer came to rest over the feed.
+    hover_since: Option<Instant>,
+    /// The user resumed with the pointer over the feed: resting on it pauses again only after it
+    /// leaves.
+    hover_suppressed: bool,
+    /// The selection the user resumed over (it no longer pauses the feed).
+    resumed_over: Option<String>,
+    /// The item at the top of the view while paused: its key, its top and the scroll offset.
+    anchor: Option<(u64, f32, f32)>,
+    /// An offset that puts the anchor back where it was, for the next pass.
+    anchor_set: Option<f32>,
+    /// Glide to the live edge (Resume) with egui's scroll animation.
+    glide: bool,
+    /// Tool calls landing (sliding in, then washed), by id, and when they landed.
+    arrivals: HashMap<String, Instant>,
+    /// Landings in the last second (the burst rule).
+    recent: VecDeque<Instant>,
+    /// Calls that just succeeded (their check pops), by id.
+    completions: HashMap<String, Instant>,
+    /// The feed was paused in the last frame.
+    paused: bool,
+    /// When (wall clock) the feed paused: cards fold on their own only as of then, so a card
+    /// the user is reading does not fold under them.
+    paused_since_ms: Option<u64>,
 }
 
-impl ToolDetail {
-    fn from_call(t: &ToolCall) -> ToolDetail {
-        let pretty = serde_json::to_string_pretty(&t.input).unwrap_or_default();
-        let input = if pretty.len() > MAX_DETAIL_BYTES {
-            let mut cut = MAX_DETAIL_BYTES;
-            while cut > 0 && !pretty.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            format!(
-                "{}\n… (truncated, {} bytes total)",
-                &pretty[..cut],
-                pretty.len()
-            )
-        } else {
-            pretty
-        };
-        let status = match t.ok {
-            None => "running".to_string(),
-            Some(true) => "succeeded".to_string(),
-            Some(false) => "failed".to_string(),
-        };
-        let dur = t
-            .duration_ms
-            .or_else(|| t.ended_ms.map(|e| e.saturating_sub(t.started_ms)));
-        ToolDetail {
-            id: t.id.clone(),
-            tool: t.tool.clone(),
-            ok: t.ok,
-            summary: truncate_chars(&t.summary, 200),
-            input,
-            output: t.output_preview.clone(),
-            status: match dur {
-                Some(d) if d > 0 => format!("{status} in {}", format_duration(d)),
-                Some(_) => status,
-                None => status,
-            },
+/// Whether landings at `recent` make a burst at `now` ([`BURST_COUNT`] within [`BURST_WINDOW`],
+/// or more than [`BURST_RATE`] in the last second): then only the newest row animates.
+fn is_burst(recent: &VecDeque<Instant>, now: Instant) -> bool {
+    let within = |d: Duration| {
+        recent
+            .iter()
+            .filter(|t| now.saturating_duration_since(**t) <= d)
+            .count()
+    };
+    within(BURST_WINDOW) >= BURST_COUNT || within(Duration::from_secs(1)) > BURST_RATE
+}
+
+/// The pill that leads back to the live edge: `↑ 37 new · Resume`, or `↑ Resume` with nothing
+/// new.
+fn new_pill_text(new: usize) -> String {
+    if new == 0 {
+        "\u{2191} Resume".to_owned()
+    } else {
+        format!("\u{2191} {new} new \u{b7} Resume")
+    }
+}
+
+/// The offset that keeps the paused view's `anchor` (its key, its top and the offset then) in
+/// place when the items are now `keys`, each `pitches` high (`guess` for one not measured yet):
+/// rows inserted above it move the offset down by exactly their height.
+fn anchored_offset(
+    keys: &[u64],
+    pitches: &HashMap<u64, f32>,
+    (key, top, offset): (u64, f32, f32),
+    guess: f32,
+) -> Option<f32> {
+    let i = keys.iter().position(|k| *k == key)?;
+    let y: f32 = keys[..i]
+        .iter()
+        .map(|k| pitches.get(k).copied().unwrap_or(guess))
+        .sum();
+    Some((offset + y - top).max(0.0))
+}
+
+/// The item at the top of the view at `offset` (the last one starting at or above it, else the
+/// first) and its top.
+fn first_visible(keys: &[u64], row_y: &[f32], offset: f32) -> Option<(u64, f32)> {
+    let n = keys.len().min(row_y.len());
+    let k = row_y[..n]
+        .iter()
+        .rposition(|y| *y <= offset + 0.5)
+        .unwrap_or(0);
+    Some((*keys.get(k)?, *row_y.get(k)?))
+}
+
+/// The selection after a `j` (`forward`) or `k` over the tool rows `order`: the next or previous
+/// row (staying at the ends), or without a selection (or one no longer drawn) the row at
+/// `first_in_view`.
+fn step_selection(
+    order: &[String],
+    current: Option<&str>,
+    forward: bool,
+    first_in_view: usize,
+) -> Option<String> {
+    let at = current.and_then(|c| order.iter().position(|id| id == c));
+    let k = match at {
+        Some(k) if forward => (k + 1).min(order.len().saturating_sub(1)),
+        Some(k) => k.saturating_sub(1),
+        None => first_in_view.min(order.len().saturating_sub(1)),
+    };
+    order.get(k).cloned()
+}
+
+/// A stable key for each item (it survives rebuilds that move the item): what the paused view
+/// anchors to.
+fn item_keys(items: &[FeedItem], cards: &[Card], model: &Model) -> Vec<u64> {
+    let mut card_of = vec![0u64; items.len()];
+    for c in cards {
+        for k in card_of.iter_mut().take(c.end + 1).skip(c.start) {
+            *k = c.key;
         }
     }
+    let calls = model.tool_calls();
+    items
+        .iter()
+        .enumerate()
+        .map(|(k, item)| {
+            let mut h = DefaultHasher::new();
+            let card = card_of.get(k).copied().unwrap_or(0);
+            match item {
+                FeedItem::TurnHeader { .. } => ("h", card).hash(&mut h),
+                FeedItem::Receipt { .. } => ("r", card).hash(&mut h),
+                FeedItem::TurnFooter { .. } => ("f", card).hash(&mut h),
+                FeedItem::Trimmed { .. } => ("x", card).hash(&mut h),
+                FeedItem::Tool(i) => {
+                    if let Some(t) = calls.get(*i) {
+                        ("t", &t.session, &t.id).hash(&mut h);
+                    }
+                }
+                FeedItem::Merged { tools, .. } => {
+                    if let Some(t) = tools.first().and_then(|i| calls.get(*i)) {
+                        ("m", &t.session, &t.id).hash(&mut h);
+                    }
+                }
+                FeedItem::AgentGroup {
+                    session,
+                    agent_idx,
+                    parent_tool,
+                    ..
+                } => ("g", group_id(model, session, *agent_idx, *parent_tool)).hash(&mut h),
+                FeedItem::Transcript(i) => {
+                    if let Some(t) = model.transcript().get(*i) {
+                        ("s", &t.session, t.ts_ms).hash(&mut h);
+                    }
+                }
+                FeedItem::Event(i) => {
+                    if let Some(e) = model.events().get(*i) {
+                        ("e", e.seq).hash(&mut h);
+                    }
+                }
+            }
+            h.finish()
+        })
+        .collect()
 }
 
 /// Paints a small spinner (an arc) at `center`; the phase advances at 10 steps per second.
@@ -1727,6 +1857,7 @@ impl ActivityView {
         }
         self.failed_rows = failed_rows;
         self.fails = fails;
+        self.item_keys = item_keys(&self.items, &self.cards, model);
     }
 
     /// Unfolds the card, group or merged row that hides the call [`Self::reveal`] names.
@@ -1869,11 +2000,29 @@ impl ActivityView {
             failures_only: self.failures_only,
             density: fx.density,
         };
-        if key != self.key {
+        let rebuilt = key != self.key;
+        if rebuilt {
             let loop_of = alert.as_ref().filter(|_| self.failures_only.is_some());
             self.rebuild(model, filter, loop_of, !compact);
             self.key = key;
         }
+        // The live tail: paused or following, and what landed since the last frame.
+        let live = replay.is_none();
+        let now = fx.clock.now();
+        self.hot = nav_allowed(ui, content);
+        let hovered = ui.rect_contains_pointer(content);
+        let mut paused = live && self.pause_state(hovered, fx);
+        if paused && self.hot && resume_key(ui) {
+            self.resume(fx.selected, hovered, fx.reduce_motion);
+            paused = false;
+        }
+        self.scan(model, filter, live, !paused, now);
+        self.tail.paused = paused;
+        self.tail.paused_since_ms = if paused {
+            Some(self.tail.paused_since_ms.unwrap_or(now_ms))
+        } else {
+            None
+        };
 
         // Counts and the density toggle in the title bar.
         let (mut tools, mut running) = (0usize, 0usize);
@@ -1887,11 +2036,14 @@ impl ActivityView {
                 running += 1;
             }
         }
-        let meta = match (tools, running) {
+        let mut meta = match (tools, running) {
             (0, _) => String::new(),
             (_, 0) => format!("{tools} tools"),
             _ => format!("{tools} tools · {running} running"),
         };
+        if paused {
+            meta = format!("{}  {meta}", theme::icon::PAUSE);
+        }
         let meta_w = if meta.is_empty() {
             0.0
         } else {
@@ -2049,16 +2201,36 @@ impl ActivityView {
         // A move the user asked for (`[` / `]`, a jump) wins over following the live edge.
         let navigated = self.scroll_set.is_some() || self.scroll_to.is_some();
         let follow_to = self.follow_to.take().filter(|_| !navigated);
-        if let Some(y) = self.scroll_set.take().or(follow_to) {
+        // Paused: rows landing above the view move the offset by their height, so what is at the
+        // top of the view stays put (measured heights predict it; the pass after drawing fixes
+        // what they could not).
+        let anchor_set = self.tail.anchor_set.take().filter(|_| paused && !navigated);
+        let predicted = self
+            .tail
+            .anchor
+            .filter(|_| paused && rebuilt && !navigated && anchor_set.is_none())
+            .and_then(|a| {
+                let guess = if compact {
+                    theme::ROW_COMPACT
+                } else {
+                    theme::ROW_COMFORT
+                };
+                anchored_offset(&self.item_keys, &self.pitches, a, guess)
+            })
+            .filter(|y| (y - self.scroll_y).abs() > 0.5);
+        let kept = anchor_set.or(predicted);
+        if let Some(y) = self.scroll_set.take().or(kept).or(follow_to) {
             scroll = scroll.vertical_scroll_offset(y);
         }
-        let last_offset = follow_to.unwrap_or(self.scroll_y);
+        let last_offset = follow_to.or(kept).unwrap_or(self.scroll_y);
         // Only the user's wheel or drag over the feed counts as scrolling away (a resize or a
         // relayout that moves the offset does not). Read before the scroll area consumes it.
         let user_scroll = ui.rect_contains_pointer(feed)
             && ui.input(|i| {
                 i.smooth_scroll_delta.y != 0.0 || i.is_scrolling() || i.pointer.primary_down()
             });
+        let glide = std::mem::take(&mut self.tail.glide).then_some(self.edge_target);
+        let view_h = self.view_h;
         let mut draw = FeedDraw {
             items: &self.items,
             cards: &self.cards,
@@ -2076,19 +2248,28 @@ impl ActivityView {
                 model,
                 now_ms,
                 feed_now,
-                live: replay.is_none(),
+                fold_now: self
+                    .tail
+                    .paused_since_ms
+                    .map_or(feed_now, |p| p.min(feed_now)),
+                live,
                 time_s: if fx.reduce_motion { 0.0 } else { fx.time_s },
                 compact,
                 reduce_motion: fx.reduce_motion,
-                clock_now: fx.clock.now(),
+                clock_now: now,
                 flash_id: self.flash.as_ref().map(|(id, _)| id.as_str()),
                 flash_t: flash_t.unwrap_or(0.0),
                 scroll_to: self.scroll_to.as_deref(),
+                scroll_near: self.scroll_near.as_deref(),
+                selected: fx.selected,
+                arrivals: &self.tail.arrivals,
+                completions: &self.tail.completions,
                 hud: fx.opacity < 0.999,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
             header_y: Vec::new(),
+            tool_rows: Vec::new(),
             origin: 0.0,
             zebra: 0,
             receipt_shown: false,
@@ -2108,52 +2289,80 @@ impl ActivityView {
                         .color(theme::FAINT),
                 );
             }
+            let origin = ui.min_rect().min;
             draw.draw(ui);
             if let Some(note) = note {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(note).small().color(theme::FAINT));
             }
+            if let Some(y) = glide {
+                ui.scroll_to_rect(
+                    Rect::from_min_size(origin + vec2(0.0, y), vec2(1.0, view_h.max(1.0))),
+                    Some(egui::Align::TOP),
+                );
+            }
         });
         let first_bottom = draw.first_bottom;
         let first_running = self.cards.first().is_some_and(|c| {
-            replay.is_none()
-                && c.current
-                && c.end_ms.is_none()
-                && matches!(c.turn, TurnRef::Turn(_))
+            live && c.current && c.end_ms.is_none() && matches!(c.turn, TurnRef::Turn(_))
         });
         let FeedDraw {
             out: drawn,
             row_y,
             header_y,
+            tool_rows,
             ..
         } = draw;
         self.row_y = row_y;
         self.header_y = header_y;
+        self.tool_rows = tool_rows;
         let offset = out.state.clamped_offset().y;
-        // Follow the live edge until the user scrolls away from it (or jumps elsewhere);
-        // scrolling back to it resumes.
-        let now = fx.clock.now();
+        let view_h = out.inner_rect.height();
+        let max_offset = (out.content_size.y - view_h).max(0.0);
+        // Follow the live edge until the feed pauses (the user scrolls away from it or jumps
+        // elsewhere, selects a row or rests the pointer on it); scrolling back to it resumes.
         if navigated {
             self.unfollowed = true;
             self.nav_until = Some(now + motion::SLOW * 2);
         }
+        if glide.is_some() {
+            self.nav_until = Some(now + motion::SLOW * 2);
+        }
         let settling = self.nav_until.is_some_and(|t| now < t);
-        if let Some(bottom) = first_bottom
-            && !settling
-        {
-            let edge = live_edge(bottom, out.inner_rect.height(), first_running);
-            if user_scroll && (offset - last_offset).abs() > 0.5 {
-                let closer = (offset - edge.target).abs() + 0.5 < (last_offset - edge.target).abs();
-                self.unfollowed = !(closer && edge.contains(offset));
+        if let Some(bottom) = first_bottom {
+            let edge = live_edge(bottom, view_h, first_running);
+            self.edge_target = edge.target;
+            if !settling {
+                if user_scroll && (offset - last_offset).abs() > 0.5 {
+                    let closer =
+                        (offset - edge.target).abs() + 0.5 < (last_offset - edge.target).abs();
+                    self.unfollowed = !(closer && edge.contains(offset));
+                }
+                if !paused && !self.unfollowed && (offset - edge.target).abs() > 0.5 {
+                    self.follow_to = Some(edge.target);
+                    fx.clock.want_in(Duration::ZERO, Class::Arrival);
+                }
             }
-            if !self.unfollowed && (offset - edge.target).abs() > 0.5 {
-                self.follow_to = Some(edge.target);
-                fx.clock.want_in(std::time::Duration::ZERO, Class::Arrival);
-            }
+        }
+        self.view_h = view_h;
+        self.remember_pitches(out.content_size.y);
+        if paused {
+            self.keep_anchor(ui, offset, max_offset, user_scroll || navigated);
+        } else {
+            self.tail.anchor = None;
         }
         self.scroll_y = offset;
         self.content_h = out.content_size.y;
         self.scroll_to = None;
+        self.scroll_near = None;
+        if live
+            && paused
+            && (self.tail.new_rows > 0 || self.unfollowed)
+            && resume_pill(ui, feed, self.tail.new_rows)
+        {
+            self.resume(fx.selected, true, fx.reduce_motion);
+        }
+        self.want_landing_frames(fx);
 
         // Error ticks on the scrollbar track; ticks closer than 3px merge into one mark.
         let track = out.inner_rect;
@@ -2171,11 +2380,273 @@ impl ActivityView {
                 );
             }
         }
-        self.apply(drawn, model, fx);
+        self.apply(drawn, fx);
+    }
+
+    /// Whether the live tail is paused: the user scrolled away from the live edge, a row is
+    /// selected (unless the user resumed over it), or the pointer rested on the feed for
+    /// [`HOVER_PAUSE`] (unless the user resumed since it came).
+    fn pause_state(&mut self, hovered: bool, fx: &mut FrameCtx) -> bool {
+        let now = fx.clock.now();
+        let t = &mut self.tail;
+        if hovered {
+            let since = *t.hover_since.get_or_insert(now);
+            if !t.hover_suppressed && now.saturating_duration_since(since) < HOVER_PAUSE {
+                // One frame when the rest begins to count (the bar shows the pause glyph).
+                fx.clock.want(since + HOVER_PAUSE, Class::Afterglow);
+            }
+        } else {
+            t.hover_since = None;
+            t.hover_suppressed = false;
+        }
+        let hover = !t.hover_suppressed
+            && t.hover_since
+                .is_some_and(|s| now.saturating_duration_since(s) >= HOVER_PAUSE);
+        if fx.selected.is_none() {
+            t.resumed_over = None;
+        }
+        let selected = fx
+            .selected
+            .is_some_and(|s| t.resumed_over.as_deref() != Some(s));
+        self.unfollowed || selected || hover
+    }
+
+    /// Resumes following (the pill, `End` or `L`): glides back to the live edge (jumps with
+    /// Reduce Motion), and neither the current selection nor the resting pointer pauses again.
+    fn resume(&mut self, selected: Option<&str>, hovered: bool, reduce_motion: bool) {
+        self.unfollowed = false;
+        self.tail.resumed_over = selected.map(str::to_owned);
+        self.tail.hover_suppressed = hovered;
+        self.tail.new_rows = 0;
+        self.tail.anchor = None;
+        self.tail.anchor_set = None;
+        if reduce_motion {
+            self.follow_to = Some(self.edge_target);
+        } else {
+            self.tail.glide = true;
+        }
+    }
+
+    /// Looks at the events that arrived since the last frame (live only): counts new rows while
+    /// paused, and while following lands new tool calls (the burst rule picks which animate) and
+    /// pops the checks of calls that just succeeded.
+    fn scan(
+        &mut self,
+        model: &Model,
+        filter: Option<&SessionKey>,
+        live: bool,
+        following: bool,
+        now: Instant,
+    ) {
+        let t = &mut self.tail;
+        let last = model.last_seq();
+        let seen = match t.seen_seq {
+            Some(s) if live && s <= last => s,
+            _ => {
+                // First look, a replay, or a model that started over: nothing is new.
+                t.seen_seq = live.then_some(last);
+                t.new_rows = 0;
+                return;
+            }
+        };
+        t.seen_seq = Some(last);
+        if !following {
+            t.arrivals.clear();
+            t.completions.clear();
+        } else {
+            t.new_rows = 0;
+        }
+        let mut landed: Vec<&str> = Vec::new();
+        let fresh = model
+            .events()
+            .iter()
+            .rev()
+            .take_while(|e| e.seq > seen)
+            .filter(|e| filter.is_none_or(|f| *f == e.session));
+        for e in fresh {
+            match &e.kind {
+                EventKind::ToolStart { id, .. } => {
+                    if following {
+                        landed.push(id);
+                    } else {
+                        t.new_rows += 1;
+                    }
+                }
+                EventKind::UserPrompt { .. } if !following => t.new_rows += 1,
+                EventKind::ToolEnd { id, ok: true, .. } if following => {
+                    if t.completions.len() >= MAX_TOGGLES {
+                        t.completions.clear();
+                    }
+                    t.completions.insert(id.clone(), now);
+                }
+                _ => {}
+            }
+        }
+        // Newest first above: the first is the newest.
+        let Some(newest) = landed.first().copied() else {
+            return;
+        };
+        for _ in &landed {
+            t.recent.push_back(now);
+        }
+        while t
+            .recent
+            .front()
+            .is_some_and(|f| now.saturating_duration_since(*f) > Duration::from_secs(1))
+        {
+            t.recent.pop_front();
+        }
+        if is_burst(&t.recent, now) {
+            t.arrivals.clear();
+            t.arrivals.insert(newest.to_owned(), now);
+        } else {
+            if t.arrivals.len() + landed.len() > MAX_TOGGLES {
+                t.arrivals.clear();
+            }
+            for id in landed {
+                t.arrivals.insert(id.to_owned(), now);
+            }
+        }
+    }
+
+    /// Asks for the frames the landing rows and popping checks need, and forgets the finished.
+    fn want_landing_frames(&mut self, fx: &mut FrameCtx) {
+        let now = fx.clock.now();
+        let t = &mut self.tail;
+        let reduce = fx.reduce_motion;
+        let wash_for = if reduce {
+            REDUCED_WASH
+        } else {
+            motion::AFTERGLOW
+        };
+        t.arrivals
+            .retain(|_, at| now.saturating_duration_since(*at) < wash_for);
+        t.completions
+            .retain(|_, at| !reduce && now.saturating_duration_since(*at) < motion::FAST);
+        if !t.completions.is_empty()
+            || (!reduce
+                && t.arrivals
+                    .values()
+                    .any(|at| now.saturating_duration_since(*at) < motion::BASE))
+        {
+            fx.clock.want_in(Duration::ZERO, Class::Arrival);
+        }
+        if let Some(end) = t.arrivals.values().map(|at| *at + wash_for).min() {
+            if reduce {
+                // A static tint: one frame to take it away.
+                fx.clock.want(end, Class::Afterglow);
+            } else {
+                fx.clock.want_in(Duration::ZERO, Class::Afterglow);
+            }
+        }
+    }
+
+    /// Remembers each drawn item's pitch (its top to the next item's top; the last item's runs
+    /// to `content_h`).
+    fn remember_pitches(&mut self, content_h: f32) {
+        let n = self.item_keys.len().min(self.row_y.len());
+        if self.pitches.len() + n > MAX_PITCHES {
+            self.pitches.clear();
+        }
+        for k in 0..n {
+            let next = self.row_y.get(k + 1).copied().unwrap_or(content_h);
+            self.pitches
+                .insert(self.item_keys[k], (next - self.row_y[k]).max(0.0));
+        }
+    }
+
+    /// While paused: when the anchor (the item at the top of the view) moved in the content,
+    /// moves the offset with it and redoes the pass (so the moved frame is never shown); else
+    /// re-anchors to the item now at the top. `scrolled` (the user or a jump moved the view)
+    /// only re-anchors.
+    fn keep_anchor(&mut self, ui: &egui::Ui, offset: f32, max_offset: f32, scrolled: bool) {
+        let t = &mut self.tail;
+        let fix = t
+            .anchor
+            .filter(|_| !scrolled)
+            .and_then(|(key, top, at)| {
+                let i = self.item_keys.iter().position(|k| *k == key)?;
+                let moved = self.row_y.get(i)? - top;
+                (moved.abs() > 0.5).then(|| (at + moved).clamp(0.0, max_offset))
+            })
+            .filter(|want| (offset - want).abs() > 0.5);
+        if let Some(want) = fix {
+            t.anchor_set = Some(want);
+            ui.ctx().request_discard("the paused feed keeps its view");
+        } else {
+            t.anchor = first_visible(&self.item_keys, &self.row_y, offset)
+                .map(|(key, top)| (key, top, offset));
+        }
+    }
+
+    /// The selection keys: `j` / `↓` and `k` / `↑` move it over the drawn tool rows (from the
+    /// top of the view when nothing is selected), `Enter` / `O` open the call's file or command,
+    /// `C` copies its command, path or input, `Esc` clears it. Never while a text field has the
+    /// keyboard; without a selection only while the feed is under the pointer (or fills the
+    /// window) this frame.
+    pub fn selection_keys(
+        &mut self,
+        ctx: &egui::Context,
+        model: &Model,
+        selected: Option<&str>,
+        actions: &mut Vec<UiAction>,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Press {
+            Move(bool),
+            Open,
+            Copy,
+            Clear,
+        }
+        let hot = std::mem::take(&mut self.hot);
+        if ctx.egui_wants_keyboard_input() || (selected.is_none() && !hot) {
+            return;
+        }
+        let some = selected.is_some();
+        let press = ctx.input_mut(|i| {
+            let mut take = |key| i.consume_key(egui::Modifiers::NONE, key);
+            if take(egui::Key::J) || take(egui::Key::ArrowDown) {
+                Some(Press::Move(true))
+            } else if take(egui::Key::K) || take(egui::Key::ArrowUp) {
+                Some(Press::Move(false))
+            } else if take(egui::Key::Enter) {
+                Some(if some { Press::Open } else { Press::Move(true) })
+            } else if some && take(egui::Key::O) {
+                Some(Press::Open)
+            } else if some && take(egui::Key::C) {
+                Some(Press::Copy)
+            } else if some && take(egui::Key::Escape) {
+                Some(Press::Clear)
+            } else {
+                None
+            }
+        });
+        let id = selected.unwrap_or_default();
+        match press {
+            Some(Press::Move(forward)) => {
+                let order: Vec<String> = self.tool_rows.iter().map(|(id, _)| id.clone()).collect();
+                let top = self.scroll_y - 1.0;
+                let first = self
+                    .tool_rows
+                    .iter()
+                    .position(|(_, y)| *y >= top)
+                    .unwrap_or(0);
+                if let Some(next) = step_selection(&order, selected, forward, first) {
+                    self.scroll_near = Some(next.clone());
+                    actions.push(UiAction::SelectTool(next));
+                }
+            }
+            Some(Press::Open) => actions.extend(crate::inspector::open_actions(model, id)),
+            Some(Press::Copy) => {
+                actions.extend(crate::inspector::copy_text(model, id).map(UiAction::CopyText));
+            }
+            Some(Press::Clear) => actions.push(UiAction::ClearSelection),
+            None => {}
+        }
     }
 
     /// Applies what drawing the feed asked for.
-    fn apply(&mut self, out: FeedOut, model: &Model, fx: &mut FrameCtx) {
+    fn apply(&mut self, out: FeedOut, fx: &mut FrameCtx) {
         if let Some(id) = out.toggle_reply
             && !self.expanded.remove(&id)
         {
@@ -2227,9 +2698,6 @@ impl ActivityView {
             let live: HashSet<u64> = self.cards.iter().map(|c| c.key).collect();
             self.body_h.retain(|k, _| live.contains(k));
         }
-        if let Some(i) = out.open_detail.and_then(|i| model.tool_calls().get(i)) {
-            self.detail = Some(ToolDetail::from_call(i));
-        }
         fx.actions.extend(out.actions);
         if out.spinning && !fx.reduce_motion {
             fx.clock
@@ -2245,115 +2713,6 @@ impl ActivityView {
             let wait = at.saturating_sub(fx.now_ms);
             fx.clock
                 .want_in(std::time::Duration::from_millis(wait), Class::Ticker);
-        }
-    }
-
-    /// Test hook: opens the detail window for the tool call at `index`.
-    #[cfg(test)]
-    pub(crate) fn open_detail_at(&mut self, model: &Model, index: usize) {
-        self.detail = model.tool_calls().get(index).map(ToolDetail::from_call);
-    }
-
-    /// Shows the tool details window, if open. Refreshes it from `model` when the call finished.
-    pub fn detail_window(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(d) = &self.detail else { return };
-        if d.status == "running"
-            && let Some(t) = model.tool(&d.id)
-            && t.ok.is_some()
-        {
-            self.detail = Some(ToolDetail::from_call(t));
-        }
-        let Some(d) = &self.detail else { return };
-        let mut open = true;
-        let look = tool_look(&d.tool);
-        let screen = ctx.content_rect();
-        let width = (screen.width() - 32.0).clamp(220.0, 640.0);
-        let body_h = (screen.height() - 150.0).max(60.0);
-        let (status_color, status_icon) = match d.ok {
-            None => (theme::WARN, theme::icon::HOURGLASS),
-            Some(true) => (theme::OK, theme::icon::CHECK_CIRCLE),
-            Some(false) => (theme::ERR, theme::icon::X_CIRCLE),
-        };
-        let well = |ui: &mut egui::Ui, text: &str| {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgb(0x0b, 0x0d, 0x11))
-                .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(text)
-                                .font(theme::mono())
-                                .color(theme::TEXT),
-                        )
-                        .selectable(true)
-                        .wrap(),
-                    );
-                });
-        };
-        let heading = |ui: &mut egui::Ui, text: &str| {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(text.to_uppercase())
-                    .size(theme::FONT_CAPTION)
-                    .color(theme::FAINT),
-            );
-            ui.add_space(2.0);
-        };
-        egui::Window::new(
-            egui::RichText::new(format!("{}  {}", look.icon, look.name)).color(look.color),
-        )
-        .id(egui::Id::unique("tool_detail"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .min_width(width)
-        .max_width(width)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(screen.center())
-        .show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{status_icon} {}", d.status))
-                        .size(theme::FONT_SMALL)
-                        .color(status_color),
-                );
-                if !d.summary.is_empty() {
-                    ui.label(
-                        egui::RichText::new(&d.summary)
-                            .size(theme::FONT_SMALL)
-                            .color(theme::DIM),
-                    );
-                }
-            });
-            egui::ScrollArea::vertical()
-                .id_salt("tool_detail_scroll")
-                .max_height(body_h)
-                .min_scrolled_height(body_h.min(480.0))
-                .show(ui, |ui| {
-                    heading(ui, "Input");
-                    well(ui, &d.input);
-                    heading(ui, "Output");
-                    if d.output.is_empty() {
-                        ui.label(
-                            egui::RichText::new(if d.ok.is_none() {
-                                "Waiting for the result…"
-                            } else {
-                                "No output"
-                            })
-                            .size(theme::FONT_SMALL)
-                            .color(theme::FAINT),
-                        );
-                    } else {
-                        well(ui, &d.output);
-                    }
-                    ui.add_space(4.0);
-                });
-        });
-        if !open {
-            self.detail = None;
         }
     }
 }
@@ -2586,6 +2945,8 @@ struct FeedEnv<'a> {
     now_ms: u64,
     /// "Now" for folding and timers: the replayed moment in replay.
     feed_now: u64,
+    /// "Now" for folding: held at the moment the feed paused while it is paused.
+    fold_now: u64,
     /// Live (not a replay).
     live: bool,
     /// Spinner time (0 with Reduce Motion).
@@ -2596,6 +2957,13 @@ struct FeedEnv<'a> {
     flash_id: Option<&'a str>,
     flash_t: f32,
     scroll_to: Option<&'a str>,
+    /// Call to scroll into view without centring it.
+    scroll_near: Option<&'a str>,
+    /// The selected call (its row is ringed).
+    selected: Option<&'a str>,
+    /// Calls landing, and calls whose check pops, by id ([`LiveTail`]).
+    arrivals: &'a HashMap<String, Instant>,
+    completions: &'a HashMap<String, Instant>,
     /// See-through HUD mode: fills are translucent.
     hud: bool,
 }
@@ -2609,7 +2977,6 @@ struct FeedOut {
     animating: bool,
     /// When (wall clock) the next card folds on its own.
     fold_at: Option<u64>,
-    open_detail: Option<usize>,
     toggle_reply: Option<(String, u64)>,
     /// A card header was clicked: (card key, whether it was open).
     toggle_card: Option<(u64, bool)>,
@@ -2650,6 +3017,8 @@ struct FeedDraw<'a> {
     /// Each item's top (relative to `origin`); hidden items get their card header's.
     row_y: Vec<f32>,
     header_y: Vec<f32>,
+    /// The tool rows drawn, with their tops.
+    tool_rows: Vec<(String, f32)>,
     origin: f32,
     /// Tool rows drawn so far (compact rows are zebra-striped).
     zebra: usize,
@@ -2690,10 +3059,15 @@ impl FeedDraw<'_> {
                 .card_open
                 .get(&card.key)
                 .copied()
-                .unwrap_or_else(|| !card.auto_folded(self.env.feed_now));
+                .unwrap_or_else(|| !card.auto_folded(self.env.fold_now));
             self.header(ui, card, open);
             self.receipt_shown = false;
             self.body(ui, card, open);
+            // The footer item's top (the paused view anchors to it like to any row).
+            let y = self.y(ui);
+            if let Some(r) = self.row_y.get_mut(card.end) {
+                *r = y;
+            }
             self.footer(ui, card);
             if n == 0 {
                 self.first_bottom = Some(self.y(ui));
@@ -2703,7 +3077,9 @@ impl FeedDraw<'_> {
 
     /// A card's body, folding to its failed and running rows over [`motion::SLOW`].
     fn body(&mut self, ui: &mut egui::Ui, card: &Card, open: bool) {
+        // Paused, nothing folds until the feed follows again (no frame to ask for).
         if self.env.live
+            && self.env.fold_now >= self.env.feed_now
             && !card.auto_folded(self.env.feed_now)
             && let Some(s) = card.newer_start
             && (card.end_ms.is_some() || matches!(card.turn, TurnRef::Earlier(_)))
@@ -2894,6 +3270,18 @@ impl FeedDraw<'_> {
             return;
         };
         self.zebra += 1;
+        let top = self.y(ui);
+        let (arrive, wash) = self.landing(&t.id);
+        let pop = self
+            .env
+            .completions
+            .get(&t.id)
+            .filter(|_| !self.env.reduce_motion)
+            .map_or(1.0, |at| {
+                let age = self.env.clock_now.saturating_duration_since(*at);
+                motion::ease_out_cubic(age.as_secs_f32() / motion::FAST.as_secs_f32())
+            });
+        let selected = self.env.selected == Some(t.id.as_str());
         let env = RowEnv {
             now_ms: self.env.now_ms,
             time_s: self.env.time_s,
@@ -2909,16 +3297,43 @@ impl FeedDraw<'_> {
             },
             indent,
             rail,
+            selected,
+            arrive,
+            wash,
+            pop,
         };
         let out = tool_row(ui, t, &env);
+        self.tool_rows.push((t.id.clone(), top));
         if self.env.scroll_to == Some(t.id.as_str()) {
             ui.scroll_to_rect(out.rect, Some(egui::Align::Center));
+        } else if self.env.scroll_near == Some(t.id.as_str()) {
+            ui.scroll_to_rect(out.rect, None);
         }
         self.out.spinning |= out.spins;
         self.out.ticking |= out.ticks;
         if out.clicked {
-            self.out.open_detail = Some(i);
+            self.out.actions.push(if selected {
+                UiAction::ClearSelection
+            } else {
+                UiAction::SelectTool(t.id.clone())
+            });
         }
+    }
+
+    /// How far call `id` has landed (0 → 1: it slides down and fades in over [`motion::BASE`])
+    /// and the strength of its wash (1 → 0 over [`motion::AFTERGLOW`]; with Reduce Motion no
+    /// slide and a static wash for [`REDUCED_WASH`]).
+    fn landing(&self, id: &str) -> (f32, f32) {
+        let Some(at) = self.env.arrivals.get(id) else {
+            return (1.0, 0.0);
+        };
+        let age = self.env.clock_now.saturating_duration_since(*at);
+        if self.env.reduce_motion {
+            return (1.0, if age < REDUCED_WASH { 1.0 } else { 0.0 });
+        }
+        let t = age.as_secs_f32() / motion::BASE.as_secs_f32();
+        let wash = 1.0 - age.as_secs_f32() / motion::AFTERGLOW.as_secs_f32();
+        (motion::ease_out_cubic(t), wash.clamp(0.0, 1.0))
     }
 
     /// A subagent group: its header (the `Task` call), then its calls indented on an agent rail.
@@ -3904,6 +4319,49 @@ fn live_edge(bottom: f32, view_h: f32, running: bool) -> LiveEdge {
     }
 }
 
+/// `End` or `L`: resume following the live edge.
+fn resume_key(ui: &egui::Ui) -> bool {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return false;
+    }
+    ui.ctx().input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, egui::Key::End)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::L)
+    })
+}
+
+/// The floating `↑ 37 new · Resume` pill at the top of the `feed`; true when it was clicked.
+fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize) -> bool {
+    let text = new_pill_text(new);
+    let p = ui.painter_at(feed);
+    let g = p.layout_no_wrap(text.clone(), theme::small(), theme::TEXT);
+    let w = (g.size().x + 24.0).min(feed.width() - 8.0);
+    if w < 40.0 || feed.height() < RESUME_PILL_H + 16.0 {
+        return false;
+    }
+    let r = Rect::from_center_size(
+        pos2(feed.center().x, feed.min.y + 8.0 + RESUME_PILL_H / 2.0),
+        vec2(w, RESUME_PILL_H),
+    );
+    let resp = ui.interact(r, ui.scope_id().with("activity_resume"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+    let resp = resp.on_hover_text("Back to the live edge (End or L)");
+    let radius = CornerRadius::same(theme::PILL_ROUNDING);
+    p.add(theme::ELEV_RAISED.as_shape(r, radius));
+    p.rect_filled(
+        r,
+        radius,
+        if resp.hovered() {
+            theme::BORDER_STRONG
+        } else {
+            theme::SURFACE_3
+        },
+    );
+    let g = one_line(&p, text, theme::small(), theme::TEXT, r.width() - 16.0);
+    p.galley(r.center() - g.size() / 2.0, g, theme::TEXT);
+    resp.clicked()
+}
+
 /// `]` (forward) or `[` (back), Shift or not ([`nav_allowed`]).
 fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
     if !nav_allowed(ui, content) {
@@ -4247,6 +4705,14 @@ struct RowEnv<'a> {
     indent: f32,
     /// Colour of the rail drawn in the indent.
     rail: Option<Color32>,
+    /// The inspector shows this call.
+    selected: bool,
+    /// How far the row has landed (1 = in place).
+    arrive: f32,
+    /// Strength of the landing wash (0 = none).
+    wash: f32,
+    /// How far the success check has popped (1 = full size).
+    pop: f32,
 }
 
 /// What drawing a tool row did.
@@ -4293,9 +4759,15 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
         } else {
             format!("{} {what}", look.name)
         };
-        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        egui::WidgetInfo::selected(egui::Role::Button, true, env.selected, label)
     });
-    let p = ui.painter_at(rect);
+    // A landing row slides down into place as it fades in.
+    let arrive = env.arrive.clamp(0.0, 1.0);
+    let rect = rect.translate(vec2(0.0, -ARRIVAL_SLIDE * (1.0 - arrive)));
+    let mut p = ui.painter_at(rect);
+    if arrive < 1.0 {
+        p.multiply_opacity(arrive);
+    }
     if env.compact && env.odd {
         p.rect_filled(
             rect,
@@ -4303,8 +4775,15 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             theme::tint(theme::SURFACE_3, 0.45),
         );
     }
-    if resp.hovered() {
+    if resp.hovered() || env.selected {
         p.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_2);
+    }
+    if env.wash > 0.0 {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            theme::tint(look.color, theme::TINT_WASH * env.wash),
+        );
     }
     if loud {
         p.rect_filled(
@@ -4359,7 +4838,12 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 theme::FAINT,
             );
         }
-        Some(true) => paint_check(&p, status_c, theme::FAINT_DECOR),
+        Some(true) => paint_check_scaled(
+            &p,
+            status_c,
+            theme::FAINT_DECOR,
+            0.6 + 0.4 * env.pop.clamp(0.0, 1.0),
+        ),
         Some(false) => paint_cross(&p, status_c, if loud { theme::ERR } else { theme::FAINT }),
     }
     let mut right = status_c.x - 12.0;
@@ -4570,7 +5054,21 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             p.galley(pos2(text_x, ly - g.size().y / 2.0), g, c);
         }
     }
-    let tip = tip.unwrap_or_else(|| "Click for input and output".to_owned());
+    if env.selected {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let tip = tip.unwrap_or_else(|| {
+        if env.selected {
+            "Click to close the inspector".to_owned()
+        } else {
+            "Click to inspect (j / k move the selection)".to_owned()
+        }
+    });
     resp.on_hover_text(tip);
     out
 }
@@ -4919,10 +5417,15 @@ fn event_row(ui: &mut egui::Ui, kind: &EventKind, compact: bool) {
 
 /// Paints a check mark centred at `c` (drawn, so it needs no emoji font).
 pub fn paint_check(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    paint_check_scaled(painter, c, color, 1.0);
+}
+
+/// [`paint_check`] at `scale` (a check popping in grows from 0.6 to 1).
+fn paint_check_scaled(painter: &egui::Painter, c: egui::Pos2, color: Color32, scale: f32) {
     let pts = vec![
-        c + vec2(-4.0, 0.0),
-        c + vec2(-1.2, 3.0),
-        c + vec2(4.0, -3.5),
+        c + vec2(-4.0, 0.0) * scale,
+        c + vec2(-1.2, 3.0) * scale,
+        c + vec2(4.0, -3.5) * scale,
     ];
     painter.add(egui::Shape::line(pts, Stroke::new(1.8, color)));
 }
@@ -5847,6 +6350,7 @@ mod tests {
         );
         // A folded card draws only its pinned rows: the failure and the running call.
         let fx_now = 1_500;
+        let none = HashMap::new();
         let draw = FeedDraw {
             items: &v.items,
             cards: &v.cards,
@@ -5864,6 +6368,7 @@ mod tests {
                 model: &m,
                 now_ms: fx_now,
                 feed_now: fx_now,
+                fold_now: fx_now,
                 live: true,
                 time_s: 0.0,
                 compact: false,
@@ -5872,11 +6377,16 @@ mod tests {
                 flash_id: None,
                 flash_t: 0.0,
                 scroll_to: None,
+                scroll_near: None,
+                selected: None,
+                arrivals: &none,
+                completions: &none,
                 hud: false,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
             header_y: Vec::new(),
+            tool_rows: Vec::new(),
             origin: 0.0,
             zebra: 0,
             receipt_shown: false,
@@ -6064,5 +6574,186 @@ mod tests {
         v.scroll_y = 300.0;
         assert_eq!(v.next_header(true), Some(600.0));
         assert_eq!(v.next_header(false), Some(0.0));
+    }
+
+    /// Draws `v` once (800 × 600) at `now_ms` with `selected`, sending `keys`; then runs the
+    /// selection keys. Returns the actions both asked for.
+    fn draw_feed(
+        v: &mut ActivityView,
+        m: &Model,
+        now_ms: u64,
+        selected: Option<&str>,
+        keys: &[egui::Key],
+    ) -> Vec<UiAction> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut clock = motion::AnimClock::new(Instant::now(), now_ms);
+        let mut actions = Vec::new();
+        let events = keys
+            .iter()
+            .map(|key| egui::Event::Key {
+                key: *key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut fx = FrameCtx {
+                now_ms,
+                time_s: 0.0,
+                clock: &mut clock,
+                reduce_motion: true,
+                last_event_at: None,
+                density: Density::Comfortable,
+                opacity: 1.0,
+                selected,
+                actions: &mut actions,
+            };
+            let rect = ui.max_rect();
+            v.ui(ui, rect, Rect::NOTHING, m, None, None, &mut fx);
+            // The keys need the feed to be hot: the window is all feed.
+            v.selection_keys(ui.ctx(), m, selected, fx.actions);
+        });
+        out.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn j_and_k_walk_the_drawn_tool_rows_in_reading_order() {
+        let mut m = Model::new(1000);
+        m.push(prompt(1_000, "one"));
+        done(&mut m, 1_010, "a1", "Bash", true);
+        done(&mut m, 1_020, "a2", "Edit", true);
+        m.push(turn_end(1_100));
+        m.push(prompt(2_000, "two"));
+        for (k, id) in ["b1", "b2", "b3"].into_iter().enumerate() {
+            done(&mut m, 2_010 + 10 * k as u64, id, "Bash", true);
+        }
+        let mut v = ActivityView::default();
+        draw_feed(&mut v, &m, 2_100, None, &[]);
+        let order: Vec<&str> = v.tool_rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            order,
+            ["b1", "b2", "b3", "a1", "a2"],
+            "newest card first, oldest row first inside it"
+        );
+        let ids: Vec<String> = order.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            step_selection(&ids, Some("b3"), true, 0).as_deref(),
+            Some("a1")
+        );
+        assert_eq!(
+            step_selection(&ids, Some("b1"), false, 0).as_deref(),
+            Some("b1"),
+            "k stays at the top"
+        );
+        assert_eq!(
+            step_selection(&ids, Some("a2"), true, 0).as_deref(),
+            Some("a2"),
+            "j stays at the bottom"
+        );
+        assert_eq!(step_selection(&ids, None, true, 3).as_deref(), Some("a1"));
+        assert_eq!(step_selection(&[], None, true, 0), None);
+        // The keys themselves: j moves down, k up, Esc clears, C copies the command.
+        let a = draw_feed(&mut v, &m, 2_100, Some("b2"), &[egui::Key::J]);
+        assert!(a.contains(&UiAction::SelectTool("b3".into())), "{a:?}");
+        let a = draw_feed(&mut v, &m, 2_100, Some("b2"), &[egui::Key::ArrowUp]);
+        assert!(a.contains(&UiAction::SelectTool("b1".into())), "{a:?}");
+        let a = draw_feed(&mut v, &m, 2_100, Some("b2"), &[egui::Key::Escape]);
+        assert!(a.contains(&UiAction::ClearSelection), "{a:?}");
+        let a = draw_feed(&mut v, &m, 2_100, None, &[egui::Key::J]);
+        assert!(
+            a.contains(&UiAction::SelectTool("b1".into())),
+            "j without a selection starts at the top of the view: {a:?}"
+        );
+    }
+
+    #[test]
+    fn rows_inserted_above_the_anchor_move_the_offset_by_their_height() {
+        let (a, b, c, n1, n2) = (1u64, 2, 3, 10, 11);
+        let mut pitches = HashMap::from([(a, 20.0), (b, 30.0), (c, 25.0), (n1, 40.0), (n2, 10.5)]);
+        // The view's top is 5px into `b` (its top at 20, the offset at 25).
+        let anchor = (b, 20.0, 25.0);
+        assert_eq!(
+            anchored_offset(&[a, b, c], &pitches, anchor, 25.0),
+            Some(25.0),
+            "nothing moved"
+        );
+        assert_eq!(
+            anchored_offset(&[n1, n2, a, b, c], &pitches, anchor, 25.0),
+            Some(25.0 + 40.0 + 10.5),
+            "exactly the inserted height"
+        );
+        // Rows below the anchor change nothing; unmeasured rows above count as the guess.
+        pitches.remove(&n2);
+        assert_eq!(
+            anchored_offset(&[n1, n2, a, b, n2, c], &pitches, anchor, 18.0),
+            Some(25.0 + 40.0 + 18.0)
+        );
+        assert_eq!(anchored_offset(&[a, c], &pitches, anchor, 18.0), None);
+        // The anchor is the item at the top of the view (hidden rows share their successor's top).
+        let keys = [a, b, c, n1];
+        let row_y = [0.0, 20.0, 50.0, 50.0];
+        assert_eq!(first_visible(&keys, &row_y, 25.0), Some((b, 20.0)));
+        assert_eq!(first_visible(&keys, &row_y, 50.0), Some((n1, 50.0)));
+        assert_eq!(first_visible(&keys, &row_y, 0.0), Some((a, 0.0)));
+        assert_eq!(first_visible(&[], &[], 0.0), None);
+    }
+
+    #[test]
+    fn bursts_animate_only_the_newest_row() {
+        let now = Instant::now();
+        let at = |ms: u64| now - Duration::from_millis(ms);
+        let three: VecDeque<Instant> = [at(0), at(100), at(240)].into();
+        assert!(!is_burst(&three, now));
+        let four: VecDeque<Instant> = [at(0), at(100), at(200), at(250)].into();
+        assert!(is_burst(&four, now), "four within 250 ms");
+        let spread: VecDeque<Instant> = [at(0), at(300), at(600), at(900)].into();
+        assert!(!is_burst(&spread, now));
+        // More than 30 in the last second, even with none in the last 250 ms.
+        let busy: VecDeque<Instant> = (0..31).map(|k| at(300 + k * 20)).collect();
+        assert!(is_burst(&busy, now));
+        // Landing while following: a burst keeps only the newest call animating.
+        let mut m = Model::new(1000);
+        m.push(prompt(1_000, "go"));
+        let mut v = ActivityView::default();
+        v.scan(&m, None, true, true, now);
+        for k in 0..5 {
+            m.push(ev(1_010 + k, call(&format!("c{k}"), "Bash", json!({}))));
+        }
+        v.scan(&m, None, true, true, now);
+        assert_eq!(v.tail.arrivals.keys().collect::<Vec<_>>(), ["c4"]);
+    }
+
+    #[test]
+    fn the_pill_counts_what_landed_while_paused() {
+        assert_eq!(new_pill_text(37), "\u{2191} 37 new \u{b7} Resume");
+        assert_eq!(new_pill_text(0), "\u{2191} Resume");
+        let mut m = Model::new(1000);
+        m.push(prompt(1_000, "go"));
+        let mut v = ActivityView::default();
+        let now = Instant::now();
+        v.scan(&m, None, true, false, now);
+        assert_eq!(v.tail.new_rows, 0, "the first look counts nothing");
+        m.push(prompt(2_000, "more"));
+        for k in 0..39 {
+            m.push(ev(2_010 + k, call(&format!("c{k}"), "Bash", json!({}))));
+            m.push(ev(2_011 + k, end(&format!("c{k}"), "Bash", true, "", 1)));
+        }
+        v.scan(&m, None, true, false, now);
+        assert_eq!(v.tail.new_rows, 40, "a prompt and 39 calls");
+        assert!(v.tail.arrivals.is_empty(), "nothing lands while paused");
+        // Following again starts the count over; a replay forgets where it was.
+        v.scan(&m, None, true, true, now);
+        assert_eq!(v.tail.new_rows, 0);
+        v.scan(&m, None, false, true, now);
+        assert_eq!(v.tail.seen_seq, None);
     }
 }
