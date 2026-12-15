@@ -174,7 +174,8 @@ pub struct Settings {
     pub quality: QualitySetting,
     /// Keep the window above others.
     pub pinned: bool,
-    /// Panel opacity in HUD mode, 0.15 ..= 1.0.
+    /// The HUD's resting opacity (shown as "Resting opacity"), 0.35 ..= 1.0: how see-through it
+    /// is while idle. Working, finished and urgent states raise it (see `hud::hud_opacity`).
     pub hud_opacity: f32,
     /// Start in HUD mode.
     pub start_in_hud: bool,
@@ -213,6 +214,8 @@ pub struct Settings {
     pub hud_click_through: bool,
     /// Where the HUD docks.
     pub hud_corner: Corner,
+    /// The HUD capsule expands into a card while the pointer rests on it.
+    pub hud_expanded_on_hover: bool,
     /// The very-wide-screen zoom hint was offered once (it is never offered again).
     pub zoom_hint_shown: bool,
 }
@@ -222,7 +225,7 @@ impl Default for Settings {
         Self {
             quality: QualitySetting::Medium,
             pinned: false,
-            hud_opacity: 0.72,
+            hud_opacity: 0.55,
             start_in_hud: false,
             usage_receiver_enabled: false,
             read_files_from_disk: true,
@@ -241,14 +244,16 @@ impl Default for Settings {
             lock_layout: false,
             hud_click_through: false,
             hud_corner: Corner::TopRight,
+            hud_expanded_on_hover: true,
             zoom_hint_shown: false,
         }
     }
 }
 
 impl Settings {
-    /// Minimum HUD panel opacity (below this panels become unreadable).
-    pub const MIN_HUD_OPACITY: f32 = 0.15;
+    /// Minimum HUD resting opacity (below this text becomes unreadable): the floor the window
+    /// alpha and the panels share.
+    pub const MIN_HUD_OPACITY: f32 = crate::window_alpha::MIN_OPACITY;
     /// Smallest UI zoom.
     pub const MIN_UI_SCALE: f32 = 0.9;
     /// Largest UI zoom.
@@ -401,6 +406,7 @@ mod tests {
             lock_layout: true,
             hud_click_through: true,
             hud_corner: Corner::BottomLeft,
+            hud_expanded_on_hover: false,
             zoom_hint_shown: true,
         };
         s.save(&path).unwrap();

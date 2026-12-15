@@ -14,7 +14,9 @@
 //!
 //! The structure depends only on the window size and HUD mode (not on what data has arrived), so
 //! panels never jump around while Claude works; [`LayoutInput`]'s activity flags only shift
-//! space between panels that share a column.
+//! space between panels that share a column. The one exception is a narrow portrait window (a
+//! side strip, narrower than [`FEED_FIRST_BELOW_W`]): it puts the feed on top unless the 3D
+//! scene has something to show.
 
 /// Window shape class (reported for diagnostics and hysteresis).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,6 +161,9 @@ pub const HYSTERESIS: f32 = 0.06;
 pub const MIN_COL_W: f32 = 290.0;
 /// Shortest useful row.
 pub const MIN_ROW_H: f32 = 150.0;
+/// Portrait windows narrower than this (side strips) stack the feed first, then the code, and
+/// the 3D scene last, unless the scene has objects.
+pub const FEED_FIRST_BELOW_W: f32 = 420.0;
 
 /// Aspect (w/h) at or above which a window is ultrawide.
 const ULTRAWIDE_MIN: f32 = 2.1;
@@ -287,6 +292,9 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
     // Weights that shift with activity, inside a column.
     let scene_w = if input.scene_active { 0.62 } else { 0.5 };
     let term_w = 1.0 - scene_w;
+    // A side strip reads like a feed: what Claude does on top, the code under it, the scene last.
+    let feed_first =
+        w < FEED_FIRST_BELOW_W && orientation == Orientation::Vertical && !input.scene_active;
 
     layout.slots = if cols >= 5 && orientation == Orientation::Ultrawide && rows >= 2 {
         // Files | Activity | Code | Scene over Terminal.
@@ -332,6 +340,15 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
             }
         }
         out
+    } else if rows >= 3 && feed_first {
+        column_of(
+            main,
+            &[
+                t(&[Activity, Terminal, Files], 0.44),
+                t(&[Code], 0.34),
+                t(&[Viewport], 0.22),
+            ],
+        )
     } else if rows >= 3 && (orientation == Orientation::Vertical || cols < 2) {
         // Portrait: Scene / Code / feed (+ terminal beside it when there is room).
         let mut out = column_of(
@@ -384,6 +401,14 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
                 t(&[Activity, Terminal, Files], 0.42),
             ],
         )
+    } else if rows >= 2 && feed_first {
+        column_of(
+            main,
+            &[
+                t(&[Activity, Terminal, Files], 0.55),
+                t(&[Code, Viewport], 0.45),
+            ],
+        )
     } else if rows >= 2 {
         column_of(
             main,
@@ -392,6 +417,11 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
                 t(&[Activity, Terminal, Files], 0.45),
             ],
         )
+    } else if feed_first {
+        vec![Slot {
+            rect: main,
+            panels: vec![Activity, Terminal, Files, Code, Viewport],
+        }]
     } else {
         vec![single(main)]
     };
@@ -626,6 +656,40 @@ mod tests {
         assert_eq!(l.orientation, Orientation::Vertical);
         assert!(l.slots.len() >= 2);
         assert!(l.slots.iter().all(|s| s.rect.w == 360.0));
+    }
+
+    #[test]
+    fn narrow_vertical_puts_activity_first() {
+        // Stacked in three rows, in two, and in one tabbed slot.
+        for (w, h) in [(360.0, 820.0), (360.0, 450.0), (200.0, 300.0)] {
+            let mut i = input(w, h);
+            i.scene_active = false;
+            let l = compute(&i, None);
+            check(&l, w, h);
+            assert_eq!(l.orientation, Orientation::Vertical);
+            let first = l.slots.iter().min_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
+            assert_eq!(
+                first.map(|s| s.panels[0]),
+                Some(Activity),
+                "feed on top at {w}x{h}: {l:?}"
+            );
+            let scene = l.slot_of(Viewport).expect("scene");
+            let code = l.slot_of(Code).expect("code");
+            assert!(scene.rect.y >= code.rect.y, "scene last at {w}x{h}");
+            if scene.rect != code.rect {
+                assert!(scene.rect.y > code.rect.y);
+            } else {
+                let at = |p| scene.panels.iter().position(|x| *x == p);
+                assert!(at(Code) < at(Viewport), "code before scene at {w}x{h}");
+            }
+        }
+        // With a scene to show, the strip keeps the scene on top.
+        let l = compute(&input(360.0, 820.0), None);
+        assert_eq!(l.slots[0].panels, vec![Viewport]);
+        // Wider portrait windows keep their layout.
+        let mut wide = input(500.0, 1000.0);
+        wide.scene_active = false;
+        assert_eq!(compute(&wide, None).slots[0].panels, vec![Viewport]);
     }
 
     #[test]

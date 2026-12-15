@@ -1,7 +1,7 @@
 //! System-wide hotkeys (work even when the window is click-through or unfocused).
 //!
 //! * Ctrl+Alt+G: toggle pin (always on top)
-//! * Ctrl+Alt+H: toggle HUD / click-through (the way out of click-through!)
+//! * Ctrl+Alt+H: toggle the HUD capsule (the way out of click-through!)
 //! * Ctrl+Alt+P: open the preview in the browser
 //! * Ctrl+Alt+R: clear the session (always asks first)
 //!
@@ -20,7 +20,7 @@ use crate::ingest::Waker;
 pub enum HotkeyAction {
     /// Toggle always-on-top.
     TogglePin,
-    /// Toggle HUD / click-through.
+    /// Toggle the HUD capsule.
     ToggleHud,
     /// Open the preview in the browser.
     OpenPreview,
@@ -43,7 +43,7 @@ impl HotkeyAction {
     pub fn description(self) -> &'static str {
         match self {
             Self::TogglePin => "pin window on top",
-            Self::ToggleHud => "toggle HUD / click-through",
+            Self::ToggleHud => "Toggle HUD capsule",
             Self::OpenPreview => "open preview in browser",
             Self::Reset => "Clear session (asks first)",
         }
