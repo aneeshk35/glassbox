@@ -14,30 +14,12 @@ use glassbox_core::event::SessionKey;
 use glassbox_core::model::Model;
 use glassbox_core::normalize::truncate_chars;
 
+pub use crate::actions::UiAction;
 use crate::activity;
 use crate::app::human_count;
 use crate::hotkeys::HotkeyAction;
 use crate::settings::QualitySetting;
 use crate::theme::{self, icon};
-
-/// Deferred UI requests.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UiAction {
-    /// Same as the hotkey.
-    Hotkey(HotkeyAction),
-    /// Cycle the quality tier.
-    CycleQuality,
-    /// Toggle the about/settings window.
-    ToggleAbout,
-    /// Leave replay mode.
-    GoLive,
-    /// The code panel's follow toggle changed.
-    FollowChanged(bool),
-    /// Focus a file in the code panel (from the files panel).
-    FocusFile(String),
-    /// Enter or leave fullscreen.
-    ToggleFullscreen,
-}
 
 /// Read-only inputs for the header.
 pub struct HeaderInfo {
@@ -434,7 +416,7 @@ fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
     )
     .clicked()
     {
-        actions.push(UiAction::Hotkey(HotkeyAction::Reset));
+        actions.push(UiAction::RequestClear);
     }
     let (fs_icon, fs_tip) = if info.fullscreen {
         (icon::CORNERS_IN, "Leave fullscreen (F11 or Esc)")
@@ -511,7 +493,7 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>)
         false,
         true,
     ) {
-        actions.push(UiAction::Hotkey(HotkeyAction::Reset));
+        actions.push(UiAction::RequestClear);
     }
     if item(ui, icon::GEAR_SIX, "Settings and about", false, true) {
         actions.push(UiAction::ToggleAbout);

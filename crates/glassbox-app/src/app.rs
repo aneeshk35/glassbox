@@ -1,4 +1,8 @@
-//! The eframe application: state, per-frame logic, header/status bars and panel placement.
+//! The eframe application: state, per-frame logic and panel placement.
+//!
+//! Panels, bars, toasts and the settings window live in their own modules; this one owns the
+//! state, drains events, applies deferred [`UiAction`]s and drives the single animation clock
+//! ([`AnimClock`]) that decides when the next frame happens.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -6,31 +10,41 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Rect, Stroke, ViewportCommand, WindowLevel, pos2, vec2};
-use glassbox_core::event::{Level, SessionKey};
+use egui::{CornerRadius, Rect, ViewportCommand, WindowLevel, pos2, vec2};
+use glassbox_core::event::{Level, Origin, SessionKey};
 use glassbox_core::ipc::{IpcServer, ServerStats};
 use glassbox_core::layout::{self, LayoutInput, Orientation, PanelId};
 use glassbox_core::model::{DEFAULT_CAPACITY, Model};
 use glassbox_core::normalize::truncate_chars;
-use glassbox_viewport::{Viewport, ViewportOptions};
+use glassbox_viewport::Viewport;
 
-use crate::activity::{self, ActivityView};
+use crate::actions::UiAction;
+use crate::activity::ActivityView;
 use crate::code_panel::CodeView;
-use crate::header::{HeaderInfo, UiAction, header_ui};
+use crate::header::{HeaderInfo, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::ingest::{Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
+use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
+use crate::onboarding::{self, OnboardingInputs};
 use crate::otel::OtelReceiver;
 use crate::panels::{self, Timeline};
 use crate::preview::{PreviewServer, guess_entry};
-use crate::settings::{QualitySetting, Settings};
-use crate::theme;
+use crate::settings::{QualitySetting, ReduceMotionSetting, Settings};
+use crate::settings_ui::{SettingsAction, SettingsCx, SettingsSection, SettingsUiState};
+use crate::status::{StatusBar, StatusCx};
+use crate::toasts::{NoticeAction, Toasts};
+use crate::{scene_panel, theme};
 
-/// How long app notices stay in the status bar.
-const NOTICE_TTL: Duration = Duration::from_secs(8);
 /// The live dot turns idle after this long without events.
 pub const LIVE_WINDOW: Duration = Duration::from_secs(5);
 /// Settings are written this long after the last change (slider drags).
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+/// Logical width (points) above which a one-time hint suggests zooming the UI.
+const ZOOM_HINT_WIDTH: f32 = 2800.0;
+/// The zoom the hint suggests.
+const ZOOM_HINT_SCALE: f32 = 1.25;
+/// One keyboard zoom step.
+const ZOOM_STEP: f32 = 0.1;
 
 /// Startup options resolved by `main`.
 pub struct StartOptions {
@@ -155,8 +169,19 @@ pub struct GlassBoxApp {
     timeline: Timeline,
     replay_cache: Option<(u64, Model)>,
     stats: FrameStats,
-    notices: VecDeque<(String, Level, Instant)>,
-    show_about: bool,
+    toasts: Toasts,
+    status: StatusBar,
+    settings_ui: SettingsUiState,
+    /// The selected tool call id.
+    selected: Option<String>,
+    /// A panel to bring forward in its slot on the next layout.
+    focus_panel: Option<PanelId>,
+    clock: AnimClock,
+    os_motion: OsMotionPref,
+    /// Reduce Motion as last applied to egui's style.
+    reduce_applied: Option<bool>,
+    /// UI zoom as last handed to egui.
+    zoom_applied: f32,
     prev_orientation: Option<Orientation>,
     last_event_at: Option<Instant>,
     last_frame_at: Option<Instant>,
@@ -167,6 +192,12 @@ impl GlassBoxApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: StartOptions) -> GlassBoxApp {
         let ctx = cc.egui_ctx.clone();
         theme::apply(&ctx);
+        // Zoom shortcuts are handled (and persisted) by the app.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let ui_scale = Settings::clamp_ui_scale(opts.settings.ui_scale);
+        if (ctx.zoom_factor() - ui_scale).abs() > f32::EPSILON {
+            ctx.set_zoom_factor(ui_scale);
+        }
         // Coalesce wake-ups: producers may deliver thousands of envelopes per second, but one
         // pending repaint request is enough (the flag is cleared at the start of each frame,
         // before draining, so no wake-up is lost).
@@ -221,9 +252,11 @@ impl GlassBoxApp {
         } else {
             Hotkeys::register(Arc::clone(&wake))
         };
-        let mut notices = VecDeque::new();
+        let mut toasts = Toasts::default();
         for e in &hotkeys.errors {
-            notices.push_back((format!("hotkey: {e}"), Level::Warning, Instant::now()));
+            let text = format!("hotkey: {e}");
+            log::warn!("{text}");
+            toasts.push(text, Level::Warning, Some(NoticeAction::ChangeShortcut));
         }
 
         let mut app = GlassBoxApp {
@@ -256,8 +289,15 @@ impl GlassBoxApp {
             timeline: Timeline::default(),
             replay_cache: None,
             stats: FrameStats::new(),
-            notices,
-            show_about: false,
+            toasts,
+            status: StatusBar::default(),
+            settings_ui: SettingsUiState::default(),
+            selected: None,
+            focus_panel: None,
+            clock: AnimClock::new(Instant::now(), glassbox_core::now_ms()),
+            os_motion: OsMotionPref::default(),
+            reduce_applied: None,
+            zoom_applied: ui_scale,
             prev_orientation: None,
             last_event_at: None,
             last_frame_at: None,
@@ -273,17 +313,15 @@ impl GlassBoxApp {
         app
     }
 
-    fn notice(&mut self, text: impl Into<String>, level: Level) {
+    /// Logs a notice and shows it (as a toast, or in the status bar for plain info).
+    fn notice(&mut self, text: impl Into<String>, level: Level, action: Option<NoticeAction>) {
         let text = text.into();
         match level {
             Level::Error => log::error!("{text}"),
             Level::Warning => log::warn!("{text}"),
             _ => log::info!("{text}"),
         }
-        self.notices.push_back((text, level, Instant::now()));
-        while self.notices.len() > 16 {
-            self.notices.pop_front();
-        }
+        self.toasts.push(text, level, action);
     }
 
     fn mark_settings_dirty(&mut self) {
@@ -296,7 +334,7 @@ impl GlassBoxApp {
             return;
         }
         if let Err(e) = self.settings.save(&self.settings_path) {
-            self.notice(format!("cannot save settings: {e}"), Level::Warning);
+            self.notice(format!("cannot save settings: {e}"), Level::Warning, None);
         }
     }
 
@@ -315,6 +353,7 @@ impl GlassBoxApp {
             self.notice(
                 "HUD without click-through: the Ctrl+Alt+H hotkey is unavailable, so the window stays clickable",
                 Level::Warning,
+                Some(NoticeAction::ChangeShortcut),
             );
         }
     }
@@ -341,11 +380,16 @@ impl GlassBoxApp {
             ) {
                 Ok(r) => {
                     self.otel = Some(r);
-                    self.notice("usage receiver listening on 127.0.0.1:4318", Level::Info);
+                    self.notice(
+                        "usage receiver listening on 127.0.0.1:4318",
+                        Level::Info,
+                        None,
+                    );
                 }
                 Err(e) => self.notice(
                     format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
                     Level::Error,
+                    Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
                 ),
             }
         } else if !on {
@@ -361,6 +405,8 @@ impl GlassBoxApp {
         self.activity.reset();
         self.tabs.reset();
         self.files_selected = None;
+        self.selected = None;
+        self.focus_panel = None;
         self.last_preview_gen = 0;
         self.session_filter = None;
         if let Some(vp) = &mut self.viewport {
@@ -373,7 +419,11 @@ impl GlassBoxApp {
             match PreviewServer::start() {
                 Ok(s) => self.preview = Some(s),
                 Err(e) => {
-                    self.notice(format!("preview server failed to start: {e}"), Level::Error);
+                    self.notice(
+                        format!("preview server failed to start: {e}"),
+                        Level::Error,
+                        Some(NoticeAction::RetryPreview),
+                    );
                     return None;
                 }
             }
@@ -393,6 +443,7 @@ impl GlassBoxApp {
                     truncate_chars(root, 120)
                 ),
                 Level::Warning,
+                None,
             );
             return None;
         }
@@ -408,6 +459,7 @@ impl GlassBoxApp {
                 self.notice(
                     format!("preview root {}: {e}", truncate_chars(root, 120)),
                     Level::Warning,
+                    None,
                 );
                 None
             }
@@ -427,7 +479,7 @@ impl GlassBoxApp {
                 }
             });
         if spawned.is_err() {
-            self.notice("cannot open the browser", Level::Warning);
+            self.notice("cannot open the browser", Level::Warning, None);
         }
     }
 
@@ -444,7 +496,7 @@ impl GlassBoxApp {
         }
         let cwd = self.selected_or_active_cwd();
         let Some(cwd) = cwd else {
-            self.notice("nothing to preview yet", Level::Info);
+            self.notice("nothing to preview yet", Level::Info, None);
             return;
         };
         let dir = PathBuf::from(&cwd);
@@ -452,6 +504,7 @@ impl GlassBoxApp {
             self.notice(
                 format!("no index.html in {}", truncate_chars(&cwd, 120)),
                 Level::Info,
+                None,
             );
             return;
         };
@@ -466,6 +519,7 @@ impl GlassBoxApp {
             Err(e) => self.notice(
                 format!("cannot serve {}: {e}", truncate_chars(&cwd, 120)),
                 Level::Warning,
+                None,
             ),
         }
     }
@@ -496,16 +550,15 @@ impl GlassBoxApp {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
             }
             UiAction::Hotkey(a) => self.apply_action(ctx, a),
-            UiAction::CycleQuality => {
-                self.quality = self.quality.next();
-                self.settings.quality = self.quality;
-                self.mark_settings_dirty();
-            }
-            UiAction::ToggleAbout => self.show_about = !self.show_about,
+            UiAction::CycleQuality => self.set_quality(self.quality.next()),
+            UiAction::SetQuality(q) => self.set_quality(q),
+            UiAction::ToggleAbout => self.settings_ui.toggle(),
+            UiAction::OpenSettingsAt(s) => self.settings_ui.open_at(s),
             UiAction::GoLive => {
                 self.timeline.go_live();
                 self.replay_cache = None;
             }
+            UiAction::ReplayFrom(seq) => self.timeline.start_replay(&self.model, seq),
             UiAction::FollowChanged(f) => {
                 self.settings.follow_newest_file = f;
                 self.mark_settings_dirty();
@@ -514,13 +567,49 @@ impl GlassBoxApp {
                 self.code.focus(&p);
                 self.files_selected = Some(p);
             }
+            // Until the clear flow with undo lands, clearing works as before.
+            UiAction::RequestClear => self.reset(),
+            UiAction::CopyText(text) => ctx.copy_text(text),
+            UiAction::SetDensity(d) => {
+                self.settings.density = d;
+                self.mark_settings_dirty();
+            }
+            UiAction::FocusPanel(p) => self.focus_panel = Some(p),
+            UiAction::SelectTool(id) => self.selected = Some(id),
+            UiAction::ClearSelection => self.selected = None,
+            UiAction::RetryPreview => self.open_preview(),
+            UiAction::SetZoom(z) => self.set_ui_scale(z),
+            // Declared for features that land later.
+            UiAction::ConfirmClear
+            | UiAction::UndoClear
+            | UiAction::ToggleDnd
+            | UiAction::JumpToTool(_)
+            | UiAction::PillClicked
+            | UiAction::DismissLoop(_) => {}
         }
     }
 
-    /// Non-drawing per-frame work: drain events, hotkeys, preview server, settings.
+    fn set_quality(&mut self, q: QualitySetting) {
+        self.quality = q;
+        self.settings.quality = q;
+        self.mark_settings_dirty();
+    }
+
+    /// Sets (and persists) the UI zoom; egui gets it at the start of the next frame.
+    fn set_ui_scale(&mut self, scale: f32) {
+        let scale = Settings::clamp_ui_scale((scale * 100.0).round() / 100.0);
+        if (scale - self.settings.ui_scale).abs() > f32::EPSILON {
+            self.settings.ui_scale = scale;
+            self.mark_settings_dirty();
+        }
+    }
+
+    /// Non-drawing per-frame work: drain events, hotkeys, preview server, settings. Starts the
+    /// frame's animation clock.
     fn pump(&mut self, ctx: &egui::Context) {
         self.wake_pending.store(false, Ordering::Release);
         let now = Instant::now();
+        self.clock.begin_frame(now, glassbox_core::now_ms());
         let mut n = 0usize;
         let mut focus = false;
         while n < MAX_DRAIN_PER_FRAME {
@@ -530,6 +619,10 @@ impl GlassBoxApp {
             n += 1;
             match msg {
                 UiMsg::Event(e) => {
+                    if !self.settings.seen_first_event && e.origin != Origin::Demo {
+                        self.settings.seen_first_event = true;
+                        self.mark_settings_dirty();
+                    }
                     self.model.push(*e);
                 }
                 UiMsg::Focus => focus = true,
@@ -541,7 +634,8 @@ impl GlassBoxApp {
         }
         self.stats.events(now, n);
         if !self.ingest.messages.is_empty() {
-            ctx.request_repaint();
+            // Backlog: keep draining at up to 60 fps.
+            self.clock.want_in(Duration::ZERO, Class::Typing);
         }
         if focus {
             Self::focus_window(ctx);
@@ -582,19 +676,16 @@ impl GlassBoxApp {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
                 self.save_settings_now();
             } else {
-                ctx.request_repaint_after(SAVE_DEBOUNCE);
+                self.clock.want(t + SAVE_DEBOUNCE, Class::Indicator);
             }
         }
-        while self
-            .notices
-            .front()
-            .is_some_and(|(_, _, t)| now.duration_since(*t) > NOTICE_TTL)
-        {
-            self.notices.pop_front();
-        }
+        self.toasts.expire(now);
+        // A window that is hidden gets no `ui` pass: hand the wants to egui now.
+        self.clock.flush(ctx);
     }
 
     fn local_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::gui_zoom::kb_shortcuts;
         let (f11, esc, fullscreen) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::F11),
@@ -604,6 +695,34 @@ impl GlassBoxApp {
         });
         if f11 || (esc && fullscreen) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+        }
+        // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
+        let zoom = ctx.input_mut(|i| {
+            if i.consume_shortcut(&kb_shortcuts::ZOOM_RESET) {
+                Some(None)
+            } else if i.consume_shortcut(&kb_shortcuts::ZOOM_IN)
+                || i.consume_shortcut(&kb_shortcuts::ZOOM_IN_SECONDARY)
+            {
+                Some(Some(ZOOM_STEP))
+            } else if i.consume_shortcut(&kb_shortcuts::ZOOM_OUT) {
+                Some(Some(-ZOOM_STEP))
+            } else {
+                None
+            }
+        });
+        match zoom {
+            Some(Some(step)) => self.set_ui_scale(self.settings.ui_scale + step),
+            Some(None) => self.set_ui_scale(1.0),
+            None => {}
+        }
+        let debug = ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::D,
+            )
+        });
+        if debug {
+            self.status.toggle_debug();
         }
         let pressed: Vec<HotkeyAction> = ctx.input(|i| {
             if !(i.modifiers.ctrl || i.modifiers.command) || !i.modifiers.alt {
@@ -630,218 +749,67 @@ impl GlassBoxApp {
         }
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui, rect: Rect) {
-        let opacity = self.panel_opacity();
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            theme::with_opacity(theme::BG, opacity),
-        );
-        painter.line_segment(
-            [
-                rect.left_top() + vec2(0.0, 0.5),
-                rect.right_top() + vec2(0.0, 0.5),
-            ],
-            Stroke::new(1.0, theme::with_opacity(theme::BORDER, opacity.max(0.6))),
-        );
-        let inner = rect.shrink2(vec2(theme::GAP + 2.0, 0.0));
-        if inner.width() < 40.0 {
-            return;
-        }
-        let now = Instant::now();
-        let font = theme::caption();
-        let y = rect.center().y;
-        let clip = painter.with_clip_rect(rect);
-
-        // Left: connection, then throughput (dropped first when narrow).
-        let mut left: Vec<(String, Color32, &str)> = Vec::new();
-        match (&self.ipc.error, &self.ipc.stats) {
-            (Some(e), _) => left.push((
-                format!(
-                    "{}  Not connected: {}",
-                    theme::icon::WARNING,
-                    truncate_chars(e, 80)
-                ),
-                theme::ERR,
-                "The local IPC endpoint could not be opened",
-            )),
-            (None, Some(s)) => left.push((
-                format!(
-                    "{}  Listening · {} received",
-                    theme::icon::PLUGS_CONNECTED,
-                    human_count(s.received.load(Ordering::Relaxed))
-                ),
-                theme::DIM,
-                "Local IPC endpoint is open",
-            )),
-            (None, None) => left.push((
-                format!("{}  Listening", theme::icon::PLUGS_CONNECTED),
-                theme::DIM,
-                "Local IPC endpoint",
-            )),
-        }
-        left.push((
-            format!(
-                "{}  {} ev/s",
-                theme::icon::LIGHTNING,
-                self.stats.events_per_sec(now)
-            ),
-            theme::FAINT,
-            "Events per second",
-        ));
-        if let Some(ram) = self.stats.ram {
-            #[allow(clippy::cast_precision_loss)]
-            let mb = ram as f64 / (1024.0 * 1024.0);
-            left.push((
-                format!("{}  {mb:.0} MB", theme::icon::MEMORY),
-                theme::FAINT,
-                "Memory in use",
-            ));
-        }
-        if let Some(o) = &self.otel {
-            left.push((
-                format!(
-                    "{}  usage :{} · {}",
-                    theme::icon::COINS,
-                    o.port(),
-                    o.stats().accepted.load(Ordering::Relaxed)
-                ),
-                theme::FAINT,
-                "Usage receiver (OTLP)",
-            ));
-        }
-        if let Some(p) = &self.preview {
-            left.push((
-                format!("{}  preview :{}", theme::icon::BROWSER, p.port()),
-                theme::FAINT,
-                "Local preview server",
-            ));
-        }
-
-        // Right: the newest notice, else a hotkey hint (only when there is room).
-        let right = if let Some((text, level, _)) = self
-            .notices
-            .iter()
-            .rev()
-            .find(|(_, l, _)| matches!(l, Level::Info | Level::Success))
-        {
-            Some((text.clone(), activity::level_color(*level)))
-        } else if inner.width() >= 1100.0 {
-            Some((
-                "Ctrl+Alt+H  HUD   ·   Ctrl+Alt+G  pin   ·   Ctrl+Alt+P  preview".to_string(),
-                theme::FAINT,
-            ))
-        } else {
-            None
+    /// Applies Reduce Motion and the UI zoom to egui when they changed.
+    fn apply_motion_and_zoom(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        let reduce = match self.settings.reduce_motion {
+            ReduceMotionSetting::Auto => self.os_motion.reduced(now),
+            ReduceMotionSetting::On => true,
+            ReduceMotionSetting::Off => false,
         };
-        let right_g = right.map(|(t, c)| (clip.layout_no_wrap(t, font.clone(), c), c));
-        let right_w = right_g
-            .as_ref()
-            .map_or(0.0, |(g, _)| g.size().x.min(inner.width() * 0.5));
-
-        let mut x = inner.min.x;
-        let limit = inner.max.x - right_w - if right_w > 0.0 { 16.0 } else { 0.0 };
-        for (i, (text, color, tip)) in left.into_iter().enumerate() {
-            let g = clip.layout_no_wrap(text, font.clone(), color);
-            let w = g.size().x;
-            if x + w > limit && i > 0 {
-                break;
-            }
-            let r = Rect::from_min_size(
-                pos2(x, rect.min.y),
-                vec2(w.min(limit - x).max(0.0), rect.height()),
-            );
-            clip.with_clip_rect(r)
-                .galley(pos2(x, y - g.size().y / 2.0), g, color);
-            let _ = ui
-                .interact(r, ui.scope_id().with(("status", i)), egui::Sense::hover())
-                .on_hover_text(tip);
-            x += w + 18.0;
+        if self.reduce_applied != Some(reduce) {
+            let t = if reduce {
+                0.0
+            } else {
+                motion::FAST.as_secs_f32()
+            };
+            ctx.all_styles_mut(|s| s.animation_time = t);
+            self.reduce_applied = Some(reduce);
         }
-        if let Some((g, c)) = right_g {
-            let w = g.size().x;
-            let r = Rect::from_min_max(
-                pos2(inner.max.x - right_w, rect.min.y),
-                pos2(inner.max.x, rect.max.y),
-            );
-            clip.with_clip_rect(r).galley(
-                pos2(inner.max.x - w.min(right_w), y - g.size().y / 2.0),
-                g,
-                c,
-            );
+        // Not while a slider is dragged: the UI would rescale under the pointer.
+        let scale = self.settings.ui_scale;
+        if (scale - self.zoom_applied).abs() > f32::EPSILON && !ctx.egui_is_using_pointer() {
+            ctx.set_zoom_factor(scale);
+            self.zoom_applied = scale;
         }
+        reduce
     }
 
-    /// The 3D scene panel. Returns true if it needs another frame (animation).
-    #[allow(clippy::too_many_arguments)]
-    fn viewport_ui(
-        viewport: &mut Option<Viewport>,
-        quality: QualitySetting,
-        see_through: bool,
-        ui: &mut egui::Ui,
-        content: Rect,
-        bar: Rect,
-        view: &Model,
-        animate: bool,
-        now_ms: u64,
-    ) -> bool {
-        let n = view.scene().len();
-        if n > 0 {
-            let meta = if n == 1 {
-                "1 object".to_owned()
-            } else {
-                format!("{} objects", human_count(n as u64))
-            };
-            crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+    /// The one-time hint to zoom on very wide screens (never in headless renders, whose screen
+    /// is not real). That it was offered is saved, so it never comes back.
+    fn maybe_hint_zoom(&mut self, logical_width: f32) {
+        if self.settings.zoom_hint_shown
+            || self.headless
+            || !wants_zoom_hint(logical_width, self.settings.ui_scale)
+        {
+            return;
         }
-        // Inset so the 3D image keeps the card's rounded bottom corners visible.
-        let inner = Rect::from_min_max(content.min + vec2(1.0, 0.0), content.max - vec2(1.0, 1.0));
-        if inner.width() < 8.0 || inner.height() < 8.0 {
-            return false;
+        self.settings.zoom_hint_shown = true;
+        self.mark_settings_dirty();
+        self.notice(
+            "This is a very wide screen: zoom in to make text easier to read?",
+            Level::Info,
+            Some(NoticeAction::SetZoom(ZOOM_HINT_SCALE)),
+        );
+    }
+
+    fn status_cx(&self, now: Instant) -> StatusCx<'_> {
+        StatusCx {
+            ipc_error: self.ipc.error.as_deref(),
+            received: self
+                .ipc
+                .stats
+                .as_ref()
+                .map(|s| s.received.load(Ordering::Relaxed)),
+            ev_per_s: self.stats.events_per_sec(now),
+            ram: self.stats.ram,
+            usage: self
+                .otel
+                .as_ref()
+                .map(|o| (o.port(), o.stats().accepted.load(Ordering::Relaxed))),
+            preview_port: self.preview.as_ref().map(PreviewServer::port),
+            notice: self.toasts.status_line(),
+            opacity: self.panel_opacity(),
         }
-        let painter = ui.painter_at(content);
-        let Some(vp) = viewport else {
-            theme::empty_state(
-                &painter,
-                content,
-                theme::icon::CUBE,
-                "3D view unavailable",
-                "The graphics device could not be used for 3D rendering.",
-            );
-            return false;
-        };
-        let opts = ViewportOptions {
-            quality: quality.to_viewport(),
-            now_ms,
-            animate,
-            show_grid: view.scene().grid().visible,
-            transparent_background: see_through,
-        };
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        child.set_clip_rect(inner.intersect(ui.clip_rect()));
-        let resp = vp.ui(&mut child, view.scene(), &opts);
-        if view.scene().is_empty() {
-            let card = Rect::from_center_size(
-                inner.center(),
-                vec2(inner.width().min(320.0), inner.height().min(110.0)),
-            );
-            if card.width() > 120.0 && card.height() > 60.0 {
-                painter.rect_filled(
-                    card,
-                    CornerRadius::same(10),
-                    theme::with_opacity(theme::PANEL, 0.86),
-                );
-            }
-            theme::empty_state(
-                &painter,
-                card,
-                theme::icon::CUBE,
-                "No 3D scene yet",
-                "Claude builds here with the scene_apply tool.",
-            );
-        }
-        resp.needs_repaint
     }
 
     /// HUD see-through is per-pixel (panel alpha) only when the surface supports it; otherwise
@@ -860,254 +828,43 @@ impl GlassBoxApp {
         }
     }
 
-    fn about_window(&mut self, ctx: &egui::Context) {
-        if !self.show_about {
-            return;
-        }
-        let mut open = true;
-        let mut usage_toggle = None;
-        let mut changed = false;
-        let screen = ctx.content_rect();
-        let width = (screen.width() - 32.0).clamp(240.0, 520.0);
-        let section = |ui: &mut egui::Ui, glyph: &str, title: &str| {
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(format!("{glyph}  {title}"))
-                    .size(theme::FONT_TITLE)
-                    .color(theme::TEXT),
-            );
-            ui.add_space(2.0);
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let cx = SettingsCx {
+            follow: self.code.follow,
+            hotkeys: &self.hotkeys,
+            endpoint: &self.ipc.endpoint,
+            gpu_name: &self.gpu_name,
+            fps: self.stats.fps(),
+            settings_path: &self.settings_path,
         };
-        let group = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(0x10, 0x13, 0x18))
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    add(ui);
-                });
-        };
-        egui::Window::new(format!("{}  Settings", theme::icon::GEAR_SIX))
-            .id(egui::Id::unique("glassbox_settings"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(width)
-            .max_width(width)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(screen.center())
-            .show(ctx, |ui| {
-                // Height follows the window: the content scrolls when it does not fit.
-                let body_h = (screen.height() - 110.0).max(60.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("about_scroll")
-                    .max_height(body_h)
-                    .min_scrolled_height(body_h.min(620.0))
-                    .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "GlassBox {}: a live window into what Claude is doing.",
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .color(theme::DIM),
-                    );
-
-                    section(ui, theme::icon::EYE, "Display");
-                    group(ui, &mut |ui| {
-                        if ui.checkbox(&mut self.code.follow, "Code panel follows the newest file").changed() {
-                            self.settings.follow_newest_file = self.code.follow;
-                            changed = true;
-                        }
-                        changed |= ui
-                            .checkbox(&mut self.settings.read_files_from_disk, "Read edited files from disk to show them in full (up to 2 MiB)")
-                            .changed();
-                    });
-
-                    section(ui, theme::icon::PICTURE_IN_PICTURE, "HUD overlay");
-                    group(ui, &mut |ui| {
-                        changed |= ui.checkbox(&mut self.settings.start_in_hud, "Start in HUD mode").changed();
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.settings.hud_opacity, Settings::MIN_HUD_OPACITY..=1.0).text("Opacity"))
-                            .changed();
-                    });
-
-                    section(ui, theme::icon::CUBE, "Graphics");
-                    group(ui, &mut |ui| {
-                        egui::ComboBox::from_label("Graphics API (applies at next start)")
-                            .selected_text(self.settings.graphics.label())
-                            .show_ui(ui, |ui| {
-                                for g in [
-                                    crate::settings::GraphicsSetting::Auto,
-                                    crate::settings::GraphicsSetting::OpenGl,
-                                    crate::settings::GraphicsSetting::Native,
-                                ] {
-                                    changed |= ui.selectable_value(&mut self.settings.graphics, g, g.label()).changed();
-                                }
-                            });
-                        ui.label(
-                            egui::RichText::new("Auto uses OpenGL on Windows and Linux (lowest memory) and Metal on macOS.")
-                                .size(theme::FONT_CAPTION)
-                                .color(theme::FAINT),
-                        );
-                    });
-
-                    section(ui, theme::icon::COINS, "Token and cost usage");
-                    group(ui, &mut |ui| {
-                        let mut usage = self.settings.usage_receiver_enabled;
-                        if ui.checkbox(&mut usage, "Usage receiver (OTLP/HTTP JSON on 127.0.0.1:4318)").changed() {
-                            usage_toggle = Some(usage);
-                        }
-                        ui.label(egui::RichText::new("Then start Claude Code with:").size(theme::FONT_SMALL).color(theme::DIM));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "CLAUDE_CODE_ENABLE_TELEMETRY=1\nOTEL_LOGS_EXPORTER=otlp\nOTEL_EXPORTER_OTLP_PROTOCOL=http/json\nOTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318",
-                                )
-                                .monospace()
-                                .size(theme::FONT_SMALL),
-                            )
-                            .selectable(true),
-                        );
-                    });
-
-                    section(ui, theme::icon::LIGHTNING, "Shortcuts");
-                    group(ui, &mut |ui| {
-                        egui::Grid::new("hotkeys_grid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                            for a in HotkeyAction::ALL {
-                                ui.label(egui::RichText::new(a.binding()).monospace().size(theme::FONT_SMALL).color(theme::ACCENT));
-                                let state = if self.hotkeys.is_registered(a) { "" } else { "  (unavailable)" };
-                                ui.label(format!("{}{state}", a.description()));
-                                ui.end_row();
-                            }
-                            ui.label(egui::RichText::new("F11").monospace().size(theme::FONT_SMALL).color(theme::ACCENT));
-                            ui.label("Fullscreen (Esc leaves it)");
-                            ui.end_row();
-                        });
-                        ui.label(
-                            egui::RichText::new("Ctrl+Alt shortcuts work system-wide, even when GlassBox is not focused.")
-                                .size(theme::FONT_CAPTION)
-                                .color(theme::FAINT),
-                        );
-                    });
-
-                    section(ui, theme::icon::INFO, "What GlassBox can and cannot see");
-                    group(ui, &mut |ui| {
-                        for line in [
-                            "Claude Desktop chat prose is not visible; only tool calls are, and they arrive when complete.",
-                            "Claude Code shows prompts, tool calls, file edits, shell output and subagents as hooks fire; hooks run asynchronously, so events can lag by a moment.",
-                            "After an Edit, the full file is shown only if it is readable from disk (otherwise only the edited snippets).",
-                            "The 3D view shows only what Claude sends through the GlassBox scene_apply tool.",
-                            "Proxied MCP servers show their JSON-RPC traffic, not what the server does internally.",
-                            "Everything stays on this machine: no network calls except the localhost preview and usage receiver.",
-                        ] {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("•").color(theme::FAINT));
-                                ui.label(egui::RichText::new(line).size(theme::FONT_SMALL).color(theme::DIM));
-                            });
-                        }
-                    });
-
-                    section(ui, theme::icon::GAUGE, "Diagnostics");
-                    group(ui, &mut |ui| {
-                        let diag = format!(
-                            "IPC endpoint: {}\nGraphics adapter: {}\nFrame rate: {} fps\nSettings file: {}",
-                            self.ipc.endpoint,
-                            self.gpu_name,
-                            self.stats.fps(),
-                            self.settings_path.display()
-                        );
-                        ui.add(egui::Label::new(egui::RichText::new(diag).size(theme::FONT_SMALL).color(theme::DIM)).selectable(true));
-                    });
-                    ui.add_space(6.0);
-                });
-            });
-        if changed {
-            self.read_files
-                .store(self.settings.read_files_from_disk, Ordering::Relaxed);
-            self.settings = self.settings.clone().sanitized();
-            self.mark_settings_dirty();
-        }
-        if let Some(on) = usage_toggle {
-            self.settings.usage_receiver_enabled = on;
-            self.set_usage_receiver(on);
-            self.mark_settings_dirty();
-        }
-        if !open {
-            self.show_about = false;
+        let actions = crate::settings_ui::settings_window(
+            ctx,
+            &mut self.settings_ui,
+            &mut self.settings,
+            &cx,
+        );
+        for a in actions {
+            match a {
+                SettingsAction::Changed => {
+                    self.read_files
+                        .store(self.settings.read_files_from_disk, Ordering::Relaxed);
+                    self.settings = self.settings.clone().sanitized();
+                    self.mark_settings_dirty();
+                }
+                SettingsAction::Follow(f) => self.code.follow = f,
+                SettingsAction::UsageReceiver(on) => {
+                    self.settings.usage_receiver_enabled = on;
+                    self.set_usage_receiver(on);
+                    self.mark_settings_dirty();
+                }
+            }
         }
     }
+}
 
-    /// Warnings and errors as toasts in the bottom-right corner of `area` (newest at the bottom),
-    /// so they are seen even when the status bar is hidden on small windows.
-    fn toasts(&self, ui: &egui::Ui, area: Rect) {
-        let now = Instant::now();
-        let mut y = area.max.y - 10.0;
-        let width = (area.width() - 20.0).clamp(120.0, 380.0);
-        let painter = ui.painter_at(area);
-        for (text, level, at) in self
-            .notices
-            .iter()
-            .rev()
-            .filter(|(_, l, _)| matches!(l, Level::Warning | Level::Error))
-            .take(3)
-        {
-            let age = now.duration_since(*at).as_secs_f32();
-            let ttl = NOTICE_TTL.as_secs_f32();
-            let alpha = ((ttl - age) / 0.6).clamp(0.0, 1.0) * (age / 0.15).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
-            }
-            let c = activity::level_color(*level);
-            let glyph = if *level == Level::Error {
-                theme::icon::X_CIRCLE
-            } else {
-                theme::icon::WARNING
-            };
-            let galley = painter.layout(
-                text.clone(),
-                theme::small(),
-                theme::TEXT.gamma_multiply(alpha),
-                width - 44.0,
-            );
-            let h = galley.size().y + 18.0;
-            let r = Rect::from_min_max(
-                pos2(area.max.x - 10.0 - width, y - h),
-                pos2(area.max.x - 10.0, y),
-            );
-            if r.min.y < area.min.y {
-                break;
-            }
-            let shadow = egui::Shadow {
-                offset: [0, 4],
-                blur: 16,
-                spread: 0,
-                color: Color32::from_black_alpha((110.0 * alpha) as u8),
-            };
-            painter.add(shadow.as_shape(r, CornerRadius::same(8)));
-            painter.rect_filled(
-                r,
-                CornerRadius::same(8),
-                theme::SURFACE_2.gamma_multiply(alpha),
-            );
-            painter.rect_stroke(
-                r,
-                CornerRadius::same(8),
-                Stroke::new(1.0, c.gamma_multiply(0.5 * alpha)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                pos2(r.min.x + 16.0, r.min.y + 9.0 + 7.0),
-                egui::Align2::CENTER_CENTER,
-                glyph,
-                theme::icon_font(),
-                c.gamma_multiply(alpha),
-            );
-            painter.galley(pos2(r.min.x + 32.0, r.min.y + 9.0), galley, theme::TEXT);
-            y = r.min.y - 8.0;
-        }
-    }
+/// True when a screen `logical_width` points wide at `ui_scale` deserves the zoom hint.
+fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
+    logical_width > ZOOM_HINT_WIDTH && ui_scale < ZOOM_HINT_SCALE
 }
 
 /// Working directory of the selected session (or the most recently active one).
@@ -1158,6 +915,7 @@ impl eframe::App for GlassBoxApp {
         self.last_frame_at = Some(now);
         self.stats.frame(now);
         self.local_shortcuts(&ctx);
+        let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
 
         // Replay playback.
         if self.timeline.playing {
@@ -1172,6 +930,7 @@ impl eframe::App for GlassBoxApp {
         }
 
         let full = ui.max_rect();
+        self.maybe_hint_zoom(full.width());
         let window_alpha = (self.hud && !self.transparent_surface)
             .then(|| crate::window_alpha::alpha_for(self.settings.hud_opacity));
         self.window_alpha.apply(frame, window_alpha);
@@ -1205,11 +964,20 @@ impl eframe::App for GlassBoxApp {
         // Take the replay model out so panels can borrow it alongside `&mut self` views.
         let replay = self.replay_cache.take();
         let replay_seq = replay.as_ref().map(|(s, _)| *s);
-        let mut needs_repaint = false;
-        let mut repaint_after: Option<Duration> = None;
         let mut actions: Vec<UiAction> = Vec::new();
+        // The live dot on the logo turns idle LIVE_WINDOW after the last event.
+        if let Some(t) = self.last_event_at
+            && now.duration_since(t) < LIVE_WINDOW
+        {
+            self.clock.want(t + LIVE_WINDOW, Class::Indicator);
+        }
+        if status_h > 0.0 {
+            self.status.ui(ui, status_rect, &self.status_cx(now));
+        }
         {
             let view: &Model = replay.as_ref().map_or(&self.model, |(_, m)| m);
+            let opacity = self.panel_opacity();
+            let see_through = self.see_through_panels();
             let info = HeaderInfo {
                 ipc_error: self.ipc.error.is_some(),
                 last_event_at: self.last_event_at,
@@ -1220,7 +988,7 @@ impl eframe::App for GlassBoxApp {
                 preview_available: self.model.preview().is_some()
                     || session_cwd(&self.model, self.session_filter.as_ref()).is_some(),
                 now_ms,
-                opacity: self.panel_opacity(),
+                opacity,
                 fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
             };
             if header_h > 0.0 {
@@ -1233,11 +1001,39 @@ impl eframe::App for GlassBoxApp {
                     &mut actions,
                 );
             }
-            if status_h > 0.0 {
-                self.status_bar(ui, status_rect);
-            }
+            let mut fx = FrameCtx {
+                now_ms,
+                time_s: ui.input(|i| i.time),
+                clock: &mut self.clock,
+                reduce_motion,
+                last_event_at: self.last_event_at,
+                density: self.settings.density,
+                opacity,
+                selected: self.selected.as_deref(),
+                actions: &mut actions,
+            };
 
-            if central.width() > 40.0 && central.height() > 40.0 {
+            let onboarding = !self.settings.seen_first_event
+                && self.model.sessions().is_empty()
+                && replay_seq.is_none()
+                && onboarding::show(
+                    ui,
+                    central,
+                    &OnboardingInputs {
+                        ipc_ok: self.ipc.error.is_none(),
+                        events_seen: self.last_event_at.is_some(),
+                        hooks_hint: (),
+                        mcp_seen: self
+                            .model
+                            .events()
+                            .iter()
+                            .any(|e| e.origin == Origin::McpClient),
+                        usage_seen: self.model.usage().requests > 0,
+                        otel_enabled: self.otel.is_some(),
+                    },
+                    &mut fx,
+                );
+            if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
                 let input = LayoutInput {
                     width: central.width(),
                     height: central.height(),
@@ -1248,15 +1044,19 @@ impl eframe::App for GlassBoxApp {
                 };
                 let lay = layout::compute(&input, self.prev_orientation);
                 self.prev_orientation = Some(lay.orientation);
-                let opacity = self.panel_opacity();
                 let filter = self.session_filter.clone();
                 self.tabs.observe(view, now_ms);
-                let see_through = self.see_through_panels();
                 let to_rect = |r: layout::Rect| {
                     Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h))
                         .intersect(central)
                 };
                 for slot in &lay.slots {
+                    if let Some(p) = self.focus_panel
+                        && slot.panels.contains(&p)
+                    {
+                        self.tabs.pick(slot, p);
+                        self.focus_panel = None;
+                    }
                     let rect = to_rect(slot.rect);
                     if !rect.is_positive() || rect.width() < 8.0 || rect.height() < 8.0 {
                         continue;
@@ -1275,44 +1075,35 @@ impl eframe::App for GlassBoxApp {
                     }
                     match active {
                         PanelId::Code => {
-                            if let Some(f) =
-                                self.code.ui(ui, content, bar, view, replay_seq.is_some())
-                            {
-                                actions.push(UiAction::FollowChanged(f));
-                            }
-                            needs_repaint |= self.code.animating();
+                            self.code
+                                .ui(ui, content, bar, view, replay_seq.is_some(), &mut fx);
                         }
                         PanelId::Activity => {
-                            let spinning = self.activity.ui(
+                            self.activity.ui(
                                 ui,
                                 content,
                                 bar,
                                 view,
                                 filter.as_ref(),
                                 replay_seq,
-                                now_ms,
+                                &mut fx,
                             );
-                            if spinning {
-                                repaint_after = Some(Duration::from_millis(100));
-                            }
                         }
                         PanelId::Terminal => {
-                            panels::terminal_ui(ui, content, bar, view, filter.as_ref());
+                            panels::terminal_ui(ui, content, bar, view, filter.as_ref(), &mut fx);
                         }
                         PanelId::Files => {
-                            if let Some(p) = panels::files_ui(
+                            panels::files_ui(
                                 ui,
                                 content,
                                 bar,
                                 view,
                                 self.files_selected.as_deref(),
-                                now_ms,
-                            ) {
-                                actions.push(UiAction::FocusFile(p));
-                            }
+                                &mut fx,
+                            );
                         }
                         PanelId::Viewport => {
-                            needs_repaint |= Self::viewport_ui(
+                            scene_panel::ui(
                                 &mut self.viewport,
                                 self.quality,
                                 see_through,
@@ -1321,7 +1112,7 @@ impl eframe::App for GlassBoxApp {
                                 bar,
                                 view,
                                 replay_seq.is_none(),
-                                now_ms,
+                                &mut fx,
                             );
                         }
                         PanelId::Timeline => {}
@@ -1330,39 +1121,27 @@ impl eframe::App for GlassBoxApp {
                 if let Some(r) = lay.timeline {
                     let rect = to_rect(r);
                     if rect.is_positive() {
-                        let out = self.timeline.ui(ui, rect, &self.model, now_ms, opacity);
-                        if out.animate {
-                            repaint_after = Some(Duration::from_millis(33));
-                        }
+                        self.timeline.ui(ui, rect, &self.model, &mut fx);
                     }
                 }
+                // A panel to focus that is not on screen at this size: forget it.
+                self.focus_panel = None;
             }
             self.activity.detail_window(&ctx, view);
+            let clicked = self.toasts.ui(ui, central, &mut fx);
+            fx.actions.extend(clicked);
+            self.status.overlay(ui, full, self.stats.fps(), &fx);
         }
         self.replay_cache = replay;
+        if !actions.is_empty() {
+            // Applied after drawing: show their effect in a follow-up frame.
+            self.clock.want_in(Duration::ZERO, Class::Arrival);
+        }
         for a in actions {
             self.apply_ui_action(&ctx, a);
         }
-        self.about_window(&ctx);
-        self.toasts(ui, central);
-        if self.notices.iter().any(|(_, l, t)| {
-            matches!(l, Level::Warning | Level::Error) && now.duration_since(*t) < NOTICE_TTL
-        }) {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
-
-        if needs_repaint {
-            ctx.request_repaint();
-        }
-        if let Some(d) = repaint_after {
-            ctx.request_repaint_after(d);
-        }
-        if let Some(t) = self.last_event_at {
-            let since = now.duration_since(t);
-            if since < LIVE_WINDOW {
-                ctx.request_repaint_after(LIVE_WINDOW - since + Duration::from_millis(50));
-            }
-        }
+        self.settings_window(&ctx);
+        self.clock.flush(&ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1411,12 +1190,37 @@ impl GlassBoxApp {
     }
 
     pub(crate) fn test_open_settings(&mut self) {
-        self.show_about = true;
+        self.settings_ui.open = true;
     }
 
     /// Test hook: posts a notice (as if something failed).
     pub(crate) fn test_notice(&mut self, text: &str, level: Level) {
-        self.notice(text.to_owned(), level);
+        self.notice(text.to_owned(), level, None);
+    }
+
+    /// Test hook: posts a notice with a toast button.
+    pub(crate) fn test_notice_with(
+        &mut self,
+        text: &str,
+        level: Level,
+        action: Option<NoticeAction>,
+    ) {
+        self.notice(text.to_owned(), level, action);
+    }
+
+    /// Test hook: applies a UI action as if a panel had asked for it.
+    pub(crate) fn test_apply(&mut self, ctx: &egui::Context, action: UiAction) {
+        self.apply_ui_action(ctx, action);
+    }
+
+    /// Test hook: the animation frame wanted so far (`None`: the app is idle).
+    pub(crate) fn test_pending_frame(&self) -> Option<(Instant, Class)> {
+        self.clock.pending()
+    }
+
+    /// Test hook: the UI zoom as handed to egui.
+    pub(crate) fn test_zoom_applied(&self) -> f32 {
+        self.zoom_applied
     }
 
     /// Test hook: number of events folded into the model.
@@ -1434,5 +1238,12 @@ mod tests {
         assert_eq!(human_count(999), "999");
         assert_eq!(human_count(1234), "1.2k");
         assert_eq!(human_count(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn zoom_hint_only_on_very_wide_unzoomed_screens() {
+        assert!(wants_zoom_hint(3840.0, 1.0));
+        assert!(!wants_zoom_hint(2560.0, 1.0), "a QHD screen is fine");
+        assert!(!wants_zoom_hint(3840.0, 1.3), "already zoomed");
     }
 }

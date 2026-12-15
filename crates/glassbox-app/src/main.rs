@@ -7,20 +7,33 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod actions;
 mod activity;
 mod app;
 mod args;
+mod attention;
 mod chrome;
 mod code_panel;
+mod glance;
 mod header;
 mod hlcache;
 mod hotkeys;
+mod hud;
 mod ingest;
+mod inspector;
+mod md;
+mod motion;
+mod onboarding;
 mod otel;
 mod panels;
+mod plan;
 mod preview;
+mod scene_panel;
 mod settings;
+mod settings_ui;
+mod status;
 mod theme;
+mod toasts;
 mod typing;
 mod window_alpha;
 
