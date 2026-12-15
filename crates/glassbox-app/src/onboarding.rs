@@ -52,12 +52,7 @@ pub struct OnboardingInputs {
 pub struct OnboardingOut {
     /// It took the space (the app then skips the panel layout).
     pub shown: bool,
-    /// The user chose "I'll do it later": the app should persist `seen_first_event`. Until it
-    /// does, the card stays hidden for the rest of this run.
-    #[allow(
-        dead_code,
-        reason = "app.rs persists it as settings.seen_first_event in a later pass"
-    )]
+    /// The user chose "I'll do it later": the app persists it as `seen_first_event`.
     pub dismissed: bool,
 }
 
@@ -131,7 +126,7 @@ const PLAY_COPIED: &str = "Copied \u{b7} run it in a terminal";
 const PLAY_TIP: &str = "Copies `glassbox demo` to the clipboard. Run it in a terminal to stream \
                         a scripted session into GlassBox.";
 const LATER: &str = "I'll do it later";
-const LATER_TIP: &str = "Hide this until GlassBox restarts.";
+const LATER_TIP: &str = "Hide this. GlassBox opens straight to the panels from now on.";
 const TIP: &str = "Tip: hover any icon to see its shortcut";
 
 // ---------------------------------------------------------------------------------------------
@@ -520,12 +515,6 @@ impl Memory {
 
 // ---------------------------------------------------------------------------------------------
 // Drawing
-
-/// Draws onboarding into `rect`. Returns true when it took the space (the app then skips the
-/// panel layout).
-pub fn show(ui: &mut egui::Ui, rect: Rect, inputs: &OnboardingInputs, fx: &mut FrameCtx) -> bool {
-    run(ui, rect, inputs, fx).shown
-}
 
 /// Draws onboarding into `rect`: the welcome card centred over skeleton panels, or only the
 /// checklist text when `rect` is under 320×240 or the card does not fit.
@@ -1016,7 +1005,10 @@ fn card(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) -> bool
     };
 
     let card = Rect::from_center_size(rect.center(), plan.size);
-    skeleton(&painter, rect, card, cx.opacity);
+    // While fading out the real panels are already laid out underneath: no placeholder panels.
+    if cx.interactive {
+        skeleton(&painter, rect, card, cx.opacity);
+    }
     painter.add(theme::ELEV_OVERLAY.as_shape(card, CornerRadius::same(theme::ROUNDING)));
     theme::card(&painter, card, cx.opacity.max(0.9));
 

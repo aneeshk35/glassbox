@@ -4194,6 +4194,10 @@ fn onboarding_card_renders() {
         h.step();
     }
     assert!(h.query_by_label("Watch Claude work").is_none(), "dismissed");
+    assert!(
+        h.state().test_settings().seen_first_event,
+        "the dismissal is saved, so the card stays away after a restart"
+    );
     save(&mut h, "onboarding_dismissed");
 }
 
@@ -4206,7 +4210,21 @@ fn onboarding_card_leaves_when_the_demo_starts() {
     let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
     h.step();
     assert!(h.query_by_label("Watch Claude work").is_some());
-    play_demo(&mut h, Scenario::Code, 2);
+    // The first session's arrival starts the fade: the panels are laid out under the card.
+    let mut steps = demo_steps(Scenario::Code).into_iter();
+    let first = steps.next().expect("the demo has steps");
+    h.state().test_send(first.envelope);
+    wait_ingest(&mut h);
+    assert!(
+        h.query_by_label("Watch Claude work").is_some(),
+        "the card fades out rather than vanishing"
+    );
+    save(&mut h, "onboarding_fading_over_panels");
+    assert!(
+        h.query_by_label_contains("Follow").is_some(),
+        "the panels are already there under the fading card"
+    );
+    play_steps(&mut h, steps.collect(), 2);
     assert!(
         h.query_by_label("Watch Claude work").is_none(),
         "the card is gone once the demo starts"

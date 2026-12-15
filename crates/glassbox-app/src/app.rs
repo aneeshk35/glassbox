@@ -320,6 +320,8 @@ pub struct GlassBoxApp {
     undo_limit: usize,
     /// The "clear everything?" dialog is open.
     clear_confirm: bool,
+    /// Onboarding drew last frame (it keeps drawing while it fades out).
+    onboarding_live: bool,
     /// Test hook: how far the app's clock runs ahead of the real one.
     #[cfg(test)]
     test_skew: Duration,
@@ -480,6 +482,7 @@ impl GlassBoxApp {
             undo: None,
             undo_limit: UNDO_CLEAR_MAX_BYTES,
             clear_confirm: false,
+            onboarding_live: false,
             #[cfg(test)]
             test_skew: Duration::ZERO,
             #[cfg(test)]
@@ -1949,27 +1952,37 @@ impl eframe::App for GlassBoxApp {
                         central.min.y = (central.min.y + used + margin).min(central.max.y);
                     }
 
-                    let onboarding = !self.settings.seen_first_event
-                        && self.model.sessions().is_empty()
-                        && replay_seq.is_none()
-                        && onboarding::show(
-                            ui,
-                            central,
-                            &OnboardingInputs {
-                                ipc_ok: self.ipc.error.is_none(),
-                                ipc_error: self.ipc.error.clone(),
-                                events_seen: self.last_event_at.is_some(),
-                                hooks_hint: (),
-                                mcp_seen: self
-                                    .model
-                                    .events()
-                                    .iter()
-                                    .any(|e| e.origin == Origin::McpClient),
-                                usage_seen: self.model.usage().requests > 0,
-                                otel_enabled: self.otel.is_some(),
-                            },
-                            &mut fx,
-                        );
+                    // Onboarding shows until the first session (or a dismissal), then fades out
+                    // over the panels rather than vanishing.
+                    let empty = self.model.sessions().is_empty();
+                    let onboarding_on = replay_seq.is_none()
+                        && (self.onboarding_live || (!self.settings.seen_first_event && empty));
+                    // (Only built while onboarding shows: it scans the events.)
+                    let onboarding_inputs = onboarding_on.then(|| OnboardingInputs {
+                        ipc_ok: self.ipc.error.is_none(),
+                        ipc_error: self.ipc.error.clone(),
+                        events_seen: self.last_event_at.is_some(),
+                        hooks_hint: (),
+                        mcp_seen: self
+                            .model
+                            .events()
+                            .iter()
+                            .any(|e| e.origin == Origin::McpClient),
+                        usage_seen: self.model.usage().requests > 0,
+                        otel_enabled: self.otel.is_some(),
+                    });
+                    let mut onboarding = false;
+                    if let Some(inputs) = onboarding_inputs.as_ref().filter(|_| empty) {
+                        let out = onboarding::run(ui, central, inputs, &mut fx);
+                        onboarding = out.shown;
+                        self.onboarding_live = out.shown;
+                        // "I'll do it later": onboarding stays away from now on, not just
+                        // for this run (fields only: `fx` holds the clock).
+                        if out.dismissed && !self.settings.seen_first_event {
+                            self.settings.seen_first_event = true;
+                            self.settings_dirty = Some(Instant::now());
+                        }
+                    }
                     if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
                         // The selected call's inspector: a column on the right of wide windows,
                         // a pane along the bottom of tall ones, else in place of the feed.
@@ -2181,6 +2194,11 @@ impl eframe::App for GlassBoxApp {
                             .selection_keys(&ctx, view, fx.selected, blocked, fx.actions);
                         // A panel to focus that is not on screen at this size: forget it.
                         self.focus_panel = None;
+                    }
+                    if let Some(inputs) = onboarding_inputs.as_ref().filter(|_| !empty) {
+                        // The first session arrived: the card fades out over the panels.
+                        let out = onboarding::run(ui, central, inputs, &mut fx);
+                        self.onboarding_live = out.shown;
                     }
                     let clicked = self.toasts.ui(ui, central, &mut fx);
                     fx.actions.extend(clicked);
