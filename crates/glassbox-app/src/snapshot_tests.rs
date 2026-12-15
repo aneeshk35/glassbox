@@ -9,8 +9,8 @@ use crate::app::{GlassBoxApp, StartOptions};
 use crate::settings::{QualitySetting, Settings};
 use egui::vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
-use glassbox_cli::demo::{DemoOptions, Scenario, build_timeline};
+use egui_kittest::kittest::{NodeT, Queryable};
+use glassbox_cli::demo::{DemoOptions, Scenario, Step, build_timeline};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -236,9 +236,19 @@ fn wait_ingest(h: &mut Harness<'static, GlassBoxApp>) {
 /// Plays the scripted demo into the app, stepping simulated frames between batches so typing and
 /// build-out animations progress.
 fn play_demo(h: &mut Harness<'static, GlassBoxApp>, scenario: Scenario, frames_per_step: usize) {
+    play_steps(h, demo_steps(scenario), frames_per_step);
+}
+
+/// The scripted demo's steps for `scenario`.
+fn demo_steps(scenario: Scenario) -> Vec<Step> {
     let mut opts = DemoOptions::new(scenario);
     opts.session_id = "demo-snapshot".into();
-    for step in build_timeline(&opts) {
+    build_timeline(&opts)
+}
+
+/// Plays demo steps into the app (see [`play_demo`]).
+fn play_steps(h: &mut Harness<'static, GlassBoxApp>, steps: Vec<Step>, frames_per_step: usize) {
+    for step in steps {
         h.state().test_send(step.envelope);
         if step.delay_ms > 200 {
             wait_ingest(h);
@@ -336,7 +346,9 @@ fn survives_resize_storm() {
     save(&mut h, "after_resize_storm");
 }
 
-/// Each demo scenario alone renders (exercises empty panels next to populated ones).
+/// Each demo scenario alone renders (exercises empty panels next to populated ones). The agents
+/// scenario is also captured mid-permission: the state pill turns amber, says what needs
+/// permission and stays visible (compact on tiny windows) at every window shape.
 #[test]
 fn renders_each_scenario() {
     let _gpu = gpu_lock();
@@ -344,13 +356,131 @@ fn renders_each_scenario() {
     for (sc, name) in [
         (Scenario::Code, "scenario_code"),
         (Scenario::City, "scenario_city"),
-        (Scenario::Agents, "scenario_agents"),
     ] {
         let data = tempfile::tempdir().expect("tempdir");
         let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
         play_demo(&mut h, sc, 2);
         save(&mut h, name);
     }
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let mut steps = demo_steps(Scenario::Agents);
+    let ask = steps
+        .iter()
+        .position(|s| s.envelope.payload["hook_event_name"] == "PermissionRequest")
+        .expect("the agents scenario asks for permission");
+    let rest = steps.split_off(ask + 1);
+    play_steps(&mut h, steps, 2);
+    // Let the pill's three "needs you" rings finish (they run on the wall clock).
+    std::thread::sleep(crate::motion::PULSE_TOTAL + Duration::from_millis(100));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_glance().view.kind,
+        glassbox_core::model::RunKind::NeedsYou
+    );
+    save(&mut h, "scenario_agents_permission");
+    let pill = h.get_by_label_contains("Claude state");
+    let label = pill.accesskit_node().label().unwrap_or_default();
+    assert!(
+        label.contains("needs you") && label.contains("Needs permission: Bash"),
+        "pill label: {label}"
+    );
+    for s in SHAPES.iter().filter(|s| {
+        [
+            "desktop_1440x900",
+            "side_strip_360x900",
+            "tiny_320x240",
+            "min_window_360x260",
+        ]
+        .contains(&s.name)
+    }) {
+        resize(&mut h, s);
+        save(&mut h, &format!("pill_{}", s.name));
+        let r = h.get_by_label_contains("Claude state").rect();
+        let screen = h.ctx.content_rect();
+        assert!(
+            screen.contains_rect(r) && r.width() >= 14.0,
+            "{}: pill at {r:?}",
+            s.name
+        );
+        if s.w < crate::glance::COMPACT_BELOW_W {
+            assert!(
+                r.width() < crate::glance::MIN_PILL_W,
+                "{}: compact pill",
+                s.name
+            );
+        } else {
+            assert!(
+                r.width() >= crate::glance::MIN_PILL_W,
+                "{}: full pill",
+                s.name
+            );
+        }
+    }
+    resize(&mut h, &SHAPES[4]);
+    play_steps(&mut h, rest, 2);
+    assert_eq!(
+        h.state().test_glance().view.kind,
+        glassbox_core::model::RunKind::Done
+    );
+    save(&mut h, "scenario_agents");
+}
+
+/// Clearing a small model is undoable for a few seconds; a model too big to keep a copy of asks
+/// first in a dialog. Runs without a graphics device.
+#[test]
+fn clear_offers_undo_or_asks_first() {
+    use crate::actions::UiAction;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    let before = h.state().test_event_count();
+    assert!(before > 10);
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    assert_eq!(h.state().test_event_count(), 0, "cleared at once");
+    assert!(!h.state().test_clear_dialog_open());
+    // The toast slides in on the wall clock.
+    std::thread::sleep(crate::motion::BASE + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.query_by_label("Undo").is_some(), "an undo toast");
+    h.get_by_label("Undo").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_event_count(), before, "undo restores it all");
+
+    // Too big to keep: the dialog asks first, and nothing is cleared until confirmed.
+    h.state_mut().test_set_undo_limit(0);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_clear_dialog_open());
+    assert!(h.query_by_label_contains("can't be undone").is_some());
+    assert_eq!(h.state().test_event_count(), before);
+    h.get_by_label("Cancel").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_clear_dialog_open());
+    assert_eq!(h.state().test_event_count(), before);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    h.step();
+    h.get_by_label("Clear").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_event_count(), 0);
+    assert!(!h.state().test_clear_dialog_open());
+    // The undo of the first clear is gone: a confirmed clear is final.
+    h.state_mut().test_apply(&ctx, UiAction::UndoClear);
+    assert_eq!(h.state().test_event_count(), 0);
 }
 
 /// In a window small enough for a single tabbed slot, every panel is reachable by its tab, and
