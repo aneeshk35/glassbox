@@ -62,10 +62,14 @@
 //!   [`Turn`]s (one per prompt, or an implicit one for a burst of tool calls without a prompt),
 //!   per-session [`Plan`]s (from `TodoWrite` / `TaskCreate` / `TaskUpdate`) and a
 //!   [`UsagePoint`] series. All of it is derived from events only, so replays reproduce it.
-//! * A file change made by a file tool call (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) is
-//!   attached to that call as its [`ToolCall::diffstat`] and added to the turn's files and the
-//!   file's totals; a failed call takes its lines back out of the turn and the totals. The
-//!   counts do not depend on deferred replay diffs, so live and replayed models agree.
+//! * A file change made by a file tool call (`Edit`, `MultiEdit`, `Write`) is attached to that
+//!   call as its [`ToolCall::diffstat`] and added to the turn's files and the file's totals; a
+//!   failed call takes its lines back out of the turn and the totals. The counts do not depend on
+//!   deferred replay diffs, so live and replayed models agree. (`NotebookEdit` carries no file
+//!   change event, so it gets no diffstat.)
+//! * Sessions that never send a turn end (MCP clients, proxied servers) settle to done once no
+//!   tool runs for [`IMPLICIT_SETTLE_MS`]; done, error and quiet states fade to idle after
+//!   [`DONE_FADES_AFTER_MS`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,10 +144,19 @@ pub const MAX_USAGE_POINTS: usize = 2_048;
 pub const IMPLICIT_TURN_GAP_MS: u64 = 60_000;
 /// A working session with no running tool and no event for this long reads as [`RunKind::Quiet`].
 pub const QUIET_AFTER_MS: u64 = 90_000;
-/// A finished turn older than this reads as [`RunKind::Idle`].
+/// A finished (or failed) turn older than this, or a quiet session silent for this long, reads as
+/// [`RunKind::Idle`].
 pub const DONE_FADES_AFTER_MS: u64 = 10 * 60_000;
+/// An implicit turn of a session that never sends a turn end (MCP client, proxied server) reads
+/// as done once no tool runs and nothing happened for this long.
+pub const IMPLICIT_SETTLE_MS: u64 = 15_000;
+/// Above this many bytes (old plus new content), a `Write`'s diffstat comes from trimming the
+/// common leading and trailing lines instead of a full line diff, both live and in replays.
+const EXACT_STAT_BYTES: usize = 64 * 1024;
 /// Most recent tool calls searched for the call a file change belongs to.
 const DIFFSTAT_SEARCH: usize = 50;
+/// Longest file path kept as a tool call's [`ToolCall::target_key`].
+const MAX_TARGET_PATH_BYTES: usize = 1_024;
 
 /// A subagent in a session's agent tree.
 #[derive(Clone, Debug, PartialEq)]
@@ -353,6 +366,9 @@ pub struct ToolCall {
     pub duration_ms: Option<u64>,
     /// Lines (added, removed) by this file tool call's change; kept when the call fails.
     pub diffstat: Option<(u32, u32)>,
+    /// [`file_key`] of the file this `Edit` / `MultiEdit` / `Write` call targets, taken from its
+    /// full input (before [`ToolCall::input`] is truncated).
+    pub target_key: Option<String>,
     /// The call wrote a file GlassBox had not seen before.
     pub new_file: bool,
 }
@@ -502,6 +518,9 @@ pub struct Model {
     turns: VecDeque<Turn>,
     /// Plans per session (bounded by [`MAX_PLANS`]).
     plans: HashMap<SessionKey, Plan>,
+    /// (session, tool call id) of running `TaskCreate` calls -> the task id GlassBox made up for
+    /// the new task, replaced by Claude's id when the call ends.
+    task_creates: HashMap<(SessionKey, String), String>,
     /// Usage events, oldest first (bounded by [`MAX_USAGE_POINTS`]).
     usage_series: VecDeque<UsagePoint>,
 }
@@ -560,6 +579,7 @@ impl Model {
             log_id: next_log_id(),
             replay: None,
             orphan_tool_ends: HashSet::new(),
+            task_creates: HashMap::new(),
             orphan_outputs: HashSet::new(),
             sessions: BTreeMap::new(),
             tool_calls: VecDeque::new(),
@@ -723,8 +743,10 @@ impl Model {
     }
 
     /// The session's run state as of `now_ms` (an unknown session is idle). A working session
-    /// with no running tool and no event for [`QUIET_AFTER_MS`] is quiet; a finished turn older
-    /// than [`DONE_FADES_AFTER_MS`] reads as idle.
+    /// with no running tool and no event for [`QUIET_AFTER_MS`] is quiet. The implicit turn of a
+    /// session that never sends a turn end (not Claude Code) reads as done (or as an error when
+    /// its last tool call failed) once no tool runs for [`IMPLICIT_SETTLE_MS`]. Done, error and
+    /// quiet states older than [`DONE_FADES_AFTER_MS`] read as idle.
     pub fn run_state(&self, key: &SessionKey, now_ms: u64) -> RunStateView {
         match self.sessions.get(key) {
             Some(s) => self.view_of(s, now_ms),
@@ -782,14 +804,34 @@ impl Model {
     }
 
     fn view_of(&self, s: &Session, now_ms: u64) -> RunStateView {
-        let (tools, failed) = self
-            .current_turn(&s.key)
-            .map_or((0, 0), |t| (t.tools, t.failed));
+        let turn = self.current_turn(&s.key);
+        let (tools, failed) = turn.map_or((0, 0), |t| (t.tools, t.failed));
         let idle_for = now_ms.saturating_sub(s.last_ms);
+        let faded = |at_ms: u64| now_ms.saturating_sub(at_ms) >= DONE_FADES_AFTER_MS;
+        // MCP clients and proxied servers never send a turn end: their implicit turn is over once
+        // nothing runs for a while.
+        let settled = s.origin != Origin::ClaudeCode
+            && s.open_tools == 0
+            && idle_for >= IMPLICIT_SETTLE_MS
+            && turn.is_some_and(|t| t.implicit && t.end_ms.is_none());
         let (kind, since_ms, text, tools, failed) = match &s.state {
             RunState::Idle => (RunKind::Idle, s.last_ms, "", tools, failed),
+            RunState::Working { .. } if settled => {
+                let error = turn.and_then(|t| t.last_error.as_deref());
+                let kind = match error {
+                    _ if faded(s.last_ms) => RunKind::Idle,
+                    Some(_) => RunKind::Error,
+                    None => RunKind::Done,
+                };
+                (kind, s.last_ms, error.unwrap_or(""), tools, failed)
+            }
             RunState::Working { .. } if s.open_tools == 0 && idle_for >= QUIET_AFTER_MS => {
-                (RunKind::Quiet, s.last_ms, "", tools, failed)
+                let kind = if faded(s.last_ms) {
+                    RunKind::Idle
+                } else {
+                    RunKind::Quiet
+                };
+                (kind, s.last_ms, "", tools, failed)
             }
             RunState::Working { since_ms } => (RunKind::Working, *since_ms, "", tools, failed),
             RunState::NeedsYou { text, since_ms, .. } => {
@@ -801,12 +843,15 @@ impl Model {
                 failed,
                 ..
             } => {
-                let kind = if now_ms.saturating_sub(*at_ms) >= DONE_FADES_AFTER_MS {
+                let kind = if faded(*at_ms) {
                     RunKind::Idle
                 } else {
                     RunKind::Done
                 };
                 (kind, *at_ms, "", *tools, *failed)
+            }
+            RunState::Error { at_ms, .. } if faded(*at_ms) => {
+                (RunKind::Idle, *at_ms, "", tools, failed)
             }
             RunState::Error { text, at_ms } => {
                 (RunKind::Error, *at_ms, text.as_str(), tools, failed)
@@ -946,6 +991,7 @@ impl Model {
         self.edit_snippets.clear();
         self.turns.clear();
         self.plans.clear();
+        self.task_creates.clear();
         self.usage_series.clear();
         self.orphan_tool_ends.clear();
         self.orphan_outputs.clear();
@@ -1018,7 +1064,7 @@ impl Model {
                 input,
             } => {
                 let summary = self
-                    .apply_plan_tool(ev, tool, input)
+                    .apply_plan_tool(ev, id, tool, input)
                     .unwrap_or_else(|| summary.clone());
                 let key = (ev.session.clone(), id.clone());
                 // The end arrived first (pre and post hooks run in separate processes): complete
@@ -1049,6 +1095,7 @@ impl Model {
                     t.tool.clone_from(tool);
                     t.summary = summary;
                     t.input = truncate_value(input, MAX_TOOL_INPUT_BYTES);
+                    t.target_key = file_tool_target(tool, input);
                     t.started_ms = t.started_ms.min(ev.ts_ms);
                     if t.agent.is_none() {
                         t.agent.clone_from(&ev.agent);
@@ -1057,6 +1104,8 @@ impl Model {
                         let span = end.saturating_sub(t.started_ms);
                         t.duration_ms = Some(t.duration_ms.map_or(span, |d| d.max(span)));
                     }
+                    let (ok, output) = (t.ok.unwrap_or(true), t.output_preview.clone());
+                    self.finish_task_create(&ev.session, id, ok, &output);
                     return;
                 }
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
@@ -1080,6 +1129,7 @@ impl Model {
                     output_preview: String::new(),
                     duration_ms: None,
                     diffstat: None,
+                    target_key: file_tool_target(tool, input),
                     new_file: false,
                 });
                 while self.tool_calls.len() > MAX_TOOL_CALLS {
@@ -1284,15 +1334,31 @@ impl Model {
             EventKind::TurnEnd { .. } => self.end_turn(ev),
             EventKind::Attention { kind, text } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
-                    // An idle prompt after the turn ended changes nothing: Claude is done.
-                    let asks = *kind == AttentionKind::Permission
-                        || matches!(s.state, RunState::Working { .. });
-                    if asks {
-                        s.state = RunState::NeedsYou {
-                            kind: *kind,
-                            text: text.clone(),
-                            since_ms: ev.ts_ms,
-                        };
+                    match &mut s.state {
+                        // One dialog sends both a `PermissionRequest` ("Allow Bash: rm -rf
+                        // build") and a generic notification: keep the wait's start and the
+                        // specific text.
+                        RunState::NeedsYou {
+                            kind: k,
+                            text: shown,
+                            ..
+                        } if k == kind => {
+                            if text.starts_with("Allow ") && !shown.starts_with("Allow ") {
+                                shown.clone_from(text);
+                            }
+                        }
+                        // An idle prompt after the turn ended changes nothing: Claude is done.
+                        state
+                            if *kind == AttentionKind::Permission
+                                || matches!(state, RunState::Working { .. }) =>
+                        {
+                            *state = RunState::NeedsYou {
+                                kind: *kind,
+                                text: text.clone(),
+                                since_ms: ev.ts_ms,
+                            };
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1374,13 +1440,19 @@ impl Model {
     /// Updates the session's plan from a `TodoWrite`, `TaskCreate` or `TaskUpdate` call of the
     /// main agent (subagents keep their own lists) and returns the call's new summary: what
     /// changed ("✓ Write tests · → Run suite"). Inputs of an unknown shape change nothing.
-    fn apply_plan_tool(&mut self, ev: &Event, tool: &str, input: &Value) -> Option<String> {
+    fn apply_plan_tool(
+        &mut self,
+        ev: &Event,
+        call_id: &str,
+        tool: &str,
+        input: &Value,
+    ) -> Option<String> {
         if ev.agent.is_some() {
             return None;
         }
         let summary = match tool {
             "TodoWrite" => self.todo_write(ev, input.get("todos")?.as_array()?),
-            "TaskCreate" => self.task_create(ev, input.as_object()?)?,
+            "TaskCreate" => self.task_create(ev, call_id, input.as_object()?)?,
             "TaskUpdate" => self.task_update(ev, input.as_object()?)?,
             _ => return None,
         };
@@ -1468,10 +1540,12 @@ impl Model {
         }
     }
 
-    /// `TaskCreate` appends a pending task.
+    /// `TaskCreate` appends a pending task. Claude Code assigns the id and only reports it in the
+    /// call's result, so the task gets a provisional id until [`Model::finish_task_create`].
     fn task_create(
         &mut self,
         ev: &Event,
+        call_id: &str,
         input: &serde_json::Map<String, Value>,
     ) -> Option<String> {
         let content = plan_text(input, &["subject", "content", "title", "description"])?;
@@ -1479,17 +1553,35 @@ impl Model {
         if plan.items.len() >= MAX_PLAN_ITEMS {
             return None;
         }
-        let id = plan_id(input, &["taskId", "id"]).unwrap_or_else(|| {
-            let next = plan
-                .items
-                .iter()
-                .filter_map(|x| x.id.parse::<u64>().ok())
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            next.to_string()
-        });
+        let id = match plan_id(input, &["taskId", "id"]) {
+            Some(id) => id,
+            None => {
+                let next = plan
+                    .items
+                    .iter()
+                    .filter_map(|x| x.id.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .to_string();
+                if self.task_creates.len() >= MAX_TOOL_CALLS {
+                    // Calls whose end never came.
+                    let running: HashSet<(&SessionKey, &str)> = self
+                        .tool_calls
+                        .iter()
+                        .filter(|t| t.ok.is_none())
+                        .map(|t| (&t.session, t.id.as_str()))
+                        .collect();
+                    self.task_creates
+                        .retain(|(s, i), _| running.contains(&(s, i.as_str())));
+                }
+                self.task_creates
+                    .insert((ev.session.clone(), call_id.to_string()), next.clone());
+                next
+            }
+        };
         let summary = format!("+ {content}");
+        let plan = self.plans.entry(ev.session.clone()).or_default();
         plan.items.push(PlanItem {
             id,
             content,
@@ -1500,6 +1592,33 @@ impl Model {
             done_ms: None,
         });
         Some(summary)
+    }
+
+    /// A `TaskCreate` call ended: gives its task Claude's id, read from the result ("Task #3
+    /// created ..." or a `{"task": {"id": ...}}` object). Ids already taken are left alone.
+    fn finish_task_create(&mut self, session: &SessionKey, call_id: &str, ok: bool, output: &str) {
+        let Some(provisional) = self
+            .task_creates
+            .remove(&(session.clone(), call_id.to_string()))
+        else {
+            return;
+        };
+        let Some(plan) = self.plans.get_mut(session) else {
+            return;
+        };
+        let Some(pos) = plan.items.iter().position(|x| x.id == provisional) else {
+            return;
+        };
+        if !ok {
+            // The task was never created.
+            plan.items.remove(pos);
+            return;
+        }
+        if let Some(real) = created_task_id(output)
+            && !plan.items.iter().any(|x| x.id == real)
+        {
+            plan.items[pos].id = real;
+        }
     }
 
     /// `TaskUpdate` patches a task's status (a `deleted` task is removed) and text.
@@ -1673,6 +1792,7 @@ impl Model {
                     output_preview: String::new(),
                     duration_ms: None,
                     diffstat: None,
+                    target_key: None,
                     new_file: false,
                 });
                 while self.tool_calls.len() > MAX_TOOL_CALLS {
@@ -1690,9 +1810,9 @@ impl Model {
             t.duration_ms = duration_ms.or(Some(ev.ts_ms.saturating_sub(t.started_ms)));
             if !ok
                 && was_running
-                && let Some(stat) = t.diffstat
+                && let (Some(stat), Some(key)) = (t.diffstat, &t.target_key)
             {
-                undo = Some((file_key(tool_target_path(t)), stat));
+                undo = Some((key.clone(), stat));
             }
         }
         // A failed file tool call changed nothing: take its lines back out.
@@ -1733,6 +1853,7 @@ impl Model {
             }
             t.last_error = error;
         }
+        self.finish_task_create(&ev.session, id, ok, output_preview);
         self.resume_working(ev);
     }
 
@@ -1863,11 +1984,20 @@ impl Model {
         if let Some(root) = preview_root {
             f.preview_root = Some(root.to_string());
         }
-        // A replay defers the diff, but the tool call's counts must match the live ones.
-        let deferred_stat = (target.is_some() && defer && matches!(plan, ChangePlan::Diff))
-            .then(|| line_stat(&old, &f.content));
+        // A replay defers the diff, but the tool call's counts must match the live ones: a small
+        // change is counted with the same line diff, a big one (where the diff may time out) by
+        // its trimmed middle, both live and in replays.
+        let big = old.len() + f.content.len() > EXACT_STAT_BYTES;
+        let own_stat = (target.is_some() && matches!(plan, ChangePlan::Diff) && (defer || big))
+            .then(|| {
+                if big {
+                    trimmed_stat(&old, &f.content)
+                } else {
+                    line_stat(&old, &f.content)
+                }
+            });
         let (change, pending) = describe_change(plan, old, &f.content, defer);
-        let stat = deferred_stat.unwrap_or((change.added, change.removed));
+        let stat = own_stat.unwrap_or((change.added, change.removed));
         finish_change(f, change, ev);
         self.set_pending_diff(&key, pending);
         if let Some(idx) = target {
@@ -1887,11 +2017,7 @@ impl Model {
             .position(|t| {
                 t.session == *session
                     && t.diffstat.is_none()
-                    && matches!(
-                        t.tool.as_str(),
-                        "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
-                    )
-                    && file_key(tool_target_path(t)) == key
+                    && t.target_key.as_deref() == Some(key)
             })
             .map(|back| n - 1 - back)
     }
@@ -2069,6 +2195,22 @@ fn plan_id(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> 
     })
 }
 
+/// Claude Code's id for a task created by `TaskCreate`, from the call's result: "Task #3 created
+/// ...", or a JSON object with `task.id`, `taskId` or `id`.
+fn created_task_id(output: &str) -> Option<String> {
+    if let Some(at) = output.find("Task #") {
+        let rest = &output[at + "Task #".len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let digits = &rest[..end];
+        return (!digits.is_empty() && digits.len() <= 20).then(|| digits.to_string());
+    }
+    let v: Value = serde_json::from_str(output.trim()).ok()?;
+    let o = v.get("task").unwrap_or(&v).as_object()?;
+    plan_id(o, &["taskId", "id"])
+}
+
 /// Records when a plan item started and finished.
 fn stamp_plan_item(item: &mut PlanItem, ev: &Event) {
     if item.status != PlanStatus::Pending && item.started_ms.is_none() {
@@ -2092,13 +2234,14 @@ struct ToolEndArgs<'a> {
     duration_ms: Option<u64>,
 }
 
-/// The file a file tool call targets: its `file_path` (or `notebook_path`) input, else its
-/// summary.
-fn tool_target_path(t: &ToolCall) -> &str {
-    ["file_path", "notebook_path"]
-        .iter()
-        .find_map(|k| t.input.get(*k).and_then(Value::as_str))
-        .unwrap_or(&t.summary)
+/// [`file_key`] of the file a file tool call (`Edit`, `MultiEdit`, `Write`) targets, from its
+/// full `file_path` input (at most [`MAX_TARGET_PATH_BYTES`]).
+fn file_tool_target(tool: &str, input: &Value) -> Option<String> {
+    if !matches!(tool, "Edit" | "MultiEdit" | "Write") {
+        return None;
+    }
+    let path = input.get("file_path").and_then(Value::as_str)?;
+    (!path.is_empty() && path.len() <= MAX_TARGET_PATH_BYTES).then(|| file_key(path))
 }
 
 /// Truncates to at most `max` characters (ellipsis included).
@@ -2528,6 +2671,24 @@ fn line_stat(old: &str, new: &str) -> (u32, u32) {
     (
         u32::try_from(added).unwrap_or(u32::MAX),
         u32::try_from(removed).unwrap_or(u32::MAX),
+    )
+}
+
+/// Lines (added, removed) between two contents, counted as everything between their common
+/// leading and trailing lines: linear and deterministic, exact for one contiguous change.
+fn trimmed_stat(old: &str, new: &str) -> (u32, u32) {
+    let a: Vec<&str> = old.split_inclusive('\n').collect();
+    let b: Vec<&str> = new.split_inclusive('\n').collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (
+        u32::try_from(b.len() - prefix - suffix).unwrap_or(u32::MAX),
+        u32::try_from(a.len() - prefix - suffix).unwrap_or(u32::MAX),
     )
 }
 
@@ -3541,6 +3702,27 @@ mod tests {
         let v = m.run_state(&key("s"), 3_500);
         assert_eq!((v.kind, v.since_ms), (RunKind::NeedsYou, 3_000));
         assert_eq!(v.text, "Allow Bash: ls");
+        // The same dialog's generic notification keeps the request's text and start ...
+        let generic = || EventKind::Attention {
+            kind: AttentionKind::Permission,
+            text: "Claude needs your permission to use Bash".into(),
+        };
+        m.push(ev(3_200, "s", generic()));
+        let v = m.run_state(&key("s"), 3_500);
+        assert_eq!(
+            (v.kind, v.since_ms, v.text.as_str()),
+            (RunKind::NeedsYou, 3_000, "Allow Bash: ls")
+        );
+        // ... and when it comes first, the request's text replaces it (the start stays).
+        let mut g = Model::default();
+        g.push(ev(100, "g", prompt("go")));
+        g.push(ev(200, "g", generic()));
+        g.push(ev(300, "g", attention(AttentionKind::Permission)));
+        let v = g.run_state(&key("g"), 400);
+        assert_eq!(
+            (v.kind, v.since_ms, v.text.as_str()),
+            (RunKind::NeedsYou, 200, "Allow Bash: ls")
+        );
         // ToolEnd leaves NeedsYou for Working (since the turn start).
         m.push(ev(4_000, "s", tool_end("t1", true)));
         let v = m.run_state(&key("s"), 4_000);
@@ -3575,6 +3757,8 @@ mod tests {
             RunKind::Working
         );
         assert_eq!(kind_at(&m, "s", 8_000 + QUIET_AFTER_MS), RunKind::Quiet);
+        // Quiet fades to Idle like a finished turn.
+        assert_eq!(kind_at(&m, "s", 8_000 + DONE_FADES_AFTER_MS), RunKind::Idle);
         m.push(ev(9_000, "s", tool_start("long")));
         assert_eq!(
             kind_at(&m, "s", 9_000 + 10 * QUIET_AFTER_MS),
@@ -3631,6 +3815,15 @@ mod tests {
         );
         let v = m.run_state(&key("s"), 24_000);
         assert_eq!((v.kind, v.failed), (RunKind::Error, 1));
+        assert_eq!(m.global_run_state(None, 24_000).1, 1);
+        // An error fades to Idle too, and stops counting as urgent.
+        let faded = 23_000 + DONE_FADES_AFTER_MS;
+        assert_eq!(kind_at(&m, "s", faded - 1), RunKind::Error);
+        assert_eq!(
+            m.global_run_state(None, faded),
+            (m.run_state(&key("s"), faded), 0)
+        );
+        assert_eq!(kind_at(&m, "s", faded), RunKind::Idle);
         let t = m.current_turn(&key("s")).unwrap();
         assert_eq!(t.first_failed_tool.as_deref(), Some("Bash"));
         assert_eq!(t.last_bash.as_deref(), Some("ls"));
@@ -3764,6 +3957,63 @@ mod tests {
         m.push(ev(9 + IMPLICIT_TURN_GAP_MS, "s", tool_start("z")));
         assert_eq!(m.turns()[1].tools, 2);
         assert_eq!(m.sessions()[&key("s")].open_tools, 1);
+    }
+
+    #[test]
+    fn sessions_without_turn_end_settle() {
+        // A Claude Code turn that calls the GlassBox MCP server, which reports under its own
+        // session.
+        let mut m = Model::default();
+        let note = "mcp__glassbox__status_note";
+        let mcp = |ts, kind| Event::new(ts, Origin::McpClient, key("mcp:42"), kind);
+        m.push(ev(0, "cc", prompt("note it")));
+        m.push(mcp(500, tool_call("n1", note, json!({"text": "hi"}))));
+        m.push(mcp(600, end_of("n1", note, true)));
+        m.push(ev(1_000, "cc", turn_end()));
+        // The call just ran.
+        assert_eq!(m.global_run_state(None, 1_000).0.kind, RunKind::Working);
+        let settle = 600 + IMPLICIT_SETTLE_MS;
+        assert_eq!(kind_at(&m, "mcp:42", settle - 1), RunKind::Working);
+        let v = m.run_state(&key("mcp:42"), settle);
+        assert_eq!((v.kind, v.since_ms, v.tools), (RunKind::Done, 600, 1));
+        // Claude Code's Done shows, never a stuck Working or Quiet from the MCP session.
+        let (v, urgent) = m.global_run_state(None, settle);
+        assert_eq!(
+            (v.kind, v.session.as_str(), urgent),
+            (RunKind::Done, "cc", 0)
+        );
+        let (v, _) = m.global_run_state(None, 200_000);
+        assert_eq!((v.kind, v.session.as_str()), (RunKind::Done, "cc"));
+        for now in [3_600_000, 86_400_000] {
+            assert_eq!(m.global_run_state(None, now).0.kind, RunKind::Idle);
+            assert_eq!(kind_at(&m, "mcp:42", now), RunKind::Idle);
+        }
+        // A failed last call settles as an error, which fades.
+        let t = 5_000_000;
+        m.push(mcp(t, tool_call("n2", note, json!({}))));
+        m.push(mcp(t + 100, end_of("n2", note, false)));
+        let v = m.run_state(&key("mcp:42"), t + 100 + IMPLICIT_SETTLE_MS);
+        assert_eq!(
+            (v.kind, v.text.as_str()),
+            (RunKind::Error, &*format!("{note} failed"))
+        );
+        assert_eq!(
+            kind_at(&m, "mcp:42", t + 100 + DONE_FADES_AFTER_MS),
+            RunKind::Idle
+        );
+        // A running call never settles.
+        m.push(mcp(t + 200, tool_call("n3", note, json!({}))));
+        assert_eq!(
+            kind_at(&m, "mcp:42", t + 200 + QUIET_AFTER_MS),
+            RunKind::Working
+        );
+
+        // Claude Code sends its TurnEnd: an implicit turn there goes quiet, not done.
+        let mut m = Model::default();
+        m.push(ev(0, "cc", tool_start("x")));
+        m.push(ev(10, "cc", tool_end("x", true)));
+        assert_eq!(kind_at(&m, "cc", 10 + IMPLICIT_SETTLE_MS), RunKind::Working);
+        assert_eq!(kind_at(&m, "cc", 10 + QUIET_AFTER_MS), RunKind::Quiet);
     }
 
     fn todo(content: &str, status: &str) -> serde_json::Value {
@@ -3971,6 +4221,69 @@ mod tests {
             tool_call("c4", "TaskCreate", json!({"title": "Next"})),
         ));
         assert_eq!(m.plan(&key("t")).unwrap().items[1].id, "2");
+        // Claude Code does not reuse the deleted id: its result gives the real one, and updates
+        // use it.
+        let created = |id: &str, out: &str| EventKind::ToolEnd {
+            id: id.into(),
+            tool: "TaskCreate".into(),
+            ok: true,
+            output_preview: out.into(),
+            duration_ms: None,
+        };
+        m.push(ev(
+            11,
+            "t",
+            created("c4", "Task #3 created successfully: Next"),
+        ));
+        assert_eq!(m.plan(&key("t")).unwrap().items[1].id, "3");
+        m.push(ev(
+            12,
+            "t",
+            tool_call(
+                "u6",
+                "TaskUpdate",
+                json!({"taskId": "3", "status": "in_progress"}),
+            ),
+        ));
+        assert_eq!(
+            m.plan(&key("t")).unwrap().items[1].status,
+            PlanStatus::InProgress
+        );
+        // Started mid-session: the id comes from the result (here a JSON object).
+        let mut m = Model::default();
+        m.push(ev(
+            1,
+            "m",
+            tool_call("c", "TaskCreate", json!({"subject": "Late"})),
+        ));
+        m.push(ev(
+            2,
+            "m",
+            created("c", r#"{"task":{"id":"7","subject":"Late"}}"#),
+        ));
+        assert_eq!(m.plan(&key("m")).unwrap().items[0].id, "7");
+        // A result without an id keeps the provisional one; a failed create adds nothing.
+        m.push(ev(
+            3,
+            "m",
+            tool_call("d", "TaskCreate", json!({"subject": "Odd"})),
+        ));
+        m.push(ev(4, "m", created("d", "done")));
+        m.push(ev(
+            5,
+            "m",
+            tool_call("f", "TaskCreate", json!({"subject": "Nope"})),
+        ));
+        m.push(ev(6, "m", end_of("f", "TaskCreate", false)));
+        assert_eq!(
+            m.plan(&key("m"))
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| (i.id.as_str(), i.content.as_str()))
+                .collect::<Vec<_>>(),
+            [("7", "Late"), ("8", "Odd")]
+        );
     }
 
     fn edit_call(id: &str, path: &str) -> EventKind {
@@ -4036,6 +4349,77 @@ mod tests {
         assert_eq!(m.current_turn(&key("s")).unwrap().files.len(), 2);
         assert_eq!(m.files()["/w/r.rs"].total_added, 0);
         assert_eq!(m.tool("all").unwrap().diffstat, Some((3, 3)));
+    }
+
+    #[test]
+    fn diffstat_survives_truncated_inputs() {
+        let path = "C:\\Users\\someone\\OneDrive\\Desktop\\visualizer\\crates\\glassbox-core\\src\\model.rs";
+        assert!(path.len() > 64);
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        let content: String = (0..16).map(|i| format!("line {i}\n")).collect();
+        m.push(ev(1, "s", write(path, &content)));
+        let edits: Vec<TextEdit> = (0..16)
+            .map(|i| TextEdit {
+                old: format!("line {i}\n"),
+                new: format!("{}\n", "x".repeat(2_000)),
+                replace_all: false,
+            })
+            .collect();
+        let input = json!({
+            "file_path": path,
+            "edits": edits
+                .iter()
+                .map(|e| json!({"old_string": e.old, "new_string": e.new}))
+                .collect::<Vec<_>>(),
+        });
+        assert!(input.to_string().len() > MAX_TOOL_INPUT_BYTES);
+        m.push(ev(2, "s", tool_call("big", "MultiEdit", input)));
+        // The stored input lost the path, the target did not.
+        assert_ne!(
+            m.tool("big")
+                .unwrap()
+                .input
+                .get("file_path")
+                .and_then(Value::as_str),
+            Some(path)
+        );
+        m.push(ev(
+            3,
+            "s",
+            EventKind::FileEdit {
+                path: path.into(),
+                edits,
+                language: "rust".into(),
+            },
+        ));
+        assert_eq!(m.tool("big").unwrap().diffstat, Some((16, 16)));
+        assert_eq!(
+            m.current_turn(&key("s")).unwrap().files,
+            vec![(path.to_string(), 16, 16)]
+        );
+        // The failure undo finds the file too.
+        m.push(ev(4, "s", end_of("big", "MultiEdit", false)));
+        assert!(m.current_turn(&key("s")).unwrap().files.is_empty());
+        assert_eq!(m.files()[&file_key(path)].total_added, 0);
+
+        // A big Write is counted the same live and in a replay.
+        let big: String = (0..8_000).map(|i| format!("row {i:05}\n")).collect();
+        assert!(big.len() * 2 > EXACT_STAT_BYTES);
+        m.push(ev(5, "s", write("/w/big.txt", &big)));
+        m.push(ev(
+            6,
+            "s",
+            tool_call("bw", "Write", json!({"file_path": "/w/big.txt"})),
+        ));
+        let changed = big.replacen("row 02500\n", "row X\nrow Y\n", 1);
+        m.push(ev(7, "s", write("/w/big.txt", &changed)));
+        assert_eq!(m.tool("bw").unwrap().diffstat, Some((2, 1)));
+        let r = m.replay_until(m.last_seq());
+        assert_eq!(r.tool("bw").unwrap().diffstat, Some((2, 1)));
+        assert_eq!(trimmed_stat("a\nb\nc\n", "a\nc\n"), (0, 1));
+        assert_eq!(trimmed_stat("", "a\n"), (1, 0));
+        assert_eq!(trimmed_stat("a\na\n", "a\n"), (0, 1));
     }
 
     fn edit_end(id: &str, ok: bool) -> EventKind {
@@ -4159,6 +4543,24 @@ mod tests {
             ev(30, "s", tool_start("bad")),
             ev(31, "s", tool_end("bad", false)),
             ev(32, "s", turn_end()),
+            ev(
+                33,
+                "s",
+                tool_call("tc", "TaskCreate", json!({"subject": "T"})),
+            ),
+            ev(
+                34,
+                "s",
+                EventKind::ToolEnd {
+                    id: "tc".into(),
+                    tool: "TaskCreate".into(),
+                    ok: true,
+                    output_preview: "Task #4 created".into(),
+                    duration_ms: None,
+                },
+            ),
+            Event::new(35, Origin::McpClient, key("mcp:1"), tool_start("m0")),
+            Event::new(36, Origin::McpClient, key("mcp:1"), tool_end("m0", true)),
             ev(40, "mcp", tool_start("m1")),
         ]);
         for e in events {
@@ -4167,7 +4569,13 @@ mod tests {
         assert!(m.tool("w2").unwrap().diffstat.is_some());
         let r = m.replay_until(m.last_seq());
         assert_same_state(&m, &r);
-        for now in [40, 40 + QUIET_AFTER_MS, 32 + DONE_FADES_AFTER_MS] {
+        assert_eq!(m.plan(&key("s")).unwrap().items.last().unwrap().id, "4");
+        for now in [
+            40,
+            36 + IMPLICIT_SETTLE_MS,
+            40 + QUIET_AFTER_MS,
+            32 + DONE_FADES_AFTER_MS,
+        ] {
             assert_eq!(m.global_run_state(None, now), r.global_run_state(None, now));
             for k in m.sessions().keys() {
                 assert_eq!(m.run_state(k, now), r.run_state(k, now));
