@@ -1746,3 +1746,180 @@ fn compact_density_shows_more_rows() {
         "compact shows more rows: {compact} vs {comfortable}"
     );
 }
+
+/// The timeline tells a scripted session's story: tool starts coloured by family, a diamond per
+/// prompt, a notch for the failed build (none for a grep's exit 1), a lane for the running call
+/// and a zig-zag for the idle pause. Renders at the desktop, wide-short, side-strip, tiny and 4K
+/// shapes and in HUD mode; hovering reads out the track, and clicking a prompt's diamond replays
+/// from it, paused.
+#[test]
+fn timeline_tells_the_story() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let now = glassbox_core::now_ms();
+    let t0 = now.saturating_sub(400_000);
+    let s = "story";
+    send_hook(
+        &h,
+        s,
+        "UserPromptSubmit",
+        json!({"prompt": "Add a parser for the config format and make the tests pass"}),
+        t0,
+    );
+    let tool = |i: u64, k: u64| -> (&'static str, serde_json::Value) {
+        let file = format!("C:\\work\\parser\\src\\mod_{}.rs", i % 7);
+        match k % 7 {
+            0 | 1 => ("Read", json!({"file_path": file})),
+            2 => ("Grep", json!({"pattern": "fn parse", "path": "src"})),
+            3 | 4 => (
+                "Edit",
+                json!({"file_path": file, "old_string": "a", "new_string": "b"}),
+            ),
+            5 => (
+                "Bash",
+                json!({"command": format!("cargo check -p parser{i}")}),
+            ),
+            _ => (
+                "Write",
+                json!({"file_path": file, "content": "fn a() {}\n"}),
+            ),
+        }
+    };
+    for i in 0..40u64 {
+        send_call(
+            &h,
+            s,
+            &format!("toolu_story_a{i}"),
+            tool(i, i),
+            t0 + 1_000 + i * 1_200,
+            Some((300, None)),
+        );
+    }
+    send_call(
+        &h,
+        s,
+        "toolu_story_build",
+        ("Bash", json!({"command": "cargo build"})),
+        t0 + 52_000,
+        Some((
+            3_000,
+            Some("Exit code 101\nerror[E0425]: cannot find value `cfg` in this scope"),
+        )),
+    );
+    send_call(
+        &h,
+        s,
+        "toolu_story_grep",
+        ("Bash", json!({"command": "grep -rn TODO src"})),
+        t0 + 56_000,
+        Some((200, Some("Exit code 1"))),
+    );
+    send_hook(
+        &h,
+        s,
+        "Stop",
+        json!({"stop_hook_active": false, "last_assistant_message": "The build fails; see above."}),
+        t0 + 60_000,
+    );
+    // A four-minute pause, then a second prompt with subagents, MCP calls and edits.
+    let t1 = now.saturating_sub(100_000);
+    send_hook(
+        &h,
+        s,
+        "UserPromptSubmit",
+        json!({"prompt": "Fix the build, then wire the parser into the CLI"}),
+        t1,
+    );
+    for i in 0..30u64 {
+        let call = match i % 6 {
+            0 => (
+                "Task",
+                json!({"description": "Survey the CLI", "prompt": "Look around", "subagent_type": "Explore"}),
+            ),
+            1 => ("mcp__blender__execute_code", json!({"code": "print(1)"})),
+            _ => tool(i, i + 3),
+        };
+        send_call(
+            &h,
+            s,
+            &format!("toolu_story_b{i}"),
+            call,
+            t1 + 1_000 + i * 2_500,
+            Some((400, None)),
+        );
+    }
+    // Still running.
+    send_call(
+        &h,
+        s,
+        "toolu_story_run",
+        ("Bash", json!({"command": "cargo test --workspace"})),
+        now.saturating_sub(12_000),
+        None,
+    );
+    wait_ingest(&mut h);
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "timeline_desktop_1440x900");
+    for prompt in ["Add a parser", "Fix the build"] {
+        assert!(
+            h.query_by_label_contains(&format!("Replay from prompt: {prompt}"))
+                .is_some(),
+            "a chapter diamond for {prompt:?}"
+        );
+    }
+
+    // Hovering the track shows the ghost cursor and its readout.
+    let track = h.get_by_label("Timeline").rect();
+    h.hover_at(egui::pos2(track.min.x + 420.0, track.center().y));
+    // Tooltips wait for the pointer to rest.
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "timeline_hover_desktop_1440x900");
+
+    for name in [
+        "wide_short_1600x360",
+        "side_strip_360x900",
+        "tiny_320x240",
+        "4k_hidpi_3840x2160_x2",
+    ] {
+        let shape = SHAPES.iter().find(|sh| sh.name == name).expect("shape");
+        resize(&mut h, shape);
+        save(&mut h, &format!("timeline_{name}"));
+        // Narrow timelines drop the chapters; wide ones keep them.
+        let chapters = h.query_all_by_label_contains("Replay from prompt:").count();
+        if name.starts_with("side_strip") {
+            assert_eq!(chapters, 0, "{name}: no chapters under 420 px");
+        } else if name.starts_with("wide_short") {
+            assert_eq!(chapters, 2, "{name}");
+        }
+    }
+    h.state_mut().test_set_hud(true);
+    resize(&mut h, &SHAPES[4]);
+    save(&mut h, "timeline_hud_desktop_1440x900");
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, &SHAPES[4]);
+
+    // Clicking the second prompt's diamond replays from it, paused.
+    let live = |h: &Harness<'static, GlassBoxApp>| {
+        h.get_by_label("Live").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(live(&h));
+    h.get_by_label_contains("Replay from prompt: Fix the build")
+        .click();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(!live(&h), "replaying");
+    assert!(
+        h.query_by_label("Replay from the playhead").is_some(),
+        "paused"
+    );
+    save(&mut h, "timeline_replay_desktop_1440x900");
+}
