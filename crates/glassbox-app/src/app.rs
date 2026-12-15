@@ -64,8 +64,14 @@ const GLOW_STROKE: f32 = 2.5;
 const GLOW_RINGS: u8 = 6;
 /// The window's size when it first opens (and when it leaves a HUD it started in).
 pub const DEFAULT_INNER_SIZE: Vec2 = vec2(1280.0, 760.0);
-/// The smallest window the user can make (outside HUD mode).
-pub const MIN_INNER_SIZE: Vec2 = vec2(360.0, 260.0);
+/// The smallest window the user can make (outside HUD mode): small enough to reach the micro and
+/// ticker glance tiers (see [`hud::choose_tier`]).
+pub const MIN_INNER_SIZE: Vec2 = vec2(120.0, 64.0);
+/// The smallest size the window gets back when it leaves HUD mode.
+const RESTORE_MIN_SIZE: Vec2 = vec2(360.0, 260.0);
+/// A HUD drag ends when the window has not moved for this long (where the button's release
+/// cannot be read: the OS move loop may swallow it).
+const DRAG_SETTLE: Duration = Duration::from_millis(150);
 /// The smallest window in HUD mode (below the capsule, so the capsule's size always applies).
 const HUD_MIN_INNER_SIZE: Vec2 = vec2(120.0, 40.0);
 
@@ -76,6 +82,24 @@ struct RestoreGeom {
     pos: Option<Pos2>,
     /// Inner size.
     size: Vec2,
+}
+
+/// A HUD drag in progress (the OS moves the window).
+#[derive(Clone, Copy, Debug)]
+struct HudDrag {
+    /// When the drag started.
+    started: Instant,
+    /// The window's outer rect when last seen, and since when it has not moved.
+    last_outer: Option<Rect>,
+    still_since: Instant,
+}
+
+/// The monitor the HUD docks on: its work area in global points, and whether that is really
+/// where it is (else only its size is known, and the area is assumed at the origin).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HudArea {
+    rect: Rect,
+    origin_known: bool,
 }
 
 /// Startup options resolved by `main`.
@@ -257,7 +281,19 @@ pub struct GlassBoxApp {
     hud_hover_since: Option<Instant>,
     hud_left_at: Option<Instant>,
     /// The HUD is being dragged by its grip (the OS moves the window).
-    hud_dragging: bool,
+    hud_drag: Option<HudDrag>,
+    /// The HUD stays where the user dropped it: the monitor's position is unknown, so it cannot
+    /// snap to a corner.
+    hud_free: bool,
+    /// The work area of the window's monitor in physical pixels, where the platform says.
+    work_area_px: Option<Rect>,
+    /// The state the replay shows (it sizes the HUD while replaying).
+    replay_kind: Option<RunKind>,
+    /// The newest warning raised while in HUD mode (the HUD has no toasts), until the expanded
+    /// card has shown it.
+    hud_notice: Option<(String, Level)>,
+    /// The expanded card is showing `hud_notice` (it is read once the card collapses).
+    hud_notice_seen: bool,
     /// The HUD's opacity as a window alpha (255 outside HUD mode), from its state.
     hud_alpha: u8,
     /// The window alpha as last applied, and whether it must be applied again (the window's
@@ -276,9 +312,12 @@ pub struct GlassBoxApp {
     /// Test hook: the window commands sent for the HUD (there is no real window in tests).
     #[cfg(test)]
     test_commands: Vec<ViewportCommand>,
-    /// Test hook: the monitor size to report (tests have no monitor).
+    /// Test hook: the monitor work area to report, in points (tests have no monitor).
     #[cfg(test)]
-    test_monitor: Option<Vec2>,
+    test_monitor: Option<Rect>,
+    /// Test hook: the window's outer rect to report (tests have no window).
+    #[cfg(test)]
+    test_outer: Option<Rect>,
 }
 
 impl GlassBoxApp {
@@ -412,7 +451,12 @@ impl GlassBoxApp {
             hud_expanded: false,
             hud_hover_since: None,
             hud_left_at: None,
-            hud_dragging: false,
+            hud_drag: None,
+            hud_free: false,
+            work_area_px: None,
+            replay_kind: None,
+            hud_notice: None,
+            hud_notice_seen: false,
             hud_alpha: u8::MAX,
             alpha_applied: None,
             alpha_stale: false,
@@ -425,6 +469,8 @@ impl GlassBoxApp {
             test_commands: Vec::new(),
             #[cfg(test)]
             test_monitor: None,
+            #[cfg(test)]
+            test_outer: None,
         };
         if app.settings.usage_receiver_enabled {
             app.set_usage_receiver(true);
@@ -463,6 +509,15 @@ impl GlassBoxApp {
             Level::Warning => log::warn!("{text}"),
             _ => log::info!("{text}"),
         }
+        // The HUD and the tiny tiers have no toasts: they mark the newest warning instead.
+        let no_toasts = self.hud
+            || self
+                .tier
+                .is_some_and(|t| matches!(t, Tier::Micro | Tier::Ticker));
+        if no_toasts && matches!(level, Level::Warning | Level::Error) {
+            self.hud_notice = Some((text.clone(), level));
+            self.hud_notice_seen = false;
+        }
         self.toasts.push(text, level, action);
     }
 
@@ -490,6 +545,7 @@ impl GlassBoxApp {
     /// Enters or leaves the HUD capsule; the window follows at once (see [`Self::sync_hud`]).
     fn set_hud(&mut self, ctx: &egui::Context, on: bool) {
         self.hud = on;
+        self.sync_hud(ctx);
         if on && self.settings.hud_click_through && !self.hotkeys.hud_escape_available() {
             self.notice(
                 "HUD without click-through: the Ctrl+Alt+H hotkey is unavailable, so the window stays clickable",
@@ -497,24 +553,87 @@ impl GlassBoxApp {
                 Some(NoticeAction::ChangeShortcut),
             );
         }
-        self.sync_hud(ctx);
         self.sync_passthrough(ctx);
     }
 
-    /// The monitor's size in points, when the platform reports it.
-    fn monitor_size(&self, ctx: &egui::Context) -> Option<Vec2> {
+    /// The monitor the HUD docks on: the work area of the window's monitor where the platform
+    /// reports it (Windows: that monitor, less the taskbar), else the monitor's size, assumed at
+    /// the origin (see [`HudArea`]). Wayland reports neither a position nor honours one, so
+    /// there the HUD stays where the compositor puts it.
+    fn hud_area(&self, ctx: &egui::Context) -> Option<HudArea> {
         #[cfg(test)]
-        if let Some(m) = self.test_monitor {
-            return Some(m);
+        if let Some(rect) = self.test_monitor {
+            return Some(HudArea {
+                rect,
+                origin_known: true,
+            });
+        }
+        let ppp = ctx.pixels_per_point();
+        if let Some(px) = self.work_area_px
+            && ppp > 0.0
+        {
+            return Some(HudArea {
+                rect: px / ppp,
+                origin_known: true,
+            });
         }
         ctx.input(|i| i.viewport().monitor_size)
             .filter(|m| m.x >= 1.0 && m.y >= 1.0)
+            .map(|m| HudArea {
+                rect: Rect::from_min_size(Pos2::ZERO, m),
+                origin_known: false,
+            })
+    }
+
+    /// The window's outer rect in global points, when the platform reports it.
+    fn outer_rect(&self, ctx: &egui::Context) -> Option<Rect> {
+        #[cfg(test)]
+        if self.test_outer.is_some() {
+            return self.test_outer;
+        }
+        ctx.input(|i| i.viewport().outer_rect)
+    }
+
+    /// What the glance tiers mark on their state glyph: no connection, or the newest warning
+    /// raised while they showed (they have no toasts or status bar).
+    fn tier_alert(&self) -> Option<(String, Color32)> {
+        if let Some(e) = &self.ipc.error {
+            return Some((format!("Not connected: {e}"), theme::WARN));
+        }
+        self.hud_notice.as_ref().map(|(text, level)| {
+            let color = if matches!(level, Level::Error) {
+                theme::ERR
+            } else {
+                theme::WARN
+            };
+            (text.clone(), color)
+        })
+    }
+
+    /// A dialog is open that a capsule-sized window would clip.
+    fn dialog_open(&self) -> bool {
+        self.clear_confirm || self.settings_ui.open
+    }
+
+    /// The state the HUD shows: the replay's while replaying, else the live one.
+    fn hud_kind(&self) -> RunKind {
+        self.replay_kind.unwrap_or_else(|| self.glance.shown_kind())
+    }
+
+    /// The HUD window's size now: the capsule or the card, or room for an open dialog.
+    fn hud_window_size(&self) -> Vec2 {
+        let size = hud::hud_size(self.hud_kind(), self.hud_expanded);
+        if self.dialog_open() {
+            size.max(hud::DIALOG_SIZE)
+        } else {
+            size
+        }
     }
 
     /// Makes the window match HUD mode. Entering saves where the window was, drops its
     /// decorations and keeps it on top; while in HUD mode the window is the capsule (or the
-    /// expanded card), docked at the settings' corner, resized only when its size or place
-    /// changes. Leaving restores the window as it was.
+    /// expanded card, or room for a dialog), docked at the settings' corner of its monitor,
+    /// resized only when its size or place changes. Leaving restores the window as it was.
     fn sync_hud(&mut self, ctx: &egui::Context) {
         if self.hud != self.hud_applied {
             self.hud_applied = self.hud;
@@ -522,21 +641,29 @@ impl GlassBoxApp {
             self.hud_expanded = false;
             self.hud_hover_since = None;
             self.hud_left_at = None;
-            self.hud_dragging = false;
+            self.hud_drag = None;
+            self.hud_free = false;
+            self.hud_notice = None;
+            self.hud_notice_seen = false;
             self.alpha_stale = true;
             if self.hud {
-                let (outer, inner, fullscreen, maximized) = ctx.input(|i| {
+                let (inner, fullscreen, maximized) = ctx.input(|i| {
                     let v = i.viewport();
                     (
-                        v.outer_rect,
                         v.inner_rect,
                         v.fullscreen.unwrap_or(false),
                         v.maximized.unwrap_or(false),
                     )
                 });
+                let outer = self.outer_rect(ctx);
                 self.restore_geom = inner.or(outer).map(|r| RestoreGeom {
                     pos: outer.map(|o| o.min),
                     size: r.size(),
+                });
+                // Where the monitor is is unknown and the window is not on the one assumed: keep
+                // it where it is rather than send it to another monitor.
+                self.hud_free = self.hud_area(ctx).is_some_and(|a| {
+                    !a.origin_known && outer.is_some_and(|o| !a.rect.contains(o.center()))
                 });
                 if fullscreen {
                     self.send(ctx, ViewportCommand::Fullscreen(false));
@@ -557,20 +684,23 @@ impl GlassBoxApp {
                 self.send(ctx, ViewportCommand::WindowLevel(level));
                 self.send(ctx, ViewportCommand::MinInnerSize(MIN_INNER_SIZE));
                 let geom = self.restore_geom.take();
-                let size = geom.map_or(DEFAULT_INNER_SIZE, |g| g.size.max(MIN_INNER_SIZE));
+                let size = geom.map_or(DEFAULT_INNER_SIZE, |g| g.size.max(RESTORE_MIN_SIZE));
                 self.send(ctx, ViewportCommand::InnerSize(size));
                 if let Some(p) = geom.and_then(|g| g.pos) {
                     self.send(ctx, ViewportCommand::OuterPosition(p));
                 }
             }
         }
-        if !self.hud || self.hud_dragging {
+        if !self.hud || self.hud_drag.is_some() {
             return;
         }
-        let size = hud::hud_size(self.glance.shown_kind(), self.hud_expanded);
-        let pos = self
-            .monitor_size(ctx)
-            .map(|m| hud::hud_position(self.settings.hud_corner, m, size));
+        let size = self.hud_window_size();
+        let pos = if self.hud_free {
+            None
+        } else {
+            self.hud_area(ctx)
+                .map(|a| hud::hud_position(self.settings.hud_corner, a.rect, size))
+        };
         let sent = self.hud_geom_sent;
         if sent == Some((size, pos)) {
             return;
@@ -588,35 +718,43 @@ impl GlassBoxApp {
 
     /// HUD hover and drag: the pointer resting on the capsule for [`hud::EXPAND_AFTER`] expands
     /// it (when the settings allow), leaving the card collapses it [`hud::COLLAPSE_AFTER`]
-    /// later; a finished grip drag snaps the HUD to the nearest corner. Reads egui's input only.
+    /// later; a finished grip drag snaps the HUD to the nearest corner. Reads egui's input (and,
+    /// only while dragging, the button's state where the platform reports it).
     fn update_hud_pointer(&mut self, ctx: &egui::Context, now: Instant) -> bool {
         if !self.hud {
             return false;
         }
-        let (inside, down, outer) = ctx.input(|i| {
+        let (inside, down, released) = ctx.input(|i| {
             (
                 i.pointer.hover_pos().is_some(),
                 i.pointer.any_down(),
-                i.viewport().outer_rect,
+                i.pointer.any_released(),
             )
         });
-        if self.hud_dragging && !down {
-            // Let go: snap to the nearest corner (the window is re-placed below).
-            self.hud_dragging = false;
-            self.hud_geom_sent = None;
-            if let (Some(r), Some(m)) = (outer, self.monitor_size(ctx)) {
-                let corner = hud::nearest_corner(r, Rect::from_min_size(Pos2::ZERO, m));
-                if corner != self.settings.hud_corner {
-                    self.settings.hud_corner = corner;
-                    self.mark_settings_dirty();
-                }
+        if let Some(mut drag) = self.hud_drag {
+            let outer = self.outer_rect(ctx);
+            if outer != drag.last_outer {
+                drag.last_outer = outer;
+                drag.still_since = now;
+            }
+            // The OS move loop may swallow the button's release, so egui can think it is still
+            // down: ask the platform, else take a window that stopped moving as let go.
+            let button = platform_button_down();
+            let settled = now.duration_since(drag.started) >= DRAG_SETTLE
+                && now.duration_since(drag.still_since) >= DRAG_SETTLE;
+            if released || !down || button == Some(false) || (button.is_none() && settled) {
+                self.hud_drag = None;
+                self.end_hud_drag(ctx, outer);
+            } else {
+                self.hud_drag = Some(drag);
+                self.clock.want_in(DRAG_SETTLE / 2, Class::Indicator);
             }
         }
-        let hovered = inside || self.hud_dragging;
+        let hovered = inside || self.hud_drag.is_some();
         if hovered {
             self.hud_left_at = None;
             let since = *self.hud_hover_since.get_or_insert(now);
-            if !self.hud_expanded && self.settings.hud_expanded_on_hover {
+            if !self.hud_expanded && self.settings.hud_expanded_on_hover && !self.dialog_open() {
                 let at = since + hud::EXPAND_AFTER;
                 if now >= at {
                     self.hud_expanded = true;
@@ -632,12 +770,35 @@ impl GlassBoxApp {
                 if now >= at {
                     self.hud_expanded = false;
                     self.hud_left_at = None;
+                    // The card showed the notice: it has been read.
+                    if self.hud_notice_seen {
+                        self.hud_notice = None;
+                        self.hud_notice_seen = false;
+                    }
                 } else {
                     self.clock.want(at, Class::Indicator);
                 }
             }
         }
         hovered
+    }
+
+    /// A grip drag ended with the window at `outer`: it snaps to the nearest corner of its
+    /// monitor (saved), or, where the monitor's position is unknown, stays where it was dropped.
+    fn end_hud_drag(&mut self, ctx: &egui::Context, outer: Option<Rect>) {
+        // Placed again by the next `sync_hud`.
+        self.hud_geom_sent = None;
+        match (outer, self.hud_area(ctx)) {
+            (Some(r), Some(area)) if area.origin_known => {
+                self.hud_free = false;
+                let corner = hud::nearest_corner(r, area.rect);
+                if corner != self.settings.hud_corner {
+                    self.settings.hud_corner = corner;
+                    self.mark_settings_dirty();
+                }
+            }
+            _ => self.hud_free = true,
+        }
     }
 
     /// The HUD's opacity from the live state (see [`hud::hud_opacity`]), as a window alpha in 5%
@@ -649,6 +810,8 @@ impl GlassBoxApp {
         }
         let kind = self.glance.shown_kind();
         let since_done = now_ms.saturating_sub(self.glance.view.since_ms);
+        // A dialog asks something: it must be readable.
+        let hovered = hovered || self.dialog_open();
         let o = hud::hud_opacity(kind, since_done, hovered, self.settings.hud_opacity);
         self.hud_alpha = crate::window_alpha::quantize(o);
         if !hovered && let Some(d) = hud::opacity_wake(kind, since_done) {
@@ -662,7 +825,7 @@ impl GlassBoxApp {
             self.hud,
             self.settings.hud_click_through,
             self.hotkeys.hud_escape_available(),
-            self.clear_confirm,
+            self.dialog_open(),
         );
         if want != self.passthrough {
             self.passthrough = want;
@@ -919,7 +1082,13 @@ impl GlassBoxApp {
                 if let Some(id) = self.glance.running_tool.clone() {
                     self.jump_to_tool(id);
                 }
-                self.focus_panel = Some(PanelId::Activity);
+                // Only a tier with panels has one to show.
+                if self
+                    .tier
+                    .is_none_or(|t| matches!(t, Tier::Full | Tier::Strip))
+                {
+                    self.focus_panel = Some(PanelId::Activity);
+                }
             }
             _ => {}
         }
@@ -1221,6 +1390,11 @@ impl GlassBoxApp {
         self.pump(ctx);
         self.update_live_state(ctx, frame);
         let (now, now_ms) = self.now();
+        if self.hud
+            && let Some(frame) = frame
+        {
+            self.work_area_px = crate::window_alpha::work_area(frame);
+        }
         let hovered = self.update_hud_pointer(ctx, now);
         self.sync_hud(ctx);
         self.update_hud_alpha(hovered, now_ms);
@@ -1438,6 +1612,18 @@ fn paint_glow(ctx: &egui::Context, rect: Rect, color: Color32, alpha: f32) {
     );
 }
 
+/// Whether the primary mouse button is down, where the platform says (tests never read the
+/// real mouse).
+#[cfg(not(test))]
+fn platform_button_down() -> Option<bool> {
+    crate::window_alpha::primary_button_down()
+}
+
+#[cfg(test)]
+fn platform_button_down() -> Option<bool> {
+    None
+}
+
 /// HUD click-through is on in HUD mode when the settings ask for it (`click_through`) and its
 /// hotkey (`escape`) can turn it off again, except while a dialog asks something: its buttons
 /// must take clicks.
@@ -1523,10 +1709,31 @@ impl eframe::App for GlassBoxApp {
             self.hud_expanded,
             self.settings.lock_layout,
         );
-        if self.tier.is_some_and(|t| t != tier) {
+        // The capsule and its card share their top row: hovering is not a tier change to fade.
+        if self
+            .tier
+            .is_some_and(|t| t != tier && !(t.is_hud() && tier.is_hud()))
+        {
             self.tier_flip = !self.tier_flip;
         }
         self.tier = Some(tier);
+
+        let window_alpha = (self.hud && !self.transparent_surface).then_some(self.hud_alpha);
+        if self.alpha_stale || self.alpha_applied != Some(window_alpha) {
+            self.window_alpha.apply(frame, window_alpha);
+            self.alpha_applied = Some(window_alpha);
+            self.alpha_stale = false;
+        }
+        // The background goes down before the crossfade, which fades the content only. An opaque
+        // HUD window is the card's colour edge to edge (its card is square there).
+        if !self.see_through_panels() {
+            let bg = if tier.is_hud() {
+                theme::PANEL
+            } else {
+                theme::BG
+            };
+            ui.painter().rect_filled(full, CornerRadius::ZERO, bg);
+        }
         let fade_s = if reduce_motion {
             0.0
         } else {
@@ -1537,17 +1744,6 @@ impl eframe::App for GlassBoxApp {
         let fade = if self.tier_flip { v } else { 1.0 - v };
         if fade < 1.0 {
             ui.multiply_opacity(fade);
-        }
-
-        let window_alpha = (self.hud && !self.transparent_surface).then_some(self.hud_alpha);
-        if self.alpha_stale || self.alpha_applied != Some(window_alpha) {
-            self.window_alpha.apply(frame, window_alpha);
-            self.alpha_applied = Some(window_alpha);
-            self.alpha_stale = false;
-        }
-        if !self.see_through_panels() {
-            ui.painter()
-                .rect_filled(full, CornerRadius::ZERO, theme::BG);
         }
         // Bars collapse on very small windows so the panels keep the space; the strip shows a
         // state card in place of the header, and the smaller tiers no chrome at all.
@@ -1609,6 +1805,22 @@ impl eframe::App for GlassBoxApp {
                 g
             });
             let shown = replay_glance.as_ref().unwrap_or(&self.glance);
+            // The HUD sizes itself by what it shows.
+            self.replay_kind = replay_glance.as_ref().map(Glance::shown_kind);
+            if matches!(tier, Tier::Full | Tier::Strip) {
+                // Toasts show again.
+                self.hud_notice = None;
+            }
+            let look = hud::Look {
+                square: tier.is_hud() && !self.see_through_panels(),
+                grow_up: hud::grows_up(self.settings.hud_corner) && !self.hud_free,
+                alert: self.tier_alert(),
+                glow: self.glow.is_some() && !tier.is_hud(),
+            };
+            let dialog = self.dialog_open();
+            if tier == Tier::HudExpanded && look.alert.is_some() {
+                self.hud_notice_seen = self.hud_notice.is_some();
+            }
             let opacity = self.panel_opacity();
             let see_through = self.see_through_panels();
             let info = HeaderInfo {
@@ -1640,18 +1852,41 @@ impl eframe::App for GlassBoxApp {
                 actions: &mut actions,
             };
             match tier {
-                Tier::Micro => hud::micro_ui(ui, full, shown, &mut fx),
-                Tier::Ticker => hud::ticker_ui(ui, full, shown, &mut fx),
+                Tier::Micro | Tier::Ticker | Tier::HudCapsule | Tier::HudExpanded => {
+                    // No panels to focus at this size.
+                    self.focus_panel = None;
+                }
+                Tier::Strip | Tier::Full => {}
+            }
+            match tier {
+                Tier::Micro => hud::micro_ui(ui, full, shown, &look, &mut fx),
+                Tier::Ticker => hud::ticker_ui(ui, full, shown, &look, &mut fx),
                 Tier::HudCapsule | Tier::HudExpanded => {
-                    // The window is the capsule; a larger one (just resized) shows it at its
-                    // top-left until the new size applies.
+                    // The window is the capsule: a larger one (just resized, or room for a
+                    // dialog) shows it in the docked corner, where it was. An opaque window is
+                    // filled edge to edge.
                     let expanded = tier == Tier::HudExpanded;
-                    let size = hud::hud_size(self.glance.shown_kind(), expanded).min(full.size());
-                    let rect = Rect::from_min_size(full.min, size);
-                    hud_out = if expanded {
-                        hud::expanded_ui(ui, rect, view, shown, &mut fx)
+                    let size = if look.square && !dialog {
+                        full.size()
                     } else {
-                        hud::capsule_ui(ui, rect, shown, &mut fx)
+                        hud::hud_size(shown.shown_kind(), expanded).min(full.size())
+                    };
+                    let left = hud::grows_left(self.settings.hud_corner) && !self.hud_free;
+                    let x = if left {
+                        full.max.x - size.x
+                    } else {
+                        full.min.x
+                    };
+                    let y = if look.grow_up {
+                        full.max.y - size.y
+                    } else {
+                        full.min.y
+                    };
+                    let rect = Rect::from_min_size(pos2(x, y), size);
+                    hud_out = if expanded {
+                        hud::expanded_ui(ui, rect, view, shown, &look, &mut fx)
+                    } else {
+                        hud::capsule_ui(ui, rect, shown, &look, &mut fx)
                     };
                 }
                 Tier::Strip | Tier::Full => {
@@ -1808,8 +2043,16 @@ impl eframe::App for GlassBoxApp {
         }
         self.replay_cache = replay;
         if hud_out.drag_started {
-            self.hud_dragging = true;
+            self.hud_drag = Some(HudDrag {
+                started: now,
+                last_outer: self.outer_rect(&ctx),
+                still_since: now,
+            });
             self.send(&ctx, ViewportCommand::StartDrag);
+            self.clock.want_in(DRAG_SETTLE / 2, Class::Indicator);
+        }
+        if hud_out.leave_hud {
+            self.set_hud(&ctx, false);
         }
         // The HUD's own ring and opacity carry its state; elsewhere the glow frames the window.
         if let Some((color, alpha)) = self.glow
@@ -1826,6 +2069,9 @@ impl eframe::App for GlassBoxApp {
         }
         self.settings_window(&ctx);
         self.clear_dialog(&ctx);
+        // A dialog opened (or closed) this frame, or the replay changed what the HUD shows:
+        // the HUD window takes its new size now (nothing is sent when it has it).
+        self.sync_hud(&ctx);
         self.sync_passthrough(&ctx);
         self.clock.flush(&ctx);
     }
@@ -1870,9 +2116,34 @@ impl GlassBoxApp {
         self.test_commands.clear();
     }
 
-    /// Test hook: the monitor size the HUD docks on.
+    /// Test hook: the monitor size the HUD docks on (a monitor at the origin).
     pub(crate) fn test_set_monitor(&mut self, size: Vec2) {
-        self.test_monitor = Some(size);
+        self.test_monitor = Some(Rect::from_min_size(Pos2::ZERO, size));
+    }
+
+    /// Test hook: the work area (global points) of the monitor the HUD docks on.
+    pub(crate) fn test_set_monitor_area(&mut self, area: Rect) {
+        self.test_monitor = Some(area);
+    }
+
+    /// Test hook: the window's outer rect, as the platform would report it.
+    pub(crate) fn test_set_outer(&mut self, outer: Option<Rect>) {
+        self.test_outer = outer;
+    }
+
+    /// Test hook: where the HUD docks.
+    pub(crate) fn test_hud_corner(&self) -> crate::settings::Corner {
+        self.settings.hud_corner
+    }
+
+    /// Test hook: what the glance tiers mark on their glyph.
+    pub(crate) fn test_tier_alert(&self) -> Option<String> {
+        self.tier_alert().map(|(text, _)| text)
+    }
+
+    /// Test hook: the HUD is being dragged.
+    pub(crate) fn test_hud_dragging(&self) -> bool {
+        self.hud_drag.is_some()
     }
 
     /// Test hook: the tier shown last frame.
@@ -1980,6 +2251,15 @@ mod tests {
         assert_eq!(human_count(999), "999");
         assert_eq!(human_count(1234), "1.2k");
         assert_eq!(human_count(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn the_smallest_window_reaches_the_glance_tiers() {
+        let tier = |w: f32, h: f32| hud::choose_tier(w, h, None, false, false, false);
+        assert_eq!(tier(MIN_INNER_SIZE.x, MIN_INNER_SIZE.y), Tier::Micro);
+        assert_eq!(tier(900.0, MIN_INNER_SIZE.y), Tier::Ticker);
+        // Leaving HUD mode never restores a window too small for the full app.
+        assert_eq!(tier(RESTORE_MIN_SIZE.x, RESTORE_MIN_SIZE.y), Tier::Full);
     }
 
     #[test]

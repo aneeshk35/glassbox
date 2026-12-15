@@ -15,7 +15,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
 };
-use glassbox_core::model::{Model, RunKind};
+use glassbox_core::model::{Model, RunKind, ToolCall};
 
 use crate::actions::UiAction;
 use crate::activity::{self, one_line};
@@ -79,10 +79,21 @@ pub const DONE_BRIGHT: Duration = Duration::from_secs(10);
 /// ...then eases to the resting opacity over this long.
 pub const DONE_EASE: Duration = Duration::from_secs(2);
 
+/// The HUD window's size while a dialog (the clear confirmation, the settings) is open in HUD
+/// mode: room for the dialog, which a 64 px capsule would clip.
+pub const DIALOG_SIZE: Vec2 = vec2(540.0, 520.0);
+/// Below this opacity the card keeps a darker scrim behind its text, so text stays readable over
+/// a light desktop; only a rim of [`SCRIM_INSET`] shows the resting opacity.
+pub const SCRIM_OPACITY: f32 = 0.88;
+/// Width of the see-through rim around the scrim.
+const SCRIM_INSET: f32 = 5.0;
+
 /// Tool rows in the expanded card.
 const EXPANDED_ROWS: usize = 6;
-/// Height of one tool row in the expanded card.
+/// Height of one tool row in the expanded card (they grow to [`ROW_MAX_H`] to fill it).
 const ROW_H: f32 = 20.0;
+/// Tallest tool row in the expanded card.
+const ROW_MAX_H: f32 = 26.0;
 /// Width of the capsule's drag grip.
 const GRIP_W: f32 = 18.0;
 /// Most recent tool calls searched for the shown session's rows.
@@ -142,25 +153,30 @@ impl Tier {
 }
 
 /// The HUD window's size for a state: the capsule (wider while Claude needs the user) or the
-/// expanded card.
+/// expanded card, never narrower than the capsule it grew from (so a pointer resting anywhere on
+/// the capsule stays inside the card).
 pub fn hud_size(kind: RunKind, expanded: bool) -> Vec2 {
-    if expanded {
-        EXPANDED_SIZE
-    } else if kind == RunKind::NeedsYou {
-        vec2(CAPSULE_NEEDS_W, CAPSULE_SIZE.y)
+    let capsule_w = if kind == RunKind::NeedsYou {
+        CAPSULE_NEEDS_W
     } else {
-        CAPSULE_SIZE
+        CAPSULE_SIZE.x
+    };
+    if expanded {
+        vec2(capsule_w.max(EXPANDED_SIZE.x), EXPANDED_SIZE.y)
+    } else {
+        vec2(capsule_w, CAPSULE_SIZE.y)
     }
 }
 
-/// Where a HUD window `size` large sits on a `monitor` (its size) docked at `corner`, with
-/// [`HUD_MARGIN`] from the edges. A bottom corner keeps the bottom edge, so a growing card grows
-/// upwards.
-pub fn hud_position(corner: Corner, monitor: Vec2, size: Vec2) -> Pos2 {
-    let left = HUD_MARGIN;
-    let top = HUD_MARGIN;
-    let right = (monitor.x - HUD_MARGIN - size.x).max(0.0);
-    let bottom = (monitor.y - HUD_MARGIN - size.y).max(0.0);
+/// Where a HUD window `size` large sits in a monitor's work `area` (global coordinates, points)
+/// docked at `corner`, with [`HUD_MARGIN`] from the edges. A bottom corner keeps the bottom
+/// edge, so a growing card grows upwards; a right corner keeps the right edge. An area smaller
+/// than the HUD keeps it at the area's top-left.
+pub fn hud_position(corner: Corner, area: Rect, size: Vec2) -> Pos2 {
+    let left = area.min.x + HUD_MARGIN;
+    let top = area.min.y + HUD_MARGIN;
+    let right = (area.max.x - HUD_MARGIN - size.x).max(area.min.x);
+    let bottom = (area.max.y - HUD_MARGIN - size.y).max(area.min.y);
     match corner {
         Corner::TopLeft => pos2(left, top),
         Corner::TopRight => pos2(right, top),
@@ -169,8 +185,18 @@ pub fn hud_position(corner: Corner, monitor: Vec2, size: Vec2) -> Pos2 {
     }
 }
 
+/// True for the corners whose HUD grows upwards (see [`hud_position`]).
+pub fn grows_up(corner: Corner) -> bool {
+    matches!(corner, Corner::BottomLeft | Corner::BottomRight)
+}
+
+/// True for the corners whose HUD grows leftwards (see [`hud_position`]).
+pub fn grows_left(corner: Corner) -> bool {
+    matches!(corner, Corner::TopRight | Corner::BottomRight)
+}
+
 /// The monitor corner nearest to a window at `rect` (by its centre), for snapping the HUD after
-/// a drag.
+/// a drag. `monitor` is the monitor's work area in the same (global) coordinates.
 pub fn nearest_corner(rect: Rect, monitor: Rect) -> Corner {
     let c = rect.center();
     let m = monitor.center();
@@ -236,6 +262,25 @@ fn duration_ms(d: Duration) -> u64 {
 pub struct HudOut {
     /// The drag grip was grabbed: the window should follow the pointer.
     pub drag_started: bool,
+    /// "Open full window" was clicked: leave HUD mode.
+    pub leave_hud: bool,
+}
+
+/// How the glance tiers are drawn on this window, beyond the [`Glance`] itself.
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    /// The window is opaque (no per-pixel transparency): the card fills it edge to edge, with
+    /// square corners, so no dark box shows around a rounded capsule.
+    pub square: bool,
+    /// The HUD is docked at a bottom corner and grows upwards: the expanded card keeps its
+    /// capsule row at the bottom, under the pointer.
+    pub grow_up: bool,
+    /// Something the user should know that these tiers have no toast or status bar for ("Not
+    /// connected", a warning raised in HUD mode), in its colour: a dot on the state glyph, and
+    /// the text in the expanded card.
+    pub alert: Option<(String, Color32)>,
+    /// The attention glow frames the window: the card drops its own state ring.
+    pub glow: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -300,6 +345,24 @@ fn glyph(painter: &egui::Painter, center: Pos2, r: f32, g: &Glance, fx: &mut Fra
     theme::state_glyph(painter, center, r, glance::state_glyph(kind, spin), color);
 }
 
+/// [`glyph`], with the look's alert as a dot on its top-right.
+fn glyph_with_alert(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    g: &Glance,
+    look: &Look,
+    fx: &mut FrameCtx,
+) {
+    glyph(painter, center, r, g, fx);
+    if let Some((_, color)) = &look.alert {
+        let dot_r = (r * 0.38).clamp(2.5, 5.0);
+        let at = center + vec2(r * 0.8, -r * 0.8);
+        painter.circle_filled(at, dot_r + 1.5, theme::PANEL);
+        painter.circle_filled(at, dot_r, *color);
+    }
+}
+
 /// Asks for the next tick of a running timer.
 fn tick(g: &Glance, fx: &mut FrameCtx) {
     if g.timer.is_some() && g.ticking {
@@ -307,12 +370,12 @@ fn tick(g: &Glance, fx: &mut FrameCtx) {
     }
 }
 
-/// The timer's digits ("0:37" of "waiting 0:37"), or how long a finished turn took.
+/// The running timer's digits ("0:37" of "waiting 0:37"). A finished turn has none: its
+/// headline already says how long it took.
 fn timer_digits(g: &Glance) -> Option<String> {
-    match g.timer.as_deref() {
-        Some(t) => Some(t.rsplit_once(' ').map_or(t, |(_, d)| d).to_owned()),
-        None => g.took_ms.map(glance::duration_words),
-    }
+    g.timer
+        .as_deref()
+        .map(|t| t.rsplit_once(' ').map_or(t, |(_, d)| d).to_owned())
 }
 
 /// The state in one or two words, capitalised ("Working", "Needs you").
@@ -351,27 +414,69 @@ fn step_caption(g: &Glance) -> Option<String> {
 }
 
 /// Paints the card behind a tier: the panel surface (at the HUD's opacity) with a faint ring in
-/// the state's colour.
-fn tier_card(painter: &egui::Painter, rect: Rect, rounding: f32, g: &Glance, opacity: f32) {
+/// the state's colour (none while the attention glow frames the window). Below
+/// [`SCRIM_OPACITY`] the card keeps a darker scrim inside a see-through rim, so its text stays
+/// readable over any desktop.
+fn tier_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: f32,
+    g: &Glance,
+    look: &Look,
+    opacity: f32,
+) {
     if rect.width() < 2.0 || rect.height() < 2.0 {
         return;
     }
-    // Clamped to 0..=255 first, so the cast cannot truncate.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let radius = CornerRadius::same(
-        rounding
+    let radius = |r: f32| {
+        // Clamped to 0..=255 first, so the cast cannot truncate.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let v = r
             .min(rect.height() / 2.0)
             .min(rect.width() / 2.0)
-            .clamp(0.0, 255.0) as u8,
+            .clamp(0.0, 255.0) as u8;
+        CornerRadius::same(v)
+    };
+    let rounding = if look.square { 0.0 } else { rounding };
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    painter.rect_filled(
+        rect,
+        radius(rounding),
+        theme::with_opacity(theme::PANEL, opacity),
     );
-    painter.rect_filled(rect, radius, theme::with_opacity(theme::PANEL, opacity));
+    let scrim = rect.shrink(SCRIM_INSET);
+    if opacity < SCRIM_OPACITY && scrim.is_positive() {
+        // Over the rim's fill, this alpha makes the scrim SCRIM_OPACITY in all.
+        let a = (SCRIM_OPACITY - opacity) / (1.0 - opacity);
+        painter.rect_filled(
+            scrim,
+            radius((rounding - SCRIM_INSET).max(0.0)),
+            theme::with_opacity(theme::PANEL, a),
+        );
+    }
+    if look.glow {
+        return;
+    }
     let color = glance::state_color(g.shown_kind());
     painter.rect_stroke(
         rect,
-        radius,
+        radius(rounding),
         Stroke::new(1.0, theme::tint(color, 0.35 * opacity.max(0.6))),
         StrokeKind::Inside,
     );
+}
+
+/// The caption colour on a card at `opacity`: brighter while the card is see-through.
+fn caption_ink(opacity: f32) -> Color32 {
+    if opacity < 1.0 {
+        theme::DIM
+    } else {
+        theme::FAINT
+    }
 }
 
 /// Paints `text` on one line, cut with `…` to `max_w`, left-centred at (`x`, `cy`); returns its
@@ -419,28 +524,61 @@ fn text_width(painter: &egui::Painter, text: &str, font: egui::FontId) -> f32 {
 // ---------------------------------------------------------------------------------------------
 // Micro
 
-/// The micro tier: the state glyph (28 px), the timer and one word, centred in `rect`. Parts
-/// that do not fit are dropped, the word first.
-pub fn micro_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) {
+/// The micro tier: the state glyph (28 px), the timer (or how long a finished turn took) and one
+/// word, centred in `rect`: stacked, or in one row when `rect` is wide and short. Parts that do
+/// not fit are dropped, the word first.
+pub fn micro_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, look: &Look, fx: &mut FrameCtx) {
     if rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
     let hovered = state_area(ui, rect, "micro", g, fx);
     let painter = ui.painter_at(rect);
-    let card = rect.shrink(4.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0));
-    tier_card(&painter, card, f32::from(theme::ROUNDING), g, fx.opacity);
+    let card = if look.square {
+        rect
+    } else {
+        rect.shrink(4.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0))
+    };
+    tier_card(
+        &painter,
+        card,
+        f32::from(theme::ROUNDING),
+        g,
+        look,
+        fx.opacity,
+    );
     if hovered && card.width() > 4.0 {
         painter.rect_stroke(
             card,
-            CornerRadius::same(theme::ROUNDING),
+            CornerRadius::same(if look.square { 0 } else { theme::ROUNDING }),
             Stroke::new(1.0, theme::BORDER_STRONG),
             StrokeKind::Inside,
         );
     }
     let inner = card.shrink(6.0_f32.min(card.width() / 4.0).min(card.height() / 4.0));
     let glyph_d = 28.0_f32.min(inner.width()).min(inner.height());
-    let timer = timer_digits(g).map(|t| painter.layout_no_wrap(t, theme::num(18.0), theme::TEXT));
+    let digits = timer_digits(g).or_else(|| g.took_ms.map(glance::duration_words));
+    let timer = digits.map(|t| painter.layout_no_wrap(t, theme::num(18.0), theme::TEXT));
     let word = micro_word(g);
+    if inner.width() > 2.5 * inner.height() {
+        micro_row(&painter, inner, glyph_d, timer, &word, g, look, fx);
+    } else {
+        micro_stack(&painter, inner, glyph_d, timer, &word, g, look, fx);
+    }
+    tick(g, fx);
+}
+
+/// The micro tier's parts stacked and centred in `inner`.
+#[allow(clippy::too_many_arguments)]
+fn micro_stack(
+    painter: &egui::Painter,
+    inner: Rect,
+    glyph_d: f32,
+    timer: Option<std::sync::Arc<egui::Galley>>,
+    word: &str,
+    g: &Glance,
+    look: &Look,
+    fx: &mut FrameCtx,
+) {
     const GAP: f32 = 4.0;
     let mut used = glyph_d;
     let timer_h = timer.as_ref().map_or(0.0, |t| t.size().y);
@@ -457,11 +595,12 @@ pub fn micro_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) {
     }
     let mut y = inner.center().y - used / 2.0;
     if glyph_d >= 6.0 {
-        glyph(
-            &painter,
+        glyph_with_alert(
+            painter,
             pos2(inner.center().x, y + glyph_d / 2.0),
             glyph_d / 2.0,
             g,
+            look,
             fx,
         );
     }
@@ -474,56 +613,151 @@ pub fn micro_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) {
     }
     if show_word {
         y += GAP;
-        let gal = one_line(&painter, word, theme::label(), theme::TEXT, inner.width());
+        let gal = one_line(
+            painter,
+            word.to_owned(),
+            theme::label(),
+            theme::TEXT,
+            inner.width(),
+        );
         let size = gal.size();
         painter.galley(pos2(inner.center().x - size.x / 2.0, y), gal, theme::TEXT);
     }
-    tick(g, fx);
+}
+
+/// The micro tier's parts in one centred row (a wide, short window): glyph, timer, word.
+#[allow(clippy::too_many_arguments)]
+fn micro_row(
+    painter: &egui::Painter,
+    inner: Rect,
+    glyph_d: f32,
+    timer: Option<std::sync::Arc<egui::Galley>>,
+    word: &str,
+    g: &Glance,
+    look: &Look,
+    fx: &mut FrameCtx,
+) {
+    const GAP: f32 = 10.0;
+    let glyph_d = glyph_d.min(22.0);
+    let mut used = glyph_d;
+    let timer_w = timer.as_ref().map_or(0.0, |t| t.size().x);
+    let show_timer = timer.as_ref().is_some_and(|t| t.size().y <= inner.height())
+        && used + GAP + timer_w <= inner.width();
+    if show_timer {
+        used += GAP + timer_w;
+    }
+    let room = inner.width() - used - GAP;
+    let word_gal = (!word.is_empty() && room >= 24.0)
+        .then(|| one_line(painter, word.to_owned(), theme::label(), theme::TEXT, room));
+    if let Some(w) = &word_gal {
+        used += GAP + w.size().x;
+    }
+    let cy = inner.center().y;
+    let mut x = inner.center().x - used / 2.0;
+    if glyph_d >= 6.0 {
+        glyph_with_alert(
+            painter,
+            pos2(x + glyph_d / 2.0, cy),
+            glyph_d / 2.0,
+            g,
+            look,
+            fx,
+        );
+    }
+    x += glyph_d;
+    if let Some(t) = timer.filter(|_| show_timer) {
+        x += GAP;
+        let size = t.size();
+        painter.galley(pos2(x, cy - size.y / 2.0), t, theme::TEXT);
+        x += size.x;
+    }
+    if let Some(w) = word_gal {
+        x += GAP;
+        let size = w.size();
+        painter.galley(pos2(x, cy - size.y / 2.0), w, theme::TEXT);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Ticker
 
-/// The ticker tier: one line with the glyph, the state word (in its colour), the headline
+/// The ticker tier: one line with the glyph, the state word (in its colour, left out when the
+/// headline already says it: "Needs permission: ...", "Done in ..."), the headline
 /// (ellipsised), and at the right the plan step, the cost and the timer. The numbers drop
-/// first-to-last as the line narrows: step, cost, then timer.
-pub fn ticker_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) {
+/// first-to-last as the line narrows: step, cost, then timer. A taller ticker uses larger type.
+pub fn ticker_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, look: &Look, fx: &mut FrameCtx) {
     if rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
     let hovered = state_area(ui, rect, "ticker", g, fx);
     let painter = ui.painter_at(rect);
-    let card = rect.shrink(4.0_f32.min(rect.height() / 4.0));
-    tier_card(&painter, card, f32::from(theme::ROUNDING), g, fx.opacity);
+    let card = if look.square {
+        rect
+    } else {
+        rect.shrink(4.0_f32.min(rect.height() / 4.0))
+    };
+    tier_card(
+        &painter,
+        card,
+        f32::from(theme::ROUNDING),
+        g,
+        look,
+        fx.opacity,
+    );
     if hovered && card.height() > 4.0 {
         painter.rect_stroke(
             card,
-            CornerRadius::same(theme::ROUNDING),
+            CornerRadius::same(if look.square { 0 } else { theme::ROUNDING }),
             Stroke::new(1.0, theme::BORDER_STRONG),
             StrokeKind::Inside,
         );
     }
+    // Room to breathe: larger type once the line has the height for it.
+    let big = card.height() >= 56.0;
+    let (text_font, num, num_small, glyph_r, pad) = if big {
+        (
+            theme::heading(),
+            theme::num(16.0),
+            theme::num(13.0),
+            12.0_f32,
+            18.0,
+        )
+    } else {
+        (
+            theme::label(),
+            theme::num(theme::FONT_NUM),
+            theme::num(theme::FONT_NUM),
+            9.0,
+            theme::PAD,
+        )
+    };
     let cy = card.center().y;
-    let r = 9.0_f32.min(card.height() / 2.0 - 2.0);
-    let mut x = card.min.x + theme::PAD;
+    let r = glyph_r.min(card.height() / 2.0 - 2.0);
+    let mut x = card.min.x + pad;
     if r >= 3.0 {
-        glyph(&painter, pos2(x + r, cy), r, g, fx);
-        x += 2.0 * r + theme::GAP;
+        glyph_with_alert(&painter, pos2(x + r, cy), r, g, look, fx);
+        x += 2.0 * r + theme::GAP + if big { 4.0 } else { 0.0 };
     }
-    let mut right = card.max.x - theme::PAD;
-    let num = theme::num(theme::FONT_NUM);
+    let mut right = card.max.x - pad;
     let timer = timer_digits(g);
     let cost = g.cost.clone();
     let step = step_caption(g);
     let kind = g.shown_kind();
-    let word = state_word(kind);
-    let word_w = text_width(&painter, &word, theme::label());
+    let word = Some(state_word(kind)).filter(|w| !says_state(&g.headline, w));
+    let word_w = word.as_deref().map_or(0.0, |w| {
+        text_width(&painter, w, text_font.clone()) + theme::GAP
+    });
     // Keep room for the state word and some headline; drop numbers that do not leave it.
-    let min_left = x + word_w + theme::GAP + 80.0;
+    let min_left = x + word_w + 80.0;
+    let step_font = if big {
+        theme::small()
+    } else {
+        theme::caption()
+    };
     for (text, font, color) in [
-        (timer, num.clone(), theme::TEXT),
-        (cost, num, theme::DIM),
-        (step, theme::caption(), theme::FAINT),
+        (timer, num, theme::TEXT),
+        (cost, num_small, theme::DIM),
+        (step, step_font, theme::FAINT),
     ] {
         let Some(t) = text else { continue };
         let w = text_width(&painter, &t, font.clone());
@@ -532,17 +766,19 @@ pub fn ticker_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) {
             right -= w + theme::GAP + 4.0;
         }
     }
-    let w = text_at(
-        &painter,
-        x,
-        cy,
-        &word,
-        theme::label(),
-        state_ink(kind),
-        right - x,
-    );
-    if w > 0.0 {
-        x += w + theme::GAP;
+    if let Some(word) = &word {
+        let w = text_at(
+            &painter,
+            x,
+            cy,
+            word,
+            text_font.clone(),
+            state_ink(kind),
+            right - x,
+        );
+        if w > 0.0 {
+            x += w + theme::GAP;
+        }
     }
     let ink = if g.settling {
         theme::FAINT
@@ -554,11 +790,24 @@ pub fn ticker_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) {
         x,
         cy,
         &g.headline,
-        theme::label(),
+        text_font,
         ink,
         right - x - 4.0,
     );
     tick(g, fx);
+}
+
+/// True when `headline` starts with the state's first word ("Needs permission" for "Needs
+/// you", "Done in 4s" for "Done"): the state word would only repeat it.
+fn says_state(headline: &str, state_word: &str) -> bool {
+    let first = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    let w = first(state_word);
+    !w.is_empty() && first(headline) == w
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -654,17 +903,31 @@ pub fn state_card(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) 
 /// The HUD capsule filling `rect` (380×64, or 460 wide while Claude needs the user): a 6-dot drag
 /// grip at the left edge, the 18 px state glyph, the headline over a caption (plan step or
 /// project), and the timer over the cost at the right.
-pub fn capsule_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) -> HudOut {
+pub fn capsule_ui(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    g: &Glance,
+    look: &Look,
+    fx: &mut FrameCtx,
+) -> HudOut {
     if rect.width() < 1.0 || rect.height() < 1.0 {
         return HudOut::default();
     }
     let painter = ui.painter_at(rect);
-    tier_card(&painter, rect, rect.height() / 2.0, g, fx.opacity);
-    capsule_row(ui, rect, g, fx)
+    tier_card(&painter, rect, rect.height() / 2.0, g, look, fx.opacity);
+    capsule_row(ui, rect, g, look, fx, false)
 }
 
-/// The capsule's content in `rect` (no card behind it).
-fn capsule_row(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) -> HudOut {
+/// The capsule's content in `rect` (no card behind it). The expanded card's row also has an
+/// "Open full window" button at its right.
+fn capsule_row(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    g: &Glance,
+    look: &Look,
+    fx: &mut FrameCtx,
+    expanded: bool,
+) -> HudOut {
     let mut out = HudOut::default();
     let painter = ui.painter_at(rect);
     let cy = rect.center().y;
@@ -685,21 +948,43 @@ fn capsule_row(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) -> 
         icon::DOTS_SIX_VERTICAL,
         theme::icon_font(),
         if grip_resp.hovered() {
-            theme::DIM
+            theme::TEXT
         } else {
-            theme::FAINT_DECOR
+            theme::DIM
         },
     );
-    let body = Rect::from_min_max(pos2(grip.max.x, rect.min.y), rect.max);
+    let mut body = Rect::from_min_max(pos2(grip.max.x, rect.min.y), rect.max);
+    // "Open full window" at the right of the expanded card's row.
+    let leave_w = theme::CONTROL_H + 2.0;
+    if expanded && body.width() >= 200.0 && rect.height() >= theme::CONTROL_H {
+        let button = Rect::from_center_size(
+            pos2(body.max.x - 12.0 - leave_w / 2.0, cy),
+            vec2(leave_w, theme::CONTROL_H),
+        );
+        let clicked = ui
+            .scope_builder(UiBuilder::new().max_rect(button), |ui| {
+                theme::icon_button(
+                    ui,
+                    icon::CORNERS_OUT,
+                    false,
+                    true,
+                    "Open full window (Ctrl+Alt+H)",
+                )
+                .clicked()
+            })
+            .inner;
+        out.leave_hud = clicked;
+        body.max.x = button.min.x - 2.0;
+    }
     state_area(ui, body, "capsule", g, fx);
     let r = 9.0_f32.min(rect.height() / 2.0 - 3.0);
     let mut x = body.min.x + 4.0;
     if r >= 3.0 {
-        glyph(&painter, pos2(x + r, cy), r, g, fx);
+        glyph_with_alert(&painter, pos2(x + r, cy), r, g, look, fx);
         x += 2.0 * r + 10.0;
     }
     // Numbers at the right: the timer over the cost.
-    let mut right = body.max.x - 16.0;
+    let mut right = body.max.x - if expanded { 6.0 } else { 16.0 };
     let timer = timer_digits(g);
     let two_rows = rect.height() >= 44.0;
     let row_dy = if two_rows { 9.0 } else { 0.0 };
@@ -759,7 +1044,7 @@ fn capsule_row(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) -> 
                 cy + 9.0,
                 &c,
                 theme::caption(),
-                theme::FAINT,
+                caption_ink(fx.opacity),
                 avail,
             );
         }
@@ -771,14 +1056,16 @@ fn capsule_row(ui: &mut egui::Ui, rect: Rect, g: &Glance, fx: &mut FrameCtx) -> 
     out
 }
 
-/// The expanded HUD card filling `rect` (380×260): the capsule row, the last six tool calls of
-/// the shown session (read-only), and the pending request (needs you), the error, or the
-/// turn's receipt (done).
+/// The expanded HUD card filling `rect` (380×260, wider when the capsule is): the capsule row,
+/// the last six tool calls of the shown session (read-only), and the pending request (needs
+/// you), the error, the look's alert, or the turn's files and diffstat (done). Docked at a
+/// bottom corner (`look.grow_up`) the capsule row is at the bottom, where the capsule was.
 pub fn expanded_ui(
     ui: &mut egui::Ui,
     rect: Rect,
     view: &Model,
     g: &Glance,
+    look: &Look,
     fx: &mut FrameCtx,
 ) -> HudOut {
     if rect.width() < 1.0 || rect.height() < 1.0 {
@@ -790,55 +1077,83 @@ pub fn expanded_ui(
         rect,
         f32::from(theme::ROUNDING) + 6.0,
         g,
+        look,
         fx.opacity,
     );
-    let head = Rect::from_min_size(
-        rect.min,
-        vec2(rect.width(), CAPSULE_SIZE.y.min(rect.height())),
-    );
-    let out = capsule_row(ui, head, g, fx);
+    let head_h = CAPSULE_SIZE.y.min(rect.height());
+    let head = if look.grow_up {
+        Rect::from_min_max(pos2(rect.min.x, rect.max.y - head_h), rect.max)
+    } else {
+        Rect::from_min_size(rect.min, vec2(rect.width(), head_h))
+    };
+    let out = capsule_row(ui, head, g, look, fx, true);
     if rect.height() < head.height() + ROW_H {
         return out;
     }
-    let inner = Rect::from_min_max(
-        pos2(rect.min.x + theme::PAD + 4.0, head.max.y),
-        pos2(rect.max.x - theme::PAD - 4.0, rect.max.y - theme::PAD),
-    );
+    let (x0, x1) = (rect.min.x + theme::PAD + 4.0, rect.max.x - theme::PAD - 4.0);
+    // The hairline between the capsule row and the rest.
+    let line_y = if look.grow_up { head.min.y } else { head.max.y };
     theme::hairline_below(
         &painter,
-        Rect::from_min_max(pos2(inner.min.x, head.min.y), pos2(inner.max.x, head.max.y)),
+        Rect::from_min_max(pos2(x0, line_y - 1.0), pos2(x1, line_y)),
         fx.opacity,
     );
+    // The space for the rows and the footer, on the far side of the capsule row.
+    let space = if look.grow_up {
+        Rect::from_min_max(
+            pos2(x0, rect.min.y + theme::PAD),
+            pos2(x1, head.min.y - 6.0),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(x0, head.max.y + 6.0),
+            pos2(x1, rect.max.y - theme::PAD),
+        )
+    };
+    if space.height() < ROW_H {
+        return out;
+    }
 
-    // The footer: what needs the user, what failed, or the receipt.
-    let footer = footer_line(view, g);
+    // The footer: what needs the user, what failed, the alert, or the receipt.
+    let footer = footer_line(view, g, look);
     let footer_h = match &footer {
         Some(Footer::Note { .. }) => 40.0,
-        Some(Footer::Receipt { .. }) => 22.0,
+        Some(Footer::Receipt { .. }) => 24.0,
         None => 0.0,
     };
-    let rows_rect = Rect::from_min_max(
-        pos2(inner.min.x, inner.min.y + 6.0),
-        pos2(inner.max.x, (inner.max.y - footer_h).max(inner.min.y + 6.0)),
-    );
-    tool_rows(&painter, rows_rect, view, g, fx);
+    // Whole rows only, as tall as the space allows (up to ROW_MAX_H).
+    let rows_room = (space.height() - footer_h).max(0.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fit = (rows_room / ROW_H).floor().max(0.0) as usize;
+    let calls = recent_calls(view, g, fit.min(EXPANDED_ROWS));
+    let n = calls.len().max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let row_h = (rows_room / n as f32).clamp(ROW_H, ROW_MAX_H);
+    #[allow(clippy::cast_precision_loss)]
+    let rows_h = if fit == 0 { 0.0 } else { row_h * n as f32 };
+    // The block (rows, then the footer) sits against the capsule row.
+    let block_h = (rows_h + footer_h).min(space.height());
+    let top = if look.grow_up {
+        space.max.y - block_h
+    } else {
+        space.min.y
+    };
+    let rows_rect = Rect::from_min_size(pos2(x0, top), vec2(space.width(), rows_h));
+    if fit > 0 {
+        tool_rows(&painter, rows_rect, row_h, &calls, fx);
+    }
     if let Some(f) = footer {
-        let r = Rect::from_min_max(pos2(inner.min.x, inner.max.y - footer_h), inner.max);
+        let r = Rect::from_min_size(
+            pos2(x0, rows_rect.max.y),
+            vec2(space.width(), footer_h.min(space.max.y - rows_rect.max.y)),
+        );
         paint_footer(&painter, r, &f, fx.opacity);
     }
     out
 }
 
-/// The last tool calls of the glance's session, newest at the bottom: icon, name, summary, and
-/// their status (spinner, duration, or a cross and the duration when they failed).
-fn tool_rows(painter: &egui::Painter, rect: Rect, view: &Model, g: &Glance, fx: &mut FrameCtx) {
-    // Whole rows only.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let fit = (rect.height() / ROW_H).floor().max(0.0) as usize;
-    let n = fit.min(EXPANDED_ROWS);
-    if n == 0 {
-        return;
-    }
+/// The newest `n` tool calls of the glance's session, oldest first.
+fn recent_calls<'a>(view: &'a Model, g: &Glance, n: usize) -> Vec<&'a ToolCall> {
     let mut calls: Vec<_> = view
         .tool_calls()
         .iter()
@@ -848,6 +1163,18 @@ fn tool_rows(painter: &egui::Painter, rect: Rect, view: &Model, g: &Glance, fx: 
         .take(n)
         .collect();
     calls.reverse();
+    calls
+}
+
+/// The tool calls in `rect`, newest at the bottom, `row_h` apart: icon, name, summary, and their
+/// status (spinner, duration, or a cross and the duration when they failed).
+fn tool_rows(
+    painter: &egui::Painter,
+    rect: Rect,
+    row_h: f32,
+    calls: &[&ToolCall],
+    fx: &mut FrameCtx,
+) {
     if calls.is_empty() {
         text_at(
             painter,
@@ -863,7 +1190,7 @@ fn tool_rows(painter: &egui::Painter, rect: Rect, view: &Model, g: &Glance, fx: 
     let mut spinning = false;
     for (i, t) in calls.iter().enumerate() {
         #[allow(clippy::cast_precision_loss)]
-        let cy = rect.min.y + ROW_H * (i as f32 + 0.5);
+        let cy = rect.min.y + row_h * (i as f32 + 0.5);
         let look = activity::tool_look(&t.tool);
         painter.text(
             pos2(rect.min.x + 7.0, cy),
@@ -926,54 +1253,53 @@ fn tool_rows(painter: &egui::Painter, rect: Rect, view: &Model, g: &Glance, fx: 
 
 /// The expanded card's last line.
 enum Footer {
-    /// The pending request (needs you) or the error, in the state's colour.
+    /// The pending request (needs you), the error or an alert, in its colour.
     Note { text: String, color: Color32 },
-    /// "Done in 4m 05s · 7 files" with the turn's diffstat and cost.
+    /// A finished turn's files and diffstat ("7 files +214 −38"): the capsule row above already
+    /// says how long it took and what it cost.
     Receipt {
-        text: String,
+        files: usize,
         diff: Option<(u32, u32)>,
-        cost: Option<String>,
     },
 }
 
-fn footer_line(view: &Model, g: &Glance) -> Option<Footer> {
-    match g.shown_kind() {
+fn footer_line(view: &Model, g: &Glance, look: &Look) -> Option<Footer> {
+    let kind = g.shown_kind();
+    match kind {
         RunKind::NeedsYou | RunKind::Error => {
             let text = g.detail.clone().unwrap_or_else(|| g.headline.clone());
-            Some(Footer::Note {
+            return Some(Footer::Note {
                 text,
-                color: glance::state_color(g.shown_kind()),
-            })
-        }
-        RunKind::Done => {
-            let mut text = format!("Done in {}", glance::duration_words(g.took_ms.unwrap_or(0)));
-            let turn = view.current_turn(&g.view.session);
-            let files = turn.map_or(0, |t| t.files.len());
-            let diff = turn.and_then(|t| {
-                let (a, r) = t.files.iter().fold((0u32, 0u32), |(a, r), f| {
-                    (a.saturating_add(f.1), r.saturating_add(f.2))
-                });
-                (a > 0 || r > 0).then_some((a, r))
+                color: glance::state_color(kind),
             });
-            match files {
-                0 => {}
-                1 => text.push_str(" \u{b7} 1 file"),
-                n => text.push_str(&format!(" \u{b7} {n} files")),
-            }
-            Some(Footer::Receipt {
-                text,
-                diff,
-                cost: g.cost.clone(),
-            })
         }
-        _ => None,
+        _ => {}
     }
+    if let Some((text, color)) = &look.alert {
+        return Some(Footer::Note {
+            text: text.clone(),
+            color: *color,
+        });
+    }
+    if kind != RunKind::Done {
+        return None;
+    }
+    let turn = view.current_turn(&g.view.session)?;
+    let files = turn.files.len();
+    let (a, r) = turn.files.iter().fold((0u32, 0u32), |(a, r), f| {
+        (a.saturating_add(f.1), r.saturating_add(f.2))
+    });
+    let diff = (a > 0 || r > 0).then_some((a, r));
+    (files > 0 || diff.is_some()).then_some(Footer::Receipt { files, diff })
 }
 
 fn paint_footer(painter: &egui::Painter, rect: Rect, f: &Footer, opacity: f32) {
+    if rect.height() < 8.0 {
+        return;
+    }
     match f {
         Footer::Note { text, color } => {
-            // A rail in the state's colour, then the request on up to two lines.
+            // A rail in the note's colour, then the text on up to two lines.
             let rail =
                 Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(2.0, rect.height() - 8.0));
             painter.rect_filled(rail, CornerRadius::same(1), *color);
@@ -989,36 +1315,39 @@ fn paint_footer(painter: &egui::Painter, rect: Rect, f: &Footer, opacity: f32) {
             let y = rect.center().y - gal.size().y / 2.0;
             painter.galley(pos2(rect.min.x + 10.0, y), gal, theme::TEXT);
         }
-        Footer::Receipt { text, diff, cost } => {
+        Footer::Receipt { files, diff } => {
             theme::hairline_below(
                 painter,
-                Rect::from_min_max(rect.min - vec2(0.0, 1.0), pos2(rect.max.x, rect.min.y)),
+                Rect::from_min_max(
+                    rect.min - vec2(0.0, 1.0),
+                    pos2(rect.max.x, rect.min.y + 1.0),
+                ),
                 opacity,
             );
             let cy = rect.center().y + 1.0;
-            let cost_w = cost
-                .as_deref()
-                .map_or(0.0, |c| text_width(painter, c, theme::num(11.0)) + 10.0);
-            let diff_w = diff.map_or(0.0, |(a, r)| {
-                text_width(painter, &format!("+{a} \u{2212}{r}"), theme::num(11.0)) + 14.0
-            });
-            let mut right = rect.max.x;
-            if let Some(c) = cost.as_deref().filter(|_| cost_w + 60.0 < rect.width()) {
-                right -= text_right(painter, right, cy, c, theme::num(11.0), theme::DIM) + 10.0;
+            let text = match files {
+                0 => String::new(),
+                1 => "1 file".to_owned(),
+                n => format!("{n} files"),
+            };
+            let mut x = rect.min.x;
+            if !text.is_empty() {
+                let w = text_at(
+                    painter,
+                    x,
+                    cy,
+                    &format!("{}  {text}", icon::RECEIPT),
+                    theme::small(),
+                    theme::DIM,
+                    rect.width(),
+                );
+                x += w + 8.0;
             }
-            let w = text_at(
-                painter,
-                rect.min.x,
-                cy,
-                text,
-                theme::small(),
-                theme::DIM,
-                right - rect.min.x - if diff.is_some() { diff_w } else { 0.0 },
-            );
-            if let Some((a, r)) = *diff
-                && rect.min.x + w + diff_w <= right
-            {
-                theme::diffstat(painter, pos2(rect.min.x + w + 8.0, cy), a, r, false);
+            if let Some((a, r)) = *diff {
+                let w = text_width(painter, &format!("+{a} \u{2212}{r}"), theme::num(11.0));
+                if x + w <= rect.max.x {
+                    theme::diffstat(painter, pos2(x, cy), a, r, false);
+                }
             }
         }
     }
@@ -1153,36 +1482,69 @@ mod tests {
         // By the centre: a capsule straddling the middle goes where most of it is.
         assert_eq!(nearest_corner(at(900.0, 10.0), monitor), Corner::TopRight);
         assert_eq!(nearest_corner(at(700.0, 10.0), monitor), Corner::TopLeft);
-        let size = monitor.size();
         assert_eq!(
-            hud_position(Corner::TopRight, size, CAPSULE_SIZE),
+            hud_position(Corner::TopRight, monitor, CAPSULE_SIZE),
             pos2(1920.0 - 16.0 - 380.0, 16.0)
         );
         assert_eq!(
-            hud_position(Corner::BottomLeft, size, EXPANDED_SIZE),
+            hud_position(Corner::BottomLeft, monitor, EXPANDED_SIZE),
             pos2(16.0, 1080.0 - 16.0 - 260.0)
         );
         // Expanding at a bottom corner moves the window up; at a top corner it stays.
-        let collapsed = hud_position(Corner::BottomRight, size, CAPSULE_SIZE);
-        let expanded = hud_position(Corner::BottomRight, size, EXPANDED_SIZE);
+        let collapsed = hud_position(Corner::BottomRight, monitor, CAPSULE_SIZE);
+        let expanded = hud_position(Corner::BottomRight, monitor, EXPANDED_SIZE);
         assert!(expanded.y < collapsed.y && (expanded.x - collapsed.x).abs() < 1e-3);
         assert_eq!(
-            hud_position(Corner::TopLeft, size, EXPANDED_SIZE),
-            hud_position(Corner::TopLeft, size, CAPSULE_SIZE)
+            hud_position(Corner::TopLeft, monitor, EXPANDED_SIZE),
+            hud_position(Corner::TopLeft, monitor, CAPSULE_SIZE)
         );
-        // A monitor smaller than the HUD keeps it on screen at the origin.
+        assert!(grows_up(Corner::BottomLeft) && !grows_up(Corner::TopRight));
+        assert!(grows_left(Corner::TopRight) && !grows_left(Corner::BottomLeft));
+        // An area smaller than the HUD keeps it on screen at the area's origin.
+        let small = Rect::from_min_size(pos2(50.0, 20.0), vec2(100.0, 50.0));
         assert_eq!(
-            hud_position(Corner::BottomRight, vec2(100.0, 50.0), CAPSULE_SIZE),
-            pos2(0.0, 0.0)
+            hud_position(Corner::BottomRight, small, CAPSULE_SIZE),
+            pos2(50.0, 20.0)
         );
+        // A second monitor to the right (and a work area above a taskbar): corners are its own.
+        let second = Rect::from_min_size(pos2(1920.0, 0.0), vec2(2560.0, 1392.0));
+        assert_eq!(
+            hud_position(Corner::BottomLeft, second, CAPSULE_SIZE),
+            pos2(1920.0 + 16.0, 1392.0 - 16.0 - 64.0)
+        );
+        assert_eq!(
+            nearest_corner(at(1950.0, 1200.0), second),
+            Corner::BottomLeft,
+            "on the second monitor's left half"
+        );
+        assert_eq!(nearest_corner(at(4000.0, 30.0), second), Corner::TopRight);
+        // The expanded card is never narrower than the capsule it grew from.
         assert_eq!(hud_size(RunKind::NeedsYou, false).x, CAPSULE_NEEDS_W);
         assert_eq!(hud_size(RunKind::Working, false), CAPSULE_SIZE);
-        assert_eq!(hud_size(RunKind::NeedsYou, true), EXPANDED_SIZE);
+        assert_eq!(hud_size(RunKind::Done, true), EXPANDED_SIZE);
+        assert_eq!(
+            hud_size(RunKind::NeedsYou, true),
+            vec2(CAPSULE_NEEDS_W, EXPANDED_SIZE.y)
+        );
+        // A pointer on the left of the NeedsYou capsule at the top-right corner stays inside
+        // the card it expands into.
+        let capsule = hud_size(RunKind::NeedsYou, false);
+        let card = hud_size(RunKind::NeedsYou, true);
+        let pointer = hud_position(Corner::TopRight, monitor, capsule) + vec2(20.0, 32.0);
+        let card_rect = Rect::from_min_size(hud_position(Corner::TopRight, monitor, card), card);
+        assert!(card_rect.contains(pointer));
     }
 
     #[test]
     fn words_and_digits() {
         assert_eq!(state_word(RunKind::NeedsYou), "Needs you");
         assert_eq!(state_word(RunKind::Idle), "Idle");
+        // The ticker leaves out a state word the headline already says.
+        assert!(says_state("Needs permission: Bash", "Needs you"));
+        assert!(says_state("Done in 4s \u{b7} 3 tools", "Done"));
+        assert!(says_state("Working\u{2026}", "Working"));
+        assert!(!says_state("Running cargo test", "Working"));
+        assert!(!says_state("Waiting for your input", "Needs you"));
+        assert!(!says_state("", "Idle"));
     }
 }

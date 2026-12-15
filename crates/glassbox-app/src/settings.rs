@@ -174,7 +174,7 @@ pub struct Settings {
     pub quality: QualitySetting,
     /// Keep the window above others.
     pub pinned: bool,
-    /// The HUD's resting opacity (shown as "Resting opacity"), 0.15 ..= 1.0: how see-through it
+    /// The HUD's resting opacity (shown as "Resting opacity"), 0.35 ..= 1.0: how see-through it
     /// is while idle. Working, finished and urgent states raise it (see `hud::hud_opacity`).
     pub hud_opacity: f32,
     /// Start in HUD mode.
@@ -251,8 +251,9 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Minimum HUD panel opacity (below this panels become unreadable).
-    pub const MIN_HUD_OPACITY: f32 = 0.15;
+    /// Minimum HUD resting opacity (below this text becomes unreadable): the floor the window
+    /// alpha and the panels share.
+    pub const MIN_HUD_OPACITY: f32 = crate::window_alpha::MIN_OPACITY;
     /// Smallest UI zoom.
     pub const MIN_UI_SCALE: f32 = 0.9;
     /// Largest UI zoom.

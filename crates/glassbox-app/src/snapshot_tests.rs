@@ -328,16 +328,13 @@ fn renders_every_window_shape() {
         h.state().test_event_count() > 20,
         "demo events reached the model"
     );
-    for s in SHAPES {
+    for s in SHAPES.iter().filter(|s| !s.name.starts_with("hud_")) {
         resize(&mut h, s);
         save(&mut h, s.name);
     }
-    // HUD mode at two shapes.
-    h.state_mut().test_set_hud(true);
-    for s in [&SHAPES[0], &SHAPES[6]] {
-        resize(&mut h, s);
-        save(&mut h, &format!("hud_{}", s.name));
-    }
+    // The HUD shapes: through HUD mode as the hotkey enters it, the card through a hover; and
+    // the capsule at two scales.
+    render_hud_shapes(&mut h);
 }
 
 /// Rapid resizing through degenerate sizes never panics.
@@ -1021,13 +1018,12 @@ fn terminal_blocks_render() {
         }
         save(&mut h, &format!("terminal_blocks_{}", s.name));
     }
-    h.state_mut().test_set_hud(true);
+    // The HUD's card lists the shell calls (a panel focus does not apply there).
     resize(&mut h, &SHAPES[4]);
+    enter_hud(&mut h);
     h.state_mut().test_apply(&ctx, focus_terminal);
-    for _ in 0..4 {
-        h.step();
-    }
-    save(&mut h, "terminal_blocks_hud_desktop_1440x900");
+    hover_expand(&mut h);
+    save(&mut h, "terminal_blocks_hud_expanded");
 }
 
 /// With no events nothing animates: the frame clock wants no frame and egui gets no repaint
@@ -1702,10 +1698,12 @@ fn feed_rows_plan_and_loop_render() {
         resize(&mut h, s);
         save(&mut h, &format!("feed_compact_{}", s.name));
     }
-    h.state_mut().test_set_hud(true);
-    resize(&mut h, &SHAPES[4]);
-    save(&mut h, "feed_hud_desktop_1440x900");
+    enter_hud(&mut h);
+    hover_expand(&mut h);
+    save(&mut h, "feed_hud_expanded");
+    h.event(egui::Event::PointerGone);
     h.state_mut().test_set_hud(false);
+    h.step();
     resize(&mut h, &SHAPES[4]);
 
     // Dismissing the banner hides it for good (the loop's warning toast has its own Dismiss).
@@ -1975,4 +1973,400 @@ fn glance_tiers_and_hud_render() {
     );
     assert_eq!(h.state().test_tier(), Some(Tier::Full));
     save(&mut h, "hud_left_1280x760");
+}
+
+/// Enters HUD mode as the hotkey would, docked on a 1920×1080 monitor, and lets the window take
+/// the capsule's size.
+fn enter_hud(h: &mut Harness<'static, GlassBoxApp>) {
+    h.state_mut().test_set_monitor(vec2(1920.0, 1080.0));
+    h.state_mut().test_set_hud(true);
+    for _ in 0..8 {
+        h.step();
+    }
+    assert!(h.state().test_tier().is_some_and(crate::hud::Tier::is_hud));
+}
+
+/// Rests the pointer on the HUD capsule until it expands into the card.
+fn hover_expand(h: &mut Harness<'static, GlassBoxApp>) {
+    h.hover_at(egui::pos2(200.0, 32.0));
+    h.step();
+    h.state_mut()
+        .test_skip_time(crate::hud::EXPAND_AFTER + Duration::from_millis(50));
+    for _ in 0..8 {
+        h.step();
+    }
+    assert!(h.state().test_hud_expanded(), "the card expanded");
+}
+
+/// The HUD entries of [`SHAPES`], rendered through HUD mode (the capsule) and a hover (the
+/// card), then the capsule at two display scales. Leaves HUD mode at the end.
+fn render_hud_shapes(h: &mut Harness<'static, GlassBoxApp>) {
+    use crate::hud::{self, Tier};
+    resize(h, shape("desktop_1440x900"));
+    enter_hud(h);
+    let kind = h.state().test_glance().shown_kind();
+    assert_eq!(window_size(h), hud::hud_size(kind, false));
+    assert_eq!(h.state().test_tier(), Some(Tier::HudCapsule));
+    save(h, "hud_capsule_380x64");
+    assert_state_label(h, "hud_capsule_380x64", "");
+    hover_expand(h);
+    assert_eq!(window_size(h), hud::hud_size(kind, true));
+    assert_eq!(h.state().test_tier(), Some(Tier::HudExpanded));
+    save(h, "hud_expanded_380x260");
+    assert_state_label(h, "hud_expanded_380x260", "");
+    h.event(egui::Event::PointerGone);
+    h.state_mut().test_set_hud(false);
+    h.step();
+    // A HiDPI capsule: the window takes the capsule's size in points at the new scale.
+    for (ppp, name) in [(1.25, "hud_capsule_x1_25"), (2.0, "hud_capsule_x2")] {
+        h.set_pixels_per_point(ppp);
+        h.step();
+        enter_hud(h);
+        assert_eq!(window_size(h), hud::hud_size(kind, false), "{name}");
+        save(h, name);
+        h.state_mut().test_set_hud(false);
+        h.step();
+    }
+    h.set_pixels_per_point(1.0);
+    h.step();
+}
+
+/// The last `InnerSize` and `OuterPosition` the app sent: the window's rect as the OS would
+/// place it.
+fn sent_window_rect(h: &Harness<'static, GlassBoxApp>) -> Option<egui::Rect> {
+    use egui::ViewportCommand;
+    let cmds = h.state().test_viewport_commands();
+    let size = cmds.iter().rev().find_map(|c| match c {
+        ViewportCommand::InnerSize(s) => Some(*s),
+        _ => None,
+    })?;
+    let pos = cmds.iter().rev().find_map(|c| match c {
+        ViewportCommand::OuterPosition(p) => Some(*p),
+        _ => None,
+    })?;
+    Some(egui::Rect::from_min_size(pos, size))
+}
+
+/// While Claude needs the user the capsule is 460 wide; the card it expands into keeps that
+/// width, so a pointer resting on the capsule's left (the grip) is still inside the card at the
+/// top-right corner, and the card does not collapse from under it.
+#[test]
+fn hud_expand_keeps_the_pointer_inside() {
+    use crate::hud;
+    use glassbox_core::model::RunKind;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let mut steps = demo_steps(Scenario::Agents);
+    let ask = steps
+        .iter()
+        .position(|s| s.envelope.payload["hook_event_name"] == "PermissionRequest")
+        .expect("the agents scenario asks for permission");
+    steps.truncate(ask + 1);
+    play_steps(&mut h, steps, 1);
+    assert_eq!(h.state().test_glance().view.kind, RunKind::NeedsYou);
+    enter_hud(&mut h);
+    let capsule = sent_window_rect(&h).expect("the capsule was placed");
+    assert_eq!(capsule.size(), hud::hud_size(RunKind::NeedsYou, false));
+    let local = egui::pos2(20.0, 32.0);
+    let pointer = capsule.min + local.to_vec2();
+    h.hover_at(local);
+    h.step();
+    h.state_mut()
+        .test_skip_time(hud::EXPAND_AFTER + Duration::from_millis(50));
+    for _ in 0..8 {
+        h.step();
+    }
+    assert!(h.state().test_hud_expanded());
+    let card = sent_window_rect(&h).expect("the card was placed");
+    assert_eq!(
+        card.size(),
+        vec2(hud::CAPSULE_NEEDS_W, hud::EXPANDED_SIZE.y)
+    );
+    assert!(card.contains(pointer), "{pointer:?} in {card:?}");
+    assert_eq!(window_size(&h), card.size());
+    // The pointer stays: the card stays.
+    h.state_mut().test_skip_time(hud::COLLAPSE_AFTER * 2);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.state().test_hud_expanded(),
+        "no collapse under the pointer"
+    );
+}
+
+/// The grip drag on a second monitor (to the right of the first): the HUD docks on that
+/// monitor, a release snaps it to the nearest of its corners (saved), and a drag whose release
+/// never reaches the app (the OS move loop swallowed it) ends once the window stops moving.
+#[test]
+fn hud_drag_snaps_to_the_nearest_corner_of_its_monitor() {
+    use crate::hud::{self, CAPSULE_SIZE};
+    use crate::settings::Corner;
+    use egui::{Rect, ViewportCommand, pos2};
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        hud_expanded_on_hover: false,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data.path(), settings, false);
+    let second = Rect::from_min_size(pos2(1920.0, 0.0), vec2(1920.0, 1040.0));
+    h.state_mut().test_set_monitor_area(second);
+    h.state_mut().test_set_hud(true);
+    for _ in 0..4 {
+        h.step();
+    }
+    let cmds = h.state().test_viewport_commands().to_vec();
+    assert!(
+        cmds.contains(&ViewportCommand::OuterPosition(pos2(
+            1920.0 + 1920.0 - 16.0 - CAPSULE_SIZE.x,
+            16.0
+        ))),
+        "docked top-right on the second monitor: {cmds:?}"
+    );
+
+    // Drag by the grip and let go near the second monitor's bottom-left.
+    let grip = h.get_by_label("Move HUD").rect().center();
+    let drag = |h: &mut Harness<'static, GlassBoxApp>| {
+        h.hover_at(grip);
+        h.step();
+        h.event(egui::Event::PointerButton {
+            pos: grip,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.hover_at(grip + vec2(0.0, 12.0));
+        h.step();
+        assert!(h.state().test_hud_dragging(), "the grip started a drag");
+        assert!(
+            h.state()
+                .test_viewport_commands()
+                .contains(&ViewportCommand::StartDrag)
+        );
+    };
+    h.state_mut().test_clear_commands();
+    drag(&mut h);
+    let dropped = Rect::from_min_size(pos2(2000.0, 900.0), CAPSULE_SIZE);
+    h.state_mut().test_set_outer(Some(dropped));
+    h.step();
+    assert!(h.state().test_hud_dragging(), "still held");
+    h.event(egui::Event::PointerButton {
+        pos: grip + vec2(0.0, 12.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_hud_dragging(), "let go");
+    assert_eq!(h.state().test_hud_corner(), Corner::BottomLeft);
+    let want = hud::hud_position(Corner::BottomLeft, second, CAPSULE_SIZE);
+    assert_eq!(want, pos2(1920.0 + 16.0, 1040.0 - 16.0 - CAPSULE_SIZE.y));
+    assert!(
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::OuterPosition(want)),
+        "snapped: {:?}",
+        h.state().test_viewport_commands()
+    );
+
+    // A drag whose release is swallowed: it ends once the window holds still.
+    h.state_mut().test_set_outer(Some(Rect::from_min_size(
+        hud::hud_position(Corner::BottomLeft, second, CAPSULE_SIZE),
+        CAPSULE_SIZE,
+    )));
+    h.step();
+    h.state_mut().test_clear_commands();
+    drag(&mut h);
+    h.state_mut()
+        .test_set_outer(Some(Rect::from_min_size(pos2(3400.0, 40.0), CAPSULE_SIZE)));
+    h.step();
+    assert!(h.state().test_hud_dragging(), "moving");
+    h.state_mut().test_skip_time(Duration::from_millis(400));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_hud_dragging(), "settled without a release");
+    assert_eq!(h.state().test_hud_corner(), Corner::TopRight);
+    assert!(
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::OuterPosition(hud::hud_position(
+                Corner::TopRight,
+                second,
+                CAPSULE_SIZE
+            )))
+    );
+}
+
+/// Docked at a bottom corner the card grows upwards with its capsule row at the bottom, where
+/// the pointer is; a dialog opened in HUD mode (Ctrl+Alt+R) gets room; a warning raised in HUD
+/// mode marks the capsule until the card has shown it; an opaque window fills edge to edge.
+#[test]
+fn hud_bottom_corner_dialogs_and_alerts() {
+    use crate::hud::{self, CAPSULE_SIZE, EXPANDED_SIZE};
+    use crate::settings::Corner;
+    use egui::{Rect, ViewportCommand, pos2};
+    use glassbox_core::event::Level;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        hud_corner: Corner::BottomRight,
+        ..Settings::default()
+    };
+    let mut h = make_harness_with(1440.0, 900.0, 1.0, data.path(), settings);
+    play_demo(&mut h, Scenario::Code, 2);
+    enter_hud(&mut h);
+    let monitor = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let capsule = sent_window_rect(&h).expect("placed");
+    assert_eq!(
+        capsule.min,
+        hud::hud_position(Corner::BottomRight, monitor, CAPSULE_SIZE)
+    );
+    save(&mut h, "hud_bottom_right_capsule");
+
+    // A warning raised in HUD mode: a dot on the glyph, the text in the card, read once seen.
+    h.state_mut()
+        .test_notice_with("cannot save settings: disk full", Level::Warning, None);
+    h.step();
+    assert!(
+        h.state()
+            .test_tier_alert()
+            .is_some_and(|t| t.contains("disk full"))
+    );
+    save(&mut h, "hud_capsule_with_alert");
+    hover_expand(&mut h);
+    let card = sent_window_rect(&h).expect("placed");
+    assert_eq!(
+        card.min,
+        hud::hud_position(Corner::BottomRight, monitor, EXPANDED_SIZE)
+    );
+    assert!(
+        card.min.y < capsule.min.y && (card.max.y - capsule.max.y).abs() < 0.5,
+        "grows upwards: {capsule:?} → {card:?}"
+    );
+    let grip = h.get_by_label("Move HUD").rect();
+    assert!(
+        grip.min.y >= window_size(&h).y - CAPSULE_SIZE.y - 0.5,
+        "the capsule row stays at the bottom: {grip:?}"
+    );
+    assert!(h.query_by_label("Open full window (Ctrl+Alt+H)").is_some());
+    save(&mut h, "hud_bottom_right_expanded_with_alert");
+    h.event(egui::Event::PointerGone);
+    h.step();
+    h.state_mut()
+        .test_skip_time(hud::COLLAPSE_AFTER + Duration::from_millis(100));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!h.state().test_hud_expanded());
+    assert_eq!(h.state().test_tier_alert(), None, "read");
+
+    // Ctrl+Alt+R in HUD mode: the window grows for the dialog, whose buttons are on screen.
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::Hotkey(crate::hotkeys::HotkeyAction::Reset),
+    );
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(window_size(&h), hud::DIALOG_SIZE);
+    let screen = h.ctx.content_rect();
+    for button in ["Clear", "Cancel"] {
+        let r = h.get_by_label(button).rect();
+        assert!(screen.contains_rect(r), "{button} at {r:?} in {screen:?}");
+    }
+    save(&mut h, "hud_clear_dialog");
+    h.get_by_label("Cancel").click();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(window_size(&h), CAPSULE_SIZE, "back to the capsule");
+
+    // "Open full window" leaves HUD mode.
+    hover_expand(&mut h);
+    h.state_mut().test_clear_commands();
+    h.get_by_label("Open full window (Ctrl+Alt+H)").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::Decorations(true))
+    );
+    assert_eq!(h.state().test_tier(), Some(hud::Tier::Full));
+}
+
+/// On an opaque surface (the OpenGL fallback) the HUD window is the card's colour edge to edge
+/// with square corners, not a rounded capsule inside a dark box.
+#[test]
+fn hud_on_an_opaque_surface() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings_path = data.path().join("settings.json");
+    let mut h = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .with_pixels_per_point(1.0)
+        .with_step_dt(1.0 / 30.0)
+        .with_max_steps(2000)
+        .wgpu()
+        .build_eframe(move |cc| {
+            GlassBoxApp::new(
+                cc,
+                StartOptions {
+                    settings: Settings::default(),
+                    settings_path,
+                    hud: false,
+                    pinned: false,
+                    quality: QualitySetting::Medium,
+                    ipc: Err("headless".into()),
+                    transparent_surface: false,
+                    headless: true,
+                },
+            )
+        });
+    play_demo(&mut h, Scenario::Code, 2);
+    enter_hud(&mut h);
+    let img = h.render().expect("render");
+    // The corner pixel is the card's colour, opaque.
+    let px = img.get_pixel(3, 3).0;
+    assert_eq!(px[3], 255, "opaque corner: {px:?}");
+    let panel = crate::theme::PANEL;
+    assert!(
+        px[..3]
+            .iter()
+            .zip([panel.r(), panel.g(), panel.b()])
+            .all(|(a, b)| a.abs_diff(b) <= 3),
+        "corner {px:?} is the card's colour"
+    );
+    save(&mut h, "hud_opaque_capsule");
+    hover_expand(&mut h);
+    save(&mut h, "hud_opaque_expanded");
+}
+
+/// A wide, short micro window (a short but not ticker-wide one) lays its glyph, timer and word
+/// out in a row instead of dropping all but the glyph.
+#[test]
+fn micro_lays_out_in_a_row_when_wide() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::Code, 2);
+    h.set_size(vec2(380.0, 64.0));
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.state().test_tier(), Some(crate::hud::Tier::Micro));
+    assert_state_label(&h, "micro_row_380x64", "");
+    save(&mut h, "micro_row_380x64");
 }

@@ -8,6 +8,12 @@
 //!
 //! [`quantize`] turns the HUD's state-driven opacity into 5% steps; the app hands the window a new
 //! alpha only when the step changes.
+//!
+//! Two more window facts the HUD needs and egui does not report, on Windows only: the work area
+//! of the monitor the window is on ([`work_area`], in global physical pixels, so the HUD docks on
+//! that monitor and clear of the taskbar), and whether the primary mouse button is down
+//! ([`primary_button_down`], read only while the HUD is dragged: the OS move loop swallows the
+//! button's release). Elsewhere both are unknown (`None`).
 
 /// Tracks what was last applied so the Win32 calls run only on changes.
 #[derive(Debug, Default)]
@@ -44,6 +50,18 @@ pub fn quantize(opacity: f32) -> u8 {
     a
 }
 
+/// The work area (the monitor less the taskbar and docked bars) of the monitor the window is
+/// mostly on, in global physical pixels; `None` where unknown.
+pub fn work_area(frame: &eframe::Frame) -> Option<egui::Rect> {
+    imp::work_area(frame)
+}
+
+/// Whether the primary mouse button is physically down right now; `None` where unknown.
+#[cfg_attr(test, allow(dead_code, reason = "tests never read the real mouse"))]
+pub fn primary_button_down() -> Option<bool> {
+    imp::primary_button_down()
+}
+
 #[cfg(all(windows, target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 mod imp {
@@ -54,14 +72,67 @@ mod imp {
         SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED,
     };
 
-    pub fn apply(applied: &mut Option<u8>, frame: &eframe::Frame, alpha: Option<u8>) {
-        let Ok(handle) = frame.window_handle() else {
-            return;
-        };
+    fn hwnd(frame: &eframe::Frame) -> Option<HWND> {
+        let handle = frame.window_handle().ok()?;
         let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return None;
+        };
+        Some(h.hwnd.get() as HWND)
+    }
+
+    pub fn work_area(frame: &eframe::Frame) -> Option<egui::Rect> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        let hwnd = hwnd(frame)?;
+        // SAFETY: `hwnd` is this process's live top-level window (see `apply`); `info` is a
+        // properly sized, writable MONITORINFO on the stack.
+        let info = unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = u32::try_from(std::mem::size_of::<MONITORINFO>()).ok()?;
+            if GetMonitorInfoW(monitor, &raw mut info) == 0 {
+                return None;
+            }
+            info
+        };
+        let r = info.rcWork;
+        #[allow(clippy::cast_precision_loss)]
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(r.left as f32, r.top as f32),
+            egui::pos2(r.right as f32, r.bottom as f32),
+        );
+        rect.is_positive().then_some(rect)
+    }
+
+    #[cfg_attr(test, allow(dead_code, reason = "tests never read the real mouse"))]
+    pub fn primary_button_down() -> Option<bool> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        // SAFETY: plain queries without pointers.
+        let state = unsafe {
+            // GetAsyncKeyState reads the physical buttons: with swapped buttons the primary
+            // one is the right.
+            let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            GetAsyncKeyState(i32::from(vk))
+        };
+        // The most significant bit: the button is down.
+        Some(state < 0)
+    }
+
+    pub fn apply(applied: &mut Option<u8>, frame: &eframe::Frame, alpha: Option<u8>) {
+        let Some(hwnd) = hwnd(frame) else {
             return;
         };
-        let hwnd = h.hwnd.get() as HWND;
         // SAFETY: `hwnd` is the live top-level window owned by this process's event loop (eframe
         // hands it out for the duration of this frame); the calls only read/modify its extended
         // style and layered attributes, with valid out-pointers on the stack.
@@ -116,6 +187,15 @@ mod imp {
 mod imp {
     pub fn apply(applied: &mut Option<u8>, _frame: &eframe::Frame, alpha: Option<u8>) {
         *applied = alpha;
+    }
+
+    pub fn work_area(_frame: &eframe::Frame) -> Option<egui::Rect> {
+        None
+    }
+
+    #[cfg_attr(test, allow(dead_code, reason = "tests never read the real mouse"))]
+    pub fn primary_button_down() -> Option<bool> {
+        None
     }
 }
 
