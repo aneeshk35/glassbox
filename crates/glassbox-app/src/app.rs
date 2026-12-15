@@ -2130,6 +2130,12 @@ impl GlassBoxApp {
         self.ingest.envelopes.is_empty() && self.ingest.messages.is_empty()
     }
 
+    /// Test hook: the ingest thread has taken every envelope sent so far (its messages may still
+    /// wait for a frame to drain them).
+    pub(crate) fn test_envelopes_taken(&self) -> bool {
+        self.ingest.envelopes.is_empty()
+    }
+
     /// Test hook: switches HUD mode as the hotkey would; the next frame sends the window
     /// commands (recorded, see [`Self::test_viewport_commands`]).
     pub(crate) fn test_set_hud(&mut self, on: bool) {

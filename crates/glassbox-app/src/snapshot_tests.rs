@@ -246,15 +246,24 @@ fn build_harness(
     })
 }
 
+/// Waits until every envelope sent so far is in the model.
+///
+/// Frames advance the harness's simulated clock, so they are stepped only to drain what the
+/// ingest thread produced, never while waiting on it: a slow machine must not age the scene
+/// (glows, fades, folds) more than a fast one.
 fn wait_ingest(h: &mut Harness<'static, GlassBoxApp>) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !h.state().test_ingest_idle() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+    loop {
+        while !h.state().test_envelopes_taken() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The ingest thread may still hold the last envelope it took off the queue.
+        std::thread::sleep(Duration::from_millis(30));
         h.step();
+        if h.state().test_ingest_idle() || Instant::now() >= deadline {
+            break;
+        }
     }
-    // The ingest thread may still hold the last envelope it took off the queue.
-    std::thread::sleep(Duration::from_millis(30));
-    h.step();
 }
 
 /// Plays the scripted demo into the app, stepping simulated frames between batches so typing and
