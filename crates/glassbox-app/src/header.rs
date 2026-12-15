@@ -3,8 +3,14 @@
 //! Responsive: everything is placed by measured width with explicit priorities, so nothing ever
 //! overlaps. The state pill is measured first and never dropped (below 360pt it is compact: its
 //! glyph, short headline and timer, and the wordmark makes way); then come the problems chip,
-//! the session picker (a two-letter monogram at 520pt and below), the stats (from 1100pt) and
-//! last the wordmark. Below 600pt the toolbar folds into a single menu.
+//! the replay controls, the cost meter, the session picker (a two-letter monogram at 520pt and
+//! below), the stats (from 1100pt) and last the wordmark (see [`plan_header`]). Below 600pt the
+//! toolbar folds into a single menu.
+//!
+//! The cost meter shows what Claude Code reports through OpenTelemetry: the estimated cost, a
+//! sparkline of the last 20 minutes' spend per minute and the hourly burn rate, with a breakdown
+//! (per turn, tokens, models) on click. Without telemetry it is a faint `$ –` chip that opens the
+//! setup in the settings.
 //!
 //! Drawing never mutates app state directly (the model being drawn may be borrowed); it pushes
 //! [`UiAction`]s that the app applies after the frame's panels are drawn.
@@ -16,7 +22,7 @@ use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::event::SessionKey;
 use glassbox_core::layout::PanelId;
 use glassbox_core::loopwatch::{Problem, ProblemIndex};
-use glassbox_core::model::Model;
+use glassbox_core::model::{Model, Turn, UsagePoint, UsageTotals};
 use glassbox_core::normalize::truncate_chars;
 
 pub use crate::actions::UiAction;
@@ -26,6 +32,7 @@ use crate::glance::{self, Glance};
 use crate::hotkeys::HotkeyAction;
 use crate::motion::{self, Class, FrameCtx};
 use crate::settings::QualitySetting;
+use crate::settings_ui::SettingsSection;
 use crate::theme::{self, icon};
 
 /// Read-only inputs for the header.
@@ -145,21 +152,6 @@ pub fn header_ui(
     let moon_w = if info.dnd { 22.0 } else { 0.0 };
     let avail = (right_limit - x - moon_w).max(0.0);
     let g = info.glance;
-    let compact = rect.width() < glance::COMPACT_BELOW_W || avail < glance::MIN_PILL_W;
-    let pill_want = if compact {
-        glance::pill_width(&painter, g, true).min(avail)
-    } else {
-        glance::pill_width(&painter, g, false)
-            .clamp(glance::MIN_PILL_W, glance::MAX_PILL_W)
-            .min(avail)
-    };
-    // At first the pill leaves room for the items after it; it takes back what they leave.
-    let mut pill_w = if compact {
-        pill_want
-    } else {
-        pill_want.min((avail * 0.6).max(glance::MIN_PILL_W))
-    };
-    let mut left = avail - pill_w;
 
     let unresolved: Vec<&Problem> = info.problems.unresolved().collect();
     // Counted every frame, so a problem after the chip was hidden (count 0) still pulses.
@@ -174,10 +166,6 @@ pub fn header_ui(
             .x
             + 14.0
     };
-    let show_chip = chip_w > 0.0 && chip_w + 8.0 <= left;
-    if show_chip {
-        left -= chip_w + 8.0;
-    }
 
     let replay_w = if info.replaying {
         theme::pill_width(&painter, "Replaying history", true)
@@ -186,24 +174,15 @@ pub fn header_ui(
     } else {
         0.0
     };
-    let show_replay = info.replaying && replay_w + ITEM_GAP <= left;
-    if show_replay {
-        left -= replay_w + ITEM_GAP;
-    }
 
-    let full_picker = (w * 0.22).clamp(120.0, 230.0);
-    let picker_w = if w > MONOGRAM_W && full_picker + ITEM_GAP <= left {
-        Some(full_picker)
-    } else if w > MONOGRAM_W && left - ITEM_GAP >= 120.0 {
-        Some(left - ITEM_GAP)
-    } else if MONOGRAM_PICKER_W + ITEM_GAP <= left && w >= 300.0 {
-        Some(MONOGRAM_PICKER_W)
+    // A replay's clock stands at its cursor, so the meter reads as it did then.
+    let cost_now = if info.replaying {
+        view.events().back().map_or(info.now_ms, |e| e.ts_ms)
     } else {
-        None
+        info.now_ms
     };
-    if let Some(pw) = picker_w {
-        left -= pw + ITEM_GAP;
-    }
+    let cost = cost_summary(ui, view, filter.as_ref(), cost_now);
+    let cost_ws = cost_widths(&painter, &cost);
 
     let stats = if w >= STATS_W {
         header_stats(view, filter.as_ref(), info.now_ms)
@@ -221,24 +200,32 @@ pub fn header_ui(
         })
         .collect();
     let stats_w: f32 = stat_ws.iter().sum();
-    let show_stats = !stats.is_empty() && stats_w + 16.0 <= left;
-    if show_stats {
-        left -= stats_w + 16.0;
-    }
-    let grow = (pill_want - pill_w).clamp(0.0, left.max(0.0));
-    pill_w += grow;
-    left -= grow;
-    // A pill too narrow for its full headline shows the short one: no empty capsule after it.
-    let fitted = glance::fitted_width(&painter, g, pill_w, compact).max(if compact {
-        0.0
-    } else {
-        glance::MIN_PILL_W.min(pill_w)
-    });
-    left += pill_w - fitted.min(pill_w);
-    pill_w = fitted.min(pill_w);
     let wordmark = painter.layout_no_wrap("GlassBox".to_owned(), theme::heading(), theme::TEXT);
-    // The wordmark ranks last: a compact pill gets the room first.
-    let show_wordmark = show_logo && !compact && wordmark.size().x + 16.0 <= left;
+    let plan = plan_header(
+        &HeaderMeasure {
+            width: rect.width(),
+            inner: w,
+            avail,
+            pill_full: glance::pill_width(&painter, g, false),
+            pill_compact: glance::pill_width(&painter, g, true),
+            chip: chip_w,
+            replay: replay_w,
+            cost: cost_ws,
+            stats: if stats.is_empty() { 0.0 } else { stats_w },
+            wordmark: if show_logo { wordmark.size().x } else { 0.0 },
+        },
+        |width, compact| glance::fitted_width(&painter, g, width, compact),
+    );
+    let HeaderPlan {
+        compact,
+        pill_w,
+        show_chip,
+        show_replay,
+        cost: cost_slot,
+        picker_w,
+        show_stats,
+        show_wordmark,
+    } = plan;
 
     // ---- Place, left to right -------------------------------------------------------------
     if show_logo {
@@ -287,6 +274,21 @@ pub fn header_ui(
         );
         x += chip_w;
     }
+    if let Some((tier, cw)) = cost_slot {
+        x += ITEM_GAP;
+        let meter = Rect::from_min_size(
+            pos2(x, cy - theme::CONTROL_H / 2.0),
+            vec2(cw, theme::CONTROL_H),
+        );
+        let cv = CostView {
+            view,
+            filter: filter.as_ref(),
+            now_ms: cost_now,
+            live: !info.replaying,
+        };
+        cost_meter(ui, meter, tier, &cost, &cv, fx);
+        x += cw;
+    }
     if show_replay {
         x = replay_controls(ui, &painter, x + ITEM_GAP, cy, fx.actions);
     }
@@ -316,6 +318,836 @@ pub fn header_ui(
             );
             sx += sw;
         }
+    }
+}
+
+/// Widths the header's layout is decided from, all measured beforehand (0: the item is absent).
+#[derive(Clone, Copy, Debug)]
+struct HeaderMeasure {
+    /// Width of the whole header.
+    width: f32,
+    /// Width inside the header's side padding.
+    inner: f32,
+    /// Room between the logo (or the left edge) and the toolbar.
+    avail: f32,
+    /// The state pill's full width.
+    pill_full: f32,
+    /// The state pill's compact width.
+    pill_compact: f32,
+    /// The problems chip.
+    chip: f32,
+    /// The replay controls.
+    replay: f32,
+    /// The cost meter at each tier.
+    cost: CostWidths,
+    /// The stats.
+    stats: f32,
+    /// The wordmark (0 while the logo is hidden).
+    wordmark: f32,
+}
+
+/// What the header shows, and how wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeaderPlan {
+    /// The pill is compact (glyph, short headline and timer).
+    compact: bool,
+    pill_w: f32,
+    show_chip: bool,
+    show_replay: bool,
+    /// The cost meter's tier and width.
+    cost: Option<(CostTier, f32)>,
+    picker_w: Option<f32>,
+    show_stats: bool,
+    show_wordmark: bool,
+}
+
+/// Lays the header out by priority: the state pill (never dropped), the problems chip, the
+/// replay controls, the cost meter, the session picker, the stats, then the wordmark. `fitted`
+/// gives the width a pill of the given width (and compactness) really takes.
+fn plan_header(m: &HeaderMeasure, fitted: impl Fn(f32, bool) -> f32) -> HeaderPlan {
+    let avail = m.avail.max(0.0);
+    let compact = m.width < glance::COMPACT_BELOW_W || avail < glance::MIN_PILL_W;
+    let pill_want = if compact {
+        m.pill_compact.min(avail)
+    } else {
+        m.pill_full
+            .clamp(glance::MIN_PILL_W, glance::MAX_PILL_W)
+            .min(avail)
+    };
+    // At first the pill leaves room for the items after it; it takes back what they leave.
+    let mut pill_w = if compact {
+        pill_want
+    } else {
+        pill_want.min((avail * 0.6).max(glance::MIN_PILL_W))
+    };
+    let mut left = avail - pill_w;
+
+    let show_chip = m.chip > 0.0 && m.chip + 8.0 <= left;
+    if show_chip {
+        left -= m.chip + 8.0;
+    }
+    let show_replay = m.replay > 0.0 && m.replay + ITEM_GAP <= left;
+    if show_replay {
+        left -= m.replay + ITEM_GAP;
+    }
+    let cost = cost_tier(&m.cost, m.width, compact, left - ITEM_GAP);
+    if let Some((_, cw)) = cost {
+        left -= cw + ITEM_GAP;
+    }
+
+    let w = m.inner;
+    let full_picker = (w * 0.22).clamp(120.0, 230.0);
+    let picker_w = if w > MONOGRAM_W && full_picker + ITEM_GAP <= left {
+        Some(full_picker)
+    } else if w > MONOGRAM_W && left - ITEM_GAP >= 120.0 {
+        Some(left - ITEM_GAP)
+    } else if MONOGRAM_PICKER_W + ITEM_GAP <= left && w >= 300.0 {
+        Some(MONOGRAM_PICKER_W)
+    } else {
+        None
+    };
+    if let Some(pw) = picker_w {
+        left -= pw + ITEM_GAP;
+    }
+
+    let show_stats = m.stats > 0.0 && m.stats + 16.0 <= left;
+    if show_stats {
+        left -= m.stats + 16.0;
+    }
+    let grow = (pill_want - pill_w).clamp(0.0, left.max(0.0));
+    pill_w += grow;
+    left -= grow;
+    // A pill too narrow for its full headline shows the short one: no empty capsule after it.
+    let fit = fitted(pill_w, compact).max(if compact {
+        0.0
+    } else {
+        glance::MIN_PILL_W.min(pill_w)
+    });
+    left += pill_w - fit.min(pill_w);
+    pill_w = fit.min(pill_w);
+    // The wordmark ranks last: a compact pill gets the room first.
+    let show_wordmark = m.wordmark > 0.0 && !compact && m.wordmark + 16.0 <= left;
+    HeaderPlan {
+        compact,
+        pill_w,
+        show_chip,
+        show_replay,
+        cost,
+        picker_w,
+        show_stats,
+        show_wordmark,
+    }
+}
+
+// ---- Cost meter ------------------------------------------------------------------------------
+
+/// Minutes of spend in the cost sparkline.
+const SPARK_MINUTES: usize = 20;
+/// Minutes the hourly burn rate is averaged over.
+const RATE_MINUTES: usize = 10;
+/// One minute, ms.
+const MINUTE_MS: u64 = 60_000;
+/// The sparkline's last point gets a live dot while the newest report is younger than this.
+const FRESH_MS: u64 = 60_000;
+/// Header width from which the meter shows the hourly burn rate.
+const RATE_W: f32 = 900.0;
+/// Header width below which the meter shows only the cost.
+const COST_ONLY_BELOW_W: f32 = 520.0;
+/// The sparkline's size.
+const SPARK_SIZE: egui::Vec2 = vec2(44.0, 12.0);
+/// Padding inside the meter's hover area, and the gap between its parts.
+const METER_PAD: f32 = 6.0;
+const METER_GAP: f32 = 6.0;
+/// The sparkline's line and fill: [`theme::TEXT`] at these opacities.
+const SPARK_LINE_ALPHA: f32 = 0.55;
+const SPARK_FILL_ALPHA: f32 = 0.18;
+/// The meter without telemetry.
+const COST_OFF: &str = "$ \u{2013}";
+/// Its tooltip and accessible name.
+const COST_OFF_TIP: &str = "Cost tracking is off \u{b7} click to set up";
+/// Turns listed in the breakdown.
+const BREAKDOWN_TURNS: usize = 8;
+/// Width of the breakdown popup.
+const BREAKDOWN_W: f32 = 300.0;
+/// The breakdown's footer.
+const BREAKDOWN_NOTE: &str =
+    "Reported by Claude Code via OpenTelemetry \u{b7} batches can arrive ~60s late";
+
+/// How much of the cost meter fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CostTier {
+    /// The cost, the sparkline and the hourly burn rate.
+    Full,
+    /// The cost and the sparkline.
+    Spark,
+    /// The cost alone.
+    Value,
+    /// No telemetry: the `$ –` chip.
+    Off,
+}
+
+/// Widths of the cost meter at each tier (0: the tier is not available).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CostWidths {
+    full: f32,
+    spark: f32,
+    value: f32,
+    off: f32,
+}
+
+/// The largest tier of the meter that the header's width allows and that fits in `room`. The
+/// `$ –` chip is left out of a compact header.
+fn cost_tier(c: &CostWidths, width: f32, compact: bool, room: f32) -> Option<(CostTier, f32)> {
+    [
+        (CostTier::Full, c.full, width >= RATE_W),
+        (CostTier::Spark, c.spark, width >= COST_ONLY_BELOW_W),
+        (CostTier::Value, c.value, true),
+        (CostTier::Off, c.off, !compact),
+    ]
+    .into_iter()
+    .find(|&(_, w, allowed)| allowed && w > 0.0 && w <= room)
+    .map(|(tier, w, _)| (tier, w))
+}
+
+/// Usage of the shown sessions, as the meter draws it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CostSummary {
+    /// Totals: everything reported for all sessions, else the session's retained reports.
+    totals: UsageTotals,
+    /// Spend per minute (USD), oldest first; the last is the current minute.
+    per_minute: Vec<f64>,
+    /// When the newest report was made.
+    last_ts: Option<u64>,
+}
+
+impl CostSummary {
+    /// Summarises the usage of `filter` (all sessions when `None`) as of `now_ms`.
+    fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> CostSummary {
+        let series = view.usage_series();
+        let totals = match filter {
+            None => view.usage().clone(),
+            Some(f) => view.usage_between(0, u64::MAX, Some(f)),
+        };
+        let last_ts = series
+            .iter()
+            .rev()
+            .find(|p| filter.is_none_or(|f| *f == p.session))
+            .map(|p| p.ts_ms);
+        CostSummary {
+            totals,
+            per_minute: minute_buckets(series, filter, now_ms, SPARK_MINUTES),
+            last_ts,
+        }
+    }
+
+    /// Telemetry reported something for the shown sessions.
+    fn has_data(&self) -> bool {
+        self.totals.requests > 0
+    }
+
+    /// Spend per hour over the last [`RATE_MINUTES`].
+    fn per_hour(&self) -> f64 {
+        hourly_rate(&self.per_minute, RATE_MINUTES)
+    }
+}
+
+/// Spend per minute over the `minutes` minutes up to `now_ms`, oldest first: the last bucket is
+/// the current minute and minutes without reports are zero. Reports stamped after `now_ms`
+/// (another clock) count in the current minute.
+fn minute_buckets<'a>(
+    points: impl IntoIterator<Item = &'a UsagePoint>,
+    filter: Option<&SessionKey>,
+    now_ms: u64,
+    minutes: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; minutes];
+    let now_min = now_ms / MINUTE_MS;
+    for p in points {
+        if filter.is_some_and(|f| *f != p.session) {
+            continue;
+        }
+        let age = now_min.saturating_sub(p.ts_ms / MINUTE_MS);
+        let slot = usize::try_from(age)
+            .ok()
+            .and_then(|a| minutes.checked_sub(a)?.checked_sub(1))
+            .and_then(|i| out.get_mut(i));
+        if let Some(slot) = slot {
+            *slot += p.cost_usd;
+        }
+    }
+    out
+}
+
+/// Average spend per hour over the last `minutes` buckets of [`minute_buckets`].
+fn hourly_rate(per_minute: &[f64], minutes: usize) -> f64 {
+    let n = minutes.min(per_minute.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum: f64 = per_minute[per_minute.len() - n..].iter().sum();
+    #[allow(clippy::cast_precision_loss)]
+    let n = n as f64;
+    sum * 60.0 / n
+}
+
+/// The meter's summary, rebuilt only when the model or the session filter changed, or a minute
+/// passed.
+#[derive(Clone, Debug, Default)]
+struct CostCache {
+    /// (last sequence number, usage reports, filter, minute) the summary was built for.
+    key: Option<(u64, usize, Option<SessionKey>, u64)>,
+    summary: CostSummary,
+}
+
+impl CostCache {
+    /// The summary of `filter`'s usage as of `now_ms`.
+    fn get(&mut self, view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> &CostSummary {
+        let key = (
+            view.last_seq(),
+            view.usage_series().len(),
+            filter.cloned(),
+            now_ms / MINUTE_MS,
+        );
+        if self.key.as_ref() != Some(&key) {
+            self.summary = CostSummary::build(view, filter, now_ms);
+            self.key = Some(key);
+        }
+        &self.summary
+    }
+}
+
+/// This frame's cost summary (see [`CostCache`]; kept in egui's memory).
+fn cost_summary(
+    ui: &egui::Ui,
+    view: &Model,
+    filter: Option<&SessionKey>,
+    now_ms: u64,
+) -> CostSummary {
+    let id = ui.scope_id().with("hdr_cost_cache");
+    ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<CostCache>(id)
+            .get(view, filter, now_ms)
+            .clone()
+    })
+}
+
+/// A dollar amount: cents below $1000 (`$1.84`), whole dollars from there (`$1234`).
+fn format_cost(usd: f64) -> String {
+    let usd = if usd.is_finite() { usd.max(0.0) } else { 0.0 };
+    if usd < 1000.0 {
+        format!("${usd:.2}")
+    } else {
+        format!("${usd:.0}")
+    }
+}
+
+/// The hourly burn rate (`$3.10/h`).
+fn rate_text(per_hour: f64) -> String {
+    format!("{}/h", format_cost(per_hour))
+}
+
+/// The meter's cost.
+fn value_font() -> egui::FontId {
+    theme::num(theme::FONT_NUM)
+}
+
+/// The burn rate and the `$ –` chip.
+fn small_num_font() -> egui::FontId {
+    theme::num(theme::FONT_CAPTION)
+}
+
+/// Widths of the meter's tiers for `cost`.
+fn cost_widths(painter: &egui::Painter, cost: &CostSummary) -> CostWidths {
+    let text_w = |text: String, font| painter.layout_no_wrap(text, font, theme::TEXT).size().x;
+    if !cost.has_data() {
+        return CostWidths {
+            off: text_w(COST_OFF.to_owned(), small_num_font()) + 12.0,
+            ..CostWidths::default()
+        };
+    }
+    let value = format_cost(cost.totals.cost_usd);
+    let spark =
+        2.0 * METER_PAD + text_w(format!("~{value}"), value_font()) + METER_GAP + SPARK_SIZE.x;
+    CostWidths {
+        full: spark + METER_GAP + text_w(rate_text(cost.per_hour()), small_num_font()),
+        spark,
+        value: 2.0 * METER_PAD + text_w(value, value_font()),
+        off: 0.0,
+    }
+}
+
+/// What the cost meter reads from besides its summary.
+struct CostView<'a> {
+    view: &'a Model,
+    filter: Option<&'a SessionKey>,
+    /// The meter's clock (a replay's cursor).
+    now_ms: u64,
+    /// Not a replay: the meter asks for the frames that age its dot and roll its minutes.
+    live: bool,
+}
+
+/// The cost meter in `rect` at `tier`. A click opens the breakdown, or for [`CostTier::Off`] the
+/// usage setup in the settings.
+fn cost_meter(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    tier: CostTier,
+    cost: &CostSummary,
+    cv: &CostView,
+    fx: &mut FrameCtx,
+) {
+    if tier == CostTier::Off {
+        cost_off_chip(ui, rect, fx.actions);
+        return;
+    }
+    let resp = ui.interact(rect, ui.scope_id().with("hdr_cost"), Sense::click());
+    let value = format_cost(cost.totals.cost_usd);
+    let approx = |v: &str| {
+        if tier == CostTier::Value {
+            v.to_owned()
+        } else {
+            format!("~{v}")
+        }
+    };
+    let rate = cost.per_hour();
+    let name = format!("Cost ~{value}");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let painter = ui.painter_at(rect);
+    if resp.hovered() || popup_open {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(theme::CONTROL_ROUNDING),
+            theme::SURFACE_2,
+        );
+    }
+    let cy = rect.center().y;
+    let mut x = rect.min.x + METER_PAD;
+
+    // The value crossfades when it changes.
+    let fade = value_fade(ui, &value, fx);
+    let new_alpha = fade.as_ref().map_or(1.0, |(_, a)| 1.0 - a);
+    if let Some((old, a)) = &fade {
+        let g = painter.layout_no_wrap(approx(old), value_font(), theme::tint(theme::TEXT, *a));
+        painter.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+    }
+    let g = painter.layout_no_wrap(
+        approx(&value),
+        value_font(),
+        theme::tint(theme::TEXT, new_alpha),
+    );
+    let vw = g.size().x;
+    painter.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+    x += vw + METER_GAP;
+
+    if matches!(tier, CostTier::Full | CostTier::Spark) {
+        let r = Rect::from_min_size(pos2(x, cy - SPARK_SIZE.y / 2.0), SPARK_SIZE);
+        #[allow(clippy::cast_possible_truncation)]
+        let values: Vec<f32> = cost.per_minute.iter().map(|v| *v as f32).collect();
+        let fresh = cost
+            .last_ts
+            .map(|ts| cv.now_ms.saturating_sub(ts))
+            .filter(|age| *age < FRESH_MS);
+        if values.iter().all(|v| *v <= 0.0) {
+            // Nothing spent lately: a flat baseline.
+            painter.line_segment(
+                [pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)],
+                Stroke::new(1.0, theme::FAINT_DECOR),
+            );
+        }
+        theme::sparkline(
+            &painter,
+            r,
+            &values,
+            theme::tint(theme::TEXT, SPARK_LINE_ALPHA),
+            SPARK_FILL_ALPHA / SPARK_LINE_ALPHA,
+            fresh.map(|_| theme::ACCENT),
+        );
+        if cv.live {
+            if let Some(age) = fresh {
+                fx.clock
+                    .want_in(Duration::from_millis(FRESH_MS - age), Class::Ticker);
+            }
+            // The buckets move on with the minute while anything shows in them.
+            if values.iter().any(|v| *v > 0.0) {
+                let next_minute = MINUTE_MS - cv.now_ms % MINUTE_MS;
+                fx.clock
+                    .want_in(Duration::from_millis(next_minute), Class::Ticker);
+            }
+        }
+        x += SPARK_SIZE.x + METER_GAP;
+    }
+    if tier == CostTier::Full {
+        painter.text(
+            pos2(x, cy),
+            egui::Align2::LEFT_CENTER,
+            rate_text(rate),
+            small_num_font(),
+            theme::DIM,
+        );
+    }
+
+    let resp = if popup_open {
+        resp
+    } else {
+        let scope = if cv.filter.is_some() {
+            "this session"
+        } else {
+            "all sessions"
+        };
+        resp.on_hover_text(format!(
+            "~{value} estimated for {scope} \u{b7} {} over the last {RATE_MINUTES} min\nClick \
+             for the breakdown",
+            rate_text(rate)
+        ))
+    };
+    egui::Popup::menu(&resp)
+        .width(BREAKDOWN_W)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| cost_breakdown(ui, cost, cv));
+}
+
+/// The meter without telemetry: a faint `$ –` chip centred in `rect` that opens the usage setup.
+fn cost_off_chip(ui: &mut egui::Ui, rect: Rect, actions: &mut Vec<UiAction>) {
+    let chip = Rect::from_center_size(rect.center(), vec2(rect.width(), theme::CHIP_H));
+    let resp = ui.interact(chip, ui.scope_id().with("hdr_cost_off"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, COST_OFF_TIP));
+    let (fg, bg) = if resp.hovered() {
+        (theme::DIM, theme::SURFACE_3)
+    } else {
+        (theme::FAINT, theme::SURFACE_2)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(chip, CornerRadius::same(theme::CHIP_ROUNDING), bg);
+    painter.text(
+        chip.center(),
+        egui::Align2::CENTER_CENTER,
+        COST_OFF,
+        small_num_font(),
+        fg,
+    );
+    if resp.on_hover_text(COST_OFF_TIP).clicked() {
+        actions.push(UiAction::OpenSettingsAt(SettingsSection::Usage));
+    }
+}
+
+/// The meter's value crossfade: the value shown, the one before it, and when it changed (egui
+/// time, seconds).
+#[derive(Clone, Debug)]
+struct ValueFade {
+    value: String,
+    prev: Option<String>,
+    at: f64,
+}
+
+/// Tracks the meter's value; while it crossfades ([`motion::FAST`]) returns the previous value
+/// and its opacity. No crossfade with Reduce Motion.
+fn value_fade(ui: &egui::Ui, value: &str, fx: &mut FrameCtx) -> Option<(String, f32)> {
+    let id = ui.scope_id().with("hdr_cost_fade");
+    let now = fx.time_s;
+    let (prev, at) = ui.data_mut(|d| {
+        let s = d.get_temp_mut_or_insert_with(id, || ValueFade {
+            value: value.to_owned(),
+            prev: None,
+            at: f64::NEG_INFINITY,
+        });
+        if s.value != value {
+            s.prev = Some(std::mem::replace(&mut s.value, value.to_owned()));
+            s.at = now;
+        }
+        (s.prev.clone(), s.at)
+    });
+    if fx.reduce_motion {
+        return None;
+    }
+    let prev = prev?;
+    #[allow(clippy::cast_possible_truncation)]
+    let t = ((now - at) / motion::FAST.as_secs_f64()) as f32;
+    if !(0.0..1.0).contains(&t) {
+        return None;
+    }
+    fx.clock.want_in(Duration::ZERO, Class::Arrival);
+    Some((prev, 1.0 - motion::standard(t)))
+}
+
+/// One turn's spend, for the breakdown.
+#[derive(Clone, Debug, PartialEq)]
+struct TurnCost {
+    /// The prompt's first line (`Tool calls` for an implicit turn).
+    label: String,
+    cost: f64,
+    requests: u64,
+    /// The turn still runs.
+    running: bool,
+    implicit: bool,
+}
+
+/// Spend of the last `n` turns of the shown sessions, oldest first. A turn owns the reports from
+/// its prompt up to the session's next prompt, since reports can trail the turn's end.
+fn turn_costs(view: &Model, filter: Option<&SessionKey>, n: usize) -> Vec<TurnCost> {
+    let shown: Vec<&Turn> = view
+        .turns()
+        .iter()
+        .filter(|t| filter.is_none_or(|f| *f == t.session))
+        .collect();
+    let first = shown.len().saturating_sub(n);
+    shown
+        .iter()
+        .enumerate()
+        .skip(first)
+        .map(|(i, t)| {
+            let until = shown[i + 1..]
+                .iter()
+                .find(|o| o.session == t.session)
+                .map_or(u64::MAX, |o| o.prompt_ts.saturating_sub(1));
+            let u = view.usage_between(t.prompt_ts, until, Some(&t.session));
+            let prompt = t.prompt.lines().next().unwrap_or("").trim();
+            let label = if t.implicit {
+                "Tool calls"
+            } else if prompt.is_empty() {
+                "(empty prompt)"
+            } else {
+                prompt
+            };
+            TurnCost {
+                label: label.to_owned(),
+                cost: u.cost_usd,
+                requests: u.requests,
+                running: t.end_ms.is_none(),
+                implicit: t.implicit,
+            }
+        })
+        .collect()
+}
+
+/// Models in the shown sessions' reports, most recently used first, at most `n`.
+fn models_used(view: &Model, filter: Option<&SessionKey>, n: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let shown = view
+        .usage_series()
+        .iter()
+        .rev()
+        .filter(|p| filter.is_none_or(|f| *f == p.session));
+    for p in shown {
+        if let Some(m) = p.model.as_deref()
+            && !out.iter().any(|o| o == m)
+        {
+            out.push(m.to_owned());
+            if out.len() >= n {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Cache reads as a share of all input tokens (fresh input plus cache reads), in percent.
+fn cache_share(u: &UsageTotals) -> Option<f64> {
+    let all = u.input_tokens.saturating_add(u.cache_read_tokens);
+    #[allow(clippy::cast_precision_loss)]
+    (u.cache_read_tokens > 0 && all > 0).then(|| u.cache_read_tokens as f64 * 100.0 / all as f64)
+}
+
+/// A caption heading a part of the breakdown.
+fn breakdown_caption(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.label(theme::caption_upper(text, theme::FAINT));
+}
+
+/// The cost breakdown: cost per turn, tokens, requests and models.
+fn cost_breakdown(ui: &mut egui::Ui, cost: &CostSummary, cv: &CostView) {
+    ui.set_width(BREAKDOWN_W);
+    // Left-aligned, not the menu's justified layout (which would justify wrapped text too).
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        breakdown_body(ui, cost, cv);
+    });
+}
+
+/// The breakdown's content, top to bottom.
+fn breakdown_body(ui: &mut egui::Ui, cost: &CostSummary, cv: &CostView) {
+    let u = &cost.totals;
+    let scope = if cv.filter.is_some() {
+        "this session"
+    } else {
+        "all sessions"
+    };
+    let (head, _) = ui.allocate_exact_size(vec2(BREAKDOWN_W, 20.0), Sense::hover());
+    let p = ui.painter_at(head);
+    p.text(
+        head.left_center(),
+        egui::Align2::LEFT_CENTER,
+        format!("Estimated cost \u{b7} {scope}"),
+        theme::label(),
+        theme::TEXT,
+    );
+    p.text(
+        head.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        format!("~{}", format_cost(u.cost_usd)),
+        value_font(),
+        theme::TEXT,
+    );
+
+    breakdown_caption(ui, "Cost per turn");
+    let turns = turn_costs(cv.view, cv.filter, BREAKDOWN_TURNS);
+    if turns.is_empty() {
+        ui.label(
+            egui::RichText::new("No turns yet")
+                .font(theme::small())
+                .color(theme::DIM),
+        );
+    }
+    let max = turns.iter().map(|t| t.cost).fold(0.0_f64, f64::max);
+    for t in &turns {
+        turn_cost_row(ui, t, max);
+    }
+
+    breakdown_caption(ui, "Tokens");
+    token_bar(ui, u);
+    if let Some(share) = cache_share(u) {
+        ui.label(
+            egui::RichText::new(format!("cache read = {share:.0}% of input tokens"))
+                .font(theme::small())
+                .color(theme::DIM),
+        );
+    }
+
+    breakdown_caption(ui, "Requests");
+    let requests = match u.requests {
+        1 => "1 request".to_owned(),
+        n => format!("{} requests", human_count(n)),
+    };
+    let models = models_used(cv.view, cv.filter, 4);
+    let text = if models.is_empty() {
+        requests
+    } else {
+        format!("{requests} \u{b7} {}", models.join(", "))
+    };
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .font(theme::small())
+                .color(theme::DIM),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(BREAKDOWN_NOTE)
+                .font(theme::caption())
+                .color(theme::FAINT),
+        )
+        .wrap(),
+    );
+}
+
+/// One turn in the breakdown: its prompt, a bar scaled to the costliest turn (`max`) and its cost.
+fn turn_cost_row(ui: &mut egui::Ui, t: &TurnCost, max: f64) {
+    const LABEL_W: f32 = 124.0;
+    const VALUE_W: f32 = 52.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(BREAKDOWN_W, 18.0), Sense::hover());
+    let p = ui.painter_at(r);
+    let cy = r.center().y;
+    let mut job = LayoutJob::single_section(
+        t.label.clone(),
+        TextFormat::simple(
+            theme::small(),
+            if t.implicit { theme::FAINT } else { theme::DIM },
+        ),
+    );
+    job.wrap.max_width = LABEL_W;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let g = p.layout_job(job);
+    p.galley(pos2(r.min.x, cy - g.size().y / 2.0), g, theme::DIM);
+    let track = Rect::from_min_max(
+        pos2(r.min.x + LABEL_W + 8.0, cy - 3.0),
+        pos2(r.max.x - VALUE_W - 6.0, cy + 3.0),
+    );
+    let radius = CornerRadius::same(2);
+    p.rect_filled(track, radius, theme::SURFACE_3);
+    if t.cost > 0.0 && max > 0.0 {
+        #[allow(clippy::cast_possible_truncation)]
+        let frac = (t.cost / max).clamp(0.0, 1.0) as f32;
+        let fill_w = (track.width() * frac).max(2.0);
+        let color = if t.running {
+            theme::ACCENT
+        } else {
+            theme::tint(theme::TEXT, SPARK_LINE_ALPHA)
+        };
+        p.rect_filled(
+            Rect::from_min_size(track.min, vec2(fill_w, track.height())),
+            radius,
+            color,
+        );
+    }
+    p.text(
+        r.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        format_cost(t.cost),
+        theme::num(theme::FONT_CAPTION),
+        if t.cost > 0.0 {
+            theme::TEXT
+        } else {
+            theme::FAINT
+        },
+    );
+    let state = if t.running { " (running)" } else { "" };
+    resp.on_hover_text(format!(
+        "{}{state}\n{} \u{b7} {} requests",
+        t.label,
+        format_cost(t.cost),
+        t.requests
+    ));
+}
+
+/// The tokens as one stacked bar (input, output, cache read) with its legend.
+fn token_bar(ui: &mut egui::Ui, u: &UsageTotals) {
+    let parts = [
+        ("In", u.input_tokens, theme::INFO),
+        ("Out", u.output_tokens, theme::AGENT),
+        ("Cache read", u.cache_read_tokens, theme::SCENE),
+    ];
+    let total = parts.iter().fold(0u64, |a, (_, n, _)| a.saturating_add(*n));
+    let (bar, _) = ui.allocate_exact_size(vec2(BREAKDOWN_W, 8.0), Sense::hover());
+    let p = ui.painter_at(bar);
+    p.rect_filled(bar, CornerRadius::same(3), theme::SURFACE_3);
+    if total > 0 {
+        let mut x = bar.min.x;
+        for (_, n, color) in parts {
+            #[allow(clippy::cast_precision_loss)]
+            let w = bar.width() * (n as f64 / total as f64) as f32;
+            if w > 0.0 {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(x, bar.min.y), pos2(x + w, bar.max.y)),
+                    CornerRadius::same(2),
+                    color,
+                );
+            }
+            x += w;
+        }
+    }
+    let (legend, _) = ui.allocate_exact_size(vec2(BREAKDOWN_W, 18.0), Sense::hover());
+    let p = ui.painter_at(legend);
+    let mut x = legend.min.x;
+    let cy = legend.center().y;
+    for (name, n, color) in parts {
+        p.rect_filled(
+            Rect::from_center_size(pos2(x + 3.5, cy), vec2(7.0, 7.0)),
+            CornerRadius::same(1),
+            color,
+        );
+        x += 11.0;
+        let g = p.layout_no_wrap(
+            format!("{name} {}", human_count(n)),
+            theme::small(),
+            theme::DIM,
+        );
+        let gw = g.size().x;
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+        x += gw + 12.0;
     }
 }
 
@@ -514,21 +1346,7 @@ fn header_stats(
             "Subagents".into(),
         ));
     }
-    let u = view.usage();
-    if u.requests > 0 {
-        stats.push((
-            format!("{} ${:.2}", icon::COINS, u.cost_usd),
-            theme::DIM,
-            format!(
-                "{} in \u{b7} {} out \u{b7} {} requests \u{b7} cache read {} \u{b7} model {}",
-                human_count(u.input_tokens),
-                human_count(u.output_tokens),
-                u.requests,
-                human_count(u.cache_read_tokens),
-                u.last_model.as_deref().unwrap_or("?")
-            ),
-        ));
-    }
+    // Cost has its own meter (see `cost_meter`).
     stats
 }
 
@@ -990,5 +1808,259 @@ mod tests {
     #[test]
     fn shortcut_keys_split() {
         assert_eq!(keys_of(HotkeyAction::Reset), ["Ctrl", "Alt", "R"]);
+    }
+
+    use glassbox_core::event::{Event, EventKind, Origin};
+
+    fn usage_ev(ts_ms: u64, session: &str, cost_usd: f64, model: &str) -> Event {
+        Event::new(
+            ts_ms,
+            Origin::Telemetry,
+            SessionKey::new(session),
+            EventKind::Usage {
+                model: Some(model.into()),
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 400,
+                cost_usd,
+            },
+        )
+    }
+
+    fn prompt_ev(ts_ms: u64, session: &str, text: &str) -> Event {
+        Event::new(
+            ts_ms,
+            Origin::ClaudeCode,
+            SessionKey::new(session),
+            EventKind::UserPrompt { text: text.into() },
+        )
+    }
+
+    /// Minute `m` (from an arbitrary epoch), `s` seconds in.
+    fn at(m: u64, s: u64) -> u64 {
+        1_000 * MINUTE_MS + m * MINUTE_MS + s * 1_000
+    }
+
+    #[test]
+    fn minute_buckets_fill_gaps_with_zeros() {
+        let mut m = Model::new(1_000);
+        m.push(usage_ev(at(0, 5), "a", 0.5, "opus")); // 19 minutes before "now": first bucket
+        m.push(usage_ev(at(0, 50), "a", 0.25, "opus"));
+        m.push(usage_ev(at(10, 1), "b", 1.0, "opus"));
+        m.push(usage_ev(at(19, 59), "a", 2.0, "opus")); // the current minute
+        m.push(usage_ev(at(21, 0), "a", 4.0, "opus")); // ahead of this clock: counts now
+        let now = at(19, 30);
+        let b = minute_buckets(m.usage_series(), None, now, SPARK_MINUTES);
+        assert_eq!(b.len(), SPARK_MINUTES);
+        assert!((b[0] - 0.75).abs() < 1e-9, "{b:?}");
+        assert!((b[10] - 1.0).abs() < 1e-9);
+        assert!((b[19] - 6.0).abs() < 1e-9);
+        let zeros = b.iter().filter(|v| **v == 0.0).count();
+        assert_eq!(zeros, SPARK_MINUTES - 3, "minutes without reports are zero");
+        // A minute later the oldest bucket falls out of the window.
+        let later = minute_buckets(m.usage_series(), None, at(20, 0), SPARK_MINUTES);
+        assert!((later[0]).abs() < 1e-9 && (later[9] - 1.0).abs() < 1e-9);
+        // The filter keeps one session.
+        let only_b = minute_buckets(
+            m.usage_series(),
+            Some(&SessionKey::new("b")),
+            now,
+            SPARK_MINUTES,
+        );
+        assert!((only_b.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        // A clock near the epoch never underflows.
+        assert_eq!(minute_buckets(m.usage_series(), None, 0, 3).len(), 3);
+        assert!(minute_buckets(m.usage_series(), None, now, 0).is_empty());
+    }
+
+    #[test]
+    fn cost_summary_is_cached_until_the_model_or_minute_changes() {
+        let mut m = Model::new(1_000);
+        m.push(usage_ev(at(5, 0), "a", 0.5, "opus"));
+        let mut cache = CostCache::default();
+        let first = cache.get(&m, None, at(5, 10)).clone();
+        let key = cache.key.clone();
+        assert!(first.has_data() && (first.totals.cost_usd - 0.5).abs() < 1e-9);
+        assert_eq!(first.last_ts, Some(at(5, 0)));
+        // Same model, same minute: the cached summary.
+        cache.get(&m, None, at(5, 50));
+        assert_eq!(cache.key, key);
+        // A new report rebuilds it.
+        m.push(usage_ev(at(5, 30), "a", 0.25, "opus"));
+        let second = cache.get(&m, None, at(5, 50)).clone();
+        assert_ne!(cache.key, key);
+        assert!((second.totals.cost_usd - 0.75).abs() < 1e-9);
+        // So do a new minute and another filter.
+        let key = cache.key.clone();
+        cache.get(&m, None, at(6, 0));
+        assert_ne!(cache.key, key);
+        let other = cache.get(&m, Some(&SessionKey::new("z")), at(6, 0));
+        assert!(!other.has_data(), "nothing reported for that session");
+    }
+
+    #[test]
+    fn hourly_rate_over_ten_minutes() {
+        let mut b = vec![0.0; SPARK_MINUTES];
+        b[0] = 100.0; // older than ten minutes: left out
+        b[10] = 0.2;
+        b[19] = 0.3;
+        assert!((hourly_rate(&b, RATE_MINUTES) - 3.0).abs() < 1e-9);
+        assert!((hourly_rate(&b[..5], RATE_MINUTES) - 1200.0).abs() < 1e-9);
+        assert!(hourly_rate(&[], RATE_MINUTES).abs() < f64::EPSILON);
+        let s = CostSummary {
+            per_minute: b,
+            ..CostSummary::default()
+        };
+        assert_eq!(rate_text(s.per_hour()), "$3.00/h");
+    }
+
+    #[test]
+    fn cost_formats() {
+        assert_eq!(format_cost(1.844), "$1.84");
+        assert_eq!(format_cost(0.0), "$0.00");
+        assert_eq!(format_cost(f64::NAN), "$0.00");
+        assert_eq!(format_cost(-2.0), "$0.00");
+        assert_eq!(format_cost(1234.5), "$1234");
+    }
+
+    #[test]
+    fn meter_tier_or_off_chip() {
+        let data = CostWidths {
+            full: 170.0,
+            spark: 110.0,
+            value: 50.0,
+            off: 0.0,
+        };
+        let off = CostWidths {
+            off: 40.0,
+            ..CostWidths::default()
+        };
+        let tier = |c: &CostWidths, width: f32, compact: bool, room: f32| {
+            cost_tier(c, width, compact, room).map(|(t, _)| t)
+        };
+        // With data: the header's width picks the tier, the room can only lower it.
+        assert_eq!(tier(&data, 1100.0, false, 500.0), Some(CostTier::Full));
+        assert_eq!(tier(&data, 899.0, false, 500.0), Some(CostTier::Spark));
+        assert_eq!(tier(&data, 519.0, false, 500.0), Some(CostTier::Value));
+        assert_eq!(tier(&data, 1100.0, false, 120.0), Some(CostTier::Spark));
+        assert_eq!(tier(&data, 1100.0, false, 60.0), Some(CostTier::Value));
+        assert_eq!(tier(&data, 1100.0, false, 40.0), None);
+        assert_eq!(tier(&data, 340.0, true, 60.0), Some(CostTier::Value));
+        // Without data: the `$ –` chip, but not in a compact header.
+        assert_eq!(tier(&off, 1100.0, false, 500.0), Some(CostTier::Off));
+        assert_eq!(tier(&off, 400.0, false, 41.0), Some(CostTier::Off));
+        assert_eq!(tier(&off, 340.0, true, 500.0), None);
+        assert_eq!(tier(&off, 1100.0, false, 30.0), None);
+        // No reports for the shown sessions: no data, so the meter is the `$ –` chip.
+        assert!(!CostSummary::default().has_data());
+    }
+
+    /// The header at `window_w` (toolbar folded below [`FOLD_W`], as in `header_ui`).
+    fn measure_at(window_w: f32, cost: CostWidths, chip: f32) -> HeaderMeasure {
+        let inner = window_w - 2.0 * (theme::GAP + 2.0);
+        let tool_w = if inner < FOLD_W { BTN_W } else { 131.0 };
+        let avail = inner - tool_w - 12.0 - (24.0 + ITEM_GAP);
+        HeaderMeasure {
+            width: window_w,
+            inner,
+            avail,
+            pill_full: 300.0,
+            pill_compact: 110.0,
+            chip,
+            replay: 0.0,
+            cost,
+            stats: if inner >= STATS_W { 200.0 } else { 0.0 },
+            wordmark: 72.0,
+        }
+    }
+
+    #[test]
+    fn header_fold_keeps_the_pill_first() {
+        let data = CostWidths {
+            full: 170.0,
+            spark: 110.0,
+            value: 50.0,
+            off: 0.0,
+        };
+        let off = CostWidths {
+            off: 40.0,
+            ..CostWidths::default()
+        };
+        for cost in [data, off] {
+            for chip in [0.0, 36.0] {
+                for w in [360.0, 520.0, 700.0, 1100.0, 1400.0] {
+                    let m = measure_at(w, cost, chip);
+                    let p = plan_header(&m, |pw, _| pw);
+                    assert!(
+                        p.pill_w >= glance::MIN_PILL_W,
+                        "{w}: the pill keeps its room ({p:?})"
+                    );
+                    let used = p.pill_w
+                        + if p.show_chip { m.chip + 8.0 } else { 0.0 }
+                        + p.cost.map_or(0.0, |(_, cw)| cw + ITEM_GAP)
+                        + p.picker_w.map_or(0.0, |pw| pw + ITEM_GAP)
+                        + if p.show_stats { m.stats + 16.0 } else { 0.0 };
+                    assert!(
+                        used <= m.avail + 0.01,
+                        "{w}: overflows ({used} > {})",
+                        m.avail
+                    );
+                    // Priority: chip before cost, cost before picker, picker before stats.
+                    if p.cost.is_some() && chip > 0.0 {
+                        assert!(p.show_chip, "{w}: the chip outranks the meter");
+                    }
+                    if p.picker_w.is_some() {
+                        assert!(p.cost.is_some(), "{w}: the meter outranks the picker");
+                    }
+                    if p.show_stats {
+                        assert!(p.picker_w.is_some());
+                    }
+                }
+            }
+        }
+        // The tiers follow the width.
+        let tier_at = |w: f32| plan_header(&measure_at(w, data, 0.0), |pw, _| pw).cost;
+        assert_eq!(tier_at(360.0).map(|c| c.0), Some(CostTier::Value));
+        assert_eq!(tier_at(700.0).map(|c| c.0), Some(CostTier::Spark));
+        assert_eq!(tier_at(1100.0).map(|c| c.0), Some(CostTier::Full));
+        // A compact header (below 360) keeps the pill and drops the `$ –` chip.
+        let p = plan_header(&measure_at(340.0, off, 0.0), |pw, _| pw);
+        assert!(p.compact && p.pill_w > 0.0 && p.cost.is_none());
+        // Even when the pill is too wide, the pill stays and the rest makes way.
+        let mut m = measure_at(360.0, data, 36.0);
+        m.pill_full = 2_000.0;
+        let p = plan_header(&m, |pw, _| pw);
+        assert!(p.pill_w >= glance::MIN_PILL_W && !p.show_wordmark);
+    }
+
+    #[test]
+    fn turn_costs_attribute_reports_to_their_prompt() {
+        let mut m = Model::new(1_000);
+        m.push(prompt_ev(at(0, 0), "a", "Fix the parser\nand more"));
+        m.push(usage_ev(at(0, 10), "a", 0.5, "opus"));
+        m.push(prompt_ev(at(1, 0), "b", "Other session"));
+        m.push(usage_ev(at(1, 5), "b", 2.0, "sonnet"));
+        // Reported late, but before session a's next prompt: still the first turn's.
+        m.push(usage_ev(at(1, 30), "a", 0.25, "haiku"));
+        m.push(prompt_ev(at(2, 0), "a", "Second"));
+        m.push(usage_ev(at(2, 10), "a", 1.0, "opus"));
+        let all = turn_costs(&m, None, BREAKDOWN_TURNS);
+        let labels: Vec<&str> = all.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["Fix the parser", "Other session", "Second"]);
+        assert!((all[0].cost - 0.75).abs() < 1e-9 && all[0].requests == 2);
+        assert!((all[1].cost - 2.0).abs() < 1e-9);
+        assert!((all[2].cost - 1.0).abs() < 1e-9 && all[2].running);
+        let a = turn_costs(&m, Some(&SessionKey::new("a")), 1);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].label, "Second");
+        assert_eq!(
+            models_used(&m, None, 4),
+            ["opus", "haiku", "sonnet"],
+            "most recent first, once each"
+        );
+        assert_eq!(models_used(&m, Some(&SessionKey::new("b")), 4), ["sonnet"]);
+        let share = cache_share(m.usage()).expect("cache reads");
+        assert!((share - 80.0).abs() < 1e-9, "400 of 500 input tokens");
+        assert_eq!(cache_share(&UsageTotals::default()), None);
     }
 }

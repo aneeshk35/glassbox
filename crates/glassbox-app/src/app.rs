@@ -35,7 +35,9 @@ use crate::otel::OtelReceiver;
 use crate::panels::{self, Timeline};
 use crate::preview::{PreviewServer, guess_entry};
 use crate::settings::{QualitySetting, ReduceMotionSetting, Settings};
-use crate::settings_ui::{SettingsAction, SettingsCx, SettingsSection, SettingsUiState};
+use crate::settings_ui::{
+    SettingsAction, SettingsCx, SettingsSection, SettingsUiState, UsageReceiver,
+};
 use crate::status::{StatusBar, StatusCx};
 use crate::toasts::{NoticeAction, Toasts};
 use crate::{scene_panel, theme};
@@ -1163,12 +1165,22 @@ impl GlassBoxApp {
             fps: self.stats.fps(),
             settings_path: &self.settings_path,
             notices: &self.toasts,
+            usage: match &self.otel {
+                Some(o) => UsageReceiver::Listening {
+                    batches: o.stats().accepted.load(Ordering::Relaxed),
+                },
+                None if self.settings.usage_receiver_enabled => UsageReceiver::Failed,
+                None => UsageReceiver::Off,
+            },
+            ev_per_s: self.stats.events_per_sec(Instant::now()),
+            ram: self.stats.ram,
         };
         let actions = crate::settings_ui::settings_window(
             ctx,
             &mut self.settings_ui,
             &mut self.settings,
             &cx,
+            &mut self.clock,
         );
         for a in actions {
             match a {
