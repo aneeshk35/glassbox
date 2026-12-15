@@ -334,7 +334,7 @@ fn stream_text_is_opt_in_and_removed_on_reinstall() {
         sb.hook_path()
     );
     let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
-    assert!(out.contains("hooks installed for all 11 events"), "{out}");
+    assert!(out.contains("hooks installed for all 12 events"), "{out}");
     assert!(out.contains("live assistant text: on"), "{out}");
 
     // Installing again without the flag (an upgrade) takes the MessageDisplay hook out.
@@ -343,7 +343,7 @@ fn stream_text_is_opt_in_and_removed_on_reinstall() {
     assert!(settings["hooks"].get("MessageDisplay").is_none());
     assert!(settings["hooks"]["Stop"].is_array());
     let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
-    assert!(out.contains("hooks installed for all 10 events"), "{out}");
+    assert!(out.contains("hooks installed for all 11 events"), "{out}");
     assert!(out.contains("live assistant text: off"), "{out}");
 }
 
@@ -539,7 +539,7 @@ fn doctor_reports_health() {
     let o = sb.run(&["doctor", "--bin-dir", &bin]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(0), "{out}");
-    assert!(out.contains("hooks installed for all 10 events"), "{out}");
+    assert!(out.contains("hooks installed for all 11 events"), "{out}");
     assert!(out.contains("app is not running"), "{out}");
 
     // A hook path that no longer exists is a failure.

@@ -236,6 +236,9 @@ const EDIT_NEW: &str = "<h1>Watch Claude build a city.</h1>";
 
 const NPM_TEST_STDOUT: &str = "\n> skyline@0.1.0 test\n> node --test\n\nTAP version 13\n# Subtest: step() always makes progress\nok 1 - step() always makes progress\n  ---\n  duration_ms: 0.84\n  ...\n# Subtest: step() never overshoots the target\nok 2 - step() never overshoots the target\n  ---\n  duration_ms: 0.31\n  ...\n# Subtest: hero copy renders\nok 3 - hero copy renders\n  ---\n  duration_ms: 2.12\n  ...\n1..3\n# tests 3\n# suites 0\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 64.5\n";
 
+const GIT_LOG_STDOUT: &str =
+    "3f2a9c1 Add hero section\n8be41d0 Scaffold landing page\n1c07e55 Initial commit\n";
+
 const PACKAGE_JSON: &str = "{\n  \"name\": \"skyline\",\n  \"version\": \"0.1.0\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node --test\"\n  }\n}\n";
 
 const README_MD: &str = "# Skyline\n\nA landing page for a city builder.\n\n- `index.html`: the page\n- `styles.css`: dark theme\n- `app.js`: block counter\n";
@@ -597,6 +600,38 @@ fn explore_subagent(script: &mut Script, s: &mut FakeSession, agent_id: &str, de
     );
 }
 
+/// A Bash call that waits on a permission prompt (PreToolUse, PermissionRequest, then the user's
+/// approval and PostToolUse), so the run state shows "needs you" before the tool runs.
+fn permission_call(script: &mut Script, s: &mut FakeSession, delay_ms: u64) {
+    let id = s.tool_id();
+    let input = json!({"command": "git log --oneline -3", "description": "Show recent commits"});
+    script.hook(
+        delay_ms,
+        s.payload(
+            "PreToolUse",
+            None,
+            json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": id}),
+        ),
+    );
+    script.hook(
+        150,
+        s.payload(
+            "PermissionRequest",
+            None,
+            json!({"tool_name": "Bash", "tool_input": input, "permission_suggestions": []}),
+        ),
+    );
+    script.hook(
+        2_200,
+        s.payload(
+            "PostToolUse",
+            None,
+            json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": id,
+                   "tool_response": {"stdout": GIT_LOG_STDOUT, "stderr": "", "interrupted": false, "isImage": false}}),
+        ),
+    );
+}
+
 fn edit_and_test(script: &mut Script, s: &mut FakeSession) {
     let index = s.file("index.html");
     script.tool(s, None, "Edit", json!({"file_path": index, "old_string": EDIT_OLD, "new_string": EDIT_NEW, "replace_all": false}), json!({"filePath": index, "oldString": EDIT_OLD, "newString": EDIT_NEW, "originalFile": INDEX_HTML,
@@ -742,6 +777,7 @@ pub fn build_timeline(opts: &DemoOptions) -> Vec<Step> {
         Scenario::Agents => {
             session_start(&mut script, &s, "Survey this repo before we start");
             explore_subagent(&mut script, &mut s, "agent-explore-1", 900);
+            permission_call(&mut script, &mut s, 500);
             explore_subagent(&mut script, &mut s, "agent-explore-2", 600);
             script.hook(
                 600,
@@ -923,6 +959,25 @@ mod tests {
             })
             .count();
         assert_eq!(writes, 3);
+    }
+
+    #[test]
+    fn agents_scenario_asks_permission_and_stops() {
+        let steps = build_timeline(&opts(Scenario::Agents));
+        let events: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| s.envelope.payload.get("hook_event_name")?.as_str())
+            .collect();
+        let ask = events.iter().position(|e| *e == "PermissionRequest");
+        let stop = events.iter().rposition(|e| *e == "Stop");
+        assert!(ask.is_some() && stop.is_some(), "{events:?}");
+        assert!(ask < stop);
+        assert_eq!(events.last(), Some(&"Stop"));
+        let ask = &steps
+            .iter()
+            .find(|s| s.envelope.payload["hook_event_name"] == "PermissionRequest")
+            .map(|s| &s.envelope.payload);
+        assert!(ask.is_some_and(|p| p["tool_name"] == "Bash" && p["tool_input"].is_object()));
     }
 
     #[test]

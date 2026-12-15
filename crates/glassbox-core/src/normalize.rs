@@ -35,6 +35,10 @@
 //!   `{"glassbox_proxy_event": "start"|"exit"}` lines become `SessionStart`/`SessionEnd`; an
 //!   `exit` only fails that process's pending calls, and `SessionEnd` is emitted once no other
 //!   process for the server is live.
+//! * Claude Code `Stop` always emits `TurnEnd` (after the final `AssistantText` when no
+//!   `MessageDisplay` streamed it). `Notification`s of type `permission_prompt` / `idle_prompt`
+//!   and `PermissionRequest` become `Attention` (the latter "Allow <tool>: <summary>"); other
+//!   notifications stay `Status` lines.
 //! * Failed `Write`/`Edit`/`MultiEdit` calls (`PostToolUseFailure`) re-read the file like
 //!   successful ones, so an edit shown at `PreToolUse` that never happened is undone.
 //! * [`Source::Demo`]: hook-shaped payloads (with `hook_event_name`) or MCP-shaped payloads
@@ -51,7 +55,9 @@ use std::io;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::event::{Event, EventKind, Level, Origin, SessionKey, TextEdit, language_for_path};
+use crate::event::{
+    AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, language_for_path,
+};
 use crate::highlight::canonical_language;
 use crate::mcp_tools::{
     CodeShowArgs, PreviewWriteArgs, SceneApplyArgs, StatusNoteArgs, TOOL_CODE_SHOW,
@@ -265,6 +271,12 @@ impl Normalizer {
                         });
                     }
                 }
+                out.push(EventKind::TurnEnd {
+                    stop_hook_active: obj
+                        .get("stop_hook_active")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
             }
             "UserPromptSubmit" => {
                 if let Some(prompt) = str_field(obj, "prompt") {
@@ -275,18 +287,47 @@ impl Normalizer {
             }
             "Notification" => {
                 let message = str_field(obj, "message").unwrap_or("").trim();
-                if !message.is_empty() {
-                    let text = match str_field(obj, "title").map(str::trim) {
-                        Some(title) if !title.is_empty() && title != message => {
-                            format!("{title}: {message}")
-                        }
-                        _ => message.to_string(),
-                    };
+                let text = match str_field(obj, "title").map(str::trim) {
+                    Some(title) if !title.is_empty() && title != message && !message.is_empty() => {
+                        format!("{title}: {message}")
+                    }
+                    _ => message.to_string(),
+                };
+                let attention = match str_field(obj, "notification_type") {
+                    Some("permission_prompt") => {
+                        Some((AttentionKind::Permission, "Claude needs your permission"))
+                    }
+                    Some("idle_prompt") => Some((AttentionKind::Idle, "Waiting for your input")),
+                    _ => None,
+                };
+                if let Some((kind, fallback)) = attention {
+                    let text = if text.is_empty() { fallback } else { &text };
+                    out.push(EventKind::Attention {
+                        kind,
+                        text: clip_bytes(text, MAX_TEXT_BYTES),
+                    });
+                } else if !text.is_empty() {
                     out.push(EventKind::Status {
                         text: clip_bytes(&text, MAX_TEXT_BYTES),
                         level: Level::Info,
                     });
                 }
+            }
+            "PermissionRequest" => {
+                let tool = str_field(obj, "tool_name")
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("a tool");
+                let input = obj.get("tool_input").unwrap_or(&Value::Null);
+                let summary = summarize_tool_input(tool, input);
+                let text = if summary.is_empty() {
+                    format!("Allow {tool}")
+                } else {
+                    format!("Allow {tool}: {summary}")
+                };
+                out.push(EventKind::Attention {
+                    kind: AttentionKind::Permission,
+                    text: clip(&text, MAX_SUMMARY_CHARS),
+                });
             }
             "SessionEnd" => {
                 out.push(EventKind::SessionEnd {
@@ -304,7 +345,7 @@ impl Normalizer {
                 }
             }
             // SessionStart and SubagentStart were handled by the first-sight logic above; every
-            // other hook event (PreCompact, PermissionRequest, ...) produces nothing.
+            // other hook event (PreCompact, ...) produces nothing.
             _ => {}
         }
         out.events
@@ -1920,8 +1961,13 @@ mod tests {
             json!({"session_id":"s","hook_event_name":"Stop","last_assistant_message":"done"});
         let ev = n.normalize(&env(Source::Hook, stop.clone()));
         assert!(matches!(
-            ev.last().map(|e| &e.kind),
-            Some(EventKind::AssistantText { final_: true, .. })
+            kinds(&ev)[1..],
+            [
+                EventKind::AssistantText { final_: true, .. },
+                EventKind::TurnEnd {
+                    stop_hook_active: false
+                }
+            ]
         ));
         let md = json!({"session_id":"s","hook_event_name":"MessageDisplay","message_id":"m","index":0,"final":false,"delta":"a\n"});
         let ev = n.normalize(&env(Source::Hook, md));
@@ -1930,7 +1976,42 @@ mod tests {
             EventKind::AssistantText { message_id: Some(m), final_: false, .. } if m == "m"
         ));
         let ev = n.normalize(&env(Source::Hook, stop));
+        assert!(matches!(kinds(&ev)[..], [EventKind::TurnEnd { .. }]));
+    }
+
+    #[test]
+    fn attention_from_notifications_and_permission_requests() {
+        let mut n = Normalizer::new();
+        let note = |t: &str, msg: &str| json!({"session_id":"s","hook_event_name":"Notification","message":msg,"notification_type":t});
+        let ev = n.normalize(&env(Source::Hook, note("permission_prompt", "Needs Bash")));
+        assert!(matches!(
+            kinds(&ev)[1..],
+            [EventKind::Attention { kind: AttentionKind::Permission, text }] if text == "Needs Bash"
+        ));
+        let ev = n.normalize(&env(Source::Hook, note("idle_prompt", "")));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::Attention { kind: AttentionKind::Idle, text }] if !text.is_empty()
+        ));
+        let ev = n.normalize(&env(Source::Hook, note("auth_success", "Logged in")));
+        assert!(matches!(kinds(&ev)[..], [EventKind::Status { .. }]));
+        let ev = n.normalize(&env(Source::Hook, note("other", "")));
         assert!(ev.is_empty());
+
+        let p = json!({"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"Bash",
+            "tool_input":{"command":"rm -rf build\necho done"}});
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::Attention { kind: AttentionKind::Permission, text }]
+            if text == "Allow Bash: rm -rf build"
+        ));
+        let p = json!({"session_id":"s","hook_event_name":"PermissionRequest","tool_input":7});
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::Attention { text, .. }] if text == "Allow a tool"
+        ));
     }
 
     #[test]
@@ -2355,6 +2436,8 @@ mod tests {
             "new_string",
             "delta",
             "final",
+            "notification_type",
+            "message",
             "tool",
             "ops",
             "files",
@@ -2396,6 +2479,11 @@ mod tests {
             "mcp__glassbox__x",
             "SubagentStop",
             "SessionEnd",
+            "Notification",
+            "PermissionRequest",
+            "permission_prompt",
+            "idle_prompt",
+            "TodoWrite",
         ];
         if depth == 0 {
             return match r % 5 {

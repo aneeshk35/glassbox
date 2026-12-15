@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use glassbox_core::event::{Event, EventKind, Level, Origin};
-use glassbox_core::model::Model;
+use glassbox_core::event::{AttentionKind, Event, EventKind, Origin};
+use glassbox_core::model::{Model, RunKind};
 use glassbox_core::normalize::{MAX_INLINE_INPUT_BYTES, Normalizer};
 use glassbox_core::protocol::{Envelope, Source, WIRE_VERSION};
 use serde_json::{Value, json};
@@ -210,7 +210,16 @@ fn claude_code_session_flow() {
 
     let ev = hook(&mut n, "notification.json");
     assert!(
-        matches!(kinds(&ev)[..], [EventKind::Status { level: Level::Info, text }] if text.contains("permission"))
+        matches!(kinds(&ev)[..], [EventKind::Attention { kind: AttentionKind::Permission, text }] if text.contains("permission"))
+    );
+    let ev = hook(&mut n, "notification_idle.json");
+    assert!(
+        matches!(kinds(&ev)[..], [EventKind::Attention { kind: AttentionKind::Idle, text }] if text.contains("waiting"))
+    );
+    let ev = hook(&mut n, "permission_request.json");
+    assert!(
+        matches!(kinds(&ev)[..], [EventKind::Attention { kind: AttentionKind::Permission, text }]
+        if text.contains("Bash") && text.contains("rm -rf node_modules"))
     );
 
     // MessageDisplay batches, then Stop must not duplicate the text.
@@ -224,7 +233,12 @@ fn claude_code_session_flow() {
         kinds(&ev)[..],
         [EventKind::AssistantText { final_: true, .. }]
     ));
-    assert!(hook(&mut n, "stop.json").is_empty());
+    assert!(matches!(
+        kinds(&hook(&mut n, "stop.json"))[..],
+        [EventKind::TurnEnd {
+            stop_hook_active: false
+        }]
+    ));
 
     // Contract 4: GlassBox's own tools via the hook produce only ToolStart.
     let ev = hook(&mut n, "pre_tool_use_glassbox_scene.json");
@@ -241,7 +255,7 @@ fn stop_without_message_display_emits_final_text() {
     let mut n = Normalizer::new();
     let ev = hook(&mut n, "stop.json");
     assert!(
-        matches!(kinds(&ev)[..], [EventKind::SessionStart { .. }, EventKind::AssistantText { final_: true, message_id: None, text }]
+        matches!(kinds(&ev)[..], [EventKind::SessionStart { .. }, EventKind::AssistantText { final_: true, message_id: None, text }, EventKind::TurnEnd { .. }]
         if text.starts_with("I've completed"))
     );
 }
@@ -434,6 +448,22 @@ fn end_to_end_into_model() {
     assert_eq!(s.tool_count, 3);
     assert_eq!(s.cwd.as_deref(), Some("/Users/dev/my-project"));
     assert!(m.tool("toolu_01WRITE").is_some_and(|t| t.ok == Some(true)));
+
+    // The Stop closed the prompt's turn.
+    let key = s.key.clone();
+    let now = m.events().back().map_or(0, |e| e.ts_ms);
+    assert_eq!(m.run_state(&key, now).kind, RunKind::Done);
+    let turn = m.current_turn(&key).expect("turn");
+    assert!(!turn.implicit && turn.end_ms.is_some());
+    assert_eq!(turn.tools, 3);
+    assert!(turn.prompt.starts_with("Write a function"));
+    // A permission request then asks for the user.
+    for e in hook(&mut n, "permission_request.json") {
+        m.push(e);
+    }
+    let view = m.run_state(&key, now);
+    assert_eq!(view.kind, RunKind::NeedsYou);
+    assert!(view.text.contains("Bash"));
 }
 
 /// Every fixture with each top-level field removed or replaced by values of the wrong type must
@@ -456,6 +486,8 @@ fn mutated_fixtures_never_panic() {
         "subagent_start.json",
         "subagent_stop.json",
         "notification.json",
+        "notification_idle.json",
+        "permission_request.json",
         "session_end.json",
         "pre_tool_use_glassbox_scene.json",
         "otel_logs.json",

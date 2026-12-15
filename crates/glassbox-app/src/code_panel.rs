@@ -582,6 +582,8 @@ mod tests {
             last_diff: diff,
             changed_lines: None,
             preview_root: None,
+            total_added: 0,
+            total_removed: 0,
         }
     }
 

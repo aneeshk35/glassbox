@@ -29,7 +29,9 @@
 //! ```
 //!
 //! Additional public items: [`Model::take_open_request`], [`Model::capacity`],
-//! [`Model::replay_advance`], [`Model::retained_bytes`], [`file_key`], [`MAX_SESSIONS`],
+//! [`Model::replay_advance`], [`Model::retained_bytes`], [`Model::run_state`],
+//! [`Model::global_run_state`], [`Model::turns`], [`Model::current_turn`], [`Model::plan`],
+//! [`Model::usage_series`], [`Model::usage_between`], [`file_key`], [`MAX_SESSIONS`],
 //! [`MAX_AGENTS_PER_SESSION`], [`MAX_DIFF_LINES`], [`MAX_TERMINAL_OUTPUT_BYTES`],
 //! [`MAX_TRANSCRIPT_TEXT_BYTES`], [`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`],
 //! [`MAX_TOOL_INPUT_BYTES`].
@@ -56,6 +58,14 @@
 //! * An edit that does not apply to a file whose full content is known (the old text is missing)
 //!   changes nothing: the tool fails, or the file changed outside Claude and the next re-read
 //!   brings the truth.
+//! * Each session has a [`RunState`] (idle, working, needs you, done, error) and the model keeps
+//!   [`Turn`]s (one per prompt, or an implicit one for a burst of tool calls without a prompt),
+//!   per-session [`Plan`]s (from `TodoWrite` / `TaskCreate` / `TaskUpdate`) and a
+//!   [`UsagePoint`] series. All of it is derived from events only, so replays reproduce it.
+//! * A file change made by a file tool call (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) is
+//!   attached to that call as its [`ToolCall::diffstat`] and added to the turn's files and the
+//!   file's totals; a failed call takes its lines back out of the turn and the totals. The
+//!   counts do not depend on deferred replay diffs, so live and replayed models agree.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,8 +74,10 @@ use std::time::Duration;
 use serde_json::Value;
 use similar::{DiffTag, TextDiff};
 
-use crate::event::{Event, EventKind, Level, Origin, SessionKey, TextEdit};
-use crate::normalize::truncate_value;
+use std::sync::Arc;
+
+use crate::event::{AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit};
+use crate::normalize::{truncate_chars, truncate_value};
 use crate::scene::{ApplySummary, SceneOp, SceneState, Shape};
 
 pub const DEFAULT_CAPACITY: usize = 5_000;
@@ -109,6 +121,29 @@ const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const DIFF_CONTEXT: usize = 3;
 /// Upper bound on time spent diffing one change (the diff degrades gracefully after it).
 const DIFF_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bound on retained turns (oldest evicted first).
+pub const MAX_TURNS: usize = 256;
+/// Bound on files listed per turn (later files are not listed).
+pub const MAX_TURN_FILES: usize = 64;
+/// Longest prompt kept on a [`Turn`], in characters.
+pub const MAX_TURN_PROMPT_CHARS: usize = 240;
+/// Bound on items per plan.
+pub const MAX_PLAN_ITEMS: usize = 64;
+/// Longest plan item text (content or active form), in characters.
+pub const MAX_PLAN_TEXT_CHARS: usize = 200;
+/// Bound on sessions with a plan (the least recently updated plan is evicted first).
+pub const MAX_PLANS: usize = 32;
+/// Bound on retained [`UsagePoint`]s (oldest evicted first).
+pub const MAX_USAGE_POINTS: usize = 2_048;
+/// A tool call after this much silence in a finished (or prompt-less) session opens an implicit
+/// turn.
+pub const IMPLICIT_TURN_GAP_MS: u64 = 60_000;
+/// A working session with no running tool and no event for this long reads as [`RunKind::Quiet`].
+pub const QUIET_AFTER_MS: u64 = 90_000;
+/// A finished turn older than this reads as [`RunKind::Idle`].
+pub const DONE_FADES_AFTER_MS: u64 = 10 * 60_000;
+/// Most recent tool calls searched for the call a file change belongs to.
+const DIFFSTAT_SEARCH: usize = 50;
 
 /// A subagent in a session's agent tree.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +153,165 @@ pub struct AgentNode {
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
     pub tool_count: u32,
+}
+
+/// What a session is doing, as derived from its events (see [`Model::run_state`] for the
+/// time-dependent view).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum RunState {
+    /// Nothing happened yet, or the session ended.
+    #[default]
+    Idle,
+    /// A turn is in progress since `since_ms` (the prompt, or the first tool call).
+    Working { since_ms: u64 },
+    /// Claude waits on the user (a permission prompt, an idle prompt) since `since_ms`.
+    NeedsYou {
+        kind: AttentionKind,
+        text: String,
+        since_ms: u64,
+    },
+    /// The turn ended at `at_ms` after `took_ms`, with `tools` tool calls of which `failed`
+    /// failed.
+    Done {
+        at_ms: u64,
+        took_ms: u64,
+        tools: u32,
+        failed: u32,
+    },
+    /// The turn ended at `at_ms` with its last tool call failed (e.g. "Bash failed (exit 1)").
+    Error { text: String, at_ms: u64 },
+}
+
+/// Kind of a [`RunStateView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunKind {
+    Idle,
+    Working,
+    NeedsYou,
+    Done,
+    Error,
+    /// Working, but no tool is running and nothing happened for [`QUIET_AFTER_MS`].
+    Quiet,
+}
+
+impl RunKind {
+    /// Rank for picking the state to show: NeedsYou > Error > Working > Quiet > Done > Idle.
+    pub fn urgency(self) -> u8 {
+        match self {
+            RunKind::Idle => 0,
+            RunKind::Done => 1,
+            RunKind::Quiet => 2,
+            RunKind::Working => 3,
+            RunKind::Error => 4,
+            RunKind::NeedsYou => 5,
+        }
+    }
+}
+
+/// A session's run state as of a given time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunStateView {
+    pub kind: RunKind,
+    /// Start of the state: the turn start (Working), the request (NeedsYou), the end of the turn
+    /// (Done, Error), the last event (Quiet, Idle).
+    pub since_ms: u64,
+    /// The request (NeedsYou) or the error (Error); empty otherwise.
+    pub text: String,
+    /// Tool calls and failed tool calls of the session's current turn.
+    pub tools: u32,
+    pub failed: u32,
+    pub session: SessionKey,
+}
+
+/// One turn: a prompt and everything up to the end of Claude's response, or an implicit turn for
+/// tool calls that arrive without a prompt (Claude Desktop, MCP clients).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    pub session: SessionKey,
+    /// Sequence number and time of the prompt (of the first tool call for implicit turns).
+    pub prompt_seq: u64,
+    pub prompt_ts: u64,
+    /// The prompt, at most [`MAX_TURN_PROMPT_CHARS`] characters (empty for implicit turns).
+    pub prompt: String,
+    /// End of the turn: the `TurnEnd`, or the last activity before the next turn or the session
+    /// end (`end_seq` is only set by a `TurnEnd`). `None` while the turn runs.
+    pub end_ms: Option<u64>,
+    pub end_seq: Option<u64>,
+    pub implicit: bool,
+    /// Tool calls started and failed in the turn (subagents included).
+    pub tools: u32,
+    pub failed: u32,
+    /// Subagents started in the turn.
+    pub agents: u32,
+    /// (display path, lines added, lines removed) per file changed by the turn's file tool calls,
+    /// cumulative, at most [`MAX_TURN_FILES`].
+    pub files: Vec<(String, u32, u32)>,
+    /// Name of the first tool that failed in the turn.
+    pub first_failed_tool: Option<String>,
+    /// Summary (first line) of the turn's latest shell command.
+    pub last_bash: Option<String>,
+    /// Error of the turn's latest tool call when it failed and nothing succeeded after it.
+    pub last_error: Option<String>,
+}
+
+/// Status of a [`PlanItem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl PlanStatus {
+    /// Parses Claude Code's `pending` / `in_progress` / `completed`.
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "in_progress" => Some(Self::InProgress),
+            "completed" => Some(Self::Completed),
+            _ => None,
+        }
+    }
+}
+
+/// One step of a [`Plan`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanItem {
+    /// The item's id (`TodoWrite` id or position, task id).
+    pub id: String,
+    /// At most [`MAX_PLAN_TEXT_CHARS`] characters.
+    pub content: String,
+    /// Present-tense form shown while the item runs ("Running tests").
+    pub active_form: Option<String>,
+    pub status: PlanStatus,
+    /// When the item first left pending (went in progress or straight to completed), and when it
+    /// was completed.
+    pub started_ms: Option<u64>,
+    pub started_seq: Option<u64>,
+    pub done_ms: Option<u64>,
+}
+
+/// Claude's plan for a session: the latest `TodoWrite` list, or the tasks of
+/// `TaskCreate` / `TaskUpdate`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Plan {
+    /// At most [`MAX_PLAN_ITEMS`].
+    pub items: Vec<PlanItem>,
+    pub updated_ms: u64,
+}
+
+/// One telemetry `Usage` event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsagePoint {
+    pub ts_ms: u64,
+    pub session: SessionKey,
+    /// Cost in USD (0 when the reported cost is not a finite positive number).
+    pub cost_usd: f64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    /// Shared with the previous point when the model is the same.
+    pub model: Option<Arc<str>>,
 }
 
 /// One session (Claude Code session, MCP client, proxied server).
@@ -133,6 +327,12 @@ pub struct Session {
     pub agents: Vec<AgentNode>,
     pub tool_count: u32,
     pub error_count: u32,
+    /// What the session is doing.
+    pub state: RunState,
+    /// Start of the running turn (`None` after its end).
+    pub turn_started_ms: Option<u64>,
+    /// Tool calls started and not yet ended in the running turn.
+    pub open_tools: u32,
 }
 
 /// A tool call, correlated from start to end.
@@ -151,6 +351,10 @@ pub struct ToolCall {
     pub ok: Option<bool>,
     pub output_preview: String,
     pub duration_ms: Option<u64>,
+    /// Lines (added, removed) by this file tool call's change; kept when the call fails.
+    pub diffstat: Option<(u32, u32)>,
+    /// The call wrote a file GlassBox had not seen before.
+    pub new_file: bool,
 }
 
 /// Kind of a diff line.
@@ -195,6 +399,10 @@ pub struct FileState {
     /// auto-scroll and the typing animation start point.
     pub changed_lines: Option<(usize, usize)>,
     pub preview_root: Option<String>,
+    /// Lines added / removed by all successful file tool calls on this file (see
+    /// [`ToolCall::diffstat`]).
+    pub total_added: u32,
+    pub total_removed: u32,
 }
 
 /// A shell command and its output.
@@ -290,6 +498,12 @@ pub struct Model {
     /// For files whose content is only known as edit snippets: the `new` snippets of the last
     /// edit, used to locate the change once the full content arrives.
     edit_snippets: HashMap<String, Vec<String>>,
+    /// Turns of all sessions, oldest first (bounded by [`MAX_TURNS`]).
+    turns: VecDeque<Turn>,
+    /// Plans per session (bounded by [`MAX_PLANS`]).
+    plans: HashMap<SessionKey, Plan>,
+    /// Usage events, oldest first (bounded by [`MAX_USAGE_POINTS`]).
+    usage_series: VecDeque<UsagePoint>,
 }
 
 /// Replay bookkeeping.
@@ -358,6 +572,9 @@ impl Model {
             status: None,
             preview: None,
             edit_snippets: HashMap::new(),
+            turns: VecDeque::new(),
+            plans: HashMap::new(),
+            usage_series: VecDeque::new(),
         }
     }
 
@@ -459,6 +676,150 @@ impl Model {
         }
         p.open_requested = false;
         Some(p.clone())
+    }
+
+    /// All retained turns, oldest first.
+    pub fn turns(&self) -> &VecDeque<Turn> {
+        &self.turns
+    }
+
+    /// The session's newest turn (running or ended).
+    pub fn current_turn(&self, key: &SessionKey) -> Option<&Turn> {
+        self.turns.iter().rev().find(|t| t.session == *key)
+    }
+
+    /// The session's plan, if Claude made one.
+    pub fn plan(&self, key: &SessionKey) -> Option<&Plan> {
+        self.plans.get(key)
+    }
+
+    /// Usage events, oldest first.
+    pub fn usage_series(&self) -> &VecDeque<UsagePoint> {
+        &self.usage_series
+    }
+
+    /// Usage reported with timestamps in `[from_ms, to_ms]`, for one session or all.
+    pub fn usage_between(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        filter: Option<&SessionKey>,
+    ) -> UsageTotals {
+        let mut u = UsageTotals::default();
+        for p in &self.usage_series {
+            if p.ts_ms < from_ms || p.ts_ms > to_ms || filter.is_some_and(|f| *f != p.session) {
+                continue;
+            }
+            u.requests = u.requests.saturating_add(1);
+            u.input_tokens = u.input_tokens.saturating_add(p.input);
+            u.output_tokens = u.output_tokens.saturating_add(p.output);
+            u.cache_read_tokens = u.cache_read_tokens.saturating_add(p.cache_read);
+            u.cost_usd += p.cost_usd;
+            if let Some(m) = &p.model {
+                u.last_model = Some(m.to_string());
+            }
+        }
+        u
+    }
+
+    /// The session's run state as of `now_ms` (an unknown session is idle). A working session
+    /// with no running tool and no event for [`QUIET_AFTER_MS`] is quiet; a finished turn older
+    /// than [`DONE_FADES_AFTER_MS`] reads as idle.
+    pub fn run_state(&self, key: &SessionKey, now_ms: u64) -> RunStateView {
+        match self.sessions.get(key) {
+            Some(s) => self.view_of(s, now_ms),
+            None => RunStateView {
+                kind: RunKind::Idle,
+                since_ms: 0,
+                text: String::new(),
+                tools: 0,
+                failed: 0,
+                session: key.clone(),
+            },
+        }
+    }
+
+    /// The most urgent run state among the sessions passing `filter` (all when `None`), and the
+    /// number of those sessions that need the user or ended in an error. Ties go to the most
+    /// recently active session. Sessions without tool calls or turns (proxy and telemetry
+    /// pseudo-sessions) only count when they need the user.
+    pub fn global_run_state(
+        &self,
+        filter: Option<&SessionKey>,
+        now_ms: u64,
+    ) -> (RunStateView, usize) {
+        let mut best: Option<((u8, u64), RunStateView)> = None;
+        let mut urgent = 0usize;
+        for s in self.sessions.values() {
+            if filter.is_some_and(|f| *f != s.key) {
+                continue;
+            }
+            let v = self.view_of(s, now_ms);
+            if v.kind != RunKind::NeedsYou
+                && s.tool_count == 0
+                && self.current_turn(&s.key).is_none()
+            {
+                continue;
+            }
+            if matches!(v.kind, RunKind::NeedsYou | RunKind::Error) {
+                urgent += 1;
+            }
+            let rank = (v.kind.urgency(), s.last_ms);
+            if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+                best = Some((rank, v));
+            }
+        }
+        match best {
+            Some((_, v)) => (v, urgent),
+            None => (
+                self.run_state(
+                    &filter.cloned().unwrap_or_else(|| SessionKey::new("")),
+                    now_ms,
+                ),
+                0,
+            ),
+        }
+    }
+
+    fn view_of(&self, s: &Session, now_ms: u64) -> RunStateView {
+        let (tools, failed) = self
+            .current_turn(&s.key)
+            .map_or((0, 0), |t| (t.tools, t.failed));
+        let idle_for = now_ms.saturating_sub(s.last_ms);
+        let (kind, since_ms, text, tools, failed) = match &s.state {
+            RunState::Idle => (RunKind::Idle, s.last_ms, "", tools, failed),
+            RunState::Working { .. } if s.open_tools == 0 && idle_for >= QUIET_AFTER_MS => {
+                (RunKind::Quiet, s.last_ms, "", tools, failed)
+            }
+            RunState::Working { since_ms } => (RunKind::Working, *since_ms, "", tools, failed),
+            RunState::NeedsYou { text, since_ms, .. } => {
+                (RunKind::NeedsYou, *since_ms, text.as_str(), tools, failed)
+            }
+            RunState::Done {
+                at_ms,
+                tools,
+                failed,
+                ..
+            } => {
+                let kind = if now_ms.saturating_sub(*at_ms) >= DONE_FADES_AFTER_MS {
+                    RunKind::Idle
+                } else {
+                    RunKind::Done
+                };
+                (kind, *at_ms, "", *tools, *failed)
+            }
+            RunState::Error { text, at_ms } => {
+                (RunKind::Error, *at_ms, text.as_str(), tools, failed)
+            }
+        };
+        RunStateView {
+            kind,
+            since_ms,
+            text: text.to_string(),
+            tools,
+            failed,
+            session: s.key.clone(),
+        }
     }
 
     /// Event counts per time bucket over the last `window_ms`, oldest bucket first. Events with
@@ -583,6 +944,9 @@ impl Model {
         self.status = None;
         self.preview = None;
         self.edit_snippets.clear();
+        self.turns.clear();
+        self.plans.clear();
+        self.usage_series.clear();
         self.orphan_tool_ends.clear();
         self.orphan_outputs.clear();
         if let Some(r) = self.replay.as_mut() {
@@ -599,6 +963,8 @@ impl Model {
             self.reset_derived(ev.ts_ms);
             return;
         }
+        // Activity time before this event, for the implicit-turn gap.
+        let prev_last = self.sessions.get(&ev.session).map(|s| s.last_ms);
         self.touch_session(ev);
         match &ev.kind {
             EventKind::SessionStart { cwd, label } => {
@@ -614,6 +980,14 @@ impl Model {
             EventKind::SessionEnd { .. } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.ended = true;
+                    s.state = RunState::Idle;
+                    s.turn_started_ms = None;
+                    s.open_tools = 0;
+                }
+                if let Some(t) = self.turn_mut(&ev.session)
+                    && t.end_ms.is_none()
+                {
+                    t.end_ms = Some(ev.ts_ms.max(t.prompt_ts));
                 }
             }
             EventKind::UserPrompt { text } => {
@@ -625,6 +999,12 @@ impl Model {
                     complete: true,
                     ts_ms: ev.ts_ms,
                 });
+                self.open_turn(
+                    ev,
+                    prev_last,
+                    clip_chars(text, MAX_TURN_PROMPT_CHARS),
+                    false,
+                );
             }
             EventKind::AssistantText {
                 message_id,
@@ -637,18 +1017,37 @@ impl Model {
                 summary,
                 input,
             } => {
+                let summary = self
+                    .apply_plan_tool(ev, tool, input)
+                    .unwrap_or_else(|| summary.clone());
                 let key = (ev.session.clone(), id.clone());
-                if self.orphan_tool_ends.remove(&key)
+                // The end arrived first (pre and post hooks run in separate processes): complete
+                // that entry rather than adding a second, forever-running one.
+                let late = self.orphan_tool_ends.remove(&key)
+                    && self
+                        .tool_calls
+                        .iter()
+                        .any(|t| t.id == *id && t.session == ev.session);
+                if !late {
+                    self.begin_tool(ev, prev_last);
+                    if let Some(s) = self.sessions.get_mut(&ev.session) {
+                        s.open_tools = s.open_tools.saturating_add(1);
+                    }
+                }
+                if matches!(tool.as_str(), "Bash" | "PowerShell")
+                    && let Some(t) = self.turn_mut(&ev.session)
+                {
+                    t.last_bash = Some(summary.clone());
+                }
+                if late
                     && let Some(t) = self
                         .tool_calls
                         .iter_mut()
                         .rev()
                         .find(|t| t.id == *id && t.session == ev.session)
                 {
-                    // The end arrived first (pre and post hooks run in separate processes):
-                    // complete that entry rather than adding a second, forever-running one.
                     t.tool.clone_from(tool);
-                    t.summary.clone_from(summary);
+                    t.summary = summary;
                     t.input = truncate_value(input, MAX_TOOL_INPUT_BYTES);
                     t.started_ms = t.started_ms.min(ev.ts_ms);
                     if t.agent.is_none() {
@@ -670,7 +1069,7 @@ impl Model {
                 self.tool_calls.push_back(ToolCall {
                     id: id.clone(),
                     tool: tool.clone(),
-                    summary: summary.clone(),
+                    summary,
                     input: truncate_value(input, MAX_TOOL_INPUT_BYTES),
                     session: ev.session.clone(),
                     agent: ev.agent.clone(),
@@ -680,6 +1079,8 @@ impl Model {
                     ok: None,
                     output_preview: String::new(),
                     duration_ms: None,
+                    diffstat: None,
+                    new_file: false,
                 });
                 while self.tool_calls.len() > MAX_TOOL_CALLS {
                     self.tool_calls.pop_front();
@@ -691,7 +1092,17 @@ impl Model {
                 ok,
                 output_preview,
                 duration_ms,
-            } => self.apply_tool_end(ev, id, tool, *ok, output_preview, *duration_ms),
+            } => self.apply_tool_end(
+                ev,
+                prev_last,
+                ToolEndArgs {
+                    id,
+                    tool,
+                    ok: *ok,
+                    output_preview,
+                    duration_ms: *duration_ms,
+                },
+            ),
             EventKind::FileWrite {
                 path,
                 content,
@@ -796,12 +1207,17 @@ impl Model {
                     }
                     node.ended_ms = None;
                 }
+                if let Some(t) = self.turn_mut(&ev.session) {
+                    t.agents = t.agents.saturating_add(1);
+                }
+                self.resume_working(ev);
             }
             EventKind::SubagentStop { agent_id } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     let node = agent_node(s, agent_id, ev.ts_ms);
                     node.ended_ms = Some(ev.ts_ms);
                 }
+                self.resume_working(ev);
             }
             EventKind::McpMessage { .. } => {}
             EventKind::Status { text, level } => {
@@ -829,6 +1245,29 @@ impl Model {
                 if model.is_some() {
                     u.last_model.clone_from(model);
                 }
+                // Share the model name with the previous point when it is the same.
+                let model = model.as_deref().map(|m| {
+                    match self.usage_series.back().and_then(|p| p.model.as_ref()) {
+                        Some(prev) if **prev == *m => Arc::clone(prev),
+                        _ => Arc::from(m),
+                    }
+                });
+                self.usage_series.push_back(UsagePoint {
+                    ts_ms: ev.ts_ms,
+                    session: ev.session.clone(),
+                    cost_usd: if cost_usd.is_finite() && *cost_usd > 0.0 {
+                        *cost_usd
+                    } else {
+                        0.0
+                    },
+                    input: *input_tokens,
+                    output: *output_tokens,
+                    cache_read: *cache_read_tokens,
+                    model,
+                });
+                while self.usage_series.len() > MAX_USAGE_POINTS {
+                    self.usage_series.pop_front();
+                }
             }
             EventKind::PreviewUpdate { root, entry, open } => {
                 let (generation, was_open) = self
@@ -842,8 +1281,300 @@ impl Model {
                     open_requested: was_open || *open,
                 });
             }
+            EventKind::TurnEnd { .. } => self.end_turn(ev),
+            EventKind::Attention { kind, text } => {
+                if let Some(s) = self.sessions.get_mut(&ev.session) {
+                    // An idle prompt after the turn ended changes nothing: Claude is done.
+                    let asks = *kind == AttentionKind::Permission
+                        || matches!(s.state, RunState::Working { .. });
+                    if asks {
+                        s.state = RunState::NeedsYou {
+                            kind: *kind,
+                            text: text.clone(),
+                            since_ms: ev.ts_ms,
+                        };
+                    }
+                }
+            }
             EventKind::Reset => {}
         }
+    }
+
+    /// The session's newest turn, mutably.
+    fn turn_mut(&mut self, key: &SessionKey) -> Option<&mut Turn> {
+        self.turns.iter_mut().rev().find(|t| t.session == *key)
+    }
+
+    /// Opens a turn for the event's session (closing a still-open one at the session's last
+    /// activity) and marks the session working.
+    fn open_turn(&mut self, ev: &Event, prev_last: Option<u64>, prompt: String, implicit: bool) {
+        if let Some(t) = self.turn_mut(&ev.session)
+            && t.end_ms.is_none()
+        {
+            t.end_ms = Some(prev_last.unwrap_or(ev.ts_ms).max(t.prompt_ts));
+        }
+        self.turns.push_back(Turn {
+            session: ev.session.clone(),
+            prompt_seq: ev.seq,
+            prompt_ts: ev.ts_ms,
+            prompt,
+            end_ms: None,
+            end_seq: None,
+            implicit,
+            tools: 0,
+            failed: 0,
+            agents: 0,
+            files: Vec::new(),
+            first_failed_tool: None,
+            last_bash: None,
+            last_error: None,
+        });
+        while self.turns.len() > MAX_TURNS {
+            self.turns.pop_front();
+        }
+        if let Some(s) = self.sessions.get_mut(&ev.session) {
+            s.state = RunState::Working { since_ms: ev.ts_ms };
+            s.turn_started_ms = Some(ev.ts_ms);
+            s.open_tools = 0;
+        }
+    }
+
+    /// A tool call started (or its end arrived first): opens an implicit turn when needed,
+    /// counts the call and marks the session working.
+    fn begin_tool(&mut self, ev: &Event, prev_last: Option<u64>) {
+        let Some(s) = self.sessions.get(&ev.session) else {
+            return;
+        };
+        let gap = prev_last.map_or(0, |l| ev.ts_ms.saturating_sub(l));
+        let implicit = match self.current_turn(&ev.session) {
+            None => true,
+            Some(t) => {
+                gap > IMPLICIT_TURN_GAP_MS
+                    && (matches!(
+                        s.state,
+                        RunState::Done { .. } | RunState::Idle | RunState::Error { .. }
+                    ) || (t.implicit && t.end_ms.is_none() && s.open_tools == 0))
+            }
+        };
+        if implicit {
+            self.open_turn(ev, prev_last, String::new(), true);
+        }
+        if let Some(t) = self.turn_mut(&ev.session) {
+            t.tools = t.tools.saturating_add(1);
+        }
+        if let Some(s) = self.sessions.get_mut(&ev.session)
+            && !matches!(s.state, RunState::Working { .. })
+        {
+            s.state = RunState::Working {
+                since_ms: s.turn_started_ms.unwrap_or(ev.ts_ms),
+            };
+        }
+    }
+
+    /// Updates the session's plan from a `TodoWrite`, `TaskCreate` or `TaskUpdate` call of the
+    /// main agent (subagents keep their own lists) and returns the call's new summary: what
+    /// changed ("✓ Write tests · → Run suite"). Inputs of an unknown shape change nothing.
+    fn apply_plan_tool(&mut self, ev: &Event, tool: &str, input: &Value) -> Option<String> {
+        if ev.agent.is_some() {
+            return None;
+        }
+        let summary = match tool {
+            "TodoWrite" => self.todo_write(ev, input.get("todos")?.as_array()?),
+            "TaskCreate" => self.task_create(ev, input.as_object()?)?,
+            "TaskUpdate" => self.task_update(ev, input.as_object()?)?,
+            _ => return None,
+        };
+        if let Some(plan) = self.plans.get_mut(&ev.session) {
+            plan.updated_ms = ev.ts_ms;
+        }
+        while self.plans.len() > MAX_PLANS {
+            let victim = self
+                .plans
+                .iter()
+                .filter(|(k, _)| **k != ev.session)
+                // Ties go by key, so live and replayed models evict the same plan.
+                .min_by(|a, b| (a.1.updated_ms, a.0).cmp(&(b.1.updated_ms, b.0)))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.plans.remove(&k);
+                }
+                None => break,
+            }
+        }
+        Some(clip_chars(&summary, MAX_PLAN_TEXT_CHARS))
+    }
+
+    /// `TodoWrite` replaces the list; items keep their timestamps by id (when given) or content.
+    fn todo_write(&mut self, ev: &Event, todos: &[Value]) -> String {
+        let prev = self.plans.remove(&ev.session).unwrap_or_default();
+        let first = prev.items.is_empty();
+        let mut items: Vec<PlanItem> = Vec::new();
+        let (mut done, mut started, mut added) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, todo) in todos.iter().enumerate() {
+            if items.len() >= MAX_PLAN_ITEMS {
+                break;
+            }
+            let Some(o) = todo.as_object() else {
+                continue;
+            };
+            let Some(content) = plan_text(o, &["content"]) else {
+                continue;
+            };
+            let given_id = plan_id(o, &["id"]);
+            let old = prev.items.iter().find(|x| match &given_id {
+                Some(id) => x.id == *id,
+                None => x.content == content,
+            });
+            let status = o
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(PlanStatus::parse)
+                .unwrap_or(PlanStatus::Pending);
+            let mut item = PlanItem {
+                id: given_id.unwrap_or_else(|| (i + 1).to_string()),
+                content,
+                active_form: plan_text(o, &["activeForm"]),
+                status,
+                started_ms: old.and_then(|x| x.started_ms),
+                started_seq: old.and_then(|x| x.started_seq),
+                done_ms: old.and_then(|x| x.done_ms),
+            };
+            stamp_plan_item(&mut item, ev);
+            match old {
+                None if !first => added.push(format!("+ {}", item.content)),
+                Some(x) if x.status != status => match status {
+                    PlanStatus::Completed => done.push(format!("✓ {}", item.content)),
+                    PlanStatus::InProgress => started.push(format!("→ {}", item.content)),
+                    PlanStatus::Pending => {}
+                },
+                _ => {}
+            }
+            items.push(item);
+        }
+        let n = items.len();
+        self.plans.insert(
+            ev.session.clone(),
+            Plan {
+                items,
+                updated_ms: ev.ts_ms,
+            },
+        );
+        let parts: Vec<String> = done.into_iter().chain(started).chain(added).collect();
+        if first || parts.is_empty() {
+            format!("Plan: {n} step{}", if n == 1 { "" } else { "s" })
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// `TaskCreate` appends a pending task.
+    fn task_create(
+        &mut self,
+        ev: &Event,
+        input: &serde_json::Map<String, Value>,
+    ) -> Option<String> {
+        let content = plan_text(input, &["subject", "content", "title", "description"])?;
+        let plan = self.plans.entry(ev.session.clone()).or_default();
+        if plan.items.len() >= MAX_PLAN_ITEMS {
+            return None;
+        }
+        let id = plan_id(input, &["taskId", "id"]).unwrap_or_else(|| {
+            let next = plan
+                .items
+                .iter()
+                .filter_map(|x| x.id.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            next.to_string()
+        });
+        let summary = format!("+ {content}");
+        plan.items.push(PlanItem {
+            id,
+            content,
+            active_form: plan_text(input, &["activeForm"]),
+            status: PlanStatus::Pending,
+            started_ms: None,
+            started_seq: None,
+            done_ms: None,
+        });
+        Some(summary)
+    }
+
+    /// `TaskUpdate` patches a task's status (a `deleted` task is removed) and text.
+    fn task_update(
+        &mut self,
+        ev: &Event,
+        input: &serde_json::Map<String, Value>,
+    ) -> Option<String> {
+        let id = plan_id(input, &["taskId", "id"])?;
+        let plan = self.plans.get_mut(&ev.session)?;
+        let pos = plan.items.iter().position(|x| x.id == id)?;
+        let status = input.get("status").and_then(Value::as_str);
+        if status == Some("deleted") {
+            let item = plan.items.remove(pos);
+            return Some(format!("✗ {}", item.content));
+        }
+        let item = &mut plan.items[pos];
+        if let Some(content) = plan_text(input, &["subject", "content", "title"]) {
+            item.content = content;
+        }
+        if let Some(active) = plan_text(input, &["activeForm"]) {
+            item.active_form = Some(active);
+        }
+        if let Some(status) = status.and_then(PlanStatus::parse) {
+            item.status = status;
+        }
+        stamp_plan_item(item, ev);
+        Some(match item.status {
+            PlanStatus::Completed => format!("✓ {}", item.content),
+            PlanStatus::InProgress => format!("→ {}", item.content),
+            PlanStatus::Pending => item.content.clone(),
+        })
+    }
+
+    /// Progress after a permission or idle prompt means Claude is working again.
+    fn resume_working(&mut self, ev: &Event) {
+        if let Some(s) = self.sessions.get_mut(&ev.session)
+            && matches!(s.state, RunState::NeedsYou { .. })
+        {
+            s.state = RunState::Working {
+                since_ms: s.turn_started_ms.unwrap_or(ev.ts_ms),
+            };
+        }
+    }
+
+    /// `TurnEnd`: ends the session's turn as done, or as an error when its last tool call failed.
+    fn end_turn(&mut self, ev: &Event) {
+        let summary = self.turn_mut(&ev.session).map(|t| {
+            t.end_ms = Some(ev.ts_ms.max(t.prompt_ts));
+            t.end_seq = Some(ev.seq);
+            (
+                ev.ts_ms.saturating_sub(t.prompt_ts),
+                t.tools,
+                t.failed,
+                t.last_error.clone(),
+            )
+        });
+        let Some(s) = self.sessions.get_mut(&ev.session) else {
+            return;
+        };
+        let (took_ms, tools, failed, error) = summary.unwrap_or((0, 0, 0, None));
+        s.state = match error {
+            Some(text) => RunState::Error {
+                text,
+                at_ms: ev.ts_ms,
+            },
+            None => RunState::Done {
+                at_ms: ev.ts_ms,
+                took_ms,
+                tools,
+                failed,
+            },
+        };
+        s.turn_started_ms = None;
+        s.open_tools = 0;
     }
 
     /// Creates the event's session if needed and updates its activity time.
@@ -872,6 +1603,9 @@ impl Model {
                 agents: Vec::new(),
                 tool_count: 0,
                 error_count: 0,
+                state: RunState::Idle,
+                turn_started_ms: None,
+                open_tools: 0,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -890,15 +1624,14 @@ impl Model {
         }
     }
 
-    fn apply_tool_end(
-        &mut self,
-        ev: &Event,
-        id: &str,
-        tool: &str,
-        ok: bool,
-        output_preview: &str,
-        duration_ms: Option<u64>,
-    ) {
+    fn apply_tool_end(&mut self, ev: &Event, prev_last: Option<u64>, end: ToolEndArgs<'_>) {
+        let ToolEndArgs {
+            id,
+            tool,
+            ok,
+            output_preview,
+            duration_ms,
+        } = end;
         if !ok && let Some(s) = self.sessions.get_mut(&ev.session) {
             s.error_count = s.error_count.saturating_add(1);
         }
@@ -907,9 +1640,17 @@ impl Model {
             .iter()
             .rposition(|t| t.id == id && t.ok.is_none())
             .or_else(|| self.tool_calls.iter().rposition(|t| t.id == id));
+        let mut was_running = false;
         let idx = match found {
-            Some(i) => i,
+            Some(i) => {
+                was_running = self.tool_calls.get(i).is_some_and(|t| t.ok.is_none());
+                if was_running && let Some(s) = self.sessions.get_mut(&ev.session) {
+                    s.open_tools = s.open_tools.saturating_sub(1);
+                }
+                i
+            }
             None => {
+                self.begin_tool(ev, prev_last);
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.tool_count = s.tool_count.saturating_add(1);
                     if let Some(agent) = &ev.agent {
@@ -931,6 +1672,8 @@ impl Model {
                     ok: None,
                     output_preview: String::new(),
                     duration_ms: None,
+                    diffstat: None,
+                    new_file: false,
                 });
                 while self.tool_calls.len() > MAX_TOOL_CALLS {
                     self.tool_calls.pop_front();
@@ -939,12 +1682,58 @@ impl Model {
                 self.tool_calls.len() - 1
             }
         };
+        let mut undo: Option<(String, (u32, u32))> = None;
         if let Some(t) = self.tool_calls.get_mut(idx) {
             t.ended_ms = Some(ev.ts_ms);
             t.ok = Some(ok);
             t.output_preview = output_preview.to_string();
             t.duration_ms = duration_ms.or(Some(ev.ts_ms.saturating_sub(t.started_ms)));
+            if !ok
+                && was_running
+                && let Some(stat) = t.diffstat
+            {
+                undo = Some((file_key(tool_target_path(t)), stat));
+            }
         }
+        // A failed file tool call changed nothing: take its lines back out.
+        if let Some((key, (added, removed))) = undo {
+            if let Some(f) = self.files.get_mut(&key) {
+                f.total_added = f.total_added.saturating_sub(added);
+                f.total_removed = f.total_removed.saturating_sub(removed);
+            }
+            if let Some(t) = self.turn_mut(&ev.session)
+                && let Some(pos) = t.files.iter().position(|(p, ..)| file_key(p) == key)
+            {
+                let entry = &mut t.files[pos];
+                entry.1 = entry.1.saturating_sub(added);
+                entry.2 = entry.2.saturating_sub(removed);
+                if entry.1 == 0 && entry.2 == 0 {
+                    t.files.remove(pos);
+                }
+            }
+        }
+        let error = (!ok).then(|| {
+            let exit = self
+                .terminal
+                .iter()
+                .rev()
+                .find(|t| t.id == id && t.session == ev.session)
+                .and_then(|t| t.exit_code);
+            match exit {
+                Some(code) => format!("{tool} failed (exit {code})"),
+                None => format!("{tool} failed"),
+            }
+        });
+        if let Some(t) = self.turn_mut(&ev.session) {
+            if error.is_some() {
+                t.failed = t.failed.saturating_add(1);
+                if t.first_failed_tool.is_none() {
+                    t.first_failed_tool = Some(tool.to_string());
+                }
+            }
+            t.last_error = error;
+        }
+        self.resume_working(ev);
     }
 
     fn apply_assistant_text(
@@ -1048,6 +1837,8 @@ impl Model {
     ) {
         let key = file_key(path);
         let (content, complete) = cap_content(normalize_newlines(content));
+        let target = self.diffstat_target(&ev.session, &key);
+        let new_file = !self.files.contains_key(&key);
         let plan = match self.files.get_mut(&key) {
             Some(f) if f.content_complete && complete && f.content == content => {
                 // Confirmation of what we already know (e.g. re-read after an edit).
@@ -1072,10 +1863,68 @@ impl Model {
         if let Some(root) = preview_root {
             f.preview_root = Some(root.to_string());
         }
+        // A replay defers the diff, but the tool call's counts must match the live ones.
+        let deferred_stat = (target.is_some() && defer && matches!(plan, ChangePlan::Diff))
+            .then(|| line_stat(&old, &f.content));
         let (change, pending) = describe_change(plan, old, &f.content, defer);
+        let stat = deferred_stat.unwrap_or((change.added, change.removed));
         finish_change(f, change, ev);
         self.set_pending_diff(&key, pending);
+        if let Some(idx) = target {
+            self.record_diffstat(ev, idx, path, stat, new_file);
+        }
         self.evict_files(&key);
+    }
+
+    /// Index of the newest file tool call of `session` (among the last [`DIFFSTAT_SEARCH`])
+    /// that targets the file `key` and has no diffstat yet.
+    fn diffstat_target(&self, session: &SessionKey, key: &str) -> Option<usize> {
+        let n = self.tool_calls.len();
+        self.tool_calls
+            .iter()
+            .rev()
+            .take(DIFFSTAT_SEARCH)
+            .position(|t| {
+                t.session == *session
+                    && t.diffstat.is_none()
+                    && matches!(
+                        t.tool.as_str(),
+                        "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
+                    )
+                    && file_key(tool_target_path(t)) == key
+            })
+            .map(|back| n - 1 - back)
+    }
+
+    /// Attaches a change's line counts to its tool call, the file's totals and the turn.
+    fn record_diffstat(
+        &mut self,
+        ev: &Event,
+        idx: usize,
+        path: &str,
+        (added, removed): (u32, u32),
+        new_file: bool,
+    ) {
+        if let Some(t) = self.tool_calls.get_mut(idx) {
+            t.diffstat = Some((added, removed));
+            t.new_file = new_file;
+        }
+        let key = file_key(path);
+        if let Some(f) = self.files.get_mut(&key) {
+            f.total_added = f.total_added.saturating_add(added);
+            f.total_removed = f.total_removed.saturating_add(removed);
+        }
+        if let Some(t) = self.turn_mut(&ev.session) {
+            let full = t.files.len() >= MAX_TURN_FILES;
+            match t.files.iter_mut().find(|(p, ..)| file_key(p) == key) {
+                Some(entry) => {
+                    entry.1 = entry.1.saturating_add(added);
+                    entry.2 = entry.2.saturating_add(removed);
+                }
+                None if !full => t.files.push((path.to_string(), added, removed)),
+                None => {}
+            }
+        }
     }
 
     fn apply_file_edit(&mut self, ev: &Event, path: &str, edits: &[TextEdit], language: &str) {
@@ -1088,7 +1937,9 @@ impl Model {
                 replace_all: e.replace_all,
             })
             .collect();
+        let target = self.diffstat_target(&ev.session, &key);
         let known = self.files.get(&key).filter(|f| f.content_complete);
+        let stat = target.map(|_| edit_stat(&edits, known.map(|f| f.content.as_str())));
         let applied = match known {
             Some(f) => match apply_edits(&f.content, &edits) {
                 Some(new) => Some(new),
@@ -1132,6 +1983,9 @@ impl Model {
                 self.set_pending_diff(&key, None);
             }
         }
+        if let (Some(idx), Some(stat)) = (target, stat) {
+            self.record_diffstat(ev, idx, path, stat, false);
+        }
         self.evict_files(&key);
     }
 
@@ -1154,6 +2008,8 @@ impl Model {
                 last_diff: Vec::new(),
                 changed_lines: None,
                 preview_root: None,
+                total_added: 0,
+                total_removed: 0,
             });
         f.path = path.to_string();
         if !language.is_empty() {
@@ -1193,6 +2049,64 @@ impl Model {
             }
             self.set_pending_diff(&k, None);
         }
+    }
+}
+
+/// First non-empty string among `keys`, trimmed and clipped to [`MAX_PLAN_TEXT_CHARS`].
+fn plan_text(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        let s = o.get(*k)?.as_str()?.trim();
+        (!s.is_empty()).then(|| clip_chars(s, MAX_PLAN_TEXT_CHARS))
+    })
+}
+
+/// First id among `keys`, as a string (ids may be numbers).
+fn plan_id(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| match o.get(*k)? {
+        Value::String(s) if !s.trim().is_empty() => Some(clip_chars(s.trim(), MAX_PLAN_TEXT_CHARS)),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+/// Records when a plan item started and finished.
+fn stamp_plan_item(item: &mut PlanItem, ev: &Event) {
+    if item.status != PlanStatus::Pending && item.started_ms.is_none() {
+        item.started_ms = Some(ev.ts_ms);
+        item.started_seq = Some(ev.seq);
+    }
+    match item.status {
+        PlanStatus::Completed => {
+            item.done_ms.get_or_insert(ev.ts_ms);
+        }
+        _ => item.done_ms = None,
+    }
+}
+
+/// The fields of a `ToolEnd` event.
+struct ToolEndArgs<'a> {
+    id: &'a str,
+    tool: &'a str,
+    ok: bool,
+    output_preview: &'a str,
+    duration_ms: Option<u64>,
+}
+
+/// The file a file tool call targets: its `file_path` (or `notebook_path`) input, else its
+/// summary.
+fn tool_target_path(t: &ToolCall) -> &str {
+    ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|k| t.input.get(*k).and_then(Value::as_str))
+        .unwrap_or(&t.summary)
+}
+
+/// Truncates to at most `max` characters (ellipsis included).
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        truncate_chars(s, max.saturating_sub(1))
     }
 }
 
@@ -1372,7 +2286,8 @@ fn event_weight(ev: &Event) -> usize {
         EventKind::Status { text, .. } => text.len(),
         EventKind::Usage { model, .. } => opt_len(model.as_ref()),
         EventKind::PreviewUpdate { root, entry, .. } => root.len() + opt_len(entry.as_ref()),
-        EventKind::Reset => 0,
+        EventKind::Attention { text, .. } => text.len(),
+        EventKind::TurnEnd { .. } | EventKind::Reset => 0,
     };
     EVENT_OVERHEAD_BYTES + ev.session.0.len() + opt_len(ev.agent.as_ref()) + kind
 }
@@ -1595,6 +2510,42 @@ fn located_change(content: &str, snippets: &[String]) -> Change {
         diff,
         changed: Some((lo, hi.max(lo))),
     }
+}
+
+/// Lines (added, removed) between two texts: the counts of [`diff_change`], without the diff.
+fn line_stat(old: &str, new: &str) -> (u32, u32) {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(old, new);
+    let (mut added, mut removed) = (0usize, 0usize);
+    for op in diff.ops() {
+        let (tag, o, n) = op.as_tag_tuple();
+        if tag != DiffTag::Equal {
+            removed += o.len();
+            added += n.len();
+        }
+    }
+    (
+        u32::try_from(added).unwrap_or(u32::MAX),
+        u32::try_from(removed).unwrap_or(u32::MAX),
+    )
+}
+
+/// Lines (added, removed) by an edit, from its snippets: each edit's old/new line diff, times its
+/// occurrences in `before` for `replace_all` (once when the content is unknown).
+fn edit_stat(edits: &[TextEdit], before: Option<&str>) -> (u32, u32) {
+    let (mut added, mut removed) = (0u32, 0u32);
+    for e in edits {
+        let times = match before {
+            Some(c) if e.replace_all && !e.old.is_empty() => c.matches(e.old.as_str()).count(),
+            _ => 1,
+        };
+        let times = u32::try_from(times.max(1)).unwrap_or(u32::MAX);
+        let (a, r) = line_stat(&e.old, &e.new);
+        added = added.saturating_add(a.saturating_mul(times));
+        removed = removed.saturating_add(r.saturating_mul(times));
+    }
+    (added, removed)
 }
 
 fn strip_eol(s: &str) -> &str {
@@ -2237,6 +3188,9 @@ mod tests {
         assert_eq!(a.status(), b.status());
         assert_eq!(a.preview(), b.preview());
         assert_eq!(a.events(), b.events());
+        assert_eq!(a.turns(), b.turns());
+        assert_eq!(a.plans, b.plans);
+        assert_eq!(a.usage_series(), b.usage_series());
     }
 
     #[test]
@@ -2508,5 +3462,722 @@ mod tests {
             .sum();
         assert!(total <= MAX_TERMINAL_TOTAL_BYTES);
         assert_eq!(m.terminal().back().map(|t| t.id.as_str()), Some("c199"));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Run state, turns, plans, usage series, diffstat
+    // ------------------------------------------------------------------------------------------
+
+    fn key(s: &str) -> SessionKey {
+        SessionKey::new(s)
+    }
+
+    fn prompt(text: &str) -> EventKind {
+        EventKind::UserPrompt { text: text.into() }
+    }
+
+    fn attention(kind: AttentionKind) -> EventKind {
+        EventKind::Attention {
+            kind,
+            text: "Allow Bash: ls".into(),
+        }
+    }
+
+    fn turn_end() -> EventKind {
+        EventKind::TurnEnd {
+            stop_hook_active: false,
+        }
+    }
+
+    fn tool_call(id: &str, tool: &str, input: serde_json::Value) -> EventKind {
+        EventKind::ToolStart {
+            id: id.into(),
+            tool: tool.into(),
+            summary: String::new(),
+            input,
+        }
+    }
+
+    fn end_of(id: &str, tool: &str, ok: bool) -> EventKind {
+        EventKind::ToolEnd {
+            id: id.into(),
+            tool: tool.into(),
+            ok,
+            output_preview: String::new(),
+            duration_ms: None,
+        }
+    }
+
+    fn kind_at(m: &Model, s: &str, now: u64) -> RunKind {
+        m.run_state(&key(s), now).kind
+    }
+
+    #[test]
+    fn run_state_transitions() {
+        let mut m = Model::default();
+        assert_eq!(kind_at(&m, "s", 0), RunKind::Idle, "unknown session");
+        m.push(ev(
+            0,
+            "s",
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Claude Code".into(),
+            },
+        ));
+        assert_eq!(m.sessions()[&key("s")].state, RunState::Idle);
+
+        // UserPrompt -> Working, opening a turn.
+        m.push(ev(1_000, "s", prompt("go")));
+        assert_eq!(
+            m.sessions()[&key("s")].state,
+            RunState::Working { since_ms: 1_000 }
+        );
+        assert_eq!(m.sessions()[&key("s")].turn_started_ms, Some(1_000));
+        // ToolStart -> Working (and counts as open).
+        m.push(ev(2_000, "s", tool_start("t1")));
+        assert_eq!(m.sessions()[&key("s")].open_tools, 1);
+        // Attention{Permission} -> NeedsYou.
+        m.push(ev(3_000, "s", attention(AttentionKind::Permission)));
+        let v = m.run_state(&key("s"), 3_500);
+        assert_eq!((v.kind, v.since_ms), (RunKind::NeedsYou, 3_000));
+        assert_eq!(v.text, "Allow Bash: ls");
+        // ToolEnd leaves NeedsYou for Working (since the turn start).
+        m.push(ev(4_000, "s", tool_end("t1", true)));
+        let v = m.run_state(&key("s"), 4_000);
+        assert_eq!((v.kind, v.since_ms, v.tools), (RunKind::Working, 1_000, 1));
+        assert_eq!(m.sessions()[&key("s")].open_tools, 0);
+        // Attention{Idle} while Working -> NeedsYou.
+        m.push(ev(5_000, "s", attention(AttentionKind::Idle)));
+        assert_eq!(kind_at(&m, "s", 5_000), RunKind::NeedsYou);
+        // SubagentStart and SubagentStop leave NeedsYou for Working.
+        m.push(ev(
+            6_000,
+            "s",
+            EventKind::SubagentStart {
+                agent_id: "a".into(),
+                agent_type: None,
+            },
+        ));
+        assert_eq!(kind_at(&m, "s", 6_000), RunKind::Working);
+        m.push(ev(7_000, "s", attention(AttentionKind::Permission)));
+        m.push(ev(
+            8_000,
+            "s",
+            EventKind::SubagentStop {
+                agent_id: "a".into(),
+            },
+        ));
+        assert_eq!(kind_at(&m, "s", 8_000), RunKind::Working);
+
+        // Quiet only after 90 s without events and with no tool running.
+        assert_eq!(
+            kind_at(&m, "s", 8_000 + QUIET_AFTER_MS - 1),
+            RunKind::Working
+        );
+        assert_eq!(kind_at(&m, "s", 8_000 + QUIET_AFTER_MS), RunKind::Quiet);
+        m.push(ev(9_000, "s", tool_start("long")));
+        assert_eq!(
+            kind_at(&m, "s", 9_000 + 10 * QUIET_AFTER_MS),
+            RunKind::Working,
+            "a running tool is never quiet"
+        );
+        m.push(ev(10_000, "s", tool_end("long", true)));
+
+        // TurnEnd -> Done, with the turn's counts.
+        m.push(ev(11_000, "s", turn_end()));
+        assert_eq!(
+            m.sessions()[&key("s")].state,
+            RunState::Done {
+                at_ms: 11_000,
+                took_ms: 10_000,
+                tools: 2,
+                failed: 0
+            }
+        );
+        assert_eq!(m.sessions()[&key("s")].turn_started_ms, None);
+        let v = m.run_state(&key("s"), 12_000);
+        assert_eq!((v.kind, v.since_ms, v.tools), (RunKind::Done, 11_000, 2));
+        // Done stays Done on an idle prompt ...
+        m.push(ev(12_000, "s", attention(AttentionKind::Idle)));
+        assert_eq!(kind_at(&m, "s", 12_000), RunKind::Done);
+        // ... and fades to Idle after 10 minutes.
+        assert_eq!(
+            kind_at(&m, "s", 11_000 + DONE_FADES_AFTER_MS),
+            RunKind::Idle
+        );
+
+        // TurnEnd -> Error when the last tool call failed and nothing later succeeded.
+        m.push(ev(20_000, "s", prompt("test it")));
+        m.push(ev(21_000, "s", tool_start("b1")));
+        m.push(ev(
+            21_500,
+            "s",
+            EventKind::CommandOutput {
+                id: "b1".into(),
+                stdout: String::new(),
+                stderr: "boom".into(),
+                exit_code: Some(1),
+                interrupted: false,
+            },
+        ));
+        m.push(ev(22_000, "s", tool_end("b1", false)));
+        m.push(ev(23_000, "s", turn_end()));
+        assert_eq!(
+            m.sessions()[&key("s")].state,
+            RunState::Error {
+                text: "Bash failed (exit 1)".into(),
+                at_ms: 23_000
+            }
+        );
+        let v = m.run_state(&key("s"), 24_000);
+        assert_eq!((v.kind, v.failed), (RunKind::Error, 1));
+        let t = m.current_turn(&key("s")).unwrap();
+        assert_eq!(t.first_failed_tool.as_deref(), Some("Bash"));
+        assert_eq!(t.last_bash.as_deref(), Some("ls"));
+        // A later success clears the error: Done, with the failure still counted.
+        m.push(ev(30_000, "s", prompt("fix it")));
+        m.push(ev(31_000, "s", tool_start("b2")));
+        m.push(ev(31_500, "s", tool_end("b2", false)));
+        m.push(ev(32_000, "s", tool_start("b3")));
+        m.push(ev(32_500, "s", tool_end("b3", true)));
+        m.push(ev(33_000, "s", turn_end()));
+        assert!(matches!(
+            m.sessions()[&key("s")].state,
+            RunState::Done {
+                tools: 2,
+                failed: 1,
+                ..
+            }
+        ));
+
+        // SessionEnd -> Idle.
+        m.push(ev(34_000, "s", prompt("more")));
+        m.push(ev(35_000, "s", EventKind::SessionEnd { reason: None }));
+        assert_eq!(m.sessions()[&key("s")].state, RunState::Idle);
+        assert_eq!(m.current_turn(&key("s")).unwrap().end_ms, Some(35_000));
+        assert_eq!(m.current_turn(&key("s")).unwrap().end_seq, None);
+    }
+
+    #[test]
+    fn global_run_state_picks_the_most_urgent() {
+        let mut m = Model::default();
+        assert_eq!(m.global_run_state(None, 0).0.kind, RunKind::Idle);
+        // done: finished turn.
+        m.push(ev(1, "done", prompt("a")));
+        m.push(ev(2, "done", tool_start("d1")));
+        m.push(ev(3, "done", tool_end("d1", true)));
+        m.push(ev(4, "done", turn_end()));
+        assert_eq!(m.global_run_state(None, 5).0.kind, RunKind::Done);
+        // work: running.
+        m.push(ev(5, "work", prompt("b")));
+        m.push(ev(6, "work", tool_start("w1")));
+        assert_eq!(m.global_run_state(None, 7).0.kind, RunKind::Working);
+        // err: ended in an error.
+        m.push(ev(7, "err", tool_start("e1")));
+        m.push(ev(8, "err", tool_end("e1", false)));
+        m.push(ev(9, "err", turn_end()));
+        let (v, urgent) = m.global_run_state(None, 10);
+        assert_eq!(
+            (v.kind, v.session.as_str(), urgent),
+            (RunKind::Error, "err", 1)
+        );
+        // ask: needs the user (even without tool calls).
+        m.push(ev(10, "ask", attention(AttentionKind::Permission)));
+        let (v, urgent) = m.global_run_state(None, 11);
+        assert_eq!(
+            (v.kind, v.session.as_str(), urgent),
+            (RunKind::NeedsYou, "ask", 2)
+        );
+        // Pseudo-sessions without tools or turns are ignored.
+        m.push(Event::new(
+            12,
+            Origin::Proxy,
+            key("proxy:x"),
+            EventKind::Status {
+                text: "x".into(),
+                level: Level::Info,
+            },
+        ));
+        assert_eq!(m.global_run_state(None, 12).1, 2);
+        // A filter restricts to one session.
+        let (v, urgent) = m.global_run_state(Some(&key("work")), 12);
+        assert_eq!((v.kind, urgent), (RunKind::Working, 0));
+        assert_eq!(
+            m.global_run_state(Some(&key("proxy:x")), 12).0.kind,
+            RunKind::Idle
+        );
+        // Quiet ranks below Working but above Done.
+        let later = 6 + QUIET_AFTER_MS;
+        m.push(ev(later, "work", tool_end("w1", true)));
+        let (v, _) = m.global_run_state(Some(&key("work")), later + QUIET_AFTER_MS);
+        assert_eq!(v.kind, RunKind::Quiet);
+        assert!(RunKind::Quiet.urgency() > RunKind::Done.urgency());
+        assert!(RunKind::Working.urgency() > RunKind::Quiet.urgency());
+        assert!(RunKind::Error.urgency() > RunKind::Working.urgency());
+        assert!(RunKind::NeedsYou.urgency() > RunKind::Error.urgency());
+    }
+
+    #[test]
+    fn implicit_turns_without_prompts() {
+        let mut m = Model::default();
+        let mcp = |ts, kind| Event::new(ts, Origin::McpClient, key("mcp:1"), kind);
+        m.push(mcp(1_000, tool_start("a")));
+        m.push(mcp(1_500, tool_end("a", true)));
+        m.push(mcp(2_000, tool_start("b")));
+        m.push(mcp(2_500, tool_end("b", true)));
+        assert_eq!(m.turns().len(), 1);
+        let t = &m.turns()[0];
+        assert!(t.implicit && t.prompt.is_empty());
+        assert_eq!((t.prompt_ts, t.tools, t.end_ms), (1_000, 2, None));
+        assert_eq!(kind_at(&m, "mcp:1", 3_000), RunKind::Working);
+        // A burst after more than a minute of silence is a new turn; the old one ends at the
+        // last activity.
+        let later = 2_500 + IMPLICIT_TURN_GAP_MS + 1;
+        m.push(mcp(later, tool_start("c")));
+        assert_eq!(m.turns().len(), 2);
+        assert_eq!(m.turns()[0].end_ms, Some(2_500));
+        assert_eq!(
+            m.current_turn(&key("mcp:1"))
+                .map(|t| (t.prompt_ts, t.tools)),
+            Some((later, 1))
+        );
+        // Within the gap, or with a tool still running, the turn continues.
+        m.push(mcp(later + IMPLICIT_TURN_GAP_MS * 2, tool_end("c", true)));
+        m.push(mcp(later + IMPLICIT_TURN_GAP_MS * 2 + 10, tool_start("d")));
+        assert_eq!(m.turns().len(), 2);
+
+        // After a Claude Code turn ended, a late tool call within the gap stays in it; one after a
+        // long pause opens an implicit turn.
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1, "s", turn_end()));
+        m.push(ev(2, "s", tool_start("x")));
+        assert_eq!(m.turns().len(), 1);
+        assert_eq!(kind_at(&m, "s", 3), RunKind::Working);
+        m.push(ev(3, "s", tool_end("x", true)));
+        m.push(ev(4, "s", turn_end()));
+        m.push(ev(5 + IMPLICIT_TURN_GAP_MS, "s", tool_start("y")));
+        assert_eq!(m.turns().len(), 2);
+        assert!(m.turns()[1].implicit);
+        // An end that arrives before its start counts once.
+        m.push(ev(10 + IMPLICIT_TURN_GAP_MS, "s", tool_end("z", true)));
+        m.push(ev(9 + IMPLICIT_TURN_GAP_MS, "s", tool_start("z")));
+        assert_eq!(m.turns()[1].tools, 2);
+        assert_eq!(m.sessions()[&key("s")].open_tools, 1);
+    }
+
+    fn todo(content: &str, status: &str) -> serde_json::Value {
+        json!({"content": content, "status": status, "activeForm": format!("{content}ing")})
+    }
+
+    fn todo_write(id: &str, todos: serde_json::Value) -> EventKind {
+        tool_call(id, "TodoWrite", json!({ "todos": todos }))
+    }
+
+    #[test]
+    fn plans_from_todos_and_tasks() {
+        let mut m = Model::default();
+        m.push(ev(
+            1,
+            "s",
+            todo_write(
+                "t1",
+                json!([
+                    todo("Read code", "in_progress"),
+                    todo("Write tests", "pending"),
+                    todo("Run suite", "pending")
+                ]),
+            ),
+        ));
+        let plan = m.plan(&key("s")).unwrap();
+        assert_eq!(plan.items.len(), 3);
+        assert_eq!(plan.items[0].status, PlanStatus::InProgress);
+        assert_eq!(plan.items[0].started_ms, Some(1));
+        assert_eq!(plan.items[0].active_form.as_deref(), Some("Read codeing"));
+        assert_eq!(plan.items[1].id, "2");
+        assert_eq!(m.tool("t1").unwrap().summary, "Plan: 3 steps");
+
+        // Replace: timestamps carry over by content; the summary lists what changed.
+        m.push(ev(
+            5,
+            "s",
+            todo_write(
+                "t2",
+                json!([
+                    todo("Read code", "completed"),
+                    todo("Write tests", "completed"),
+                    todo("Run suite", "in_progress"),
+                    todo("Ship", "pending")
+                ]),
+            ),
+        ));
+        let plan = m.plan(&key("s")).unwrap();
+        assert_eq!(plan.items.len(), 4);
+        assert_eq!(
+            (plan.items[0].started_ms, plan.items[0].done_ms),
+            (Some(1), Some(5))
+        );
+        assert_eq!(plan.items[2].started_ms, Some(5));
+        assert_eq!(plan.updated_ms, 5);
+        assert_eq!(
+            m.tool("t2").unwrap().summary,
+            "✓ Read code · ✓ Write tests · → Run suite · + Ship"
+        );
+        // Unchanged list: a neutral summary.
+        m.push(ev(
+            6,
+            "s",
+            todo_write(
+                "t3",
+                json!([
+                    todo("Read code", "completed"),
+                    todo("Write tests", "completed"),
+                    todo("Run suite", "in_progress"),
+                    todo("Ship", "pending")
+                ]),
+            ),
+        ));
+        assert_eq!(m.tool("t3").unwrap().summary, "Plan: 4 steps");
+        // Explicit ids match across renames.
+        m.push(ev(
+            7,
+            "s",
+            todo_write(
+                "t4",
+                json!([{"id": "a", "content": "Old", "status": "in_progress"}]),
+            ),
+        ));
+        m.push(ev(
+            8,
+            "s",
+            todo_write(
+                "t5",
+                json!([{"id": "a", "content": "New", "status": "in_progress"}]),
+            ),
+        ));
+        let item = &m.plan(&key("s")).unwrap().items[0];
+        assert_eq!((item.content.as_str(), item.started_ms), ("New", Some(7)));
+
+        // Garbage changes nothing and never panics.
+        let before = m.plan(&key("s")).cloned();
+        for (i, input) in [
+            json!(null),
+            json!({"todos": "x"}),
+            json!({"todos": {"a": 1}}),
+            json!([1, 2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.push(ev(9, "s", tool_call(&format!("g{i}"), "TodoWrite", input)));
+        }
+        assert_eq!(m.plan(&key("s")).cloned(), before);
+        // Malformed items are skipped; an over-long list is capped.
+        let mut todos = vec![
+            json!(7),
+            json!({"status": "pending"}),
+            json!({"content": ""}),
+        ];
+        todos.extend((0..MAX_PLAN_ITEMS + 5).map(|k| todo(&format!("s{k}"), "weird")));
+        m.push(ev(10, "s", todo_write("big", json!(todos))));
+        let plan = m.plan(&key("s")).unwrap();
+        assert_eq!(plan.items.len(), MAX_PLAN_ITEMS);
+        assert!(plan.items.iter().all(|i| i.status == PlanStatus::Pending));
+        // Subagents keep their own lists.
+        let mut sub = ev(11, "s", todo_write("sub", json!([todo("x", "pending")])));
+        sub.agent = Some("a1".into());
+        m.push(sub);
+        assert_eq!(m.plan(&key("s")).unwrap().items.len(), MAX_PLAN_ITEMS);
+
+        // TaskCreate appends, TaskUpdate patches by id.
+        let mut m = Model::default();
+        m.push(ev(
+            1,
+            "t",
+            tool_call(
+                "c1",
+                "TaskCreate",
+                json!({"subject": "Design", "activeForm": "Designing"}),
+            ),
+        ));
+        m.push(ev(
+            2,
+            "t",
+            tool_call("c2", "TaskCreate", json!({"description": "Build"})),
+        ));
+        m.push(ev(
+            3,
+            "t",
+            tool_call("c3", "TaskCreate", json!({"nothing": 1})),
+        ));
+        assert_eq!(m.tool("c1").unwrap().summary, "+ Design");
+        let plan = m.plan(&key("t")).unwrap();
+        assert_eq!(
+            plan.items
+                .iter()
+                .map(|i| (i.id.as_str(), i.content.as_str()))
+                .collect::<Vec<_>>(),
+            [("1", "Design"), ("2", "Build")]
+        );
+        m.push(ev(
+            4,
+            "t",
+            tool_call(
+                "u1",
+                "TaskUpdate",
+                json!({"taskId": "1", "status": "in_progress"}),
+            ),
+        ));
+        m.push(ev(
+            6,
+            "t",
+            tool_call("u2", "TaskUpdate", json!({"id": 1, "status": "completed"})),
+        ));
+        m.push(ev(
+            7,
+            "t",
+            tool_call(
+                "u3",
+                "TaskUpdate",
+                json!({"taskId": "9", "status": "completed"}),
+            ),
+        ));
+        m.push(ev(
+            8,
+            "t",
+            tool_call("u4", "TaskUpdate", json!({"taskId": ["x"], "status": 3})),
+        ));
+        let plan = m.plan(&key("t")).unwrap();
+        let d = &plan.items[0];
+        assert_eq!(
+            (d.status, d.started_ms, d.started_seq, d.done_ms),
+            (PlanStatus::Completed, Some(4), Some(4), Some(6))
+        );
+        assert_eq!(m.tool("u2").unwrap().summary, "✓ Design");
+        assert_eq!(plan.items[1].status, PlanStatus::Pending);
+        m.push(ev(
+            9,
+            "t",
+            tool_call(
+                "u5",
+                "TaskUpdate",
+                json!({"taskId": "2", "status": "deleted"}),
+            ),
+        ));
+        assert_eq!(m.plan(&key("t")).unwrap().items.len(), 1);
+        m.push(ev(
+            10,
+            "t",
+            tool_call("c4", "TaskCreate", json!({"title": "Next"})),
+        ));
+        assert_eq!(m.plan(&key("t")).unwrap().items[1].id, "2");
+    }
+
+    fn edit_call(id: &str, path: &str) -> EventKind {
+        tool_call(
+            id,
+            "Edit",
+            json!({"file_path": path, "old_string": "x", "new_string": "y"}),
+        )
+    }
+
+    #[test]
+    fn diffstat_attaches_to_the_right_call() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1, "s", write("/w/a.rs", "one\ntwo\nthree\n")));
+        // An unrelated Edit (other file), then the Edit of a.rs, then a Read of a.rs.
+        m.push(ev(2, "s", edit_call("other", "/w/b.rs")));
+        m.push(ev(3, "s", edit_call("mine", "C:\\w\\a.rs")));
+        m.push(ev(
+            4,
+            "s",
+            tool_call("r", "Read", json!({"file_path": "/w/a.rs"})),
+        ));
+        m.push(ev(5, "s", edit("C:/w/a.rs", "two\n", "2\n2b\n", false)));
+        assert_eq!(m.tool("mine").unwrap().diffstat, Some((2, 1)));
+        assert!(!m.tool("mine").unwrap().new_file);
+        assert_eq!(m.tool("other").unwrap().diffstat, None);
+        assert_eq!(m.tool("r").unwrap().diffstat, None);
+        let f = &m.files()["C:/w/a.rs"];
+        assert_eq!((f.total_added, f.total_removed), (2, 1));
+        // A second change of the same file (a re-read) does not attach again.
+        m.push(ev(6, "s", write("C:/w/a.rs", "one\n2\n2b\nthree\nfour\n")));
+        assert_eq!(m.tool("mine").unwrap().diffstat, Some((2, 1)));
+        // Another session's Edit of the same path is not ours.
+        m.push(ev(7, "s2", edit_call("theirs", "/w/c.rs")));
+        m.push(ev(8, "s", edit("/w/c.rs", "x", "y", false)));
+        assert_eq!(m.tool("theirs").unwrap().diffstat, None);
+        // A Write of a new file.
+        m.push(ev(
+            9,
+            "s",
+            tool_call("w", "Write", json!({"file_path": "/w/n.rs"})),
+        ));
+        m.push(ev(10, "s", write("/w/n.rs", "a\nb\n")));
+        assert_eq!(m.tool("w").unwrap().diffstat, Some((2, 0)));
+        assert!(m.tool("w").unwrap().new_file);
+        // replace_all counts every occurrence.
+        m.push(ev(11, "s", write("/w/r.rs", "k\nk\nk\n")));
+        m.push(ev(12, "s", edit_call("all", "/w/r.rs")));
+        m.push(ev(13, "s", edit("/w/r.rs", "k", "q", true)));
+        assert_eq!(m.tool("all").unwrap().diffstat, Some((3, 3)));
+        let files = &m.current_turn(&key("s")).unwrap().files;
+        assert_eq!(
+            files,
+            &vec![
+                ("C:/w/a.rs".to_string(), 2, 1),
+                ("/w/n.rs".to_string(), 2, 0),
+                ("/w/r.rs".to_string(), 3, 3)
+            ]
+        );
+        // A failed call takes its lines back out of the turn and the totals.
+        m.push(ev(14, "s", edit_end("all", false)));
+        assert_eq!(m.current_turn(&key("s")).unwrap().files.len(), 2);
+        assert_eq!(m.files()["/w/r.rs"].total_added, 0);
+        assert_eq!(m.tool("all").unwrap().diffstat, Some((3, 3)));
+    }
+
+    fn edit_end(id: &str, ok: bool) -> EventKind {
+        end_of(id, "Edit", ok)
+    }
+
+    fn usage(cost: f64, model: &str) -> EventKind {
+        EventKind::Usage {
+            model: Some(model.into()),
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 1,
+            cost_usd: cost,
+        }
+    }
+
+    #[test]
+    fn usage_series_and_windows() {
+        let mut m = Model::default();
+        m.push(ev(100, "a", usage(0.5, "opus")));
+        m.push(ev(200, "a", usage(0.25, "opus")));
+        m.push(ev(300, "b", usage(f64::NAN, "sonnet")));
+        m.push(ev(400, "a", usage(1.0, "haiku")));
+        let series = m.usage_series();
+        assert_eq!(series.len(), 4);
+        assert!(Arc::ptr_eq(
+            series[0].model.as_ref().unwrap(),
+            series[1].model.as_ref().unwrap()
+        ));
+        assert!(series[2].cost_usd == 0.0);
+        let u = m.usage_between(100, 200, None);
+        assert_eq!((u.requests, u.input_tokens), (2, 20));
+        assert!((u.cost_usd - 0.75).abs() < 1e-9);
+        assert_eq!(u.last_model.as_deref(), Some("opus"));
+        let u = m.usage_between(150, 1_000, Some(&key("a")));
+        assert_eq!(u.requests, 2);
+        assert!((u.cost_usd - 1.25).abs() < 1e-9);
+        assert_eq!(u.last_model.as_deref(), Some("haiku"));
+        assert_eq!(m.usage_between(301, 399, None).requests, 0);
+        assert_eq!(m.usage_between(0, u64::MAX, Some(&key("b"))).requests, 1);
+    }
+
+    #[test]
+    fn turns_plans_and_series_are_bounded() {
+        let mut m = Model::default();
+        for k in 0..(MAX_TURNS as u64 + 10) {
+            m.push(ev(k, "s", prompt(&"p".repeat(1_000))));
+        }
+        assert_eq!(m.turns().len(), MAX_TURNS);
+        assert!(
+            m.turns()
+                .iter()
+                .all(|t| t.prompt.chars().count() <= MAX_TURN_PROMPT_CHARS)
+        );
+        assert_eq!(m.turns()[0].end_ms, Some(10));
+        for k in 0..(MAX_PLANS as u64 + 5) {
+            m.push(ev(
+                1_000 + k,
+                &format!("p{k}"),
+                todo_write(&format!("t{k}"), json!([todo(&"x".repeat(500), "pending")])),
+            ));
+        }
+        assert_eq!(m.plans.len(), MAX_PLANS);
+        assert!(m.plan(&key("p0")).is_none());
+        let last = format!("p{}", MAX_PLANS + 4);
+        let item = &m.plan(&key(&last)).unwrap().items[0];
+        assert_eq!(item.content.chars().count(), MAX_PLAN_TEXT_CHARS);
+        for k in 0..(MAX_USAGE_POINTS as u64 + 7) {
+            m.push(ev(5_000 + k, "s", usage(0.01, "m")));
+        }
+        assert_eq!(m.usage_series().len(), MAX_USAGE_POINTS);
+        assert_eq!(m.usage_series()[0].ts_ms, 5_007);
+        // Turn files are capped too.
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("many files")));
+        for k in 0..(MAX_TURN_FILES + 3) {
+            let path = format!("/f{k}.rs");
+            m.push(ev(
+                1,
+                "s",
+                tool_call(&format!("w{k}"), "Write", json!({"file_path": path})),
+            ));
+            m.push(ev(1, "s", write(&path, "x\n")));
+        }
+        assert_eq!(
+            m.current_turn(&key("s")).unwrap().files.len(),
+            MAX_TURN_FILES
+        );
+        // Reset clears it all.
+        m.push(ev(2, "s", usage(0.1, "m")));
+        m.push(ev(3, "s", EventKind::Reset));
+        assert!(m.turns().is_empty() && m.usage_series().is_empty() && m.plans.is_empty());
+    }
+
+    #[test]
+    fn replay_reproduces_run_state_turns_and_plans() {
+        let mut m = Model::default();
+        let mut events = script();
+        events.extend([
+            ev(20, "s", prompt("next")),
+            ev(
+                21,
+                "s",
+                todo_write(
+                    "td",
+                    json!([todo("A", "in_progress"), todo("B", "pending")]),
+                ),
+            ),
+            ev(22, "s", edit_call("e1", "a.rs")),
+            ev(23, "s", edit("a.rs", "b()", "c()\nd()", false)),
+            ev(24, "s", edit_end("e1", true)),
+            ev(
+                25,
+                "s",
+                tool_call("w2", "Write", json!({"file_path": "a.rs"})),
+            ),
+            ev(26, "s", write("a.rs", "fn z() {}\nfn y() {}\n")),
+            ev(27, "s", attention(AttentionKind::Permission)),
+            ev(28, "s", end_of("w2", "Write", true)),
+            ev(29, "s", usage(0.2, "opus")),
+            ev(30, "s", tool_start("bad")),
+            ev(31, "s", tool_end("bad", false)),
+            ev(32, "s", turn_end()),
+            ev(40, "mcp", tool_start("m1")),
+        ]);
+        for e in events {
+            m.push(e);
+        }
+        assert!(m.tool("w2").unwrap().diffstat.is_some());
+        let r = m.replay_until(m.last_seq());
+        assert_same_state(&m, &r);
+        for now in [40, 40 + QUIET_AFTER_MS, 32 + DONE_FADES_AFTER_MS] {
+            assert_eq!(m.global_run_state(None, now), r.global_run_state(None, now));
+            for k in m.sessions().keys() {
+                assert_eq!(m.run_state(k, now), r.run_state(k, now));
+            }
+        }
+        // Advancing a replay step by step agrees too.
+        let mut base = m.replay_until(1);
+        for seq in 2..=m.last_seq() {
+            assert!(m.replay_advance(&mut base, seq));
+        }
+        assert_same_state(&m, &base);
     }
 }

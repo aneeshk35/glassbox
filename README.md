@@ -253,7 +253,7 @@ glassbox doctor
 
 1. **Hooks.** It adds a GlassBox hook to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`)
    for `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
-   `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `Notification` and `Stop`. Claude's reply
+   `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `Notification`, `PermissionRequest` and `Stop`. Claude's reply
    text arrives with `Stop` at the end of each turn. To stream it as it displays, add
    `--stream-text`, which also registers `MessageDisplay`. That is opt-in because Claude Code holds
    each displayed batch until that hook returns. Each hook is `async` (Claude never waits for it), has a 5 s timeout, and
