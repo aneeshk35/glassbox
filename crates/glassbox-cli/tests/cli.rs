@@ -580,19 +580,17 @@ fn demo_without_app_and_no_launch_fails() {
 
 #[test]
 fn demo_sends_over_ipc() {
-    use interprocess::local_socket::{ListenerOptions, prelude::*};
+    use glassbox_core::paths::Endpoint;
+    use interprocess::local_socket::prelude::*;
     let sb = Sandbox::new();
-    let name = if cfg!(windows) {
-        sb.socket
-            .as_str()
-            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
-            .unwrap()
+    let endpoint = if cfg!(windows) {
+        Endpoint::Namespaced(sb.socket.clone())
     } else {
-        Path::new(&sb.socket)
-            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
-            .unwrap()
+        Endpoint::File(PathBuf::from(&sb.socket))
     };
-    let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+    // The app's own listener options: the demo checks that the pipe is owned by the current user,
+    // and a default-security pipe created by an elevated process is owned by Administrators.
+    let listener = glassbox_core::ipc::bind_test_listener(&endpoint).unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         for conn in listener.incoming() {

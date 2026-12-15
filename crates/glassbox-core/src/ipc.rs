@@ -482,6 +482,13 @@ impl IpcServer {
 
 /// Listener options for `endpoint`: on Windows the pipe gets an explicit owner-only security
 /// descriptor; on Unix the socket file may replace a stale one (the caller holds the bind lock).
+/// Binds a bare listener at `endpoint` with the same owner-only security as [`IpcServer`], but
+/// without its single-instance checks or accept loop. For tests that stand in for the app.
+#[doc(hidden)]
+pub fn bind_test_listener(endpoint: &Endpoint) -> io::Result<LocalSocketListener> {
+    listener_options(endpoint)?.create_sync()
+}
+
 fn listener_options(endpoint: &Endpoint) -> io::Result<ListenerOptions<'_>> {
     let opts = ListenerOptions::new()
         .name(name_for(endpoint)?)

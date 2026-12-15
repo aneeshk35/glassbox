@@ -95,7 +95,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
 
 /// Server name used when `--name` is absent: the command's file stem (`npx`, `uvx`, ...).
 fn default_name(command: &OsStr) -> String {
-    Path::new(command)
+    // Split on both separators: a Windows path in a config shared across machines must give the
+    // same name on macOS and Linux, where `\` is not a separator.
+    let command = command.to_string_lossy();
+    let trimmed = command.trim_end_matches(['/', '\\']);
+    let file = trimmed.rsplit(['/', '\\']).next().unwrap_or_default();
+    Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
@@ -171,6 +176,8 @@ mod tests {
         assert!(!r.no_mirror);
         assert_eq!(r.args, os(&["-v"]));
         assert_eq!(run(&["--name", "  ", "--", "uvx"]).name, "uvx");
+        assert_eq!(run(&["--", "/usr/local/bin/node"]).name, "node");
+        assert_eq!(run(&["--", "tools/"]).name, "tools");
     }
 
     #[test]
