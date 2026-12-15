@@ -2370,3 +2370,263 @@ fn micro_lays_out_in_a_row_when_wide() {
     assert_state_label(&h, "micro_row_380x64", "");
     save(&mut h, "micro_row_380x64");
 }
+
+/// One Claude Code `api_request` usage report (OTLP/HTTP JSON), as the usage receiver forwards it.
+fn usage_report(
+    session: &str,
+    ts_ms: u64,
+    cost_usd: f64,
+    model: &str,
+) -> glassbox_core::protocol::Envelope {
+    use glassbox_core::protocol::{Envelope, Source};
+    let attr = |k: &str, v: serde_json::Value| serde_json::json!({"key": k, "value": v});
+    let body = serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [{
+        "timeUnixNano": (u128::from(ts_ms) * 1_000_000).to_string(),
+        "body": {"stringValue": "claude_code.api_request"},
+        "attributes": [
+            attr("event.name", serde_json::json!({"stringValue": "api_request"})),
+            attr("session.id", serde_json::json!({"stringValue": session})),
+            attr("model", serde_json::json!({"stringValue": model})),
+            attr("input_tokens", serde_json::json!({"intValue": "1200"})),
+            attr("output_tokens", serde_json::json!({"intValue": "340"})),
+            attr("cache_read_tokens", serde_json::json!({"intValue": "5400"})),
+            attr("cost_usd", serde_json::json!({"doubleValue": cost_usd})),
+        ],
+    }]}]}]});
+    Envelope::new(Source::Otel, body)
+}
+
+/// With usage telemetry the header shows the cost meter (`~$`, a sparkline, the burn rate from
+/// 900pt) at every window shape and in HUD mode; a click opens the breakdown, and the settings'
+/// usage section shows the setup tabs with their copy buttons.
+#[test]
+fn cost_meter_renders() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1920.0, 1080.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    // Spend over the last 19 minutes, the newest a few seconds ago (the live dot).
+    let now = glassbox_core::now_ms();
+    for (i, minutes_ago) in [19u64, 17, 16, 12, 9, 8, 6, 5, 3, 2, 1, 0]
+        .iter()
+        .enumerate()
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let cost = 0.04 + 0.03 * (i % 4) as f64;
+        let model = if i % 3 == 0 {
+            "claude-haiku-4-5"
+        } else {
+            "claude-opus-4-5"
+        };
+        let ts = now.saturating_sub(minutes_ago * 60_000 + 5_000);
+        h.state()
+            .test_send(usage_report("demo-snapshot", ts, cost, model));
+    }
+    // Reports for the demo's turn (after its prompt).
+    for cost in [0.12, 0.05] {
+        h.state().test_send(usage_report(
+            "demo-snapshot",
+            glassbox_core::now_ms(),
+            cost,
+            "claude-opus-4-5",
+        ));
+    }
+    wait_ingest(&mut h);
+    for _ in 0..12 {
+        h.step();
+    }
+    let fullhd = SHAPES
+        .iter()
+        .find(|s| s.name == "fullhd_1920x1080")
+        .expect("full HD shape");
+    resize(&mut h, fullhd);
+    save(&mut h, "cost_meter_fullhd_1920x1080");
+    assert!(
+        h.query_by_label_contains("Cost ~$").is_some(),
+        "the meter shows the cost"
+    );
+    assert!(
+        h.query_by_label_contains("-minute trend \u{b7} $")
+            .is_some(),
+        "from 900pt the meter shows the sparkline and the hourly rate"
+    );
+    assert!(
+        h.query_by_label_contains("Cost tracking is off").is_none(),
+        "no `$ –` chip with data"
+    );
+    for name in [
+        "desktop_1440x900",
+        "4k_hidpi_3840x2160_x2",
+        "small_800x500",
+        "tall_narrow_480x1000",
+        "side_strip_360x900",
+        "tiny_320x240",
+        "minimal_120x80",
+    ] {
+        let s = SHAPES.iter().find(|s| s.name == name).expect("known shape");
+        resize(&mut h, s);
+        save(&mut h, &format!("cost_meter_{name}"));
+        let trend = h.query_by_label_contains("-minute trend").is_some();
+        let rate = h
+            .query_by_label_contains("-minute trend \u{b7} $")
+            .is_some();
+        match name {
+            "small_800x500" => assert!(trend && !rate, "{name}: sparkline, no rate"),
+            "tall_narrow_480x1000" | "side_strip_360x900" | "tiny_320x240" => {
+                assert!(!trend, "{name}: the value alone");
+                assert!(
+                    h.query_all_by_role(egui::Role::ComboBox).count() > 0,
+                    "{name}: the session picker stays beside the meter"
+                );
+            }
+            _ => {}
+        }
+    }
+    h.state_mut().test_set_hud(true);
+    for name in ["desktop_1440x900", "4k_hidpi_3840x2160_x2"] {
+        let s = SHAPES.iter().find(|s| s.name == name).expect("known shape");
+        resize(&mut h, s);
+        save(&mut h, &format!("cost_meter_hud_{name}"));
+    }
+    h.state_mut().test_set_hud(false);
+
+    // The breakdown.
+    resize(&mut h, fullhd);
+    h.get_by_label_contains("Cost ~$").click();
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "cost_breakdown_fullhd_1920x1080");
+    assert!(
+        egui::Popup::is_any_open(&h.ctx),
+        "a click opens the breakdown"
+    );
+    h.key_press(egui::Key::Escape);
+    for _ in 0..4 {
+        h.step();
+    }
+
+    // The settings' usage section: a tab per shell, each with a copy button.
+    let tall = SHAPES
+        .iter()
+        .find(|s| s.name == "tall_narrow_480x1000")
+        .expect("tall shape");
+    resize(&mut h, tall);
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::OpenSettingsAt(crate::settings_ui::SettingsSection::Usage),
+    );
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "cost_settings_usage_480x1000");
+    for tab in ["PowerShell", "cmd", "bash", "settings.json"] {
+        assert!(
+            h.query_by_role_and_label(egui::Role::Tab, tab).is_some(),
+            "the {tab} tab"
+        );
+    }
+    h.get_by_role_and_label(egui::Role::Tab, "settings.json")
+        .click();
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label(&format!("{}  Copy", crate::theme::icon::COPY))
+        .click();
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "cost_settings_usage_copied_480x1000");
+    assert!(
+        h.query_by_label_contains("Copied").is_some(),
+        "the copy button confirms"
+    );
+}
+
+/// Without telemetry the meter is a faint `$ –` chip that opens the usage setup; a compact
+/// header leaves it out.
+#[test]
+fn cost_meter_off_without_telemetry() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    save(&mut h, "cost_off_desktop_1440x900");
+    assert!(
+        h.query_by_label_contains("Cost ~$").is_none(),
+        "no cost without telemetry"
+    );
+    let compact = Shape {
+        name: "cost_off_compact_340x600",
+        w: 340.0,
+        h: 600.0,
+        ppp: 1.0,
+    };
+    resize(&mut h, &compact);
+    save(&mut h, compact.name);
+    assert!(
+        h.query_by_label_contains("Cost tracking is off").is_none(),
+        "a compact header has no `$ –` chip"
+    );
+    let desktop = SHAPES
+        .iter()
+        .find(|s| s.name == "desktop_1440x900")
+        .expect("desktop shape");
+    resize(&mut h, desktop);
+    h.get_by_label_contains("Cost tracking is off").click();
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "cost_off_opens_usage_settings_1440x900");
+    assert!(
+        h.query_by_role_and_label(egui::Role::Tab, "PowerShell")
+            .is_some(),
+        "the chip opens the usage setup"
+    );
+}
+
+/// Usage reported more than 20 minutes ago still shows its total, but the meter's sparkline is
+/// empty, so it asks for no frames: once the status bar's sparkline empties too, the app is idle.
+/// Runs without a graphics device.
+#[test]
+fn cost_meter_without_recent_spend_requests_no_frames() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let long_ago = glassbox_core::now_ms().saturating_sub(25 * 60_000);
+    for (i, cost) in [0.3, 0.2].into_iter().enumerate() {
+        h.state().test_send(usage_report(
+            "old-spend",
+            long_ago + i as u64 * 1_000,
+            cost,
+            "claude-opus-4-5",
+        ));
+    }
+    wait_ingest(&mut h);
+    h.step();
+    assert!(
+        h.query_by_label_contains("Cost ~$0.50").is_some(),
+        "the meter shows the total"
+    );
+    // The status bar's events-per-second sparkline ticks for a minute after events arrive.
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "old spend keeps asking for frames: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(h.state().test_pending_frame(), None);
+    }
+}

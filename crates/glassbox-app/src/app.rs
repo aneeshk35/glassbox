@@ -37,7 +37,9 @@ use crate::otel::OtelReceiver;
 use crate::panels::{self, Timeline};
 use crate::preview::{PreviewServer, guess_entry};
 use crate::settings::{QualitySetting, ReduceMotionSetting, Settings};
-use crate::settings_ui::{SettingsAction, SettingsCx, SettingsSection, SettingsUiState};
+use crate::settings_ui::{
+    SettingsAction, SettingsCx, SettingsSection, SettingsUiState, UsageReceiver,
+};
 use crate::status::{StatusBar, StatusCx};
 use crate::toasts::{NoticeAction, Toasts};
 use crate::{scene_panel, theme};
@@ -226,6 +228,8 @@ pub struct GlassBoxApp {
     preview: Option<PreviewServer>,
     last_preview_gen: u64,
     otel: Option<OtelReceiver>,
+    /// Why the usage receiver could not start.
+    otel_error: Option<String>,
     session_filter: Option<SessionKey>,
     code: CodeView,
     activity: ActivityView,
@@ -415,6 +419,7 @@ impl GlassBoxApp {
             preview: None,
             last_preview_gen: 0,
             otel: None,
+            otel_error: None,
             session_filter: None,
             activity: ActivityView::default(),
             tabs: crate::chrome::Tabs::default(),
@@ -857,16 +862,21 @@ impl GlassBoxApp {
             ) {
                 Ok(r) => {
                     self.otel = Some(r);
+                    self.otel_error = None;
                     self.reply("usage receiver listening on 127.0.0.1:4318");
                 }
-                Err(e) => self.notice(
-                    format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
-                    Level::Error,
-                    Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
-                ),
+                Err(e) => {
+                    self.otel_error = Some(e.to_string());
+                    self.notice(
+                        format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
+                        Level::Error,
+                        Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
+                    );
+                }
             }
         } else if !on {
             self.otel = None;
+            self.otel_error = None;
         }
     }
 
@@ -1561,12 +1571,24 @@ impl GlassBoxApp {
             fps: self.stats.fps(),
             settings_path: &self.settings_path,
             notices: &self.toasts,
+            usage: match &self.otel {
+                Some(o) => UsageReceiver::Listening {
+                    batches: o.stats().accepted.load(Ordering::Relaxed),
+                },
+                None if self.settings.usage_receiver_enabled => UsageReceiver::Failed {
+                    error: self.otel_error.as_deref(),
+                },
+                None => UsageReceiver::Off,
+            },
+            ev_per_s: self.stats.events_per_sec(Instant::now()),
+            ram: self.stats.ram,
         };
         let actions = crate::settings_ui::settings_window(
             ctx,
             &mut self.settings_ui,
             &mut self.settings,
             &cx,
+            &mut self.clock,
         );
         for a in actions {
             match a {
@@ -1839,6 +1861,7 @@ impl eframe::App for GlassBoxApp {
                 dnd: self.settings.dnd,
                 glance: shown,
                 problems: &self.problems,
+                usage_listening: self.otel.is_some(),
             };
             let mut fx = FrameCtx {
                 now_ms,
