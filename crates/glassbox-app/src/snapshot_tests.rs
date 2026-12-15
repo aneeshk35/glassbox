@@ -177,32 +177,49 @@ fn make_harness_with(
     data_dir: &std::path::Path,
     settings: Settings,
 ) -> Harness<'static, GlassBoxApp> {
+    build_harness(w, h, ppp, data_dir, settings, true)
+}
+
+/// A harness without a renderer: the app runs with no graphics device (no 3D view) and cannot
+/// be rendered to an image, but every frame's logic runs. Works on machines without a GPU.
+fn make_harness_no_gpu(data_dir: &std::path::Path) -> Harness<'static, GlassBoxApp> {
+    build_harness(1440.0, 900.0, 1.0, data_dir, Settings::default(), false)
+}
+
+fn build_harness(
+    w: f32,
+    h: f32,
+    ppp: f32,
+    data_dir: &std::path::Path,
+    settings: Settings,
+    gpu: bool,
+) -> Harness<'static, GlassBoxApp> {
     let settings_path = data_dir.join("settings.json");
-    Harness::builder()
+    let builder = Harness::builder()
         .with_size(vec2(w, h))
         .with_pixels_per_point(ppp)
         .with_step_dt(1.0 / 30.0)
-        .with_max_steps(2000)
-        .wgpu()
-        .build_eframe(move |cc| {
-            // As eframe does natively: system fonts for scripts the bundled fonts lack.
-            cc.egui_ctx.add_font_provider(std::sync::Arc::new(
-                egui_system_font_provider::SystemFontProvider::new(),
-            ));
-            GlassBoxApp::new(
-                cc,
-                StartOptions {
-                    settings,
-                    settings_path,
-                    hud: false,
-                    pinned: false,
-                    quality: QualitySetting::Medium,
-                    ipc: Err("headless".into()),
-                    transparent_surface: true,
-                    headless: true,
-                },
-            )
-        })
+        .with_max_steps(2000);
+    let builder = if gpu { builder.wgpu() } else { builder };
+    builder.build_eframe(move |cc| {
+        // As eframe does natively: system fonts for scripts the bundled fonts lack.
+        cc.egui_ctx.add_font_provider(std::sync::Arc::new(
+            egui_system_font_provider::SystemFontProvider::new(),
+        ));
+        GlassBoxApp::new(
+            cc,
+            StartOptions {
+                settings,
+                settings_path,
+                hud: false,
+                pinned: false,
+                quality: QualitySetting::Medium,
+                ipc: Err("headless".into()),
+                transparent_surface: true,
+                headless: true,
+            },
+        )
+    })
 }
 
 fn wait_ingest(h: &mut Harness<'static, GlassBoxApp>) {
@@ -425,7 +442,7 @@ fn settings_and_toasts_render() {
         resize(&mut h, &s);
         save(&mut h, s.name);
     }
-    // A toast's "Change" button opens the settings scrolled to the shortcuts.
+    // A toast's "Shortcuts" button opens the settings scrolled to the shortcuts.
     resize(
         &mut h,
         &Shape {
@@ -434,6 +451,12 @@ fn settings_and_toasts_render() {
             h: 260.0,
             ppp: 1.0,
         },
+    );
+    // Control: the window opened without a section starts at the top, so the shortcuts heading
+    // lies below its visible body (the label exists either way; only its place shows the scroll).
+    assert!(
+        !shortcut_in_view(&h),
+        "without a section the shortcuts start out of view"
     );
     let ctx = h.ctx.clone();
     h.state_mut().test_apply(
@@ -445,9 +468,24 @@ fn settings_and_toasts_render() {
     }
     save(&mut h, "settings_at_hotkeys_360x260");
     assert!(
-        h.query_by_label_contains("F11").is_some(),
-        "the shortcuts section is in view"
+        shortcut_in_view(&h),
+        "the shortcuts section is scrolled into view"
     );
+}
+
+/// True when the "Shortcuts" section heading lies inside the settings window's visible body
+/// (below its title bar) and on screen.
+fn shortcut_in_view(h: &Harness<'static, GlassBoxApp>) -> bool {
+    let heading = format!("{}  Shortcuts", crate::theme::icon::LIGHTNING);
+    let row = h.get_by_label(&heading).rect();
+    let window = h
+        .ctx
+        .memory(|m| m.area_rect(egui::Id::unique("glassbox_settings")))
+        .expect("the settings window is open");
+    let title_h = 24.0;
+    row.min.y >= window.min.y + title_h
+        && row.max.y <= window.max.y
+        && h.ctx.content_rect().contains_rect(row)
 }
 
 /// Hostile content: thousands of tool calls, very long and non-Latin names, a huge file, a failed
@@ -589,13 +627,19 @@ fn survives_extreme_content() {
 }
 
 /// With no events nothing animates: the frame clock wants no frame and egui gets no repaint
-/// request, so an idle window costs ~0 CPU.
+/// request, so an idle window costs ~0 CPU. Checked without a graphics device (so GPU-less CI
+/// runs it too) and, when there is one, with the 3D view.
 #[test]
 fn idle_model_requests_no_frames() {
+    let data = tempfile::tempdir().expect("tempdir");
+    assert_idle_model(make_harness_no_gpu(data.path()));
     let _gpu = gpu_lock();
     require_gpu!();
     let data = tempfile::tempdir().expect("tempdir");
-    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    assert_idle_model(make_harness(1440.0, 900.0, 1.0, data.path()));
+}
+
+fn assert_idle_model(mut h: Harness<'static, GlassBoxApp>) {
     // egui's own start-up frames (font atlas, sizing passes) settle first.
     assert!(h.run_ok().is_some(), "the empty app settles");
     for _ in 0..3 {
@@ -611,13 +655,19 @@ fn idle_model_requests_no_frames() {
 }
 
 /// After the demo finishes, every animation (typing, build-out, pulses, the live dot) winds down
-/// within the live window plus a second, and the app stops asking for frames.
+/// within the live window plus a second, and the app stops asking for frames. Checked without a
+/// graphics device and, when there is one, with the 3D build-out.
 #[test]
 fn demo_goes_idle_after_live_window() {
+    let data = tempfile::tempdir().expect("tempdir");
+    assert_demo_goes_idle(make_harness_no_gpu(data.path()));
     let _gpu = gpu_lock();
     require_gpu!();
     let data = tempfile::tempdir().expect("tempdir");
-    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    assert_demo_goes_idle(make_harness(1440.0, 900.0, 1.0, data.path()));
+}
+
+fn assert_demo_goes_idle(mut h: Harness<'static, GlassBoxApp>) {
     play_demo(&mut h, Scenario::All, 1);
     let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(1);
     loop {

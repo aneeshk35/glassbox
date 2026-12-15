@@ -182,7 +182,6 @@ pub struct GlassBoxApp {
     reduce_applied: Option<bool>,
     /// UI zoom as last handed to egui.
     zoom_applied: f32,
-    zoom_hint_shown: bool,
     prev_orientation: Option<Orientation>,
     last_event_at: Option<Instant>,
     last_frame_at: Option<Instant>,
@@ -299,7 +298,6 @@ impl GlassBoxApp {
             os_motion: OsMotionPref::default(),
             reduce_applied: None,
             zoom_applied: ui_scale,
-            zoom_hint_shown: false,
             prev_orientation: None,
             last_event_at: None,
             last_frame_at: None,
@@ -407,6 +405,8 @@ impl GlassBoxApp {
         self.activity.reset();
         self.tabs.reset();
         self.files_selected = None;
+        self.selected = None;
+        self.focus_panel = None;
         self.last_preview_gen = 0;
         self.session_filter = None;
         if let Some(vp) = &mut self.viewport {
@@ -775,15 +775,16 @@ impl GlassBoxApp {
     }
 
     /// The one-time hint to zoom on very wide screens (never in headless renders, whose screen
-    /// is not real).
+    /// is not real). That it was offered is saved, so it never comes back.
     fn maybe_hint_zoom(&mut self, logical_width: f32) {
-        if self.zoom_hint_shown
+        if self.settings.zoom_hint_shown
             || self.headless
             || !wants_zoom_hint(logical_width, self.settings.ui_scale)
         {
             return;
         }
-        self.zoom_hint_shown = true;
+        self.settings.zoom_hint_shown = true;
+        self.mark_settings_dirty();
         self.notice(
             "This is a very wide screen: zoom in to make text easier to read?",
             Level::Info,
@@ -1005,6 +1006,7 @@ impl eframe::App for GlassBoxApp {
                 time_s: ui.input(|i| i.time),
                 clock: &mut self.clock,
                 reduce_motion,
+                last_event_at: self.last_event_at,
                 density: self.settings.density,
                 opacity,
                 selected: self.selected.as_deref(),

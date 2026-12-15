@@ -54,14 +54,17 @@ pub fn standard(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// How long an attention pulse runs in all ([`PULSE_CYCLES`] times [`PULSE_PERIOD`]).
+pub const PULSE_TOTAL: Duration = PULSE_PERIOD.saturating_mul(PULSE_CYCLES);
+
 /// Phase (0..1) of an attention pulse `age` after it started, or `None` once its
 /// [`PULSE_CYCLES`] are over and the pulse holds steady.
 pub fn pulse_phase(age: Duration) -> Option<f32> {
-    let period = PULSE_PERIOD.as_millis();
-    let age = age.as_millis();
-    if age >= period * u128::from(PULSE_CYCLES) {
+    if age >= PULSE_TOTAL {
         return None;
     }
+    let period = PULSE_PERIOD.as_millis();
+    let age = age.as_millis();
     #[allow(clippy::cast_precision_loss)]
     let phase = (age % period) as f32 / period as f32;
     Some(phase)
@@ -218,6 +221,8 @@ pub struct FrameCtx<'a> {
     pub clock: &'a mut AnimClock,
     /// Reduce Motion is on: no slides, pulses or typing; short fades only.
     pub reduce_motion: bool,
+    /// When the app last received an event (arrival time, not the producer's timestamp).
+    pub last_event_at: Option<Instant>,
     /// Row density.
     #[allow(dead_code, reason = "read by the feed of a later feature")]
     pub density: Density,

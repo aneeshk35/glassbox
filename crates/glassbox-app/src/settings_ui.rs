@@ -184,6 +184,12 @@ pub fn settings_window(
                                         .changed();
                                 }
                             });
+                        if !cfg!(windows) {
+                            hint(
+                                ui,
+                                "Follow system reads the animation setting on Windows only; here it keeps motion on.",
+                            );
+                        }
                         changed |= ui
                             .add(
                                 egui::Slider::new(

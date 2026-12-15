@@ -83,7 +83,8 @@ pub fn ui(
     let opts = ViewportOptions {
         quality: quality.to_viewport(),
         now_ms: fx.now_ms,
-        animate,
+        // Reduce Motion: objects appear settled, without the build-out.
+        animate: animate && !fx.reduce_motion,
         show_grid: view.scene().grid().visible,
         transparent_background: see_through,
     };

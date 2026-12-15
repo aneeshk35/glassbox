@@ -230,13 +230,13 @@ impl CodeView {
             follow_changed = Some(false);
         }
 
-        let Some(file) = self.shown_file(model) else {
+        let body = Rect::from_min_max(pos2(content.min.x, content.min.y + tabs_h), content.max);
+        let Some(file) = self.shown_file(model).filter(|_| body.height() >= 8.0) else {
+            // Nothing is typed out where it cannot be seen: an unseen animation would only keep
+            // asking for frames.
+            self.anim = None;
             return follow_changed;
         };
-        let body = Rect::from_min_max(pos2(content.min.x, content.min.y + tabs_h), content.max);
-        if body.height() < 8.0 {
-            return follow_changed;
-        }
         painter.line_segment(
             [
                 pos2(body.min.x + 1.0, body.min.y),

@@ -117,7 +117,7 @@ impl GraphicsSetting {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReduceMotionSetting {
-    /// Follow the OS ("Show animations in Windows").
+    /// Follow the OS ("Show animations in Windows"; other systems never ask for it).
     #[default]
     Auto,
     /// Always reduce motion.
@@ -133,7 +133,7 @@ impl ReduceMotionSetting {
     /// UI label.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Follow Windows",
+            Self::Auto => "Follow system",
             Self::On => "On",
             Self::Off => "Off",
         }
@@ -213,6 +213,8 @@ pub struct Settings {
     pub hud_click_through: bool,
     /// Where the HUD docks.
     pub hud_corner: Corner,
+    /// The very-wide-screen zoom hint was offered once (it is never offered again).
+    pub zoom_hint_shown: bool,
 }
 
 impl Default for Settings {
@@ -239,6 +241,7 @@ impl Default for Settings {
             lock_layout: false,
             hud_click_through: false,
             hud_corner: Corner::TopRight,
+            zoom_hint_shown: false,
         }
     }
 }
@@ -282,8 +285,8 @@ impl Settings {
             return Settings::default();
         }
         match std::fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(s) => s.sanitized(),
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v) => Settings::from_value_lenient(v, path).sanitized(),
                 Err(e) => {
                     log::warn!("ignoring corrupt settings file {}: {e}", path.display());
                     Settings::default()
@@ -296,6 +299,42 @@ impl Settings {
                 Settings::default()
             }
         }
+    }
+
+    /// Settings from a parsed file. A field whose value does not fit (an unknown variant, a
+    /// negative count, a value written by a newer build) keeps its default on its own; every
+    /// other field is still read. Anything but a JSON object yields defaults.
+    fn from_value_lenient(v: serde_json::Value, path: &Path) -> Settings {
+        use serde_json::Value;
+        let file = match v {
+            Value::Object(file) => file,
+            _ => {
+                log::warn!("ignoring settings file {}: not an object", path.display());
+                return Settings::default();
+            }
+        };
+        if let Ok(s) = serde_json::from_value::<Settings>(Value::Object(file.clone())) {
+            return s;
+        }
+        let Ok(Value::Object(mut merged)) = serde_json::to_value(Settings::default()) else {
+            return Settings::default();
+        };
+        // Take the file's fields one at a time, keeping each only if the result still parses.
+        for (key, value) in file {
+            let Some(default) = merged.insert(key.clone(), value) else {
+                // Not one of ours (a field from another build): leave it out.
+                merged.remove(&key);
+                continue;
+            };
+            if serde_json::from_value::<Settings>(Value::Object(merged.clone())).is_err() {
+                log::warn!(
+                    "settings file {}: ignoring invalid value for {key}",
+                    path.display()
+                );
+                merged.insert(key, default);
+            }
+        }
+        serde_json::from_value(Value::Object(merged)).unwrap_or_default()
     }
 
     /// Saves atomically to `path`, creating the parent directory if needed.
@@ -362,6 +401,7 @@ mod tests {
             lock_layout: true,
             hud_click_through: true,
             hud_corner: Corner::BottomLeft,
+            zoom_hint_shown: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -423,9 +463,32 @@ mod tests {
         std::fs::write(&path, br#"{"ui_scale":0.1}"#).unwrap();
         assert!((Settings::load(&path).ui_scale - Settings::MIN_UI_SCALE).abs() < f32::EPSILON);
         assert!((Settings::clamp_ui_scale(f32::NAN) - 1.0).abs() < f32::EPSILON);
-        // An unknown enum value makes the file unreadable as a whole: defaults, never a panic.
-        std::fs::write(&path, br#"{"hud_corner":"middle"}"#).unwrap();
-        assert_eq!(Settings::load(&path), Settings::default());
+    }
+
+    #[test]
+    fn one_bad_field_resets_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"pinned":true,"hud_opacity":0.4,"quality":"high","hud_corner":"middle","flash_done_after_s":-3,"reduce_motion":"sometimes","density":null,"ui_scale":"big","dnd":true}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        let d = Settings::default();
+        assert!(s.pinned && s.dnd, "valid fields survive");
+        assert_eq!(s.quality, QualitySetting::High);
+        assert!((s.hud_opacity - 0.4).abs() < f32::EPSILON);
+        assert_eq!(s.hud_corner, d.hud_corner, "unknown variant: default");
+        assert_eq!(
+            s.flash_done_after_s, d.flash_done_after_s,
+            "negative: default"
+        );
+        assert_eq!(s.reduce_motion, d.reduce_motion);
+        assert_eq!(s.density, d.density);
+        assert!((s.ui_scale - d.ui_scale).abs() < f32::EPSILON);
+        std::fs::write(&path, br#"{"flash_done_after_s":1.5,"pinned":"yes"}"#).unwrap();
+        assert_eq!(Settings::load(&path), d);
     }
 
     #[test]

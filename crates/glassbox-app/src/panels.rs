@@ -461,24 +461,35 @@ impl Timeline {
                 (theme::DIM, theme::SURFACE_2, theme::FAINT)
             };
             theme::pill(&painter, pos2(x, cy), text, fg, bg, Some(dot));
-            // Soft pulse ring after the newest event: a few cycles, then steady (never with
-            // Reduce Motion).
-            let age = model
-                .events()
-                .back()
-                .map(|e| std::time::Duration::from_millis(fx.now_ms.saturating_sub(e.ts_ms)));
+            // Soft pulse ring after the newest event arrived: a few cycles, then steady. Reduce
+            // Motion shows a still ring for as long as the pulse would run.
+            let age = fx
+                .last_event_at
+                .map(|t| fx.clock.now().saturating_duration_since(t));
             if live
                 && has_events
-                && !fx.reduce_motion
-                && let Some(phase) = age.and_then(motion::pulse_phase)
+                && let Some(age) = age
             {
-                painter.circle_stroke(
-                    pos2(r.min.x + 11.0, cy),
-                    3.5 + phase * 5.0,
-                    egui::Stroke::new(1.0, theme::OK.gamma_multiply(0.6 * (1.0 - phase))),
-                );
-                fx.clock
-                    .want_in(std::time::Duration::ZERO, Class::Indicator);
+                let center = pos2(r.min.x + 11.0, cy);
+                if fx.reduce_motion {
+                    if age < motion::PULSE_TOTAL {
+                        painter.circle_stroke(
+                            center,
+                            6.0,
+                            egui::Stroke::new(1.0, theme::OK.gamma_multiply(0.45)),
+                        );
+                        fx.clock
+                            .want_in(motion::PULSE_TOTAL - age, Class::Indicator);
+                    }
+                } else if let Some(phase) = motion::pulse_phase(age) {
+                    painter.circle_stroke(
+                        center,
+                        3.5 + phase * 5.0,
+                        egui::Stroke::new(1.0, theme::OK.gamma_multiply(0.6 * (1.0 - phase))),
+                    );
+                    fx.clock
+                        .want_in(std::time::Duration::ZERO, Class::Indicator);
+                }
             }
             if resp.clicked() {
                 self.go_live();

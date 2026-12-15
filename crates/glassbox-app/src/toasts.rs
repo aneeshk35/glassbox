@@ -32,7 +32,8 @@ pub enum NoticeAction {
     UndoClear,
     /// Open the settings at a section.
     OpenSettings(SettingsSection),
-    /// Open the hotkey settings to pick another shortcut.
+    /// Open the settings at the shortcut table (labelled "Shortcuts": there is no rebinding UI
+    /// yet).
     ChangeShortcut,
     /// Try starting the preview server again.
     RetryPreview,
@@ -46,7 +47,7 @@ impl NoticeAction {
         match self {
             NoticeAction::UndoClear => "Undo".into(),
             NoticeAction::OpenSettings(_) => "Settings".into(),
-            NoticeAction::ChangeShortcut => "Change".into(),
+            NoticeAction::ChangeShortcut => "Shortcuts".into(),
             NoticeAction::RetryPreview => "Retry".into(),
             NoticeAction::SetZoom(z) => format!("Zoom to {:.0}%", z * 100.0),
         }
@@ -305,6 +306,7 @@ mod tests {
             UiAction::OpenSettingsAt(SettingsSection::Hotkeys)
         );
         assert_eq!(NoticeAction::SetZoom(1.25).label(), "Zoom to 125%");
+        assert_eq!(NoticeAction::ChangeShortcut.label(), "Shortcuts");
     }
 
     #[test]
