@@ -3,7 +3,7 @@
 //! * Ctrl+Alt+G: toggle pin (always on top)
 //! * Ctrl+Alt+H: toggle HUD / click-through (the way out of click-through!)
 //! * Ctrl+Alt+P: open the preview in the browser
-//! * Ctrl+Alt+R: reset
+//! * Ctrl+Alt+R: clear the session (always asks first)
 //!
 //! Registration failures (another app owns the combination, Wayland, ...) are non-fatal; they are
 //! reported in the status bar. Events are forwarded through a handler that wakes the UI thread, so
@@ -24,7 +24,7 @@ pub enum HotkeyAction {
     ToggleHud,
     /// Open the preview in the browser.
     OpenPreview,
-    /// Clear everything.
+    /// Clear the session (after confirming).
     Reset,
 }
 
@@ -45,7 +45,7 @@ impl HotkeyAction {
             Self::TogglePin => "pin window on top",
             Self::ToggleHud => "toggle HUD / click-through",
             Self::OpenPreview => "open preview in browser",
-            Self::Reset => "reset (clear everything)",
+            Self::Reset => "Clear session (asks first)",
         }
     }
 
