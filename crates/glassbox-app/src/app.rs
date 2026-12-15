@@ -1957,6 +1957,7 @@ impl eframe::App for GlassBoxApp {
                             central,
                             &OnboardingInputs {
                                 ipc_ok: self.ipc.error.is_none(),
+                                ipc_error: self.ipc.error.clone(),
                                 events_seen: self.last_event_at.is_some(),
                                 hooks_hint: (),
                                 mcp_seen: self

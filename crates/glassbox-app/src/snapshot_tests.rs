@@ -4122,3 +4122,317 @@ fn scene_stage_flags_a_batch_that_built_nothing() {
         "an empty stage asks for no frames"
     );
 }
+
+/// First run: the welcome card and its checklist take the empty window (IPC ticked) at every
+/// shape that fits it, smaller windows show only the checklist text, "Play the demo" copies its
+/// command and says so, and "I'll do it later" puts the panels back.
+#[test]
+fn onboarding_card_renders() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label_contains("GlassBox is listening: done")
+            .is_some(),
+        "IPC ticked"
+    );
+    assert!(h.query_by_label("Watch Claude work").is_some(), "the card");
+    assert!(h.query_by_label("Play the demo").is_some());
+    assert!(
+        h.query_by_label_contains("Claude Code hooks installed")
+            .is_some()
+    );
+    save(&mut h, "onboarding_desktop_1440x900");
+    for name in [
+        "side_strip_360x900",
+        "4k_hidpi_3840x2160_x2",
+        "small_800x500",
+        "wide_short_1600x360",
+        "tall_narrow_480x1000",
+        "min_window_360x260",
+        "minimal_120x80",
+        "micro_180x120",
+        "ticker_900x90",
+        "tiny_320x240",
+    ] {
+        resize(&mut h, shape(name));
+        save(&mut h, &format!("onboarding_{name}"));
+        assert_onboarding_on_screen(&h, name);
+    }
+    // Tiny: only the checklist text.
+    assert!(
+        h.query_by_label("Play the demo").is_none(),
+        "tiny shows only the checklist text"
+    );
+    assert!(h.query_by_label_contains("GlassBox is listening").is_some());
+
+    resize(&mut h, shape("desktop_1440x900"));
+    enter_hud(&mut h);
+    save(&mut h, "onboarding_hud_capsule");
+    hover_expand(&mut h);
+    save(&mut h, "onboarding_hud_expanded");
+    h.event(egui::Event::PointerGone);
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, shape("desktop_1440x900"));
+
+    h.get_by_label("Play the demo").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label("Copied \u{b7} run it in a terminal")
+            .is_some(),
+        "the demo button says what it did"
+    );
+    save(&mut h, "onboarding_demo_copied");
+    h.get_by_label("I'll do it later").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("Watch Claude work").is_none(), "dismissed");
+    save(&mut h, "onboarding_dismissed");
+}
+
+/// The welcome card leaves as soon as the demo starts streaming.
+#[test]
+fn onboarding_card_leaves_when_the_demo_starts() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    h.step();
+    assert!(h.query_by_label("Watch Claude work").is_some());
+    play_demo(&mut h, Scenario::Code, 2);
+    assert!(
+        h.query_by_label("Watch Claude work").is_none(),
+        "the card is gone once the demo starts"
+    );
+    save(&mut h, "onboarding_after_demo");
+}
+
+/// Every checklist row, the headline and the buttons onboarding drew lie inside the window.
+fn assert_onboarding_on_screen<S>(h: &Harness<'_, S>, name: &str) {
+    let screen = h.ctx.content_rect();
+    for label in [
+        "GlassBox is listening",
+        "Claude Code hooks installed",
+        "GlassBox MCP server",
+        "Token and cost tracking",
+        "Watch Claude work",
+        "Play the demo",
+        "I'll do it later",
+        "Copy glassbox install",
+    ] {
+        for node in h.query_all_by_label_contains(label) {
+            assert!(
+                screen.contains_rect(node.rect()),
+                "{name}: {label} at {:?}",
+                node.rect()
+            );
+        }
+    }
+}
+
+/// Onboarding drawn on its own with chosen inputs, in the central area the way the app draws it.
+struct OnboardingScene {
+    inputs: crate::onboarding::OnboardingInputs,
+    t0: Instant,
+    clock: crate::motion::AnimClock,
+    actions: Vec<crate::actions::UiAction>,
+    shown: bool,
+}
+
+fn draw_onboarding_scene(ui: &mut egui::Ui, scene: &mut OnboardingScene) {
+    use crate::theme;
+    let full = ui.max_rect();
+    ui.painter().rect_filled(full, 0.0, theme::BG);
+    let central = egui::Rect::from_min_max(
+        full.min + vec2(theme::GAP, theme::HEADER_H + theme::GAP),
+        full.max - vec2(theme::GAP, theme::STATUS_H + theme::GAP),
+    );
+    let time_s = ui.input(|i| i.time);
+    scene
+        .clock
+        .begin_frame(scene.t0 + Duration::from_secs_f64(time_s), 0);
+    let mut fx = crate::motion::FrameCtx {
+        now_ms: 0,
+        time_s,
+        clock: &mut scene.clock,
+        reduce_motion: false,
+        last_event_at: None,
+        density: crate::settings::Density::default(),
+        opacity: 1.0,
+        selected: None,
+        actions: &mut scene.actions,
+    };
+    scene.shown = crate::onboarding::run(ui, central, &scene.inputs, &mut fx).shown;
+}
+
+fn onboarding_harness(
+    inputs: crate::onboarding::OnboardingInputs,
+    size: egui::Vec2,
+    gpu: bool,
+) -> Harness<'static, OnboardingScene> {
+    let t0 = Instant::now();
+    let scene = OnboardingScene {
+        inputs,
+        t0,
+        clock: crate::motion::AnimClock::new(t0, 0),
+        actions: Vec::new(),
+        shown: false,
+    };
+    let builder = Harness::builder()
+        .with_size(size)
+        .with_step_dt(1.0 / 30.0)
+        .with_context_setup(crate::theme::apply);
+    let builder = if gpu { builder.wgpu() } else { builder };
+    builder.build_ui_state(draw_onboarding_scene, scene)
+}
+
+/// The checklist's other states: a failed listening row shows the bind error and opens
+/// Diagnostics, "Set up" opens the usage settings, the copy button copies the install command,
+/// a static card asks for no frames, and the card stops taking clicks and keeps asking for frames
+/// from the very pass the first event arrives until it has faded away.
+#[test]
+fn onboarding_checklist_states() {
+    use crate::actions::UiAction;
+    use crate::onboarding::OnboardingInputs;
+    use crate::settings_ui::SettingsSection;
+
+    let failed = OnboardingInputs {
+        ipc_ok: false,
+        ipc_error: Some("IPC bind failed: the pipe \\\\.\\pipe\\glassbox is in use".into()),
+        ..OnboardingInputs::default()
+    };
+    let mut h = onboarding_harness(failed.clone(), vec2(1440.0, 900.0), false);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().shown);
+    assert_eq!(
+        h.state().clock.pending(),
+        None,
+        "a static card asks for no frames"
+    );
+    assert!(
+        h.query_by_label_contains("GlassBox is listening: failed \u{b7} IPC bind failed")
+            .is_some(),
+        "the failed row names the bind error"
+    );
+    assert_onboarding_on_screen(&h, "failed_1440x900");
+    for (label, action) in [
+        (
+            "Open Diagnostics",
+            UiAction::OpenSettingsAt(SettingsSection::Diagnostics),
+        ),
+        ("Set up", UiAction::OpenSettingsAt(SettingsSection::Usage)),
+        (
+            "Copy glassbox install",
+            UiAction::CopyText("glassbox install".into()),
+        ),
+        ("Play the demo", UiAction::CopyText("glassbox demo".into())),
+    ] {
+        h.get_by_label(label).click();
+        h.step();
+        assert_eq!(h.state().actions.last(), Some(&action), "{label}");
+    }
+    h.step();
+    assert_eq!(
+        h.state().clock.pending(),
+        None,
+        "clicks leave nothing animating"
+    );
+
+    // The first event: the fade starts on that very pass (still opaque, no longer clickable).
+    h.state_mut().inputs.events_seen = true;
+    h.step();
+    assert!(h.state().shown);
+    assert!(
+        h.state().clock.pending().is_some(),
+        "the fade asks for frames"
+    );
+    assert!(
+        h.get_by_label("Copied \u{b7} run it in a terminal")
+            .accesskit_node()
+            .is_disabled(),
+        "no clicks while fading"
+    );
+    for _ in 0..30 {
+        h.step();
+    }
+    assert!(!h.state().shown, "faded away");
+    assert_eq!(h.state().clock.pending(), None);
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    for (name, w, ht) in [
+        ("desktop_1440x900", 1440.0, 900.0),
+        ("side_strip_360x900", 360.0, 900.0),
+        ("wide_short_1600x360", 1600.0, 360.0),
+        ("tiny_320x240", 320.0, 240.0),
+    ] {
+        let mut h = onboarding_harness(failed.clone(), vec2(w, ht), true);
+        for _ in 0..3 {
+            h.step();
+        }
+        save(&mut h, &format!("onboarding_failed_{name}"));
+        assert_onboarding_on_screen(&h, name);
+    }
+
+    // The optional rows tick: their checks stroke in, then settle.
+    let mut h = onboarding_harness(
+        OnboardingInputs {
+            ipc_ok: true,
+            ..OnboardingInputs::default()
+        },
+        vec2(1440.0, 900.0),
+        true,
+    );
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut().inputs.mcp_seen = true;
+    h.state_mut().inputs.usage_seen = true;
+    h.step();
+    h.step();
+    assert!(h.state().clock.pending().is_some(), "the checks stroke in");
+    save(&mut h, "onboarding_ticking_1440x900");
+    for _ in 0..12 {
+        h.step();
+    }
+    assert_eq!(h.state().clock.pending(), None, "and settle");
+    assert!(
+        h.query_by_label_contains("Token and cost tracking (optional): done")
+            .is_some()
+    );
+    save(&mut h, "onboarding_optional_done_1440x900");
+    h.state_mut().inputs.events_seen = true;
+    h.step();
+    h.step();
+    save(&mut h, "onboarding_fading_1440x900");
+}
+
+/// The empty app's first frames ask for no polling frames (the hooks check wakes the UI itself).
+#[test]
+fn empty_app_first_frames_poll_nothing() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    for _ in 0..4 {
+        h.step();
+        assert!(
+            !matches!(
+                h.state().test_pending_frame(),
+                Some((_, crate::motion::Class::Indicator))
+            ),
+            "no indicator frames on an empty app"
+        );
+    }
+    assert!(
+        h.query_by_label("Watch Claude work").is_some(),
+        "onboarding is up"
+    );
+}
