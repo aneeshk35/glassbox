@@ -181,7 +181,7 @@ pub fn header_ui(
 
     // A replay's clock stands at its cursor, so the meter reads as it did then.
     let cost_now = if info.replaying {
-        view.events().back().map_or(info.now_ms, |e| e.ts_ms)
+        view.ts_span().map_or(info.now_ms, |(_, last)| last)
     } else {
         info.now_ms
     };
@@ -1442,8 +1442,10 @@ fn header_stats(
         theme::DIM,
         "Tool calls".into(),
     ));
+    // Counted as the status bar counts them, for the same sessions as the tools.
+    let files = crate::status::changed_files(view, |k| f.is_none_or(|sel| sel == k)).count();
     stats.push((
-        format!("{} {}", icon::FILE_CODE, view.files().len()),
+        format!("{} {files}", icon::FILE_CODE),
         theme::DIM,
         "Files changed".into(),
     ));
@@ -1919,6 +1921,37 @@ mod tests {
     }
 
     use glassbox_core::event::{Event, EventKind, Origin};
+
+    #[test]
+    fn files_stat_counts_what_the_shown_sessions_changed() {
+        let mut m = crate::status::tests::busy_model(1_000);
+        // Another session's file, written without a tool call (only shown).
+        m.push(Event::new(
+            9_000,
+            Origin::ClaudeCode,
+            SessionKey::new("other"),
+            EventKind::FileWrite {
+                path: "/w/shown.rs".into(),
+                content: "x\n".into(),
+                language: "rust".into(),
+                preview_root: None,
+            },
+        ));
+        assert_eq!(m.files().len(), 2);
+        let files = |f: Option<&SessionKey>| {
+            header_stats(&m, f, 10_000)
+                .into_iter()
+                .find(|(_, _, tip)| tip == "Files changed")
+                .map(|(text, _, _)| text)
+        };
+        let one = Some(format!("{} 1", icon::FILE_CODE));
+        assert_eq!(files(Some(&SessionKey::new("s"))), one);
+        assert_eq!(files(None), one, "a file only shown was not changed");
+        assert_eq!(
+            files(Some(&SessionKey::new("other"))),
+            Some(format!("{} 0", icon::FILE_CODE))
+        );
+    }
 
     fn usage_ev(ts_ms: u64, session: &str, cost_usd: f64, model: &str) -> Event {
         Event::new(

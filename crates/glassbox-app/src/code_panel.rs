@@ -494,6 +494,12 @@ impl CodeView {
         self.mode = mode;
     }
 
+    /// Treats every change up to `seq` as already shown, so it does not type out again (after an
+    /// undo brings back files the panel showed before the clear).
+    pub fn mark_seen(&mut self, seq: u64) {
+        self.seen_seq = self.seen_seq.max(seq);
+    }
+
     /// Focuses `path` (from the files panel); turns following off.
     pub fn focus(&mut self, path: &str) {
         self.selected = Some(path.to_string());

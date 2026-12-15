@@ -14,7 +14,7 @@ use std::time::Duration;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, CornerRadius, CursorIcon, FontId, Galley, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::event::{Level, SessionKey};
-use glassbox_core::model::Model;
+use glassbox_core::model::{FileState, Model};
 use glassbox_core::normalize::truncate_chars;
 
 use crate::actions::UiAction;
@@ -171,21 +171,31 @@ impl Vitals {
             .rev()
             .find(|t| t.session == s.key && t.ok == Some(false))
             .map(|t| t.id.clone());
-        let keys: HashSet<&str> = model
-            .tool_calls()
-            .iter()
-            .filter(|t| t.session == s.key && t.diffstat.is_some())
-            .filter_map(|t| t.target_key.as_deref())
-            .collect();
-        for f in keys.into_iter().filter_map(|key| model.files().get(key)) {
-            if f.total_added > 0 || f.total_removed > 0 {
-                v.files += 1;
-                v.added = v.added.saturating_add(f.total_added);
-                v.removed = v.removed.saturating_add(f.total_removed);
-            }
+        for f in changed_files(model, |k| *k == s.key) {
+            v.files += 1;
+            v.added = v.added.saturating_add(f.total_added);
+            v.removed = v.removed.saturating_add(f.total_removed);
         }
         v
     }
+}
+
+/// The files whose lines the tool calls of the sessions `in_session` picks changed (a file only
+/// shown or read, or changed and changed back, does not count). The status bar and the header
+/// count files this way.
+pub fn changed_files(
+    model: &Model,
+    in_session: impl Fn(&SessionKey) -> bool,
+) -> impl Iterator<Item = &FileState> {
+    let keys: HashSet<&str> = model
+        .tool_calls()
+        .iter()
+        .filter(|t| t.diffstat.is_some() && in_session(&t.session))
+        .filter_map(|t| t.target_key.as_deref())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| model.files().get(key))
+        .filter(|f| f.total_added > 0 || f.total_removed > 0)
 }
 
 /// One item on the right of the bar, in priority order.

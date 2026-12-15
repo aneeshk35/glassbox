@@ -813,9 +813,30 @@ fn says_state(headline: &str, state_word: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Strip
 
+/// The line under the strip card's pill: what the headline adds to the pill's short text ("10
+/// tools" under "Done in 4s"), the detail when the headline only repeats the pill, else the
+/// headline. `None` when there is nothing new to say.
+fn card_line(g: &Glance) -> Option<String> {
+    let rest = g
+        .headline
+        .strip_prefix(g.short.as_str())
+        .map(|r| r.trim_start_matches([' ', '\u{b7}']).trim_end());
+    match rest {
+        Some("") => g
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != g.short)
+            .map(str::to_owned),
+        Some(r) => Some(r.to_owned()),
+        None => Some(g.headline.clone()),
+    }
+}
+
 /// The strip's state card at the top of `rect` (in place of the header): the state pill with the
-/// plan caption beside it, then the headline wrapped on up to two lines. Returns the height it
-/// took ([`STATE_CARD_H`], less in a shorter rect).
+/// plan caption beside it, then what the headline adds to the pill ([`card_line`]) wrapped on up
+/// to two lines. Returns the height it took ([`STATE_CARD_H`], or only the pill row's when there
+/// is no second line; less in a shorter rect).
 ///
 /// With `picker` (the model and the session filter) and room for it, a two-letter session
 /// picker sits left of the gear: the strip has no header, and it is the only way to switch.
@@ -826,7 +847,13 @@ pub fn state_card(
     fx: &mut FrameCtx,
     picker: Option<(&Model, &mut Option<glassbox_core::event::SessionKey>)>,
 ) -> f32 {
-    let h = STATE_CARD_H.min(rect.height()).max(0.0);
+    let line = card_line(g);
+    let full_h = if line.is_some() {
+        STATE_CARD_H
+    } else {
+        theme::PILL_H.max(theme::CONTROL_H) + 12.0
+    };
+    let h = full_h.min(rect.height()).max(0.0);
     let card = Rect::from_min_size(rect.min, vec2(rect.width(), h));
     if card.width() < 24.0 || card.height() < theme::PILL_H {
         return h;
@@ -888,12 +915,12 @@ pub fn state_card(
             pill_max - (x - inner.min.x),
         );
     }
-    // The headline, on up to two lines.
+    // The second line, on up to two lines.
     let top = pill.max.y + 4.0;
     let room = inner.max.y - top;
-    if room >= 12.0 {
+    if let Some(line) = line.filter(|_| room >= 12.0) {
         let mut job = LayoutJob::simple(
-            g.headline.clone(),
+            line,
             theme::small(),
             if g.settling {
                 theme::FAINT
@@ -1373,6 +1400,24 @@ fn paint_footer(painter: &egui::Painter, rect: Rect, f: &Footer, opacity: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_card_line_does_not_repeat_the_pill() {
+        let mut g = glance::build(&Model::default(), None, 0);
+        // "Listening" twice: nothing to add.
+        assert_eq!(g.headline, g.short);
+        assert_eq!(card_line(&g), None);
+        g.detail = Some("waiting for hooks".into());
+        assert_eq!(card_line(&g).as_deref(), Some("waiting for hooks"));
+        g.detail = None;
+        g.short = "Done in 4s".into();
+        g.headline = "Done in 4s \u{b7} 10 tools".into();
+        assert_eq!(card_line(&g).as_deref(), Some("10 tools"));
+        // The pill cuts the command short; the headline says the whole of it.
+        g.short = "npm run dev".into();
+        g.headline = "Running npm run dev".into();
+        assert_eq!(card_line(&g).as_deref(), Some("Running npm run dev"));
+    }
 
     #[test]
     fn tiers_by_size() {

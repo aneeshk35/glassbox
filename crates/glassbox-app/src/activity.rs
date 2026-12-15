@@ -35,6 +35,7 @@ use glassbox_core::testparse::{self, TestSummary};
 use serde_json::Value;
 
 use crate::actions::UiAction;
+use crate::glance;
 use crate::md;
 use crate::motion::{self, Class, FrameCtx};
 use crate::settings::Density;
@@ -44,8 +45,9 @@ use crate::theme;
 pub const MAX_ROWS: usize = 300;
 /// Lines shown for collapsed transcript entries.
 const COLLAPSED_LINES: usize = 3;
-/// Running tools older than this stop spinning (their end was probably lost).
-pub const SPIN_LIMIT_MS: u64 = 10 * 60_000;
+/// Running tools older than this stop spinning (their end was probably lost); the model's own
+/// limit, so a session's run state stops reading as working at the same moment.
+pub use glassbox_core::model::SPIN_LIMIT_MS;
 /// Largest pretty-printed input shown in the inspector.
 pub const MAX_DETAIL_BYTES: usize = 64 * 1024;
 /// A running call turns amber with a "long-running" caption after this long.
@@ -232,6 +234,15 @@ fn merge_kind(tool: &str) -> Option<MergeKind> {
 /// `n` and the noun, singular or plural.
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The title bar's counts: `1 tool`, `12 tools · 2 running`; nothing without tool calls.
+fn title_counts(tools: usize, running: usize) -> String {
+    match (tools, running) {
+        (0, _) => String::new(),
+        (_, 0) => plural(tools, "tool", "tools"),
+        _ => format!("{} · {running} running", plural(tools, "tool", "tools")),
+    }
 }
 
 /// The label of a merged run: `Scene ×8 · 23 ops`, `Explored 6 files · 2 searches`.
@@ -1013,17 +1024,17 @@ fn call_duration(t: &ToolCall) -> Option<u64> {
         .or_else(|| t.ended_ms.map(|e| e.saturating_sub(t.started_ms)))
 }
 
-/// Median durations per tool, cached by (model `last_seq`, filter).
+/// Median durations per tool, cached by (model `first_seq` and `last_seq`, filter).
 #[derive(Default)]
 struct ToolStats {
-    key: Option<(u64, Option<SessionKey>)>,
+    key: Option<(u64, u64, Option<SessionKey>)>,
     medians: HashMap<String, u64>,
 }
 
 impl ToolStats {
     /// Recomputes the medians if the model or the filter changed; returns whether it did.
     fn update(&mut self, model: &Model, filter: Option<&SessionKey>) -> bool {
-        let key = (model.last_seq(), filter.cloned());
+        let key = (model.first_seq(), model.last_seq(), filter.cloned());
         if self.key.as_ref() == Some(&key) {
             return false;
         }
@@ -2090,11 +2101,7 @@ impl ActivityView {
                 running += 1;
             }
         }
-        let meta = match (tools, running) {
-            (0, _) => String::new(),
-            (_, 0) => format!("{tools} tools"),
-            _ => format!("{tools} tools · {running} running"),
-        };
+        let meta = title_counts(tools, running);
         // Paused: a warm "⏸ paused" left of the counts (the glyph alone when it does not fit).
         let pause = if paused {
             format!("{} paused", theme::icon::PAUSE)
@@ -2183,7 +2190,7 @@ impl ActivityView {
         }
         // In replay, "now" is the replayed moment, and nothing moves.
         let feed_now = if replay.is_some() {
-            model.events().back().map_or(now_ms, |e| e.ts_ms)
+            model.ts_span().map_or(now_ms, |(_, last)| last)
         } else {
             now_ms
         };
@@ -3486,8 +3493,13 @@ impl FeedDraw<'_> {
         let view = (card.current && card.end_ms.is_none())
             .then(|| model.run_state(&card.session, self.env.feed_now))
             .filter(|_| matches!(card.turn, TurnRef::Turn(_)));
+        // Only a turn that works spins: a quiet one is still (as on the pill), and so is an
+        // implicit turn that only waits to settle (the pill reads "Finishing…" for it).
+        let settling = view
+            .as_ref()
+            .is_some_and(|v| glance::is_settling(model, v, self.env.feed_now));
         let state = match view.as_ref().map(|v| v.kind) {
-            Some(RunKind::Working | RunKind::Quiet) if self.env.live => HeaderState::Running,
+            Some(RunKind::Working) if self.env.live && !settling => HeaderState::Running,
             Some(RunKind::NeedsYou) => HeaderState::NeedsYou,
             _ if matches!(card.turn, TurnRef::Earlier(_)) => HeaderState::None,
             _ if card.failed > 0 => HeaderState::Failed(card.failed),
@@ -3516,19 +3528,27 @@ impl FeedDraw<'_> {
         }
     }
 
-    /// The card footer: "Worked 4m 12s · 24 tools · …" (ticking while the turn runs).
+    /// The card footer: "Worked 4m 12s · 24 tools · …" (ticking while the turn runs; an implicit
+    /// turn that only waits to settle reads as worked until its last event).
     fn footer(&mut self, ui: &mut egui::Ui, card: &Card) {
-        let running = card.current
+        let model = self.env.model;
+        let state = (card.current
             && card.end_ms.is_none()
             && self.env.live
-            && matches!(card.turn, TurnRef::Turn(_))
-            && matches!(
-                self.env
-                    .model
-                    .run_state(&card.session, self.env.now_ms)
-                    .kind,
-                RunKind::Working | RunKind::Quiet | RunKind::NeedsYou
-            );
+            && matches!(card.turn, TurnRef::Turn(_)))
+        .then(|| model.run_state(&card.session, self.env.now_ms));
+        let settled_at = state
+            .as_ref()
+            .filter(|v| glance::is_settling(model, v, self.env.now_ms))
+            .and_then(|_| model.sessions().get(&card.session))
+            .map(|s| s.last_ms);
+        let running = settled_at.is_none()
+            && state.as_ref().is_some_and(|v| {
+                matches!(
+                    v.kind,
+                    RunKind::Working | RunKind::Quiet | RunKind::NeedsYou
+                )
+            });
         let mut parts = Vec::new();
         if self.receipt_shown {
             // The receipt above has the duration and the figures; only the tokens are new.
@@ -3541,7 +3561,7 @@ impl FeedDraw<'_> {
                         worked_duration(self.env.now_ms.saturating_sub(s))
                     ));
                     self.out.ticking = true;
-                } else if let Some(e) = card.end_ms {
+                } else if let Some(e) = card.end_ms.or(settled_at) {
                     parts.extend(worked_part(e.saturating_sub(s)));
                 }
             }
@@ -5572,6 +5592,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn title_counts_agree_in_number() {
+        assert_eq!(title_counts(0, 0), "");
+        assert_eq!(title_counts(1, 0), "1 tool");
+        assert_eq!(title_counts(1, 1), "1 tool · 1 running");
+        assert_eq!(title_counts(12, 2), "12 tools · 2 running");
+    }
+
+    #[test]
     fn durations() {
         assert_eq!(format_duration(850), "850 ms");
         assert_eq!(format_duration(2400), "2.4 s");
@@ -5740,6 +5768,20 @@ mod tests {
             "filter too"
         );
         assert_eq!(stats.median("Bash"), None);
+
+        // An undone clear: the restored model ends on the same seq as the cleared one did.
+        let kept = m.clone();
+        m.clear();
+        let late = ev(5, call("c", "Read", json!({})));
+        m.push(late.clone());
+        assert!(stats.update(&m, None));
+        assert_eq!(stats.median("Bash"), None);
+        let last = m.last_seq();
+        m = kept;
+        m.push(late);
+        assert_eq!(m.last_seq(), last);
+        assert!(stats.update(&m, None), "the swapped-in model recomputes");
+        assert_eq!(stats.median("Bash"), Some(900));
     }
 
     #[test]
@@ -6741,6 +6783,76 @@ mod tests {
         });
         out.textures_delta.clear();
         actions
+    }
+
+    /// The frame the feed of `m` wants at `now_ms` once its rows have arrived: it is drawn
+    /// twice, the second time ten seconds later on the animation clock.
+    fn feed_wants(m: &Model, now_ms: u64) -> Option<Class> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut v = ActivityView::default();
+        let start = Instant::now();
+        let mut wants = None;
+        for later in [0.0, 10.0] {
+            let mut clock = motion::AnimClock::new(start + Duration::from_secs_f64(later), now_ms);
+            let mut actions = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(later),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut fx = FrameCtx {
+                    now_ms,
+                    time_s: later,
+                    clock: &mut clock,
+                    reduce_motion: false,
+                    last_event_at: None,
+                    density: Density::Comfortable,
+                    opacity: 1.0,
+                    selected: None,
+                    actions: &mut actions,
+                };
+                let rect = ui.max_rect();
+                v.ui(ui, rect, Rect::NOTHING, m, None, None, &mut fx);
+            });
+            out.textures_delta.clear();
+            wants = clock.pending().map(|(_, c)| c);
+        }
+        wants
+    }
+
+    #[test]
+    fn only_a_working_turn_spins() {
+        let mut m = Model::new(1000);
+        m.push(prompt(1_000, "build it"));
+        done(&mut m, 1_100, "a", "Read", true);
+        assert_eq!(
+            feed_wants(&m, 1_200),
+            Some(Class::Indicator),
+            "a working turn spins"
+        );
+        // Quiet (no event for 90 s): still, as on the pill; its footer keeps counting.
+        assert_eq!(
+            feed_wants(&m, 1_105 + glassbox_core::model::QUIET_AFTER_MS + 1_000),
+            Some(Class::Ticker)
+        );
+        // A tool whose end never came: still once the spin limit passed.
+        m.push(ev(2_000, call("b", "Bash", json!({"command": "make"}))));
+        assert_eq!(feed_wants(&m, 2_000 + SPIN_LIMIT_MS), None);
+
+        // An MCP client's implicit turn waiting to settle reads as worked, as on the pill.
+        let mut m = Model::new(1000);
+        let mcp = |ts: u64, kind: EventKind| {
+            Event::new(ts, Origin::McpClient, SessionKey::new("mcp"), kind)
+        };
+        m.push(mcp(1_000, call("s", "scene_apply", json!({}))));
+        m.push(mcp(1_005, end("s", "scene_apply", true, "", 5)));
+        assert_eq!(
+            feed_wants(&m, 3_000),
+            None,
+            "settling: no spinner, no ticks"
+        );
     }
 
     #[test]

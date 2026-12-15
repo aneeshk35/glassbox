@@ -69,7 +69,8 @@
 //!   change event, so it gets no diffstat.)
 //! * Sessions that never send a turn end (MCP clients, proxied servers) settle to done once no
 //!   tool runs for [`IMPLICIT_SETTLE_MS`]; done, error and quiet states fade to idle after
-//!   [`DONE_FADES_AFTER_MS`].
+//!   [`DONE_FADES_AFTER_MS`]. A working session silent for [`SPIN_LIMIT_MS`] reads as idle even
+//!   with a tool still open (that tool's end was probably lost).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,6 +148,10 @@ pub const QUIET_AFTER_MS: u64 = 90_000;
 /// A finished (or failed) turn older than this, or a quiet session silent for this long, reads as
 /// [`RunKind::Idle`].
 pub const DONE_FADES_AFTER_MS: u64 = 10 * 60_000;
+/// A running tool older than this has probably lost its end: it stops counting as running, and a
+/// working session silent for this long reads as idle even with a tool still open. Equal to
+/// [`DONE_FADES_AFTER_MS`], so such a session goes straight to idle.
+pub const SPIN_LIMIT_MS: u64 = DONE_FADES_AFTER_MS;
 /// An implicit turn of a session that never sends a turn end (MCP client, proxied server) reads
 /// as done once no tool runs and nothing happened for this long.
 pub const IMPLICIT_SETTLE_MS: u64 = 15_000;
@@ -644,6 +649,14 @@ impl Model {
     pub fn last_seq(&self) -> u64 {
         self.events.back().map_or(0, |e| e.seq)
     }
+    /// The earliest and latest event timestamps, `None` without events. Events are kept in
+    /// arrival order, not time order (usage reports arrive about a minute late), so this scans
+    /// them all.
+    pub fn ts_span(&self) -> Option<(u64, u64)> {
+        let mut ts = self.events.iter().map(|e| e.ts_ms);
+        let first = ts.next()?;
+        Some(ts.fold((first, first), |(a, b), t| (a.min(t), b.max(t))))
+    }
     pub fn sessions(&self) -> &BTreeMap<SessionKey, Session> {
         &self.sessions
     }
@@ -746,7 +759,8 @@ impl Model {
     /// with no running tool and no event for [`QUIET_AFTER_MS`] is quiet. The implicit turn of a
     /// session that never sends a turn end (not Claude Code) reads as done (or as an error when
     /// its last tool call failed) once no tool runs for [`IMPLICIT_SETTLE_MS`]. Done, error and
-    /// quiet states older than [`DONE_FADES_AFTER_MS`] read as idle.
+    /// quiet states older than [`DONE_FADES_AFTER_MS`] read as idle, and so does a working session
+    /// silent for [`SPIN_LIMIT_MS`] with a tool whose end never came.
     pub fn run_state(&self, key: &SessionKey, now_ms: u64) -> RunStateView {
         match self.sessions.get(key) {
             Some(s) => self.view_of(s, now_ms),
@@ -825,7 +839,12 @@ impl Model {
                 };
                 (kind, s.last_ms, error.unwrap_or(""), tools, failed)
             }
-            RunState::Working { .. } if s.open_tools == 0 && idle_for >= QUIET_AFTER_MS => {
+            // A tool open with nothing heard for SPIN_LIMIT_MS probably lost its end (the terminal
+            // closed mid-command): stop reading as working, like the tool rows stop spinning.
+            RunState::Working { .. }
+                if (s.open_tools == 0 && idle_for >= QUIET_AFTER_MS)
+                    || idle_for >= SPIN_LIMIT_MS =>
+            {
                 let kind = if faded(s.last_ms) {
                     RunKind::Idle
                 } else {
@@ -1504,7 +1523,7 @@ impl Model {
                 .and_then(PlanStatus::parse)
                 .unwrap_or(PlanStatus::Pending);
             let mut item = PlanItem {
-                id: given_id.unwrap_or_else(|| (i + 1).to_string()),
+                id: unique_plan_id(&items, given_id.unwrap_or_else(|| (i + 1).to_string())),
                 content,
                 active_form: plan_text(o, &["activeForm"]),
                 status,
@@ -1583,7 +1602,7 @@ impl Model {
         let summary = format!("+ {content}");
         let plan = self.plans.entry(ev.session.clone()).or_default();
         plan.items.push(PlanItem {
-            id,
+            id: unique_plan_id(&plan.items, id),
             content,
             active_form: plan_text(input, &["activeForm"]),
             status: PlanStatus::Pending,
@@ -2193,6 +2212,23 @@ fn plan_id(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> 
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     })
+}
+
+/// `id`, or (when a step of `items` already has it) the first free `id#2`, `id#3`, ...: step ids
+/// key updates and per-step state, so a list that repeats an id must not share it.
+fn unique_plan_id(items: &[PlanItem], id: String) -> String {
+    let taken = |c: &str| items.iter().any(|x| x.id == c);
+    if !taken(&id) {
+        return id;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{id}#{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Claude Code's id for a task created by `TaskCreate`, from the call's result: "Task #3 created
@@ -3761,9 +3797,14 @@ mod tests {
         assert_eq!(kind_at(&m, "s", 8_000 + DONE_FADES_AFTER_MS), RunKind::Idle);
         m.push(ev(9_000, "s", tool_start("long")));
         assert_eq!(
-            kind_at(&m, "s", 9_000 + 10 * QUIET_AFTER_MS),
+            kind_at(&m, "s", 9_000 + SPIN_LIMIT_MS - 1),
             RunKind::Working,
             "a running tool is never quiet"
+        );
+        assert_eq!(
+            kind_at(&m, "s", 9_000 + SPIN_LIMIT_MS),
+            RunKind::Idle,
+            "a tool silent past the spin limit lost its end"
         );
         m.push(ev(10_000, "s", tool_end("long", true)));
 
@@ -4284,6 +4325,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("7", "Late"), ("8", "Odd")]
         );
+    }
+
+    #[test]
+    fn plan_steps_never_share_an_id() {
+        let ids = |m: &Model, s: &str| {
+            m.plan(&key(s))
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.id.clone())
+                .collect::<Vec<_>>()
+        };
+        // An id-less step whose fallback ("2") is already taken, and a repeated id.
+        let mut m = Model::default();
+        m.push(ev(
+            1,
+            "s",
+            todo_write(
+                "t1",
+                json!([
+                    {"id": "2", "content": "a", "status": "completed"},
+                    {"content": "b", "status": "pending"},
+                    {"id": "2", "content": "c", "status": "pending"}
+                ]),
+            ),
+        ));
+        assert_eq!(ids(&m, "s"), ["2", "2#2", "2#3"]);
+        // TaskCreate with an id the list already has.
+        m.push(ev(
+            2,
+            "s",
+            tool_call("c1", "TaskCreate", json!({"taskId": "2", "subject": "d"})),
+        ));
+        assert_eq!(ids(&m, "s")[3], "2#4");
     }
 
     fn edit_call(id: &str, path: &str) -> EventKind {

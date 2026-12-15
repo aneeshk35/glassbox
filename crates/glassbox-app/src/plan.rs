@@ -80,14 +80,11 @@ fn all_done(plan: &Plan) -> bool {
     plan.items.iter().all(|i| i.status == PlanStatus::Completed)
 }
 
-/// Whether the strip shows: the plan has steps and was not finished more than
-/// [`DONE_FADES_AFTER_MS`] before `now_ms`.
-pub fn visible(plan: &Plan, now_ms: u64) -> bool {
-    if plan.items.is_empty() {
-        return false;
-    }
+/// When the strip of a plan whose every step is done goes away (`None` while a step is left):
+/// [`DONE_FADES_AFTER_MS`] after its last step or update.
+fn hides_at(plan: &Plan) -> Option<u64> {
     if !all_done(plan) {
-        return true;
+        return None;
     }
     let done_at = plan
         .items
@@ -96,7 +93,13 @@ pub fn visible(plan: &Plan, now_ms: u64) -> bool {
         .max()
         .unwrap_or(plan.updated_ms)
         .max(plan.updated_ms);
-    now_ms.saturating_sub(done_at) <= DONE_FADES_AFTER_MS
+    Some(done_at.saturating_add(DONE_FADES_AFTER_MS))
+}
+
+/// Whether the strip shows: the plan has steps and was not finished more than
+/// [`DONE_FADES_AFTER_MS`] before `now_ms`.
+pub fn visible(plan: &Plan, now_ms: u64) -> bool {
+    !plan.items.is_empty() && hides_at(plan).is_none_or(|at| now_ms <= at)
 }
 
 /// The current step (1-based) and its item: the step in progress, else the first pending one.
@@ -143,7 +146,8 @@ pub fn compact_caption(plan: &Plan) -> String {
 
 /// Draws the plan strip at the top of `rect` (the free part of the Activity panel) and returns
 /// the height it used: 0 when the plan is empty or long finished. Clicking the strip expands it;
-/// clicking a started step replays from it.
+/// clicking a started step replays from it. A finished plan's strip wakes the UI once when it
+/// goes away (nothing else may draw a frame then).
 pub fn plan_strip(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -154,6 +158,11 @@ pub fn plan_strip(
 ) -> f32 {
     if !visible(plan, env.now_ms) || rect.width() < 40.0 || rect.height() < COMPACT_H {
         return 0.0;
+    }
+    if let Some(at) = hides_at(plan) {
+        let left = at.saturating_sub(env.now_ms).saturating_add(1);
+        fx.clock
+            .want_in(std::time::Duration::from_millis(left), Class::Afterglow);
     }
     let p = ui.painter_at(rect);
     if is_compact(rect.width(), rect.height()) {
@@ -257,8 +266,9 @@ pub fn plan_strip(
     let (mut spins, mut ticks) = (false, false);
     area.show(&mut child, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for item in &plan.items {
-            let (s, t) = item_row(ui, item, &env, fx);
+        for (k, item) in plan.items.iter().enumerate() {
+            // Each row keys its own state: two steps may still repeat an id.
+            let (s, t) = ui.push_id(k, |ui| item_row(ui, item, &env, fx)).inner;
             spins |= s;
             ticks |= t;
         }
@@ -519,5 +529,86 @@ mod tests {
             !visible(&p, 5_001 + DONE_FADES_AFTER_MS),
             "finished long ago"
         );
+    }
+
+    /// Draws the strip of `plan` (expanded) once on `ctx` at `now_ms`; returns the frame its
+    /// clock wants (when, from the frame's start, and what for) and egui's repaint delay.
+    fn draw_strip(
+        ctx: &egui::Context,
+        plan: &Plan,
+        now_ms: u64,
+    ) -> (Option<(std::time::Duration, Class)>, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let mut clock = crate::motion::AnimClock::new(start, now_ms);
+        let mut actions = Vec::new();
+        let mut state = PlanState {
+            expanded: true,
+            scrolled_to: None,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut fx = FrameCtx {
+                    now_ms,
+                    time_s: 0.0,
+                    clock: &mut clock,
+                    reduce_motion: false,
+                    last_event_at: None,
+                    density: crate::settings::Density::default(),
+                    opacity: 1.0,
+                    selected: None,
+                    actions: &mut actions,
+                };
+                let env = PlanEnv {
+                    now_ms,
+                    live: false,
+                    max_list_h: 300.0,
+                };
+                plan_strip(ui, ui.max_rect(), plan, &mut state, env, &mut fx);
+            },
+        );
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        (
+            clock.pending().map(|(at, c)| (at.duration_since(start), c)),
+            delay,
+        )
+    }
+
+    #[test]
+    fn repeated_step_ids_do_not_animate_forever() {
+        let mut p = plan(&[C, P]);
+        p.items[1].id = p.items[0].id.clone();
+        let ctx = egui::Context::default();
+        let mut last = std::time::Duration::ZERO;
+        for _ in 0..4 {
+            last = draw_strip(&ctx, &p, 2_000).1;
+        }
+        assert_eq!(
+            last,
+            std::time::Duration::MAX,
+            "the two checks must not fight over one animation"
+        );
+    }
+
+    #[test]
+    fn a_finished_plan_wakes_the_ui_when_it_hides() {
+        let p = plan(&[C, C]);
+        let ctx = egui::Context::default();
+        let (want, _) = draw_strip(&ctx, &p, 1_000 + 60_000);
+        let (after, class) = want.expect("a wake when the strip hides");
+        assert_eq!(class, Class::Afterglow);
+        let left = std::time::Duration::from_millis(DONE_FADES_AFTER_MS - 60_000);
+        assert!(
+            after > left && after < left + std::time::Duration::from_millis(100),
+            "{after:?}"
+        );
+        assert_eq!(draw_strip(&ctx, &plan(&[C, I]), 61_000).0, None);
     }
 }

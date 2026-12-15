@@ -319,11 +319,12 @@ impl Default for Thresholds {
     }
 }
 
-/// Problems and loops, derived from a [`Model`] and cached by its `last_seq`.
+/// Problems and loops, derived from a [`Model`] and cached by its first and last `seq`.
 #[derive(Clone, Debug, Default)]
 pub struct ProblemIndex {
-    /// Inputs of the last computation: model `last_seq`, session filter, thresholds.
-    computed_for: Option<(u64, Option<SessionKey>, Thresholds)>,
+    /// Inputs of the last computation: model `first_seq` and `last_seq` (a model swapped in
+    /// place, such as an undone clear, can end on the same seq), session filter, thresholds.
+    computed_for: Option<(u64, u64, Option<SessionKey>, Thresholds)>,
     revision: u64,
     problems: Vec<Problem>,
     /// Every loop still unbroken, active or stale.
@@ -402,15 +403,20 @@ impl ProblemIndex {
     }
 
     /// Recomputes from `model` (only the sessions matching `filter`, all when `None`) if the
-    /// model's `last_seq`, the filter or the thresholds changed since the last call. Returns
-    /// whether it recomputed.
+    /// model's first or last `seq`, the filter or the thresholds changed since the last call.
+    /// Returns whether it recomputed.
     pub fn update(
         &mut self,
         model: &Model,
         filter: Option<&SessionKey>,
         thresholds: &Thresholds,
     ) -> bool {
-        let inputs = (model.last_seq(), filter.cloned(), *thresholds);
+        let inputs = (
+            model.first_seq(),
+            model.last_seq(),
+            filter.cloned(),
+            *thresholds,
+        );
         if self.computed_for.as_ref() == Some(&inputs) {
             return false;
         }
@@ -1452,5 +1458,28 @@ mod tests {
             "second update took {took:?}"
         );
         assert_eq!(idx.revision(), 2);
+    }
+
+    #[test]
+    fn a_model_swapped_in_place_recomputes() {
+        let th = Thresholds::default();
+        let mut m = Model::default();
+        bash(&mut m, "a", 1_000, "cargo build", 1, false);
+        let kept = m.clone();
+        let mut idx = ProblemIndex::new();
+        assert!(idx.update(&m, None, &th));
+        assert_eq!(idx.unresolved().count(), 1);
+        // Cleared, then an event arrives, then the clear is undone: the restored model ends on
+        // the same seq the cleared one did.
+        m.clear();
+        bash(&mut m, "b", 2_000, "ls", 0, false);
+        assert!(idx.update(&m, None, &th));
+        assert_eq!(idx.unresolved().count(), 0);
+        let last = m.last_seq();
+        m = kept;
+        bash(&mut m, "b", 2_000, "ls", 0, false);
+        assert_eq!(m.last_seq(), last);
+        assert!(idx.update(&m, None, &th), "the restored model recomputes");
+        assert_eq!(idx.unresolved().count(), 1);
     }
 }

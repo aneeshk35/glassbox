@@ -200,7 +200,7 @@ impl Glance {
 
 /// True when `v` is an implicit turn (MCP clients and proxied servers never say when they are
 /// done) that is still Working with nothing running: it only waits for the model to settle it.
-fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
+pub fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
     v.kind == RunKind::Working
         && view
             .sessions()
@@ -417,10 +417,11 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// The host of a URL (`https://docs.rs/egui` → `docs.rs`).
+/// The host of a URL (`https://docs.rs/egui` → `docs.rs`). A backslash ends the host too, as in
+/// the WHATWG parser that fetches it: `https://evil.example\@docs.rs/` goes to `evil.example`.
 fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let host = &rest[..end];
     host.rsplit_once('@').map_or(host, |(_, h)| h)
 }
@@ -1199,6 +1200,8 @@ mod tests {
         assert_eq!(file_name("C:\\dir\\ファイル.rs"), "ファイル.rs");
         assert_eq!(file_name("/a/b/"), "b");
         assert_eq!(host("example.com/path"), "example.com");
+        assert_eq!(host("https://evil.example\\@docs.rs/page"), "evil.example");
+        assert_eq!(host("https://evil.example\\@github.com"), "evil.example");
         assert_eq!(first_line("\n  second line\nthird"), "second line");
     }
 }

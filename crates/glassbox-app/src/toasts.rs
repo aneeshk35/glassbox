@@ -63,7 +63,6 @@ const HOVER_REVIVE: Duration = Duration::from_millis(1500);
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoticeAction {
     /// Undo the last clear.
-    #[allow(dead_code, reason = "posted by the clear flow of a later feature")]
     UndoClear,
     /// Open the settings at a section.
     OpenSettings(SettingsSection),
@@ -308,6 +307,23 @@ impl Toasts {
         self.toasts.retain(|t| !t.is_done(now));
     }
 
+    /// Whether a toast still offers `action` (shown or waiting behind the "+N more" chip, and not
+    /// dismissed): what its button does must keep working until it goes.
+    pub fn offers(&self, action: &NoticeAction) -> bool {
+        self.toasts
+            .iter()
+            .any(|t| t.closing.is_none() && t.action.as_ref() == Some(action))
+    }
+
+    /// Dismisses the toasts that offer `action` (they fade out), when a newer one replaces them.
+    pub fn dismiss_offering(&mut self, action: &NoticeAction, now: Instant) {
+        for t in &mut self.toasts {
+            if t.closing.is_none() && t.action.as_ref() == Some(action) {
+                t.closing = Some(now);
+            }
+        }
+    }
+
     /// The newest plain info notice (one that did not show as a toast).
     pub fn status_line(&self) -> Option<(&str, Level)> {
         self.recent()
@@ -429,6 +445,16 @@ impl Toasts {
             fx.clock.want(at, class);
         }
         out
+    }
+
+    /// Keeps every toast off screen this frame (a dialog is open): they wait with their timers
+    /// paused, as behind the "+N more" chip, and slide in again when they show.
+    pub fn hold(&mut self, now: Instant) {
+        for t in &mut self.toasts {
+            set_hover(t, true, now);
+            t.hidden = true;
+        }
+        self.shown = 0;
     }
 
     /// Lists the recent notices of every level, newest first, for the Diagnostics section of the
