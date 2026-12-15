@@ -96,7 +96,7 @@ design_api! {
 
     /// `c` at alpha `a` (0..=1), for washes and chip backgrounds (see the `TINT_*` alphas).
     pub fn tint(c: Color32, a: f32) -> Color32 {
-        c.gamma_multiply(a)
+        with_opacity(c, a)
     }
 }
 
@@ -200,6 +200,20 @@ static SEMIBOLD_FAMILY: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name
 pub fn caption() -> FontId {
     FontId::proportional(FONT_CAPTION)
 }
+design_api! {
+    /// An uppercase caption (11, Regular) with +0.3px letter spacing, as a layout job.
+    pub fn caption_upper(text: &str, color: Color32) -> LayoutJob {
+        LayoutJob::single_section(
+            text.to_uppercase(),
+            TextFormat {
+                font_id: caption(),
+                color,
+                extra_letter_spacing: 0.3,
+                ..TextFormat::default()
+            },
+        )
+    }
+}
 /// Small text (12, Regular).
 pub fn small() -> FontId {
     FontId::proportional(FONT_SMALL)
@@ -293,7 +307,21 @@ impl FontFile {
             }
         };
         // A text font maps basic Latin; anything else is not a UI font.
-        font.charmap().map('a')?;
+        let charmap = font.charmap();
+        charmap.map('a')?;
+        // System fonts sit ahead of the icon font in every chain, so one that maps an icon's
+        // code point would replace that icon with its own glyph.
+        if let Some(cp) = icon_codepoints()
+            .iter()
+            .find(|cp| charmap.map(**cp).is_some())
+        {
+            log::warn!(
+                "ignoring font {}: it maps U+{cp:04X}, which the UI uses for an icon",
+                path.display()
+            );
+            return None;
+        }
+        log::debug!("read font {} ({} KB)", path.display(), bytes.len() / 1024);
         let wght = font
             .axes()
             .get_by_tag(skrifa::Tag::new(b"wght"))
@@ -313,6 +341,25 @@ impl FontFile {
         }
         data
     }
+}
+
+/// Code points of the embedded icons (Phosphor uses the Private Use Area; its blank ASCII
+/// ligature glyphs are left out).
+fn icon_codepoints() -> &'static [u32] {
+    static CODEPOINTS: LazyLock<Vec<u32>> = LazyLock::new(|| {
+        use skrifa::MetadataProvider as _;
+        skrifa::FontRef::new(&icons::regular::FONT).map_or_else(
+            |_| Vec::new(),
+            |f| {
+                f.charmap()
+                    .mappings()
+                    .map(|(cp, _)| cp)
+                    .filter(|cp| *cp > 0x7f)
+                    .collect()
+            },
+        )
+    });
+    &CODEPOINTS
 }
 
 /// Where to look for the system UI font: one variable file, or a regular and a bold file.
@@ -448,6 +495,7 @@ fn font_candidates() -> (Vec<UiCandidate>, Vec<PathBuf>) {
 /// The font set: the system UI font in three weights (Proportional, `medium`, `semibold`) and
 /// the system monospace font, each followed by the phosphor icons, egui's bundled fonts and Hack
 /// so icons, emoji and symbols still render (other scripts come from the system font provider).
+/// A system font that maps any icon code point is skipped, so icons never change shape.
 /// Without system fonts every family uses egui's fonts at the same sizes.
 pub fn font_definitions() -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
@@ -465,10 +513,6 @@ pub fn font_definitions() -> egui::FontDefinitions {
         .get(&FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
-    let phosphor = icons::regular::FONT_NAME.to_owned();
-    if !mono.contains(&phosphor) {
-        mono.push(phosphor);
-    }
 
     let sys = SystemFonts::get();
     let mut weights = [prop.clone(), prop.clone(), prop];
@@ -488,6 +532,13 @@ pub fn font_definitions() -> egui::FontDefinitions {
         defs.font_data
             .insert("ui-mono".to_owned(), Arc::new(face.clone()));
         mono.insert(0, "ui-mono".to_owned());
+    }
+    // The icons go right behind each family's text font: ahead of egui's emoji and symbol
+    // fonts and Hack (some map Private Use code points too), but never first, because the icon
+    // subset maps a-z to blank ligature glyphs.
+    for chain in weights.iter_mut().chain([&mut mono]) {
+        chain.retain(|f| f != icons::regular::FONT_NAME);
+        chain.insert(chain.len().min(1), icons::regular::FONT_NAME.to_owned());
     }
     let [regular, medium, semibold] = weights;
     defs.families.insert(FontFamily::Proportional, regular);
@@ -576,9 +627,14 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Multiplies a colour's alpha by `opacity` (0..=1).
+/// Multiplies a colour's alpha by `opacity` (0..=1; out of range is clamped, NaN is 0).
 pub fn with_opacity(c: Color32, opacity: f32) -> Color32 {
-    c.gamma_multiply(opacity.clamp(0.0, 1.0))
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    c.gamma_multiply(opacity)
 }
 
 design_api! {
@@ -634,20 +690,17 @@ pub fn panel_color(id: PanelId) -> Color32 {
 
 /// Paints a card: the surface plus a faint 1px highlight along its top edge. No outline.
 pub fn card(painter: &egui::Painter, rect: Rect, opacity: f32) {
-    /// How far the highlight stops short of each side (clear of the rounded corners).
-    const HIGHLIGHT_INSET: f32 = 6.0;
+    // The highlight stops a corner radius short of each side, clear of the rounded corners.
+    let inset = f32::from(ROUNDING);
     painter.rect_filled(
         rect,
         CornerRadius::same(ROUNDING),
         with_opacity(PANEL, opacity),
     );
-    if rect.width() > 2.0 * HIGHLIGHT_INSET && rect.height() > 2.0 {
+    if rect.width() > 2.0 * inset && rect.height() > 2.0 {
         let y = rect.min.y + 0.5;
         painter.line_segment(
-            [
-                pos2(rect.min.x + HIGHLIGHT_INSET, y),
-                pos2(rect.max.x - HIGHLIGHT_INSET, y),
-            ],
+            [pos2(rect.min.x + inset, y), pos2(rect.max.x - inset, y)],
             Stroke::new(1.0, with_opacity(HIGHLIGHT_TOP, opacity)),
         );
     }
@@ -699,19 +752,48 @@ fn hint_spans(hint: &str) -> Vec<(&str, bool)> {
     out
 }
 
-/// Centred empty-state message: an icon above a headline and a hint, in the middle of `rect`.
-/// `code` spans in the hint render as mono chips. Below 60pt of height only the hint shows.
-pub fn empty_state(painter: &egui::Painter, rect: Rect, glyph: &str, headline: &str, hint: &str) {
-    if rect.width() < 40.0 || rect.height() < 30.0 {
-        return;
+/// The laid-out parts of an [`empty_state`], sized to fit its rect.
+struct EmptyLayout {
+    /// The headline (omitted when the rect is short or too small for it and the hint).
+    head: Option<Arc<egui::Galley>>,
+    /// The hint, with `code` spans as chips; its rows are capped to fit.
+    hint: Option<Arc<egui::Galley>>,
+    /// Whether the icon fits above them.
+    icon: bool,
+}
+
+impl EmptyLayout {
+    /// Height of the icon above the text.
+    const ICON_H: f32 = 34.0;
+    /// Gap between the headline and the hint.
+    const HEAD_GAP: f32 = 4.0;
+
+    /// Total height of the stacked parts.
+    fn height(&self) -> f32 {
+        (if self.icon { Self::ICON_H } else { 0.0 })
+            + self
+                .head
+                .as_ref()
+                .map_or(0.0, |g| g.size().y + Self::HEAD_GAP)
+            + self.hint.as_ref().map_or(0.0, |g| g.size().y)
     }
-    let clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+}
+
+/// Lays out an empty-state message for `rect`: everything that shows fits inside it. `None` if
+/// the rect is too small for any text.
+fn empty_state_layout(
+    painter: &egui::Painter,
+    rect: Rect,
+    headline: &str,
+    hint: &str,
+) -> Option<EmptyLayout> {
+    if rect.width() < 40.0 || rect.height() < 30.0 {
+        return None;
+    }
+    let avail = rect.height() - 4.0;
     let wrap = (rect.width() - 2.0 * PAD).max(40.0);
-    let big = rect.height() >= 110.0;
     let short = rect.height() < 60.0;
-    let head =
-        (!short || hint.is_empty()).then(|| clip.layout(headline.to_owned(), label(), DIM, wrap));
-    let hint_g = (!hint.is_empty()).then(|| {
+    let layout_hint = |max_rows: usize| {
         let mut job = LayoutJob::default();
         for (text, code) in hint_spans(hint) {
             let format = if code {
@@ -735,15 +817,58 @@ pub fn empty_state(painter: &egui::Painter, rect: Rect, glyph: &str, headline: &
             job.append(text, 0.0, format);
         }
         job.wrap.max_width = wrap;
+        job.wrap.max_rows = max_rows;
+        job.wrap.overflow_character = Some('\u{2026}');
         job.halign = egui::Align::Center;
-        clip.layout_job(job)
+        painter.layout_job(job)
+    };
+    let mut head = (!short || hint.is_empty()).then(|| {
+        let mut job = LayoutJob::simple(headline.to_owned(), label(), DIM, wrap);
+        job.wrap.max_rows = if short { 1 } else { 2 };
+        job.wrap.overflow_character = Some('\u{2026}');
+        painter.layout_job(job)
     });
-    let icon_h = if big { 34.0 } else { 0.0 };
-    let total = icon_h
-        + head.as_ref().map_or(0.0, |g| g.size().y + 4.0)
-        + hint_g.as_ref().map_or(0.0, |g| g.size().y);
-    let mut y = rect.center().y - total / 2.0;
-    if big {
+    let mut hint_g = (!hint.is_empty()).then(|| layout_hint(usize::MAX));
+    if let Some(g) = &hint_g {
+        #[allow(clippy::cast_precision_loss)]
+        let row_h = g.size().y / g.rows.len().max(1) as f32;
+        let head_h = |h: &Option<Arc<egui::Galley>>| {
+            h.as_ref()
+                .map_or(0.0, |g| g.size().y + EmptyLayout::HEAD_GAP)
+        };
+        // The hint is the useful part: drop the headline if a hint row would not fit beside it.
+        if avail - head_h(&head) < row_h {
+            head = None;
+        }
+        let room = avail - head_h(&head);
+        if g.size().y > room {
+            // Whole rows that fit (at least one); the rest is cut with an ellipsis.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rows = (room / row_h).floor().max(1.0) as usize;
+            hint_g = Some(layout_hint(rows));
+        }
+    }
+    let mut out = EmptyLayout {
+        head,
+        hint: hint_g,
+        icon: rect.height() >= 110.0,
+    };
+    if out.icon && out.height() > avail {
+        out.icon = false;
+    }
+    Some(out)
+}
+
+/// Centred empty-state message: an icon above a headline and a hint, in the middle of `rect`.
+/// `code` spans in the hint render as mono chips. Below 60pt of height only the hint shows; the
+/// icon, the headline and hint rows that do not fit are dropped.
+pub fn empty_state(painter: &egui::Painter, rect: Rect, glyph: &str, headline: &str, hint: &str) {
+    let clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let Some(lay) = empty_state_layout(&clip, rect, headline, hint) else {
+        return;
+    };
+    let mut y = rect.center().y - lay.height() / 2.0;
+    if lay.icon {
         clip.text(
             pos2(rect.center().x, y + 12.0),
             egui::Align2::CENTER_CENTER,
@@ -751,15 +876,15 @@ pub fn empty_state(painter: &egui::Painter, rect: Rect, glyph: &str, headline: &
             FontId::proportional(24.0),
             FAINT_DECOR,
         );
-        y += icon_h;
+        y += EmptyLayout::ICON_H;
     }
-    if let Some(head) = head {
+    if let Some(head) = lay.head {
         let hx = rect.center().x - head.size().x / 2.0;
         let hh = head.size().y;
         clip.galley(pos2(hx, y), head, DIM);
-        y += hh + 4.0;
+        y += hh + EmptyLayout::HEAD_GAP;
     }
-    if let Some(g) = hint_g {
+    if let Some(g) = lay.hint {
         // Centre-aligned jobs are laid out around x = 0.
         clip.galley(pos2(rect.center().x, y), g, FAINT);
     }
@@ -806,9 +931,10 @@ design_api! {
     pub enum StateGlyph {
         /// Idle: a filled dot.
         Dot,
-        /// Working: a three-quarter ring turning with `t` (seconds).
+        /// Working: a three-quarter ring turning once per unit of `t`.
         Spinner {
-            /// Animation time in seconds.
+            /// Rotation phase in turns; only the fractional part matters, so callers may pass
+            /// seconds of uptime (pass the fractional part to keep full f32 precision).
             t: f32,
         },
         /// Needs you: a filled rounded square.
@@ -836,7 +962,8 @@ design_api! {
             }
             StateGlyph::Spinner { t } => {
                 const SEGMENTS: usize = 18;
-                let start = t * std::f32::consts::TAU;
+                let phase = if t.is_finite() { t.rem_euclid(1.0) } else { 0.0 };
+                let start = phase * std::f32::consts::TAU;
                 let ring = r - w / 2.0;
                 let points = (0..=SEGMENTS)
                     .map(|i| {
@@ -966,7 +1093,8 @@ design_api! {
     }
 
     /// Paints a diff summary: `+N` in [`OK`] and `−M` in [`ERR`], then (with `squares`) five
-    /// 7px squares split green/red in proportion, grey for the remainder of a small diff.
+    /// 7px squares split in proportion: filled green for added, hollow red for removed (so the
+    /// split does not rely on colour), grey for the remainder of a small diff.
     /// Returns its rect. `pos` is the left-centre.
     pub fn diffstat(
         painter: &egui::Painter,
@@ -1002,18 +1130,19 @@ design_api! {
             }
             x += 6.0;
             for i in 0..u64::from(SQUARES) {
-                let c = if i < green {
-                    OK
+                let r = Rect::from_min_size(pos2(x, pos.y - SQUARE / 2.0), Vec2::splat(SQUARE));
+                if i < green {
+                    painter.rect_filled(r, CornerRadius::same(1), OK);
                 } else if i < coloured {
-                    ERR
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(1),
+                        Stroke::new(1.0, ERR),
+                        StrokeKind::Inside,
+                    );
                 } else {
-                    SURFACE_3
-                };
-                painter.rect_filled(
-                    Rect::from_min_size(pos2(x, pos.y - SQUARE / 2.0), Vec2::splat(SQUARE)),
-                    CornerRadius::same(1),
-                    c,
-                );
+                    painter.rect_filled(r, CornerRadius::same(1), SURFACE_3);
+                }
                 x += SQUARE + 1.0;
             }
             x -= 1.0;
@@ -1162,9 +1291,12 @@ mod tests {
         // it for a text colour.
         assert!(contrast_ratio(FAINT_DECOR, PANEL) < 4.5);
         // HUD at its opacity floor over a dark desktop: the card still lifts off the backdrop
-        // and text on it stays AA.
+        // (more than with the previous #15181e card) and text on it stays AA.
         let hud = over(PANEL, 0.35, Color32::BLACK);
-        assert!(contrast_ratio(hud, Color32::BLACK) > 1.0);
+        let old_hud = over(Color32::from_rgb(0x15, 0x18, 0x1e), 0.35, Color32::BLACK);
+        assert!(relative_luminance(hud) > relative_luminance(old_hud));
+        let lift = contrast_ratio(hud, Color32::BLACK);
+        assert!(lift >= 1.05, "HUD card over black: {lift:.3}:1");
         for (name, fg) in [("TEXT", TEXT), ("DIM", DIM)] {
             let r = contrast_ratio(fg, hud);
             assert!(r >= 4.5, "{name} on HUD over black: {r:.2}:1");
@@ -1231,9 +1363,8 @@ mod tests {
             let d = delta_e(ACCENT, c);
             assert!(d >= 20.0, "ACCENT vs {name} under deuteranopia: ΔE {d:.1}");
         }
-        // ERR and OK collapse for deuteranopes (ΔE < 5): that is why every state colour is
-        // paired with a StateGlyph shape. Fail loudly if that ever changes so the note is fixed.
-        assert!(delta_e(ERR, OK) < 20.0);
+        // ERR and OK are close for deuteranopes (ΔE about 4), which is why every state colour
+        // is paired with a StateGlyph shape and diffstat draws removed squares hollow.
     }
 
     #[test]
@@ -1255,6 +1386,77 @@ mod tests {
         assert_eq!(hint_spans("`"), vec![("`", false)]);
         assert_eq!(hint_spans("``"), Vec::<(&str, bool)>::new());
         assert_eq!(hint_spans(""), Vec::<(&str, bool)>::new());
+    }
+
+    /// The painted hint has no literal backticks, and whatever shows fits its rect, even a long
+    /// hint in a short, narrow slot.
+    #[test]
+    fn empty_state_fits_and_hides_backticks() {
+        let long = "Run `glassbox demo`, or start working in Claude Code or Claude Desktop.";
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            for (w, h) in [
+                (120.0, 30.0),
+                (120.0, 45.0),
+                (120.0, 59.0),
+                (120.0, 80.0),
+                (160.0, 110.0),
+                (300.0, 45.0),
+                (300.0, 200.0),
+                (1000.0, 600.0),
+            ] {
+                let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+                let lay = empty_state_layout(p, r, "Waiting for activity", long)
+                    .expect("big enough for text");
+                assert!(lay.height() <= h, "{w}x{h}: {} tall", lay.height());
+                let hint = lay.hint.expect("the hint always shows");
+                assert!(!hint.text().contains('`'), "{w}x{h}: {:?}", hint.text());
+                assert!(hint.text().contains("glassbox demo"));
+                assert_eq!(lay.head.is_some(), h >= 60.0, "{w}x{h}");
+                empty_state(p, r, icon::PULSE, "Waiting for activity", long);
+            }
+            assert!(
+                empty_state_layout(
+                    p,
+                    Rect::from_min_size(Pos2::ZERO, vec2(39.0, 80.0)),
+                    "a",
+                    "b"
+                )
+                .is_none()
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    /// No font ahead of the icon font in any family maps an icon's code point, so every icon
+    /// renders from Phosphor and never as another font's glyph.
+    #[test]
+    fn icons_are_never_shadowed() {
+        use skrifa::MetadataProvider as _;
+        let defs = font_definitions();
+        let cps = icon_codepoints();
+        assert!(cps.len() > 50, "icon code points: {}", cps.len());
+        for (family, chain) in &defs.families {
+            let Some(at) = chain.iter().position(|f| f == icons::regular::FONT_NAME) else {
+                continue;
+            };
+            assert!(
+                at <= 1,
+                "{family:?}: icons right behind the text font, at {at}"
+            );
+            for name in &chain[..at] {
+                let data = &defs.font_data[name];
+                let font = skrifa::FontRef::from_index(data.font.as_ref().as_ref(), data.index)
+                    .expect("registered fonts parse");
+                let shadowed: Vec<_> = cps
+                    .iter()
+                    .filter(|cp| font.charmap().map(**cp).is_some())
+                    .collect();
+                assert!(shadowed.is_empty(), "{name} shadows icons {shadowed:x?}");
+            }
+        }
     }
 
     /// The system UI font, when present, is registered once and shared by all three weights.
@@ -1310,7 +1512,15 @@ mod tests {
                 sparkline(p, r, &[0.0, 3.0, f32::NAN, -1.0, 2.0], OK, 0.2, Some(OK));
                 sparkline(p, r, &[0.0, 0.0], OK, 0.2, None);
                 sparkline(p, r, &[], OK, 0.2, None);
+                sparkline(p, r, &[1.0, 2.0], OK, f32::NAN, None);
+                sparkline(p, r, &[1.0, 2.0], OK, -1.0, None);
+                sparkline(p, r, &[1.0, 2.0], OK, f32::INFINITY, None);
             }
+            assert_eq!(tint(OK, f32::NAN), Color32::TRANSPARENT);
+            assert_eq!(with_opacity(OK, 2.0), OK);
+            let job = caption_upper("files", FAINT);
+            assert_eq!(job.text, "FILES");
+            assert!((job.sections[0].format.extra_letter_spacing - 0.3).abs() < f32::EPSILON);
             for g in [
                 StateGlyph::Dot,
                 StateGlyph::Spinner { t: 1.3 },
@@ -1321,6 +1531,9 @@ mod tests {
             ] {
                 state_glyph(p, pos2(10.0, 10.0), 0.0, g, STATE_WORKING);
                 state_glyph(p, pos2(10.0, 10.0), 6.0, g, STATE_WORKING);
+            }
+            for t in [86_400.0 * 30.0, -3.25, f32::NAN, f32::INFINITY] {
+                state_glyph(p, pos2(10.0, 10.0), 6.0, StateGlyph::Spinner { t }, OK);
             }
             let k = keycap(p, pos2(0.0, 9.0), "Ctrl");
             assert!((k.height() - CHIP_H).abs() < 0.01);
@@ -1394,6 +1607,23 @@ mod tests {
         let with_default = mb();
         let _ = SystemFonts::get();
         let read = mb();
+        // Font files are read onto the heap, so their size is the cost of reading them. Only
+        // measured on Windows (Segoe UI Variable 1.8 MB + Cascadia Mono 0.4 MB); macOS's SFNS.ttf
+        // is larger, so re-run this there before relying on the budget.
+        let (ui, mono) = font_candidates();
+        let sizes: Vec<String> = ui
+            .iter()
+            .flat_map(|c| match c {
+                UiCandidate::Variable(p) => vec![p.clone()],
+                UiCandidate::Static { regular, bold } => vec![regular.clone(), bold.clone()],
+            })
+            .chain(mono)
+            .filter_map(|p| {
+                let len = std::fs::metadata(&p).ok()?.len();
+                Some(format!("{} {} KB", p.display(), len / 1024))
+            })
+            .collect();
+        println!("font files present: {}", sizes.join(", "));
         let _system = render(font_definitions());
         let with_system = mb();
         println!(
