@@ -271,7 +271,7 @@ fn resize(h: &mut Harness<'static, GlassBoxApp>, s: &Shape) {
     );
 }
 
-fn save(h: &mut Harness<'static, GlassBoxApp>, name: &str) {
+fn save<S>(h: &mut Harness<'_, S>, name: &str) {
     let img = h.render().expect("render");
     assert!(img.width() > 0 && img.height() > 0);
     if let Some(dir) = out_dir() {
@@ -410,6 +410,17 @@ fn settings_and_toasts_render() {
         h.step();
     }
     save(&mut h, "toasts_desktop");
+    // Toasts sit top-right, clear of the timeline at the bottom, with their action buttons.
+    let button = h.get_by_label("Change shortcut").rect();
+    assert!(
+        button.center().x > 720.0 && button.max.y < 450.0,
+        "toast action at {button:?}"
+    );
+    assert_eq!(
+        h.query_all_by_label("Dismiss").count(),
+        2,
+        "both toasts can be dismissed"
+    );
     let bash = h
         .state()
         .test_tool_index("Bash")
@@ -746,4 +757,216 @@ fn measure_system_font_provider() {
         cjk.map(|f| f.name),
         mb()
     );
+}
+
+/// What [`status_bar_and_toasts_render`] draws: a status bar fed with a busy session, and a full
+/// toast stack over stand-in panels and a timeline.
+struct StatusScene {
+    bar: crate::status::StatusBar,
+    toasts: crate::toasts::Toasts,
+    now_ms: u64,
+    ipc_error: Option<&'static str>,
+    opacity: f32,
+}
+
+/// Draws [`StatusScene`] the way the app lays out its frame: header room, central area with a
+/// timeline strip at the bottom, and the status bar.
+fn draw_status_scene(ui: &mut egui::Ui, scene: &mut StatusScene) {
+    use crate::theme;
+    use egui::{Rect, pos2};
+    let full = ui.max_rect();
+    ui.painter()
+        .rect_filled(full, 0.0, theme::with_opacity(theme::BG, scene.opacity));
+    let status = Rect::from_min_max(pos2(full.min.x, full.max.y - theme::STATUS_H), full.max);
+    let central = Rect::from_min_max(
+        pos2(
+            full.min.x + theme::GAP,
+            full.min.y + theme::HEADER_H + theme::GAP,
+        ),
+        pos2(full.max.x - theme::GAP, status.min.y - theme::GAP),
+    );
+    // Stand-in panels full of text (a toast must cover them cleanly) and the timeline.
+    let timeline = Rect::from_min_max(pos2(central.min.x, central.max.y - 48.0), central.max);
+    let panels = Rect::from_min_max(
+        central.min,
+        pos2(central.max.x, timeline.min.y - theme::GAP),
+    );
+    for half in [
+        Rect::from_min_max(panels.min, pos2(panels.center().x - 4.0, panels.max.y)),
+        Rect::from_min_max(pos2(panels.center().x + 4.0, panels.min.y), panels.max),
+    ] {
+        theme::card(ui.painter(), half, scene.opacity);
+        let mut y = half.min.y + 12.0;
+        while y + 18.0 < half.max.y {
+            ui.painter().with_clip_rect(half).text(
+                pos2(half.min.x + 12.0, y),
+                egui::Align2::LEFT_TOP,
+                "$ cargo test --workspace  running 89 tests  test result: ok",
+                theme::mono(),
+                theme::DIM,
+            );
+            y += 18.0;
+        }
+    }
+    theme::card(ui.painter(), timeline, scene.opacity);
+    ui.painter().text(
+        timeline.center(),
+        egui::Align2::CENTER_CENTER,
+        "timeline",
+        theme::caption(),
+        theme::FAINT,
+    );
+    let now = Instant::now();
+    let mut clock = crate::motion::AnimClock::new(now, scene.now_ms);
+    let cx = crate::status::StatusCx {
+        ipc_error: scene.ipc_error,
+        received: Some(1234),
+        ev_per_s: 3,
+        ram: Some(84 << 20),
+        usage: None,
+        preview_port: Some(7744),
+        notice: None,
+        opacity: scene.opacity,
+    };
+    let _ = scene.bar.ui(ui, status, &cx);
+    let mut actions = Vec::new();
+    let mut fx = crate::motion::FrameCtx {
+        now_ms: scene.now_ms,
+        time_s: 0.0,
+        clock: &mut clock,
+        reduce_motion: false,
+        last_event_at: None,
+        density: crate::settings::Density::default(),
+        opacity: scene.opacity,
+        selected: None,
+        actions: &mut actions,
+    };
+    let _ = scene.toasts.ui(ui, central, &mut fx);
+}
+
+/// The status bar's vitals (session time and prompts, files, failures, the activity sparkline)
+/// fit every bar width, dropping the lowest-priority items first; toasts stack top-right with
+/// their buttons, a ×N badge and a "+N more" chip, clear of the timeline and the status bar.
+#[test]
+fn status_bar_and_toasts_render() {
+    use glassbox_core::event::{Event, EventKind, Level, Origin, SessionKey};
+    let _gpu = gpu_lock();
+    require_gpu!();
+    // A session 42 minutes old with a minute of varied activity behind it.
+    let now_ms = glassbox_core::now_ms();
+    let start = now_ms - 42 * 60_000;
+    let mut model = crate::status::tests::busy_model(start);
+    let mut bar = crate::status::StatusBar::default();
+    let t0 = Instant::now();
+    let mut clock = crate::motion::AnimClock::new(t0, now_ms);
+    for s in 0..60u64 {
+        let at = now_ms - (59 - s) * 1000;
+        for _ in 0..(s * 7 % 13) * (s % 3) {
+            model.push(Event::new(
+                at,
+                Origin::ClaudeCode,
+                SessionKey::new("s"),
+                EventKind::AssistantText {
+                    message_id: None,
+                    text: "working".into(),
+                    final_: true,
+                },
+            ));
+        }
+        bar.observe(&model, None, 60, at, &mut clock);
+    }
+    assert!(
+        clock.pending().is_some(),
+        "the sparkline ticks while it has events"
+    );
+    let mut toasts = crate::toasts::Toasts::default();
+    let posted = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    for i in 0..2 {
+        toasts.push_at(
+            posted,
+            format!("cannot save settings ({i}): access denied"),
+            Level::Warning,
+            None,
+        );
+    }
+    toasts.push_at(
+        posted,
+        "preview server failed to start: address in use".into(),
+        Level::Error,
+        Some(crate::toasts::NoticeAction::RetryPreview),
+    );
+    for _ in 0..3 {
+        toasts.push_at(
+            posted,
+            "hotkey Ctrl+Alt+H is taken by another app".into(),
+            Level::Warning,
+            Some(crate::toasts::NoticeAction::ChangeShortcut),
+        );
+    }
+    toasts.push_at(
+        posted,
+        "This is a very wide screen: zoom in to make text easier to read?".into(),
+        Level::Info,
+        Some(crate::toasts::NoticeAction::SetZoom(1.25)),
+    );
+    toasts.push_at(posted, "settings saved".into(), Level::Info, None);
+    let scene = StatusScene {
+        bar,
+        toasts,
+        now_ms,
+        ipc_error: None,
+        opacity: 1.0,
+    };
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 360.0))
+        .with_step_dt(1.0 / 30.0)
+        .with_context_setup(crate::theme::apply)
+        .wgpu()
+        .build_ui_state(draw_status_scene, scene);
+    for _ in 0..4 {
+        h.step();
+    }
+    let shapes = [
+        ("status_toasts_wide_short_1600x360", 1600.0, 360.0, 1.0),
+        ("status_toasts_desktop_1440x900", 1440.0, 900.0, 1.0),
+        ("status_toasts_small_800x500", 800.0, 500.0, 1.0),
+        ("status_toasts_narrow_560x700", 560.0, 700.0, 1.0),
+        ("status_toasts_side_strip_360x900", 360.0, 900.0, 1.0),
+        ("status_toasts_tiny_320x240", 320.0, 240.0, 1.0),
+        ("status_toasts_4k_3840x2160_x2", 3840.0, 2160.0, 2.0),
+    ];
+    for (name, w, ht, ppp) in shapes {
+        h.set_pixels_per_point(ppp);
+        h.step();
+        h.set_size(vec2(w, ht) / ppp);
+        for _ in 0..3 {
+            h.step();
+        }
+        save(&mut h, name);
+        if w >= 800.0 {
+            assert!(
+                h.query_by_label_contains(" more").is_some(),
+                "{name}: overflow chip"
+            );
+        }
+        if w >= 800.0 && ht >= 500.0 {
+            assert!(
+                h.query_by_label("Make larger").is_some() && h.query_by_label("Retry").is_some(),
+                "{name}: three toasts and their actions"
+            );
+        }
+    }
+    // Not connected, in see-through HUD style.
+    h.state_mut().ipc_error = Some("pipe busy");
+    h.state_mut().opacity = 0.75;
+    h.set_pixels_per_point(1.0);
+    h.step();
+    h.set_size(vec2(900.0, 600.0));
+    for _ in 0..3 {
+        h.step();
+    }
+    save(&mut h, "status_toasts_hud_not_connected_900x600");
+    assert!(h.query_by_label("Not connected: Diagnostics").is_some());
 }
