@@ -1,0 +1,287 @@
+//! The normalised event model the app renders.
+//!
+//! [`crate::normalize`] produces these from raw envelopes; [`crate::model`] folds them into
+//! derived state. Events are deliberately plain data (no references into other events) so they can
+//! be stored in a ring buffer, replayed and scrubbed.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::scene::SceneOp;
+
+/// Which host or channel an event came from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Claude Code, through `glassbox-hook`.
+    ClaudeCode,
+    /// Claude Desktop (or any MCP client), through `glassbox-mcp`.
+    McpClient,
+    /// Claude Desktop traffic with a wrapped MCP server, through `glassbox-proxy`.
+    Proxy,
+    /// Claude Code OpenTelemetry export.
+    Telemetry,
+    /// `glassbox demo`.
+    Demo,
+}
+
+/// Identifies a session: a Claude Code `session_id`, an MCP client connection (producer pid), or a
+/// proxied server name.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionKey(pub String);
+
+impl SessionKey {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One normalised event.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Event {
+    /// Monotonic sequence number assigned by [`crate::model::Model::push`] (0 until then).
+    pub seq: u64,
+    /// Producer timestamp, ms since the Unix epoch.
+    pub ts_ms: u64,
+    pub origin: Origin,
+    pub session: SessionKey,
+    /// Subagent id when the event happened inside a Claude Code subagent.
+    pub agent: Option<String>,
+    pub kind: EventKind,
+}
+
+/// Severity for [`EventKind::Status`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// What happened.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    /// A session started (Claude Code `SessionStart`, first MCP call from a client, proxy start).
+    SessionStart {
+        /// Working directory, when known (Claude Code).
+        cwd: Option<String>,
+        /// Human label, e.g. "Claude Code", "Claude Desktop", "proxy: blender".
+        label: String,
+    },
+    /// The session ended (Claude Code `SessionEnd`, proxy child exit).
+    SessionEnd { reason: Option<String> },
+    /// The user submitted a prompt (Claude Code `UserPromptSubmit`).
+    UserPrompt { text: String },
+    /// Assistant prose (Claude Code `MessageDisplay` line batches or `Stop.last_assistant_message`).
+    /// `message_id` groups the batches of one message; `final_` marks the last batch.
+    AssistantText {
+        message_id: Option<String>,
+        text: String,
+        #[serde(rename = "final")]
+        final_: bool,
+    },
+    /// A tool call began (`PreToolUse`, a proxied `tools/call` request, a GlassBox MCP call).
+    ToolStart {
+        /// Correlation id (`tool_use_id`, JSON-RPC id, or synthesised).
+        id: String,
+        /// Tool name as the host reports it (e.g. `Write`, `Bash`, `mcp__blender__execute_code`).
+        tool: String,
+        /// One-line human summary (e.g. "src/app.tsx", "npm test").
+        summary: String,
+        /// Full input, possibly truncated by the normaliser for very large payloads.
+        input: Value,
+    },
+    /// A tool call finished (`PostToolUse`, `PostToolUseFailure`, proxied response).
+    ToolEnd {
+        id: String,
+        tool: String,
+        ok: bool,
+        /// Short, truncated preview of the result or error text.
+        output_preview: String,
+        /// Host-reported duration if available.
+        duration_ms: Option<u64>,
+    },
+    /// A file's full new content is known (Claude Code `Write`, GlassBox `code_show`,
+    /// `preview_write`).
+    FileWrite {
+        path: String,
+        content: String,
+        /// Language id for highlighting (from the extension or the tool's `language` field).
+        language: String,
+        /// Preview root this file belongs to, if it should be served by the preview server.
+        preview_root: Option<String>,
+    },
+    /// A targeted edit (Claude Code `Edit` / `MultiEdit`): each pair replaces `old` with `new`.
+    FileEdit {
+        path: String,
+        edits: Vec<TextEdit>,
+        language: String,
+    },
+    /// A shell command started (Claude Code `Bash` PreToolUse).
+    Command {
+        id: String,
+        command: String,
+        description: Option<String>,
+    },
+    /// Output of a shell command (Claude Code `Bash` PostToolUse).
+    CommandOutput {
+        id: String,
+        stdout: String,
+        stderr: String,
+        exit_code: Option<i32>,
+        interrupted: bool,
+    },
+    /// 3D scene operations (GlassBox `scene_apply`).
+    Scene { ops: Vec<SceneOp> },
+    /// A subagent started (`SubagentStart`, or first event carrying a new `agent_id`).
+    SubagentStart {
+        agent_id: String,
+        agent_type: Option<String>,
+    },
+    /// A subagent finished (`SubagentStop`).
+    SubagentStop { agent_id: String },
+    /// A proxied JSON-RPC message that is not a tool call/response (e.g. `tools/list`,
+    /// `notifications/progress`).
+    McpMessage {
+        server: String,
+        direction: crate::protocol::Direction,
+        method: Option<String>,
+        summary: String,
+    },
+    /// A status line (GlassBox `status_note`, Claude Code `Notification`, internal notices).
+    Status { text: String, level: Level },
+    /// Token / cost usage (OpenTelemetry `claude_code.api_request`).
+    Usage {
+        model: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cost_usd: f64,
+    },
+    /// Preview files changed under `root`; the preview server should reload connected browsers and,
+    /// if `open` is set, open `entry` in the default browser.
+    PreviewUpdate {
+        root: String,
+        entry: Option<String>,
+        open: bool,
+    },
+    /// All derived state for this session should be cleared (GlassBox `scene_apply` with a
+    /// `clear` op does not use this; `glassbox demo --reset` and the Control `reset` do).
+    Reset,
+}
+
+/// One replacement inside a [`EventKind::FileEdit`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub old: String,
+    pub new: String,
+    pub replace_all: bool,
+}
+
+impl Event {
+    /// Convenience constructor with `seq = 0` and no agent.
+    pub fn new(ts_ms: u64, origin: Origin, session: SessionKey, kind: EventKind) -> Self {
+        Self {
+            seq: 0,
+            ts_ms,
+            origin,
+            session,
+            agent: None,
+            kind,
+        }
+    }
+
+    /// Short label for the activity feed ("Write", "Bash", "prompt", ...).
+    pub fn label(&self) -> &str {
+        match &self.kind {
+            EventKind::SessionStart { .. } => "session",
+            EventKind::SessionEnd { .. } => "session end",
+            EventKind::UserPrompt { .. } => "prompt",
+            EventKind::AssistantText { .. } => "assistant",
+            EventKind::ToolStart { tool, .. } | EventKind::ToolEnd { tool, .. } => tool,
+            EventKind::FileWrite { .. } => "write",
+            EventKind::FileEdit { .. } => "edit",
+            EventKind::Command { .. } => "shell",
+            EventKind::CommandOutput { .. } => "output",
+            EventKind::Scene { .. } => "scene",
+            EventKind::SubagentStart { .. } => "agent start",
+            EventKind::SubagentStop { .. } => "agent stop",
+            EventKind::McpMessage { .. } => "mcp",
+            EventKind::Status { .. } => "status",
+            EventKind::Usage { .. } => "usage",
+            EventKind::PreviewUpdate { .. } => "preview",
+            EventKind::Reset => "reset",
+        }
+    }
+}
+
+/// Maps a file path's extension to a highlighter language id (see [`crate::highlight`]).
+pub fn language_for_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "rust",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "py" | "pyi" => "python",
+        "html" | "htm" => "html",
+        "css" | "scss" | "less" => "css",
+        "json" | "jsonc" => "json",
+        "md" | "markdown" => "markdown",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "sh" | "bash" | "zsh" | "ps1" => "shell",
+        "go" => "go",
+        "java" | "kt" | "kts" => "java",
+        "c" | "h" | "cpp" | "cc" | "hpp" | "cxx" => "c",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "rb" => "ruby",
+        "sql" => "sql",
+        "glsl" | "wgsl" | "hlsl" | "metal" => "shader",
+        _ => "text",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn languages() {
+        assert_eq!(language_for_path("src/App.TSX"), "typescript");
+        assert_eq!(language_for_path(r"C:\x\main.rs"), "rust");
+        assert_eq!(language_for_path("Makefile"), "text");
+        assert_eq!(language_for_path("dir.v2/file"), "text");
+    }
+
+    #[test]
+    fn serde_tagging() {
+        let e = Event::new(
+            1,
+            Origin::ClaudeCode,
+            SessionKey::new("s"),
+            EventKind::AssistantText {
+                message_id: None,
+                text: "hi".into(),
+                final_: true,
+            },
+        );
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["kind"]["type"], "assistant_text");
+        assert_eq!(v["kind"]["final"], true);
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back, e);
+    }
+}

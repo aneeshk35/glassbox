@@ -1,0 +1,122 @@
+//! Whole-window opacity for HUD mode when the swapchain cannot be per-pixel transparent.
+//!
+//! The OpenGL backend (the low-memory default on Windows) presents an opaque surface, so the
+//! transparent-clear trick used with Direct3D 12 does not work there. Instead the window is made a
+//! layered window with a constant alpha (`SetLayeredWindowAttributes(LWA_ALPHA)`), which DWM
+//! composites for any window, including OpenGL ones. On other platforms this is a no-op: macOS
+//! (Metal) and Linux compositors support per-pixel transparent surfaces.
+
+/// Tracks what was last applied so the Win32 calls run only on changes.
+#[derive(Debug, Default)]
+pub struct WindowAlpha {
+    applied: Option<u8>,
+}
+
+impl WindowAlpha {
+    /// Sets the window's constant alpha (`Some(0..=255)`) or removes it (`None`). Re-applies when
+    /// the window lost its layered style (winit toggles `WS_EX_LAYERED` when mouse passthrough
+    /// changes).
+    pub fn apply(&mut self, frame: &eframe::Frame, alpha: Option<u8>) {
+        imp::apply(&mut self.applied, frame, alpha);
+    }
+}
+
+/// Maps the HUD opacity setting (0..1) to a window alpha. Text must stay readable, so whole-window
+/// alpha is floored higher than per-pixel panel opacity.
+pub fn alpha_for(opacity: f32) -> u8 {
+    let o = if opacity.is_finite() { opacity } else { 1.0 };
+    // 0.35..=1.0 → 89..=255
+    let v = (o.clamp(0.35, 1.0) * 255.0).round();
+    // The clamp above keeps `v` inside 89.0..=255.0.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let a = v as u8;
+    a
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[allow(unsafe_code)]
+mod imp {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, LWA_ALPHA,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED,
+    };
+
+    pub fn apply(applied: &mut Option<u8>, frame: &eframe::Frame, alpha: Option<u8>) {
+        let Ok(handle) = frame.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = h.hwnd.get() as HWND;
+        // SAFETY: `hwnd` is the live top-level window owned by this process's event loop (eframe
+        // hands it out for the duration of this frame); the calls only read/modify its extended
+        // style and layered attributes, with valid out-pointers on the stack.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let layered = ex & (WS_EX_LAYERED as isize) != 0;
+            match alpha {
+                Some(a) => {
+                    let mut current: u8 = 0;
+                    let mut flags: u32 = 0;
+                    let has_alpha = layered
+                        && GetLayeredWindowAttributes(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            &raw mut current,
+                            &raw mut flags,
+                        ) != 0
+                        && flags & LWA_ALPHA != 0
+                        && current == a;
+                    if *applied == Some(a) && has_alpha {
+                        return;
+                    }
+                    if !layered {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+                    }
+                    if SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA) != 0 {
+                        *applied = Some(a);
+                    }
+                }
+                None => {
+                    if applied.is_none() {
+                        return;
+                    }
+                    if layered {
+                        // Fully opaque first, then drop the style unless winit still needs it for
+                        // mouse passthrough (WS_EX_TRANSPARENT relies on WS_EX_LAYERED).
+                        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                        let transparent =
+                            windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT as isize;
+                        if ex & transparent == 0 {
+                            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+                        }
+                    }
+                    *applied = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+mod imp {
+    pub fn apply(applied: &mut Option<u8>, _frame: &eframe::Frame, alpha: Option<u8>) {
+        *applied = alpha;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_mapping() {
+        assert_eq!(alpha_for(1.0), 255);
+        assert_eq!(alpha_for(0.0), 89);
+        assert_eq!(alpha_for(f32::NAN), 255);
+        assert_eq!(alpha_for(0.72), 184);
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "session_id": "abc123",
+  "transcript_path": "/home/user/.claude/projects/my-project/transcript.jsonl",
+  "cwd": "/home/user/my-project",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "npm test",
+    "description": "Run test suite"
+  },
+  "tool_response": {
+    "stdout": "> my-project@1.0.0 test\n> jest\n\nPASS  src/factorial.test.ts\nTests: 3 passed, 3 total\n",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false
+  },
+  "tool_use_id": "toolu_01BASH",
+  "duration_ms": 4187
+}

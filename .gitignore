@@ -1,0 +1,13 @@
+# Build output
+target/
+dist/
+
+# GlassBox config backups (created next to edited Claude config files)
+*.glassbox-backup-*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

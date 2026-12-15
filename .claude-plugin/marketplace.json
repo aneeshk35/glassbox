@@ -1,0 +1,15 @@
+{
+  "name": "glassbox",
+  "description": "GlassBox: a native, real-time visualizer of what Claude is doing.",
+  "owner": {
+    "name": "GlassBox contributors"
+  },
+  "plugins": [
+    {
+      "name": "glassbox",
+      "source": "./packaging/claude-code-plugin",
+      "description": "Watch Claude Code work in the GlassBox app (hooks + GlassBox MCP tools). Install the GlassBox binaries first so glassbox-hook and glassbox-mcp are on PATH.",
+      "category": "development"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "session_id": "abc123",
+  "transcript_path": "/Users/dev/.claude/projects/my-project/00893aaf-19fa-41d2-8238-13269b9b3ca0.jsonl",
+  "cwd": "/Users/dev/my-project",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "agent_id": "agent-def456",
+  "agent_type": "Explore",
+  "tool_name": "Grep",
+  "tool_input": {"pattern": "def factorial", "path": "src"},
+  "tool_use_id": "toolu_01GREP"
+}

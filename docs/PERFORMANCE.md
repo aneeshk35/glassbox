@@ -1,0 +1,165 @@
+# Performance and RAM
+
+GlassBox's goal is to be something you can leave open all day next to Claude: low memory, near
+zero CPU when idle, and no effect on Claude's speed.
+
+## Design choices that keep it light
+
+- **Native, no web view.** egui immediate-mode UI over wgpu; one process, no browser engine.
+- **OpenGL by default on Windows.** See [Graphics backend and memory](#graphics-backend-and-memory).
+- **Sleeps when idle.** The UI only repaints on input, on new events, or while an animation is
+  running (`ViewportResponse::needs_repaint`).
+- **Bounded everything.** Ring buffer of 5,000 events; caps on tool calls (2,000), terminal
+  entries (200), transcript entries (400), tracked files (500, 2 MiB each), scene objects
+  (100,000). Queues between threads are bounded and drop rather than grow.
+- **Instanced rendering.** Arrays of identical shapes are drawn with GPU instancing; meshes are
+  cached per shape and re-uploaded only when an object's revision changes.
+- **Quality tiers.** Low (flat shading), Medium (lighting, fog, outline), High (light shafts,
+  glow) so integrated GPUs stay cool.
+- **Tiny producers.** The hook is size-optimised and exits within its deadline; the MCP server and
+  proxy forward without parsing more than they must.
+
+## What to measure
+
+| Scenario | How to produce it |
+|---|---|
+| **Idle** | Start the app (`glassbox launch`), wait 60 s, no events. |
+| **Code streaming** | `glassbox demo --scenario code --speed 1`, measured during the Write/Edit steps. |
+| **3D streaming** | `glassbox demo --scenario city --speed 1`, measured while the batches arrive and animate. |
+
+Report for each: resident memory after 10 s steady state and the peak, and average CPU % of one
+core over 30 s. On Windows, report the **private working set** (Task Manager's "Memory" column)
+as the headline number and the full working set alongside it: the full working set also counts
+shared pages such as mapped driver DLLs. Note the GPU, display resolution and scale factor, window
+size and the quality tier, since the viewport's cost scales with pixels.
+
+## Methodology per OS
+
+Use a release build (`cargo build --release`) and close other GPU-heavy apps.
+
+### Windows
+
+```powershell
+glassbox launch
+Start-Sleep 10
+# Private working set (Task Manager "Memory"), working set and private bytes (MB),
+# sampled once a second for 30 s:
+1..30 | ForEach-Object {
+  $p = Get-Process glassbox-app
+  $pws = (Get-Counter '\Process(glassbox-app)\Working Set - Private').CounterSamples[0].CookedValue
+  "{0:N1} MB private ws, {1:N1} MB ws, {2:N1} MB private bytes, cpu {3:N2}s" -f ($pws/1MB), ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB), $p.CPU
+  Start-Sleep 1
+}
+```
+
+Without a visible window: [`scripts/measure-ram.ps1`](../scripts/measure-ram.ps1) starts the app
+on a separate Windows desktop that is never displayed (it still renders with the real GPU driver,
+at the default 1280×760 size), samples the same three numbers, plays `glassbox demo` scenarios and
+stops the app. The results below were taken with it.
+
+`PrivateMemorySize64` is *private bytes* (committed private memory, resident or not), which is
+larger than the private working set. CPU %: the change in `$p.CPU` (seconds) over the interval,
+divided by the interval. Task Manager's "Details" tab (Memory (active private working set), CPU)
+is an acceptable cross-check; Windows Performance Recorder for deeper dives.
+
+### macOS
+
+```bash
+glassbox launch; sleep 10
+PID=$(pgrep -x glassbox-app)
+for i in $(seq 30); do ps -o rss=,%cpu= -p "$PID"; sleep 1; done   # RSS in KiB
+footprint "$PID"                                                    # physical footprint
+```
+
+Activity Monitor's "Memory" column is the physical footprint; prefer it over RSS for comparisons
+with other macOS apps.
+
+### Linux
+
+```bash
+glassbox launch; sleep 10
+PID=$(pgrep -x glassbox-app)
+pidstat -r -u -p "$PID" 1 30          # RSS and CPU per second (sysstat)
+grep -E 'VmRSS|VmHWM' /proc/$PID/status
+```
+
+Note the session type (X11 or Wayland) and the GPU driver.
+
+### Producers
+
+The hook's cost is per event; measure wall time per invocation:
+
+```bash
+echo '{"hook_event_name":"Stop","session_id":"x"}' > /tmp/stop.json
+hyperfine --warmup 5 'glassbox-hook < /tmp/stop.json'    # app running, and again with it closed
+```
+
+## Results
+
+**Measured on:** Windows 11, Intel integrated GPU + NVIDIA GeForce RTX 5060 Ti, release build
+(`cargo build --release`), GlassBox 0.1.0 with the current UI (including the system-font fallback),
+default settings (Medium quality), default 1280×760 window, with `scripts/measure-ram.ps1`. The
+OpenGL backend rendered on the NVIDIA GPU (`nvoglv64`). Each value is the last of the one-second
+samples in that phase; "peak" is the highest. CPU is % of one core over the phase.
+
+### App memory and CPU
+
+| Scenario (OpenGL, the default) | Private working set | Working set | Private bytes | CPU |
+|---|---|---|---|---|
+| Idle, 60 s after start | **44.3 MB** | 89.9 MB | 109.7 MB | 0.1% (the render loop sleeps) |
+| While the code demo streams (`--scenario code`) | **50.5 MB** (peak 51.3) | 96.8 MB | 119.1 MB | 7.0% |
+| After the code demo | **50.6 MB** | 96.8 MB | 111.3 MB | 0% |
+| While the 3D city streams (`--scenario city`, after the code demo) | **50.9 MB** (peak 51.0) | 97.4 MB | 115.6 MB | 6.5% |
+| After the city demo | **50.9 MB** | 97.4 MB | 115.6 MB | 0% |
+| While the full demo plays (`--scenario all`, fresh start) | **51.6 MB** (peak 51.8) | 98.0 MB | 110.8 MB | 12.7% |
+| After the full demo | **51.6 MB** | 98.0 MB | 110.8 MB | 0% |
+| After 20 full demo sessions back to back (`--speed 50`) | **55.8 MB** | 102.2 MB | 121.8 MB | 0% |
+| HUD mode (`--hud`), idle | **43.1 MB** | 88.6 MB | 96.0 MB | 0% |
+| HUD mode, while the city streams | **49.1 MB** | 95.2 MB | 126.2 MB | 5.9% |
+| HUD mode, after the city demo | **49.0 MB** | 95.1 MB | 126.2 MB | 0% |
+
+Earlier measurements, before the current UI and taken with a visible window, were 47.9 MB idle,
+51.0 MB after the full demo and 44.6 MB in HUD mode after the city demo.
+
+### Graphics backend and memory
+
+| Backend (Windows) | Private working set, idle | Working set, idle |
+|---|---|---|
+| OpenGL (default: `Auto` / `--graphics gl`) | **44.3 MB** | 89.9 MB |
+| Direct3D 12, all adapters (`--graphics native`) | 314.8 MB | 390.5 MB |
+| Direct3D 12, rendering on the NVIDIA adapter | 156.5 MB | not measured |
+| Vulkan (`WGPU_BACKEND=vulkan`), low-power preference | 256.5 MB | not measured |
+| Vulkan (`WGPU_BACKEND=vulkan`), high-performance preference | 113.7 MB | not measured |
+
+Why the difference: Direct3D 12 adapter enumeration loads the user-mode driver stack of every GPU
+in the machine, whichever one ends up rendering. On this hybrid machine the D3D12 process held
+`nvgpucomp64` (110 MB), `nvwgf2umx` (89 MB), `igc-default64` (81 MB) and `igd12um64xeh` (61 MB).
+OpenGL loads only the driver of the GPU that drives the window, so `Auto` uses OpenGL on Windows.
+
+The cost of OpenGL on Windows is HUD transparency: the swapchain is opaque, so HUD mode fades the
+whole window with a Win32 layered window (`SetLayeredWindowAttributes`, one alpha for the whole
+window, floored at 35%) instead of per-pixel transparency. `--graphics native` (or the
+**Graphics (next start)** setting) switches back to Direct3D 12 with per-pixel transparency. On
+macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling back to OpenGL).
+`WGPU_BACKEND` and `WGPU_POWER_PREF` override the setting.
+
+### Producers, viewport and binaries
+
+| Measurement | Result |
+|---|---|
+| Hook invocation (wall time, incl. process start) | ~10 ms |
+| 3D viewport with 100,000 boxes | one ~12 ms frame to upload the instances, then ~0.1 ms CPU and ~1 ms GPU per frame |
+| Idle CPU (app) | ~0 |
+
+| Release binary | Size |
+|---|---|
+| `glassbox-app` | 12.43 MB |
+| `glassbox` (CLI) | 1.53 MB |
+| `glassbox-mcp` | 763 KB |
+| `glassbox-proxy` | 448 KB |
+| `glassbox-hook` | 288 KB |
+
+### Not measured yet
+
+- macOS and Linux (the builds have not been run on real machines yet).
+- The Direct3D 12 single-adapter and Vulkan rows above are from before the current UI.

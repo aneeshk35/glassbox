@@ -1,0 +1,19 @@
+[package]
+name = "glassbox-hook"
+description = "GlassBox Claude Code hook: forwards hook payloads to the GlassBox app without ever blocking Claude."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glassbox-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+crossbeam-channel.workspace = true
+
+[lints]
+workspace = true

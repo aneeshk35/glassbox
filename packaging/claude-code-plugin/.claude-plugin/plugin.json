@@ -1,0 +1,13 @@
+{
+  "name": "glassbox",
+  "displayName": "GlassBox",
+  "version": "0.1.0",
+  "description": "Watch Claude Code work in the GlassBox app: live tool calls, streamed code, subagents, terminal output and 3D scenes. Requires the GlassBox binaries on PATH.",
+  "author": {
+    "name": "GlassBox contributors"
+  },
+  "homepage": "https://github.com/aneeshk35/glassbox",
+  "repository": "https://github.com/aneeshk35/glassbox",
+  "license": "MIT",
+  "keywords": ["visualization", "hooks", "observability", "3d"]
+}

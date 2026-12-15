@@ -1,0 +1,10 @@
+{"v":1,"src":"proxy","ts_ms":1765400000000,"server":"blender","dir":"server_to_client","pid":77,"payload":{"glassbox_proxy_event":"start","command":"uvx blender-mcp"}}
+{"v":1,"src":"proxy","ts_ms":1765400000010,"server":"blender","dir":"client_to_server","pid":77,"payload":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-ai","version":"0.1.0"}}}}
+{"v":1,"src":"proxy","ts_ms":1765400000050,"server":"blender","dir":"server_to_client","pid":77,"payload":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"BlenderMCP","version":"1.2.0"}}}}
+{"v":1,"src":"proxy","ts_ms":1765400000060,"server":"blender","dir":"client_to_server","pid":77,"payload":{"jsonrpc":"2.0","method":"notifications/initialized"}}
+{"v":1,"src":"proxy","ts_ms":1765400000070,"server":"blender","dir":"client_to_server","pid":77,"payload":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}
+{"v":1,"src":"proxy","ts_ms":1765400000090,"server":"blender","dir":"server_to_client","pid":77,"payload":{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get_scene_info"},{"name":"execute_blender_code"}]}}}
+{"v":1,"src":"proxy","ts_ms":1765400001000,"server":"blender","dir":"client_to_server","pid":77,"payload":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_blender_code","arguments":{"code":"import bpy\nbpy.ops.mesh.primitive_cube_add(size=2)\nbpy.context.object.name = 'Tower'\n"}}}}
+{"v":1,"src":"proxy","ts_ms":1765400001400,"server":"blender","dir":"server_to_client","pid":77,"payload":{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Code executed successfully"}],"isError":false}}}
+{"v":1,"src":"proxy","ts_ms":1765400002000,"server":"blender","dir":"server_to_client","pid":77,"payload":"Traceback (most recent call last): not json"}
+{"v":1,"src":"proxy","ts_ms":1765400003000,"server":"blender","dir":"server_to_client","pid":77,"payload":{"glassbox_proxy_event":"exit","code":0}}

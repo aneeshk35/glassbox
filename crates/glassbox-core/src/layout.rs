@@ -1,0 +1,675 @@
+//! Adaptive layout engine: window size → slots of panels.
+//!
+//! The central area of the window is divided into *slots*. Each slot shows one panel at a time
+//! and lists every panel it can show (the app draws them as tabs), so **every panel stays
+//! reachable at every window size**: a wide window gives each panel its own slot, a narrow one
+//! stacks them, and a tiny one puts them all behind tabs in a single slot.
+//!
+//! Guarantees of [`compute`]:
+//! * every slot rectangle lies within `[0, width] × [0, height]` and has a positive size;
+//! * slots never overlap (they are separated by [`GUTTER`] points);
+//! * each of [`PanelId::ALL`] appears in exactly one slot (when the area is non-degenerate);
+//! * the timeline strip, when shown, spans the full width under the slots;
+//! * degenerate sizes (zero, negative, NaN, infinite) produce an empty layout.
+//!
+//! The structure depends only on the window size and HUD mode (not on what data has arrived), so
+//! panels never jump around while Claude works; [`LayoutInput`]'s activity flags only shift
+//! space between panels that share a column.
+
+/// Window shape class (reported for diagnostics and hysteresis).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Orientation {
+    /// Landscape: panels side by side.
+    Horizontal,
+    /// Portrait: panels stacked.
+    Vertical,
+    /// ≥ 21:10: one more column.
+    Ultrawide,
+    /// Near-square or small: a grid, or tabs.
+    Compact,
+}
+
+/// Panels the layout places. The header and status bars are drawn by the app outside the laid-out
+/// area; the timeline is a strip, not a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PanelId {
+    Activity,
+    Code,
+    Viewport,
+    Terminal,
+    Files,
+    Timeline,
+}
+
+impl PanelId {
+    /// Every panel that lives in a slot, in tab order.
+    pub const ALL: [PanelId; 5] = [
+        PanelId::Activity,
+        PanelId::Code,
+        PanelId::Viewport,
+        PanelId::Terminal,
+        PanelId::Files,
+    ];
+
+    /// Short user-facing name.
+    pub fn title(self) -> &'static str {
+        match self {
+            PanelId::Activity => "Activity",
+            PanelId::Code => "Code",
+            PanelId::Viewport => "Scene",
+            PanelId::Terminal => "Terminal",
+            PanelId::Files => "Files",
+            PanelId::Timeline => "Timeline",
+        }
+    }
+}
+
+/// A rectangle in logical points, origin top-left.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    /// Creates a rectangle.
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+    /// x + w.
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    /// y + h.
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    /// w × h.
+    pub fn area(&self) -> f32 {
+        self.w * self.h
+    }
+    /// True when the interiors overlap (touching edges do not count).
+    pub fn intersects(&self, o: &Rect) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+}
+
+/// What the layout needs to know.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutInput {
+    /// Area available for panels and the timeline (logical points).
+    pub width: f32,
+    pub height: f32,
+    /// The 3D scene has objects.
+    pub scene_active: bool,
+    /// A file is being shown in the code panel.
+    pub code_active: bool,
+    /// Shell output exists.
+    pub terminal_active: bool,
+    /// HUD mode: no timeline, and the Code and Scene panels get the most room.
+    pub hud_mode: bool,
+}
+
+/// One region of the window: shows one of `panels` at a time (tabs when there are several).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    /// Where the slot is.
+    pub rect: Rect,
+    /// Panels this slot can show, in tab order (never empty).
+    pub panels: Vec<PanelId>,
+}
+
+/// Result of [`compute`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    /// Shape class used.
+    pub orientation: Orientation,
+    /// The slots.
+    pub slots: Vec<Slot>,
+    /// The timeline strip, if shown.
+    pub timeline: Option<Rect>,
+}
+
+impl Layout {
+    /// The slot that can show `id`.
+    pub fn slot_of(&self, id: PanelId) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.panels.contains(&id))
+    }
+
+    /// Rectangle of the slot that can show `id` (or the timeline strip).
+    pub fn rect(&self, id: PanelId) -> Option<Rect> {
+        if id == PanelId::Timeline {
+            return self.timeline;
+        }
+        self.slot_of(id).map(|s| s.rect)
+    }
+}
+
+/// Space between slots, in points.
+pub const GUTTER: f32 = 8.0;
+/// Height of the timeline strip.
+pub const TIMELINE_HEIGHT: f32 = 40.0;
+/// Below this height there is no timeline strip (the space goes to the panels).
+pub const TIMELINE_MIN_AREA_H: f32 = 220.0;
+/// Aspect-ratio band around each threshold inside which the previous orientation is kept.
+pub const HYSTERESIS: f32 = 0.06;
+/// Narrowest useful column.
+pub const MIN_COL_W: f32 = 290.0;
+/// Shortest useful row.
+pub const MIN_ROW_H: f32 = 150.0;
+
+/// Aspect (w/h) at or above which a window is ultrawide.
+const ULTRAWIDE_MIN: f32 = 2.1;
+/// Aspect at or above which a window is horizontal.
+const HORIZONTAL_MIN: f32 = 1.15;
+/// Aspect at or below which a window is vertical.
+const VERTICAL_MAX: f32 = 0.87;
+
+/// Position of an orientation on the aspect-ratio axis.
+fn rank(o: Orientation) -> u8 {
+    match o {
+        Orientation::Vertical => 0,
+        Orientation::Compact => 1,
+        Orientation::Horizontal => 2,
+        Orientation::Ultrawide => 3,
+    }
+}
+
+fn classify_aspect(aspect: f32) -> Orientation {
+    if aspect >= ULTRAWIDE_MIN {
+        Orientation::Ultrawide
+    } else if aspect >= HORIZONTAL_MIN {
+        Orientation::Horizontal
+    } else if aspect <= VERTICAL_MAX {
+        Orientation::Vertical
+    } else {
+        Orientation::Compact
+    }
+}
+
+/// Classifies a window shape, with hysteresis around thresholds when `previous` is given: a
+/// window keeps its previous orientation while its aspect ratio is within [`HYSTERESIS`] of the
+/// threshold separating it from an adjacent orientation.
+pub fn classify(width: f32, height: f32, previous: Option<Orientation>) -> Orientation {
+    let aspect = if height > 0.0 && width.is_finite() && height.is_finite() {
+        (width / height).max(0.0)
+    } else {
+        1.0
+    };
+    let base = classify_aspect(aspect);
+    let Some(prev) = previous else {
+        return base;
+    };
+    if prev == base {
+        return base;
+    }
+    let (lo, hi) = (rank(prev).min(rank(base)), rank(prev).max(rank(base)));
+    if hi - lo != 1 {
+        return base;
+    }
+    let threshold = match lo {
+        0 => VERTICAL_MAX,
+        1 => HORIZONTAL_MIN,
+        _ => ULTRAWIDE_MIN,
+    };
+    if (aspect - threshold).abs() < HYSTERESIS {
+        prev
+    } else {
+        base
+    }
+}
+
+/// How many tracks of at least `min` fit in `total` with gutters between them.
+fn fit(total: f32, min: f32) -> usize {
+    if total < min {
+        return if total > 0.0 { 1 } else { 0 };
+    }
+    // Truncation is the intent: whole tracks only.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = ((total + GUTTER) / (min + GUTTER)).floor() as usize;
+    n.max(1)
+}
+
+use PanelId::{Activity, Code, Files, Terminal, Viewport};
+
+/// A slot description before placement: panels and a size weight.
+type Track = (Vec<PanelId>, f32);
+
+fn t(panels: &[PanelId], weight: f32) -> Track {
+    (panels.to_vec(), weight)
+}
+
+/// Computes the layout for `input`.
+pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
+    let w = input.width;
+    let h = input.height;
+    let orientation = classify(w, h, previous);
+    let mut layout = Layout {
+        orientation,
+        slots: Vec::new(),
+        timeline: None,
+    };
+    if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 {
+        return layout;
+    }
+    let mut main = Rect::new(0.0, 0.0, w, h);
+    if !input.hud_mode && h >= TIMELINE_MIN_AREA_H && w >= 160.0 {
+        let main_h = h - TIMELINE_HEIGHT - GUTTER;
+        main = Rect::new(0.0, 0.0, w, main_h);
+        layout.timeline = Some(Rect::new(0.0, main_h + GUTTER, w, TIMELINE_HEIGHT));
+    }
+
+    let cols = fit(main.w, MIN_COL_W);
+    let rows = fit(main.h, MIN_ROW_H);
+
+    if input.hud_mode {
+        // Code and Scene first; the rest behind tabs.
+        let (a, b): (&[PanelId], &[PanelId]) = if input.scene_active {
+            (&[Code, Activity, Terminal, Files], &[Viewport])
+        } else {
+            (&[Code, Viewport, Files], &[Activity, Terminal])
+        };
+        let tracks = vec![t(a, 0.56), t(b, 0.44)];
+        if cols >= 2 && main.w >= main.h {
+            layout.slots = row_of(main, &tracks);
+        } else if rows >= 2 {
+            let mut tracks = tracks;
+            tracks.reverse();
+            layout.slots = column_of(main, &tracks);
+        } else {
+            layout.slots = vec![single(main)];
+        }
+        return finish(layout);
+    }
+
+    // Weights that shift with activity, inside a column.
+    let scene_w = if input.scene_active { 0.62 } else { 0.5 };
+    let term_w = 1.0 - scene_w;
+
+    layout.slots = if cols >= 5 && orientation == Orientation::Ultrawide && rows >= 2 {
+        // Files | Activity | Code | Scene over Terminal.
+        let mut out = row_of(
+            main,
+            &[
+                t(&[Files], 0.13),
+                t(&[Activity], 0.2),
+                t(&[Code], 0.33),
+                t(&[Viewport], 0.34),
+            ],
+        );
+        split_last_vertically(&mut out, &[t(&[Viewport], scene_w), t(&[Terminal], term_w)]);
+        out
+    } else if cols >= 4 && rows < 3 {
+        // Wide and short: a row of columns.
+        row_of(
+            main,
+            &[
+                t(&[Activity, Files], 0.22),
+                t(&[Code], 0.32),
+                t(&[Viewport], 0.26),
+                t(&[Terminal], 0.2),
+            ],
+        )
+    } else if cols >= 3 && orientation != Orientation::Vertical {
+        let mut out = row_of(
+            main,
+            &[
+                t(&[Activity, Files], 0.24),
+                t(&[Code], 0.4),
+                t(&[Viewport, Terminal], 0.36),
+            ],
+        );
+        if rows >= 3 {
+            split_last_vertically(
+                &mut out,
+                &[t(&[Viewport], scene_w), t(&[Terminal, Files], term_w)],
+            );
+            // Files moved next to the terminal: the activity column shows only the feed.
+            if let Some(first) = out.first_mut() {
+                first.panels = vec![Activity];
+            }
+        }
+        out
+    } else if rows >= 3 && (orientation == Orientation::Vertical || cols < 2) {
+        // Portrait: Scene / Code / feed (+ terminal beside it when there is room).
+        let mut out = column_of(
+            main,
+            &[
+                t(&[Viewport], 0.34),
+                t(&[Code], 0.36),
+                t(&[Activity, Terminal, Files], 0.3),
+            ],
+        );
+        if cols >= 2
+            && let Some(last) = out.pop()
+        {
+            out.extend(row_of(
+                last.rect,
+                &[t(&[Activity, Files], 0.5), t(&[Terminal], 0.5)],
+            ));
+        }
+        out
+    } else if cols >= 2 && rows >= 2 {
+        // Near-square: 2 × 2 grid.
+        let top = Rect::new(main.x, main.y, main.w, (main.h - GUTTER) * 0.56);
+        let bottom = Rect::new(
+            main.x,
+            top.bottom() + GUTTER,
+            main.w,
+            main.bottom() - (top.bottom() + GUTTER),
+        );
+        let mut out = row_of(top, &[t(&[Code], 0.55), t(&[Viewport], 0.45)]);
+        out.extend(row_of(
+            bottom,
+            &[t(&[Activity, Files], 0.55), t(&[Terminal], 0.45)],
+        ));
+        out
+    } else if cols >= 3 {
+        // Portrait-classified but wide enough for three columns (short window).
+        row_of(
+            main,
+            &[
+                t(&[Activity, Files], 0.3),
+                t(&[Code], 0.4),
+                t(&[Viewport, Terminal], 0.3),
+            ],
+        )
+    } else if cols >= 2 {
+        row_of(
+            main,
+            &[
+                t(&[Code, Viewport], 0.58),
+                t(&[Activity, Terminal, Files], 0.42),
+            ],
+        )
+    } else if rows >= 2 {
+        column_of(
+            main,
+            &[
+                t(&[Code, Viewport], 0.55),
+                t(&[Activity, Terminal, Files], 0.45),
+            ],
+        )
+    } else {
+        vec![single(main)]
+    };
+    finish(layout)
+}
+
+/// A single slot with every panel behind tabs.
+fn single(r: Rect) -> Slot {
+    Slot {
+        rect: r,
+        panels: vec![Code, Viewport, Activity, Terminal, Files],
+    }
+}
+
+/// Replaces the last slot by a vertical split of its rect.
+fn split_last_vertically(out: &mut Vec<Slot>, tracks: &[Track]) {
+    if let Some(last) = out.pop() {
+        out.extend(column_of(last.rect, tracks));
+    }
+}
+
+/// Drops degenerate slots (their panels move to a neighbour so nothing becomes unreachable).
+fn finish(mut layout: Layout) -> Layout {
+    let mut orphans = Vec::new();
+    layout.slots.retain(|s| {
+        let ok = s.rect.w >= 1.0 && s.rect.h >= 1.0 && s.rect.w.is_finite() && s.rect.h.is_finite();
+        if !ok {
+            orphans.extend(s.panels.iter().copied());
+        }
+        ok
+    });
+    if let Some(biggest) = layout
+        .slots
+        .iter_mut()
+        .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+    {
+        biggest.panels.extend(orphans);
+    }
+    layout
+}
+
+fn row_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
+    let sizes = distribute(r.w, tracks, MIN_COL_W);
+    let mut x = r.x;
+    let mut out = Vec::with_capacity(tracks.len());
+    for (k, ((panels, _), size)) in tracks.iter().zip(&sizes).enumerate() {
+        let w = if k + 1 == tracks.len() {
+            (r.right() - x).max(0.0)
+        } else {
+            *size
+        };
+        out.push(Slot {
+            rect: Rect::new(x, r.y, w, r.h),
+            panels: panels.clone(),
+        });
+        x += w + GUTTER;
+    }
+    out
+}
+
+fn column_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
+    let sizes = distribute(r.h, tracks, MIN_ROW_H);
+    let mut y = r.y;
+    let mut out = Vec::with_capacity(tracks.len());
+    for (k, ((panels, _), size)) in tracks.iter().zip(&sizes).enumerate() {
+        let h = if k + 1 == tracks.len() {
+            (r.bottom() - y).max(0.0)
+        } else {
+            *size
+        };
+        out.push(Slot {
+            rect: Rect::new(r.x, y, r.w, h),
+            panels: panels.clone(),
+        });
+        y += h + GUTTER;
+    }
+    out
+}
+
+/// Splits `total` (minus gutters) by weight, raising tracks below `min` to `min` when everything
+/// fits.
+fn distribute(total: f32, tracks: &[Track], min: f32) -> Vec<f32> {
+    let n = tracks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let avail = (total - GUTTER * (n as f32 - 1.0)).max(0.0);
+    let weights: Vec<f32> = tracks.iter().map(|(_, w)| w.max(0.0)).collect();
+    let wsum: f32 = weights.iter().sum::<f32>().max(f32::EPSILON);
+    let mut sizes: Vec<f32> = weights.iter().map(|w| avail * w / wsum).collect();
+    #[allow(clippy::cast_precision_loss)]
+    if min * n as f32 > avail {
+        return sizes;
+    }
+    let mut fixed = vec![false; n];
+    for _ in 0..n {
+        let mut changed = false;
+        for k in 0..n {
+            if !fixed[k] && sizes[k] < min {
+                fixed[k] = true;
+                sizes[k] = min;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        let fixed_sum: f32 = (0..n).filter(|k| fixed[*k]).map(|k| sizes[k]).sum();
+        let free_w: f32 = (0..n).filter(|k| !fixed[*k]).map(|k| weights[k]).sum();
+        let rest = (avail - fixed_sum).max(0.0);
+        for k in 0..n {
+            if !fixed[k] {
+                sizes[k] = if free_w > 0.0 {
+                    rest * weights[k] / free_w
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+    sizes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(w: f32, h: f32) -> LayoutInput {
+        LayoutInput {
+            width: w,
+            height: h,
+            scene_active: true,
+            code_active: true,
+            terminal_active: true,
+            hud_mode: false,
+        }
+    }
+
+    fn check(l: &Layout, w: f32, h: f32) {
+        let eps = 0.01;
+        let mut seen = Vec::new();
+        for s in &l.slots {
+            assert!(!s.panels.is_empty());
+            let r = s.rect;
+            assert!(r.w > 0.0 && r.h > 0.0, "{r:?} in {w}x{h}");
+            assert!(r.x >= -eps && r.y >= -eps, "{r:?} in {w}x{h}");
+            assert!(
+                r.right() <= w + eps && r.bottom() <= h + eps,
+                "{r:?} in {w}x{h}"
+            );
+            seen.extend(s.panels.iter().copied());
+        }
+        for (i, a) in l.slots.iter().enumerate() {
+            for b in &l.slots[i + 1..] {
+                assert!(
+                    !a.rect.intersects(&b.rect),
+                    "{a:?} overlaps {b:?} in {w}x{h}"
+                );
+            }
+            if let Some(t) = l.timeline {
+                assert!(!a.rect.intersects(&t), "slot overlaps timeline in {w}x{h}");
+            }
+        }
+        seen.sort();
+        let mut all = PanelId::ALL.to_vec();
+        all.sort();
+        assert_eq!(seen, all, "each panel exactly once in {w}x{h}: {l:?}");
+    }
+
+    #[test]
+    fn every_panel_reachable_at_every_size() {
+        let mut sizes = Vec::new();
+        for w in (20..=4000).step_by(37) {
+            for h in (20..=2600).step_by(41) {
+                #[allow(clippy::cast_precision_loss)]
+                sizes.push((w as f32, h as f32));
+            }
+        }
+        for (w, h) in sizes {
+            for hud in [false, true] {
+                for scene in [false, true] {
+                    let mut i = input(w, h);
+                    i.hud_mode = hud;
+                    i.scene_active = scene;
+                    let l = compute(&i, None);
+                    check(&l, w, h);
+                    if hud {
+                        assert!(l.timeline.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_sizes_are_empty() {
+        for (w, h) in [
+            (0.0, 100.0),
+            (100.0, 0.0),
+            (-5.0, 10.0),
+            (f32::NAN, 10.0),
+            (10.0, f32::INFINITY),
+        ] {
+            let l = compute(&input(w, h), None);
+            assert!(l.slots.is_empty() && l.timeline.is_none(), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn desktop_gets_three_columns_and_timeline() {
+        let l = compute(&input(1424.0, 800.0), None);
+        assert_eq!(l.orientation, Orientation::Horizontal);
+        assert!(l.timeline.is_some());
+        let code = l.rect(Code).expect("code");
+        let act = l.rect(Activity).expect("activity");
+        let scene = l.rect(Viewport).expect("scene");
+        assert!(act.x < code.x && code.x < scene.x);
+        assert!(l.slot_of(Terminal).expect("terminal").rect.y > scene.y);
+    }
+
+    #[test]
+    fn wide_short_window_uses_columns_not_tabs() {
+        let l = compute(&input(1600.0, 290.0), None);
+        assert!(l.slots.len() >= 4, "{l:?}");
+        assert_eq!(l.slot_of(Code).expect("code").panels, vec![Code]);
+    }
+
+    #[test]
+    fn narrow_window_stacks_with_tabs() {
+        let l = compute(&input(360.0, 820.0), None);
+        assert_eq!(l.orientation, Orientation::Vertical);
+        assert!(l.slots.len() >= 2);
+        assert!(l.slots.iter().all(|s| s.rect.w == 360.0));
+    }
+
+    #[test]
+    fn tiny_window_is_one_tabbed_slot() {
+        let l = compute(&input(200.0, 120.0), None);
+        assert_eq!(l.slots.len(), 1);
+        assert_eq!(l.slots[0].panels.len(), 5);
+        assert!(l.timeline.is_none());
+    }
+
+    #[test]
+    fn ultrawide_has_files_column() {
+        let l = compute(&input(3400.0, 1300.0), None);
+        assert_eq!(l.orientation, Orientation::Ultrawide);
+        assert_eq!(l.slot_of(Files).expect("files").panels, vec![Files]);
+    }
+
+    #[test]
+    fn hysteresis_keeps_orientation_near_threshold() {
+        assert_eq!(classify(1150.0, 1000.0, None), Orientation::Horizontal);
+        assert_eq!(
+            classify(1140.0, 1000.0, Some(Orientation::Horizontal)),
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            classify(1140.0, 1000.0, Some(Orientation::Compact)),
+            Orientation::Compact
+        );
+        assert_eq!(classify(900.0, 1000.0, None), Orientation::Compact);
+        assert_eq!(
+            classify(500.0, 1000.0, Some(Orientation::Horizontal)),
+            Orientation::Vertical
+        );
+    }
+
+    #[test]
+    fn structure_does_not_depend_on_activity() {
+        let mut a = input(1424.0, 800.0);
+        let b = compute(&a, None);
+        a.scene_active = false;
+        a.terminal_active = false;
+        a.code_active = false;
+        let c = compute(&a, None);
+        let panels = |l: &Layout| l.slots.iter().map(|s| s.panels.clone()).collect::<Vec<_>>();
+        assert_eq!(panels(&b), panels(&c));
+    }
+}

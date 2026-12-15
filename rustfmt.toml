@@ -1,0 +1,2 @@
+# Keep rustfmt's defaults; only pin the edition so standalone `rustfmt` matches `cargo fmt`.
+edition = "2024"

@@ -1,0 +1,309 @@
+//! Slot chrome: the card around each layout slot, its title row (a title, or tabs when the slot
+//! holds several panels) and which tab is showing.
+//!
+//! Tab choice: a tab the user clicked stays; otherwise the slot follows the action (the panel
+//! that changed most recently), switching at most every [`MIN_DWELL_MS`] so it never flickers.
+//! Background tabs that changed since they were last shown carry a dot.
+
+use std::collections::HashMap;
+
+use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
+use glassbox_core::layout::{PanelId, Slot};
+use glassbox_core::model::Model;
+
+use crate::theme;
+
+/// Shortest time an automatically chosen tab stays before following newer activity.
+pub const MIN_DWELL_MS: u64 = 1500;
+
+/// A cheap fingerprint of each panel's data, so changes can be noticed without diffing.
+pub fn signature(model: &Model, id: PanelId) -> u64 {
+    match id {
+        PanelId::Activity => {
+            model.tool_calls().len() as u64 * 1_000_003
+                + model.transcript().len() as u64 * 7_919
+                + model.tool_calls().iter().filter(|t| t.ok.is_some()).count() as u64
+        }
+        PanelId::Code | PanelId::Files => model
+            .focus_file()
+            .map_or(0, |f| f.last_change_seq * 31 + f.revision)
+            .wrapping_add(model.files().len() as u64 * 1_000_003),
+        PanelId::Viewport => model.scene().revision(),
+        PanelId::Terminal => {
+            model.terminal().back().map_or(0, |t| {
+                (t.stdout.len() + t.stderr.len()) as u64 + u64::from(t.ended_ms.is_some())
+            }) + model.terminal().len() as u64 * 1_000_003
+        }
+        PanelId::Timeline => model.last_seq(),
+    }
+}
+
+/// Per-panel change tracking and per-slot tab choices.
+#[derive(Default)]
+pub struct Tabs {
+    /// Latest signature and when it changed (event clock, ms).
+    sig: HashMap<PanelId, (u64, u64)>,
+    /// Signature when the panel was last on screen.
+    seen: HashMap<PanelId, u64>,
+    /// Tabs the user picked, keyed by the slot's panel list.
+    user: HashMap<Vec<PanelId>, PanelId>,
+    /// Automatic choice per slot and when it was made.
+    auto: HashMap<Vec<PanelId>, (PanelId, u64)>,
+}
+
+impl Tabs {
+    /// Forgets everything (after a reset).
+    pub fn reset(&mut self) {
+        *self = Tabs::default();
+    }
+
+    /// Records the current signatures. Call once per frame before choosing tabs.
+    pub fn observe(&mut self, model: &Model, now_ms: u64) {
+        for id in PanelId::ALL {
+            let s = signature(model, id);
+            match self.sig.get_mut(&id) {
+                Some((old, at)) if *old != s => {
+                    *old = s;
+                    *at = now_ms;
+                }
+                Some(_) => {}
+                None => {
+                    // First sight: nothing is "new" yet.
+                    self.sig.insert(id, (s, 0));
+                    self.seen.insert(id, s);
+                }
+            }
+        }
+    }
+
+    fn changed_at(&self, id: PanelId) -> u64 {
+        self.sig.get(&id).map_or(0, |(_, t)| *t)
+    }
+
+    /// True if `id` changed since it was last shown.
+    pub fn unseen(&self, id: PanelId) -> bool {
+        match (self.sig.get(&id), self.seen.get(&id)) {
+            (Some((s, _)), Some(seen)) => s != seen,
+            _ => false,
+        }
+    }
+
+    /// The panel `slot` shows this frame.
+    pub fn active(&mut self, slot: &Slot, now_ms: u64) -> PanelId {
+        let first = slot.panels.first().copied().unwrap_or(PanelId::Code);
+        if slot.panels.len() <= 1 {
+            return first;
+        }
+        if let Some(p) = self.user.get(&slot.panels)
+            && slot.panels.contains(p)
+        {
+            return *p;
+        }
+        // Freshest panel; ties keep tab order.
+        let mut best = first;
+        let mut best_t = self.changed_at(first);
+        for p in &slot.panels {
+            let t = self.changed_at(*p);
+            if t > best_t {
+                best = *p;
+                best_t = t;
+            }
+        }
+        match self.auto.get(&slot.panels).copied() {
+            Some((cur, since)) if cur != best && now_ms.saturating_sub(since) < MIN_DWELL_MS => cur,
+            Some((cur, _)) if cur == best => cur,
+            _ => {
+                self.auto.insert(slot.panels.clone(), (best, now_ms));
+                best
+            }
+        }
+    }
+
+    /// The user picked `id` in `slot`.
+    pub fn pick(&mut self, slot: &Slot, id: PanelId) {
+        self.user.insert(slot.panels.clone(), id);
+    }
+
+    /// `id` was drawn this frame.
+    pub fn mark_seen(&mut self, id: PanelId) {
+        if let Some((s, _)) = self.sig.get(&id) {
+            self.seen.insert(id, *s);
+        }
+    }
+}
+
+/// Result of [`slot_frame`].
+pub struct SlotChrome {
+    /// Area for the panel's content (below the title row).
+    pub content: Rect,
+    /// Free part of the title row, right of the title/tabs: for the panel's meta text and
+    /// controls (right-aligned).
+    pub bar: Rect,
+    /// A tab the user clicked.
+    pub clicked: Option<PanelId>,
+}
+
+/// Paints the card and title row of a slot showing `active`.
+pub fn slot_frame(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    slot: &Slot,
+    active: PanelId,
+    tabs: &Tabs,
+    opacity: f32,
+) -> SlotChrome {
+    let painter = ui.painter_at(rect);
+    theme::card(&painter, rect, opacity);
+    let title_h = theme::TITLE_H.min(rect.height());
+    let title = Rect::from_min_size(rect.min, vec2(rect.width(), title_h));
+    let content = Rect::from_min_max(pos2(rect.min.x, title.max.y), rect.max);
+    let mut clicked = None;
+    if title.width() < 24.0 || title.height() < 12.0 {
+        return SlotChrome {
+            content,
+            bar: Rect::NOTHING,
+            clicked,
+        };
+    }
+    theme::hairline_below(&painter, title, opacity);
+    let inner = title.shrink2(vec2(theme::PAD - 2.0, 0.0));
+    let clip = painter.with_clip_rect(title.intersect(painter.clip_rect()));
+
+    let mut x = inner.min.x;
+    if slot.panels.len() <= 1 {
+        let g = clip.text(
+            pos2(x + 2.0, title.center().y),
+            egui::Align2::LEFT_CENTER,
+            theme::panel_icon(active),
+            theme::icon_font(),
+            theme::panel_color(active),
+        );
+        let t = clip.text(
+            g.right_center() + vec2(7.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            active.title(),
+            theme::title(),
+            theme::TEXT,
+        );
+        x = t.max.x;
+    } else {
+        // Full tabs if they fit in ~70% of the row, else icon-only tabs.
+        let full_w: f32 = slot
+            .panels
+            .iter()
+            .map(|p| tab_width(&clip, *p, true))
+            .sum::<f32>();
+        let labels = full_w <= inner.width() * 0.72;
+        for p in &slot.panels {
+            let w = tab_width(&clip, *p, labels);
+            let r = Rect::from_min_size(pos2(x, title.min.y + 4.0), vec2(w, title_h - 8.0));
+            if r.max.x > inner.max.x {
+                break;
+            }
+            let id = ui
+                .scope_id()
+                .with(("slot_tab", slot.panels.first().copied(), *p));
+            let resp = ui.interact(r, id, Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, *p == active, p.title())
+            });
+            let resp = if labels {
+                resp
+            } else {
+                resp.on_hover_text(p.title())
+            };
+            let is_active = *p == active;
+            if resp.hovered() && !is_active {
+                clip.rect_filled(
+                    r,
+                    CornerRadius::same(theme::CONTROL_ROUNDING),
+                    theme::SURFACE_3,
+                );
+            }
+            let color = theme::panel_color(*p);
+            let (icon_c, text_c) = if is_active {
+                (color, theme::TEXT)
+            } else {
+                (theme::FAINT, theme::DIM)
+            };
+            let ig = clip.text(
+                pos2(r.min.x + 8.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                theme::panel_icon(*p),
+                theme::icon_font(),
+                icon_c,
+            );
+            if labels {
+                clip.text(
+                    ig.right_center() + vec2(6.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    p.title(),
+                    theme::body(),
+                    text_c,
+                );
+            }
+            if is_active {
+                clip.line_segment(
+                    [
+                        pos2(r.min.x + 6.0, title.max.y - 1.5),
+                        pos2(r.max.x - 6.0, title.max.y - 1.5),
+                    ],
+                    Stroke::new(2.0, color),
+                );
+            } else if tabs.unseen(*p) {
+                clip.circle_filled(ig.right_top() + vec2(1.0, 2.0), 3.0, color);
+                clip.circle_stroke(
+                    ig.right_top() + vec2(1.0, 2.0),
+                    3.0,
+                    Stroke::new(1.5, theme::with_opacity(theme::PANEL, opacity)),
+                );
+            }
+            if resp.clicked() {
+                clicked = Some(*p);
+            }
+            x = r.max.x + 2.0;
+        }
+    }
+    let bar = Rect::from_min_max(
+        pos2((x + 10.0).min(inner.max.x), title.min.y),
+        pos2(inner.max.x, title.max.y),
+    );
+    SlotChrome {
+        content,
+        bar,
+        clicked,
+    }
+}
+
+fn tab_width(painter: &egui::Painter, p: PanelId, label: bool) -> f32 {
+    if label {
+        painter
+            .layout_no_wrap(p.title().to_owned(), theme::body(), Color32::WHITE)
+            .size()
+            .x
+            + 16.0
+            + 22.0
+    } else {
+        34.0
+    }
+}
+
+/// Paints right-aligned meta text in a slot's bar; returns the x where it starts (so controls can
+/// be placed left of it), or `bar.max.x` if it did not fit.
+pub fn bar_meta(ui: &egui::Ui, bar: Rect, right_x: f32, text: &str, color: Color32) -> f32 {
+    if bar.width() < 30.0 || text.is_empty() {
+        return right_x;
+    }
+    let painter = ui.painter_at(bar);
+    let g = painter.layout_no_wrap(text.to_owned(), theme::caption(), color);
+    let w = g.size().x;
+    if right_x - w < bar.min.x {
+        return right_x;
+    }
+    painter.galley(
+        pos2(right_x - w, bar.center().y - g.size().y / 2.0),
+        g,
+        color,
+    );
+    right_x - w - 10.0
+}

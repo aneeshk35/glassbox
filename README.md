@@ -1,0 +1,545 @@
+# GlassBox
+
+**Watch Claude work, live.** GlassBox is a small native app that shows what Claude is doing while
+it does it: every tool call, the code it writes (replayed with a typing animation), the commands
+it runs and their output, its subagents, the files it touches, and 3D scenes it builds block by
+block. It works with **Claude Code** (through hooks) and **Claude Desktop** (through a GlassBox
+MCP server and an optional MCP proxy).
+
+- Native Rust + egui + wgpu. No Electron, no web view inside the app, small memory footprint.
+- Everything stays on your machine. No accounts, no telemetry, no LLM or API calls.
+- Never slows Claude down: producers drop events rather than wait for the app.
+
+What the window shows:
+
+- **Activity feed**: prompts, tool calls with their inputs and results, subagents and their tool
+  calls, notifications, and status notes.
+- **Code panel**: the file Claude is writing or editing, syntax-highlighted and replayed with a
+  typing animation; after an `Edit` the whole file is shown.
+- **Terminal panel**: `Bash` commands with their stdout and stderr.
+- **Files panel**: the files a session touched; pick one to show it in the code panel.
+- **3D viewport**: scenes built with the `scene_apply` tool, rising block by block, with orbit,
+  zoom and click-to-select.
+- **Timeline**: scrub back through the session and return to live.
+- **HUD mode**: a translucent, click-through overlay you can keep on top of your editor.
+
+The layout adapts to whatever window you give it: full screen, windowed, landscape or portrait,
+large or small. (The panel arrangement is being redesigned, so this README describes features,
+not exact positions.)
+
+## Contents
+
+- [What you can see](#what-you-can-see)
+- [The window](#the-window)
+- [Honest limitations](#honest-limitations)
+- [Platform status](#platform-status)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Using with Claude Code](#using-with-claude-code)
+- [Using with Claude Desktop](#using-with-claude-desktop)
+- [Wrapping other MCP servers](#wrapping-other-mcp-servers)
+- [Hotkeys](#hotkeys)
+- [Settings and graphics backend](#settings-and-graphics-backend)
+- [Live preview security model](#live-preview-security-model)
+- [Optional usage meter](#optional-usage-meter)
+- [Performance and RAM](#performance-and-ram)
+- [Privacy](#privacy)
+- [Troubleshooting](#troubleshooting)
+- [Building from source](#building-from-source)
+- [Project layout](#project-layout)
+- [License](#license)
+
+## What you can see
+
+GlassBox has three ways in. Which one applies decides what is visible:
+
+| | Claude Code (hooks) | Claude Desktop + GlassBox tools | Claude Desktop + wrapped MCP servers |
+|---|---|---|---|
+| How it connects | `glassbox-hook`, run by Claude Code on each event | `glassbox-mcp`, an MCP server Claude can call | `glassbox-proxy` between Claude Desktop and another MCP server |
+| Your prompts | Yes | No | No |
+| Claude's reply text | Yes, at the end of each turn (or as it displays, with `--stream-text`) | No | No |
+| Tool calls (name, input, result) | All tools: Read, Write, Edit, Bash, Grep, MCP tools... | Only GlassBox's own tools | Only that server's tools |
+| Code being written | Yes, every Write/Edit (whole file shown after edits) | When Claude calls `code_show` / `preview_write` | Only if the server's arguments contain it |
+| Shell commands and output | Yes (Bash input, stdout, stderr) | No | No |
+| Subagents | Yes (start, stop, their tool calls) | No | No |
+| 3D scenes | When Claude calls GlassBox's `scene_apply` (the GlassBox MCP server is registered with Claude Code too) | When Claude calls `scene_apply` | No geometry (e.g. Blender MCP sends Python code, which is shown as code) |
+| Live web preview | Via `preview_write` | Via `preview_write` | No |
+| Session start / end | Yes | Start on the first tool call; no end event | Server start / exit |
+| Extra tokens spent | **None** (passive) | Yes: tool calls are Claude output | **None** (passive) |
+
+## The window
+
+Five panels: **Activity** (prompts, replies and every tool call, newest first), **Code** (the file
+being written, typed out live, with its edits highlighted), **Scene** (the 3D view), **Terminal**
+(shell commands and their output) and **Files** (everything touched, with line counts and the last
+diff). A timeline along the bottom scrubs back through the session; drag it to replay, or click
+the right end to go back to live.
+
+The layout adapts to the window's shape and size, so any window works: fullscreen, a tall strip at
+the side of the screen, a wide band along the bottom, a small corner window or a 4K monitor at
+200%. Wide windows show the panels side by side, tall ones stack them, and when there is no room
+for all five, panels share a slot as tabs. Every panel stays reachable at every size. A tab you
+pick stays put; otherwise a slot follows whichever of its panels changed last, and a dot marks a
+tab with news you have not seen. The header folds its buttons into a menu (**⋯**) on narrow
+windows, and the status bar drops items as the window narrows. Warnings and errors also show as
+toasts, so they are not missed when the status bar is hidden.
+
+Text in any script is shown: characters the bundled fonts lack (Chinese, Japanese, Korean,
+Arabic, Devanagari...) are drawn with a matching system font, looked up when first needed.
+
+## Honest limitations
+
+- **MCP servers only see their own tool calls.** In Claude Desktop, GlassBox cannot see your
+  conversation, Claude's prose, or calls to other servers, unless those servers are wrapped with
+  the proxy, and then it sees only their JSON-RPC traffic.
+- **Tool-call arguments arrive complete.** Neither hooks nor MCP stream a file while Claude is
+  generating it. The typing animation in the code panel is a fast replay of the finished content,
+  not a live view of token generation.
+- **Claude Desktop chat prose is invisible.** There is no hook or API for it.
+- **Scene data via tools costs output tokens.** `scene_apply`, `code_show`, `preview_write` and
+  `status_note` are real tool calls: Claude writes their arguments as output tokens. The scene
+  schema is compact on purpose (an `array` op places thousands of blocks in one call), but it is
+  not free. The passive modes (hooks, proxy) cost zero tokens.
+- **Cowork is not supported.**
+- **Blender MCP (and similar) sends Python, not geometry.** When wrapped, GlassBox shows the
+  script Claude sent and the server's reply; it cannot render the Blender scene.
+- **Hooks see Claude Code only.** Other agents and IDE integrations that do not run Claude Code
+  hooks are invisible.
+- Claude Desktop must be fully restarted after its config changes.
+- **The MCP server starts the app only once.** On its first tool call `glassbox-mcp` starts the
+  app if it is not running. If you quit the app later in the same Claude Desktop session, it is
+  not restarted; run `glassbox launch`. The scene built so far is kept by the server and replayed
+  on the next GlassBox tool call after the app is back.
+- **HUD transparency depends on the graphics backend.** With the default OpenGL backend on
+  Windows the whole HUD window fades (a Win32 layered window), instead of only the panel
+  backgrounds. Forcing OpenGL on Linux gives no HUD transparency at all. See
+  [Settings and graphics backend](#settings-and-graphics-backend).
+
+## Platform status
+
+- **Windows 11:** built and tested (the full test suite passes, clippy is clean) and run on a real
+  machine: the demo end to end and the RAM measurements below.
+- **macOS and Linux:** the code has platform-specific paths for both (Unix sockets, Metal/Vulkan,
+  `.app`/`.dmg` and `.tar.gz` packaging, `install.sh`), and CI is set up to build and test on
+  `macos-latest` and `ubuntu-latest`, but they **have not yet been compiled or run on real
+  machines** by the authors. Expect rough edges there, and please report them.
+
+## Install
+
+All installers are per-user and need no administrator rights. Each one copies the five binaries
+(`glassbox`, `glassbox-app`, `glassbox-mcp`, `glassbox-proxy`, `glassbox-hook`) into one
+directory and then runs `glassbox install`, which registers GlassBox with Claude Desktop and
+Claude Code. Every config file it edits is backed up first, next to the original, as
+`<file>.glassbox-backup-<unix-ms>`.
+
+### Windows
+
+Download `GlassBox-<version>-windows-x64.zip` from the releases page, extract it, and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddToPath
+```
+
+Binaries go to `%LOCALAPPDATA%\Programs\GlassBox\bin` (change with `-InstallDir <dir>`). Options:
+`-DesktopOnly`, `-CodeOnly`, `-NoHooks`, `-SkipConfigure` (copy the binaries only). Without
+`-AddToPath` the `glassbox` command is not on your `PATH`; the installer prints the full path to
+use instead. The installer does not create a Start menu entry: start the app with
+`glassbox launch` (or run `glassbox-app.exe` from the install directory). To remove:
+`.\uninstall.ps1` (add `-RemoveData` to also delete `%LOCALAPPDATA%\GlassBox`, the preview
+sandbox and settings; `-KeepConfig` leaves the Claude configs untouched; pass the same
+`-InstallDir` if you used one).
+
+### macOS
+
+Download `GlassBox-<version>-macos-universal.dmg` (Apple Silicon and Intel), open it and run the
+installer from Terminal:
+
+```bash
+/Volumes/GlassBox*/install.sh
+```
+
+It copies `GlassBox.app` to `~/Applications`, links the command-line tools into `~/.local/bin`
+and connects Claude. You can also drag `GlassBox.app` to Applications yourself and then run
+`install.sh`. The app is ad-hoc signed but **not notarized**; if macOS refuses to open it, use
+right-click > Open once, or `xattr -dr com.apple.quarantine ~/Applications/GlassBox.app`.
+`install.sh` options: `--desktop-only`, `--code-only`, `--no-hooks`, `--skip-configure`,
+`--bin-dir DIR`, `--app-dir DIR`. If `~/.local/bin` is not on your `PATH`, the installer says so
+and prints the line to add. To remove: `uninstall.sh` (`--remove-data` also deletes the data
+directory, `--keep-config` leaves the Claude configs untouched).
+
+### Linux
+
+```bash
+tar xzf GlassBox-<version>-linux-x64.tar.gz
+./GlassBox-<version>-linux-x64/install.sh
+```
+
+Binaries go to `~/.local/bin` and a desktop entry is added (same options as on macOS; uninstall
+with `uninstall.sh`). Global hotkeys need an X11 session
+(they are unavailable under pure Wayland). Claude Desktop has no official Linux build; the
+Claude Code integration works fully.
+
+### From source
+
+Requires Rust 1.95 or newer ([rustup.rs](https://rustup.rs)).
+
+```bash
+git clone https://github.com/aneeshk35/glassbox && cd glassbox
+./scripts/install.sh --from-source            # macOS / Linux
+```
+
+```powershell
+.\scripts\install.ps1 -FromSource -AddToPath  # Windows
+```
+
+### Claude Desktop extension (.mcpb)
+
+`glassbox-<version>-macos.mcpb` / `glassbox-<version>-windows.mcpb` install **only the GlassBox MCP
+server** into Claude Desktop (double-click, or Settings > Extensions). They do not include the app,
+the Claude Code hook or the proxy. Install those with the main installer above. The app is not
+next to an extension-installed server, so to start it on demand the server looks for
+`glassbox-app` in this order: `GLASSBOX_APP` (the executable or its directory), the absolute
+entries of `PATH`, then the default install locations (`%LOCALAPPDATA%\Programs\GlassBox\bin`;
+`~/Applications/GlassBox.app` and `/Applications/GlassBox.app`; `~/.local/bin`). If you installed
+the app somewhere else (for example with `-InstallDir`), start it yourself with
+`glassbox launch` (macOS: or open `GlassBox.app`; Linux has no `.mcpb`), or make `GLASSBOX_APP`
+visible to Claude Desktop (on Windows, a user environment variable, then restart Claude Desktop).
+The extension has no settings of its own for this. Do not install the extension and run
+`glassbox install --desktop` as well: Claude Desktop would then list two GlassBox servers.
+
+### Claude Code plugin
+
+As an alternative to `glassbox install --code`, the repository is a Claude Code plugin
+marketplace:
+
+```bash
+claude plugin marketplace add aneeshk35/glassbox
+claude plugin install glassbox@glassbox
+```
+
+The plugin registers the hooks and the MCP server by bare name, so `glassbox-hook` and
+`glassbox-mcp` must be on the `PATH` that Claude Code sees. Install the binaries first **without**
+connecting Claude Code, because the installers run `glassbox install`, which adds the same hooks:
+
+- Windows: `install.ps1 -AddToPath -DesktopOnly` (or `-SkipConfigure` if you do not use Claude
+  Desktop).
+- macOS / Linux: `install.sh --desktop-only` (or `--skip-configure`), and make sure `~/.local/bin`
+  is on your `PATH`.
+
+Use the plugin **or** `glassbox install --code`, not both, or every event is forwarded twice
+(`glassbox uninstall --code` removes the latter).
+
+## Quick start
+
+```bash
+glassbox demo
+```
+
+starts the app (if it is not running) and plays a scripted session: a Claude Code session with an
+Explore subagent writes a landing page, edits it and runs its tests while a small city rises in
+the 3D viewport. Options: `--scenario all|code|city|agents`, `--speed 2`, `--preview` (also opens
+the landing page in the live preview), `--no-launch`, `--print` (write the events to stdout as
+NDJSON instead of sending them; no app needed).
+
+Then check your setup:
+
+```bash
+glassbox doctor
+```
+
+## Using with Claude Code
+
+`glassbox install --code` does two things:
+
+1. **Hooks.** It adds a GlassBox hook to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`)
+   for `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+   `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `Notification` and `Stop`. Claude's reply
+   text arrives with `Stop` at the end of each turn. To stream it as it displays, add
+   `--stream-text`, which also registers `MessageDisplay`. That is opt-in because Claude Code holds
+   each displayed batch until that hook returns. Each hook is `async` (Claude never waits for it), has a 5 s timeout, and
+   `glassbox-hook` itself gives up after 150 ms (`GLASSBOX_HOOK_TIMEOUT_MS`). Existing hooks from
+   other tools are left untouched. The hooks use Claude Code's *exec form* (`"args": []`), so
+   the absolute path to `glassbox-hook` is run directly, with no shell and no quoting issues,
+   even when it contains spaces.
+2. **MCP tools.** If `claude` is on your `PATH`, it runs
+   `claude mcp add --scope user glassbox -- <path to glassbox-mcp>` so Claude Code can also call
+   `scene_apply` and friends; otherwise it prints that command for you. GlassBox never edits
+   `~/.claude.json` directly.
+
+Hooks apply to sessions started after installing. Use `--no-hooks` to register only the tools.
+
+## Using with Claude Desktop
+
+`glassbox install --desktop` adds this to every Claude Desktop config it finds
+(`claude_desktop_config.json`; on Windows this includes the Microsoft Store / MSIX location):
+
+```json
+"mcpServers": {
+  "glassbox": { "command": "<absolute path to glassbox-mcp>", "args": [], "env": {} }
+}
+```
+
+Fully quit and restart Claude Desktop. Claude then has four tools:
+
+| Tool | What it does |
+|---|---|
+| `scene_apply` | Build a 3D scene with a batch of ops (boxes, extrusions, cylinders, arrays of thousands of instances, lights, camera). See [docs/SCENE_API.md](docs/SCENE_API.md). |
+| `code_show` | Stream a file into the code panel (display only). |
+| `preview_write` | Write HTML/CSS/JS into a private sandbox folder and show it live in your browser. |
+| `status_note` | Show a one-line status in the HUD. |
+
+Ask for it in plain words: *"Build me a small city in GlassBox"*, *"Show the code in GlassBox as
+you write it"*, *"Make a landing page and preview it in GlassBox"*. If the app is not running at
+the server's first tool call, the MCP server starts it (once per server process; set
+`GLASSBOX_AUTOLAUNCH=0` in the server's `env` to disable). The server keeps its own copy of the
+scene, so a scene built while the app was closed appears on the next tool call after it starts.
+
+## Wrapping other MCP servers
+
+To see the traffic of your other Claude Desktop MCP servers, route them through `glassbox-proxy`:
+
+```bash
+glassbox list                 # servers per config file and whether they are wrapped
+glassbox wrap blender         # or: glassbox wrap --all
+glassbox unwrap --all         # restore the original commands
+```
+
+`wrap` rewrites a server entry from `{"command": "uvx", "args": ["blender-mcp"]}` to
+`{"command": "<glassbox-proxy>", "args": ["--name", "blender", "--", "uvx", "blender-mcp"]}`,
+keeping `env` and every other field. The proxy passes bytes through unchanged and mirrors each
+JSON-RPC line to GlassBox. Remote (URL) servers cannot be proxied and are skipped, as are
+GlassBox's own server and servers that are already wrapped. Set `GLASSBOX_PROXY_MIRROR=0` to
+turn mirroring off without unwrapping. All of `install`, `uninstall`, `wrap` and `unwrap` accept
+`--dry-run` to print the change as a unified diff; `wrap`, `unwrap` and `list` accept
+`--config <path>` to work on one specific `claude_desktop_config.json`. Every `glassbox` command
+also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are not next to
+`glassbox` itself.
+
+## Hotkeys
+
+| Keys | Action |
+|---|---|
+| Ctrl+Alt+G | Pin the window on top / unpin |
+| Ctrl+Alt+H | Toggle HUD mode (translucent, click-through) |
+| Ctrl+Alt+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
+| Ctrl+Alt+R | Reset (clear sessions and the scene) |
+| F11 | Fullscreen on / off (only while GlassBox has focus; Esc also leaves fullscreen) |
+
+The hotkeys are global, so they work while Claude Desktop or your editor has focus. On macOS use
+the same keys with Ctrl and Option. On Linux they need X11. If another app already owns a
+combination, that hotkey is skipped and the status bar says so.
+
+## Settings and graphics backend
+
+The app's settings are: 3D quality (Low, Medium, High), always-on-top, start in HUD mode, HUD
+opacity, reading edited files from disk to show them in full (up to 2 MiB), following the newest
+file in the code panel, the optional usage receiver, and **Graphics (next start)**. They are
+saved to `settings.json` in the data directory (see [Privacy](#privacy)).
+
+`glassbox-app` also accepts command-line flags, which override the saved settings for that run:
+`--hud`, `--pinned`, `--quality low|medium|high` and `--graphics auto|gl|native`.
+
+| Graphics setting | Windows | macOS | Linux |
+|---|---|---|---|
+| **Auto** (default) | OpenGL | Metal | wgpu's default choice (Vulkan, falling back to OpenGL) |
+| **OpenGL** (`gl`) | OpenGL | Metal (wgpu has no OpenGL on macOS) | OpenGL |
+| **Native** (`native`) | Direct3D 12 | Metal | wgpu's default choice (Vulkan, falling back to OpenGL) |
+
+Why OpenGL is the Windows default: with Direct3D 12 (and Vulkan), enumerating GPUs loads the
+user-mode driver stack of **every** GPU in the machine. On a test PC with an Intel iGPU and an
+NVIDIA card, Direct3D 12 loaded both (`nvgpucomp64` 110 MB, `nvwgf2umx` 89 MB, `igc-default64`
+81 MB, `igd12um64xeh` 61 MB) and GlassBox idled at 315 MB, against 44 MB with OpenGL (see
+[Performance and RAM](#performance-and-ram)). OpenGL loads only the driver of the GPU that shows
+the window.
+
+The trade-off: an OpenGL window on Windows cannot be per-pixel transparent, so **HUD mode on
+OpenGL fades the whole window** (a Win32 layered window with one alpha value, kept at 35% or more
+so text stays readable) instead of making only the panel backgrounds see-through. Choose
+**Native** if you want per-pixel HUD transparency and can spare the memory. On Linux, forcing
+OpenGL gives no HUD transparency at all. Changes to the setting apply at the next start.
+
+The standard wgpu environment variables win over the setting: `WGPU_BACKEND` (for example
+`dx12`, `vulkan` or `gl`) picks the API, and `WGPU_POWER_PREF` (`low` or `high`) picks the GPU.
+Without `WGPU_POWER_PREF`, the High quality tier prefers the discrete GPU and the other tiers
+prefer the integrated one.
+
+## Live preview security model
+
+`preview_write` lets Claude put web pages on your screen, so it is deliberately boxed in:
+
+- Files are written only inside a per-project sandbox in GlassBox's data directory
+  (`<data dir>/preview/<project>`). Paths are validated: relative, no `..`, no drive letters,
+  only `[A-Za-z0-9._-]` components, at most 64 files of 4 MiB per call.
+- The app serves previews from a server bound to `127.0.0.1` only, never to your network, on a
+  random port. Every URL carries a random per-run token and requests with a foreign `Host`
+  header are refused, so other web pages cannot read it.
+- The app only serves `preview_write` roots that are inside the sandbox; symlinks and traversal
+  attempts are rejected.
+- **One exception:** when there is no `preview_write` project yet, the preview button / Ctrl+Alt+P
+  serves the active Claude Code session's working folder (if it contains an `index.html`), which
+  can include files other than the page itself. Hidden files and folders (`.env`, `.git/`...)
+  are never served. This happens only when you ask for it.
+- Nothing is executed on your machine except in your browser's normal web sandbox.
+
+Details: [docs/SECURITY.md](docs/SECURITY.md).
+
+## Optional usage meter
+
+The app can show token and cost totals from Claude Code's OpenTelemetry export. It is off by
+default; when you enable the usage receiver in the app's settings, it listens on
+`127.0.0.1:4318` (the standard OTLP/HTTP port; if another collector already uses that port the
+receiver cannot start). Then start Claude Code with:
+
+```bash
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+```
+
+(PowerShell: `$env:CLAUDE_CODE_ENABLE_TELEMETRY = "1"` and so on.) Only the logs signal is used,
+and only OTLP/HTTP **JSON** is accepted (not protobuf).
+
+## Performance and RAM
+
+GlassBox is built to stay out of the way: bounded event buffers, a render loop that sleeps when
+nothing changes, and producers that drop events instead of blocking Claude.
+
+**Measured** on Windows 11 with an Intel iGPU + NVIDIA RTX 5060 Ti, release build, current UI,
+default 1280×760 window. "RAM" is Task Manager's "Memory" column, i.e. the private working set; the
+full working set, private bytes and other backends are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md),
+with the methodology.
+
+| Scenario (default OpenGL backend) | RAM (private working set) | CPU (one core) |
+|---|---|---|
+| Idle (60 s after start) | 44.3 MB | ~0 (the render loop sleeps) |
+| While the full demo plays (`glassbox demo`) | 51.6 MB (peak 51.8 MB) | ~13% |
+| After the full demo | 51.6 MB | ~0 |
+| After 20 full demo sessions back to back (`--speed 50`) | 55.8 MB | ~0 |
+| HUD mode, after the city demo | 49.0 MB | ~0 |
+| Direct3D 12 backend (`--graphics native`), idle | 314.8 MB | ~0 |
+
+| Other measurements | |
+|---|---|
+| Hook (`glassbox-hook`), per invocation | ~10 ms wall time, including process start |
+| 3D viewport, 100,000 boxes | one 12 ms frame to upload, then ~0.1 ms CPU / ~1 ms GPU per frame |
+| Release binaries | `glassbox-app` 12.43 MB, `glassbox` 1.53 MB, `glassbox-mcp` 763 KB, `glassbox-proxy` 448 KB, `glassbox-hook` 288 KB |
+
+The figures include the system-font fallback's font index (about 2 MB). The 3D view's render
+targets are capped at 64 MB, so a fullscreen 4K window renders the scene at a lower resolution
+instead of allocating more.
+
+macOS and Linux have not been measured yet (see [Platform status](#platform-status)).
+
+## Privacy
+
+- Everything runs locally. Producers talk to the app over a per-user named pipe (Windows) or a
+  Unix socket (macOS, Linux) in a directory only you can access, and both ends check that the
+  other belongs to the same user; see [docs/SECURITY.md](docs/SECURITY.md).
+- No network access except the optional preview server and OTLP receiver, both bound to
+  `127.0.0.1`.
+- No LLM or API calls, no telemetry, no update checks.
+- Events live in memory (bounded) and are gone when the app quits. Preview files stay in the
+  sandbox until you delete them (`uninstall.ps1 -RemoveData` / `uninstall.sh --remove-data`).
+- With "Read edited files from disk" on (the default), the app reads a file Claude Code edited
+  (up to 2 MiB) to show it in full. It never writes to your project.
+- The data directory (preview sandbox and `settings.json`) is
+  `%LOCALAPPDATA%\GlassBox\GlassBox\data` on Windows,
+  `~/Library/Application Support/dev.GlassBox.GlassBox` on macOS and
+  `${XDG_DATA_HOME:-~/.local/share}/glassbox` on Linux (override with `GLASSBOX_DATA_DIR`).
+
+## Troubleshooting
+
+Start with `glassbox doctor`. It checks the binaries, whether the app is reachable, every Claude
+Desktop config location, the Claude Code hooks and MCP registration, and prints what to do next.
+It exits with status 1 when something is broken. `--skip-claude` skips the
+`claude mcp get glassbox` check (which starts the MCP server to test it).
+
+- **Claude Desktop does not show the GlassBox tools.** Quit it completely (tray icon or menu bar >
+  Quit; closing the window is not enough) and start it again. Check Claude Desktop's MCP logs
+  (`mcp-server-glassbox.log` in its `logs` folder).
+- **Windows Store (MSIX) Claude Desktop.** That build reads its config from
+  `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\claude_desktop_config.json`
+  rather than `%APPDATA%\Claude`. `glassbox install` updates every location that exists;
+  `glassbox doctor` lists them. Point at a specific file with
+  `GLASSBOX_CLAUDE_DESKTOP_CONFIG=<path>` if yours is elsewhere.
+- **Nothing appears for Claude Code.** Hooks only apply to sessions started after installing.
+  Check `glassbox doctor` for "hooks installed for all 11 events" and that the hook path exists.
+- **The app is not running.** `glassbox launch` (or `glassbox launch --hud`). Events sent while it
+  is closed are dropped by design; only the GlassBox MCP server's 3D scene is kept and replayed.
+- **"glassbox-app not found" from a GlassBox tool.** The MCP server could not find the app to
+  start it (typical for a `.mcpb` install with the app in a custom folder). Start the app with
+  `glassbox launch`, or set `GLASSBOX_APP` to the app's path where the server can see it (the
+  `env` of its entry in `claude_desktop_config.json`, or a user environment variable for a
+  `.mcpb` install) and restart Claude Desktop.
+- **Undo an install by hand.** Every edited file has `.glassbox-backup-<unix-ms>` copies next to
+  it (the 10 newest are kept). `glassbox uninstall` removes exactly what GlassBox added.
+- **Two copies of every event.** You installed both the Claude Code plugin and
+  `glassbox install --code`; remove one.
+- **The app shows a black or blank window, or will not start.** Try the other graphics backend:
+  `glassbox-app --graphics native` (or `--graphics gl`), then make it permanent in the settings.
+
+Environment variables: `GLASSBOX_SOCKET` (IPC endpoint override), `GLASSBOX_DATA_DIR` (data
+directory override), `GLASSBOX_AUTOLAUNCH=0` (MCP server does not start the app),
+`GLASSBOX_APP` (MCP server: the `glassbox-app` executable, or its directory, to start when it is
+not installed next to `glassbox-mcp`),
+`GLASSBOX_HOOK_TIMEOUT_MS` (hook deadline in ms, default 150, clamped to 10..2000),
+`GLASSBOX_HOOK_DEBUG=1` (hook prints one diagnostic line to stderr), `GLASSBOX_PROXY_MIRROR=0`
+(proxy passes through without mirroring), `GLASSBOX_CLAUDE_DESKTOP_CONFIG` (CLI: use this Claude
+Desktop config file only), `CLAUDE_CONFIG_DIR` (Claude Code's config directory, honoured by the
+CLI), `WGPU_BACKEND` / `WGPU_POWER_PREF` (app: graphics API and GPU, see
+[Settings and graphics backend](#settings-and-graphics-backend)), `RUST_LOG` (app log level,
+default `warn`, to stderr).
+
+## Building from source
+
+```bash
+cargo build --release          # all binaries in target/release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+The UI tests render the real app offscreen (no window opens) at 16 window shapes, from 120×80
+to 4K at 200% and 3440×1440 ultrawide. They also run a resize storm from 1×1 to 5000×3000, click
+through the tabs and menu at the minimum window size, and load hostile content: thousands of
+calls, a 20,000-line file, and very long and non-Latin names. Set `GLASSBOX_UI_SNAPSHOT_DIR` to a
+folder to save each render as a PNG for review:
+
+```bash
+GLASSBOX_UI_SNAPSHOT_DIR=/tmp/glassbox-ui cargo test -p glassbox-app
+```
+
+On Linux, install the windowing and GPU development packages first, e.g. on Debian/Ubuntu:
+`pkg-config libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev
+libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev`.
+
+To measure memory and CPU on Windows without a window on screen, run
+`scripts/measure-ram.ps1` after `cargo build --release` (see
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
+
+Release packaging: `scripts/package-windows.ps1`, `scripts/package-macos.sh` (universal binary,
+`.app`, `.dmg`, `.mcpb`) and `scripts/package-linux.sh`, all writing to `dist/`. Tagging `v*`
+runs them in CI and publishes a GitHub release.
+
+## Project layout
+
+```
+crates/
+  glassbox-core/       wire protocol, local IPC, event model, normaliser, scene schema,
+                       MCP tool schemas, bounded model, layout engine, highlighter, paths
+  glassbox-viewport/   wgpu 3D renderer (instanced meshes, selection outline, lighting tiers)
+  glassbox-app/        the eframe window, panels, HUD, hotkeys, preview server, OTLP receiver
+  glassbox-hook/       Claude Code hook (tiny, never blocks)
+  glassbox-mcp/        stdio MCP server with the GlassBox tools
+  glassbox-proxy/      byte-exact MCP stdio proxy with mirroring
+  glassbox-cli/        the `glassbox` command
+scripts/               installers and packaging scripts
+packaging/             macOS Info.plist, MCPB manifest, Claude Code plugin
+docs/                  ARCHITECTURE, PROTOCOL, SCENE_API, PERFORMANCE, SECURITY
+.claude-plugin/        Claude Code plugin marketplace
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

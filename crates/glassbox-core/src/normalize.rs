@@ -1,0 +1,2454 @@
+//! Raw envelopes → normalised [`Event`]s.
+//!
+//! INTERFACE CONTRACT (other crates depend on these exact signatures):
+//! * `Normalizer::new() -> Normalizer`
+//! * `Normalizer::with_file_reader(self, reader: FileReader) -> Normalizer`
+//! * `Normalizer::normalize(&mut self, env: &Envelope) -> Vec<Event>`
+//! * `pub type FileReader = Box<dyn Fn(&str) -> Option<String> + Send>`
+//! * `pub const MAX_INLINE_INPUT_BYTES: usize`
+//! * `pub fn summarize_tool_input(tool: &str, input: &Value) -> String`
+//! * `pub fn truncate_chars(s: &str, max_chars: usize) -> String`
+//!
+//! Additional public items: [`MAX_OUTPUT_PREVIEW_CHARS`], [`MAX_COMMAND_OUTPUT_BYTES`],
+//! [`MAX_PENDING_RPC`], [`is_glassbox_tool`], [`GLASSBOX_TOOL_PREFIX`].
+//!
+//! # Mapping rules
+//!
+//! * [`Source::Hook`] (Claude Code hook payloads): session key = `session_id`, origin
+//!   [`Origin::ClaudeCode`]. The first sight of a session emits `SessionStart` (label
+//!   "Claude Code"); the first sight of an `agent_id` emits `SubagentStart`; every event carries
+//!   `agent = agent_id`. Tool hooks become `ToolStart`/`ToolEnd` plus domain events (`FileWrite`,
+//!   `FileEdit`, `Command`, `CommandOutput`). Calls to GlassBox's own MCP tools
+//!   ([`is_glassbox_tool`]) only produce `ToolStart`/`ToolEnd`: their scene/file/preview effects
+//!   arrive through [`Source::Mcp`].
+//! * [`Source::Mcp`] ([`McpToolPayload`] from `glassbox-mcp`): session `mcp:<pid>`, label =
+//!   envelope `server` or "MCP client", origin [`Origin::McpClient`]. Each call yields
+//!   `ToolStart`, its domain events and a `ToolEnd`. Tool names are reported as
+//!   `mcp__glassbox__<tool>` so they match the names Claude Code uses.
+//! * [`Source::Proxy`] (one JSON-RPC message or batch): session `proxy:<server>`, origin
+//!   [`Origin::Proxy`]. `tools/call` requests/responses become `ToolStart`/`ToolEnd` (id
+//!   `<server>:<jsonrpc id>`, or `<server>@<pid>:<jsonrpc id>` while several proxy processes for
+//!   the same server are live; tool `mcp__<server>__<name>`); everything else is `McpMessage`.
+//!   In-flight requests are tracked per proxy process (envelope `pid`), so overlapping instances
+//!   with the same JSON-RPC ids never complete each other's calls. A `notifications/cancelled`
+//!   for a pending `tools/call` ends it (`ok: false`, "cancelled"). The proxy's synthetic
+//!   `{"glassbox_proxy_event": "start"|"exit"}` lines become `SessionStart`/`SessionEnd`; an
+//!   `exit` only fails that process's pending calls, and `SessionEnd` is emitted once no other
+//!   process for the server is live.
+//! * Failed `Write`/`Edit`/`MultiEdit` calls (`PostToolUseFailure`) re-read the file like
+//!   successful ones, so an edit shown at `PreToolUse` that never happened is undone.
+//! * [`Source::Demo`]: hook-shaped payloads (with `hook_event_name`) or MCP-shaped payloads
+//!   (with `tool`), normalised like the real thing with [`Origin::Demo`].
+//! * [`Source::Otel`]: OTLP/HTTP JSON `ExportLogsServiceRequest`; Claude Code `api_request`
+//!   log records become `Usage` (session = the `session.id` attribute, or `telemetry`).
+//! * [`Source::Control`]: `reset` becomes `Reset` (and clears the normaliser's own state);
+//!   `focus`/`ping` produce nothing.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::io;
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::event::{Event, EventKind, Level, Origin, SessionKey, TextEdit, language_for_path};
+use crate::highlight::canonical_language;
+use crate::mcp_tools::{
+    CodeShowArgs, PreviewWriteArgs, SceneApplyArgs, StatusNoteArgs, TOOL_CODE_SHOW,
+    TOOL_PREVIEW_WRITE, TOOL_SCENE_APPLY, TOOL_STATUS_NOTE,
+};
+use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Source};
+
+/// Reads a file from disk for the "show the whole file after an edit" feature. Returns `None` if
+/// the file is missing, unreadable, binary or larger than the reader's limit.
+pub type FileReader = Box<dyn Fn(&str) -> Option<String> + Send>;
+
+/// Tool inputs larger than this are replaced by a truncated preview in `ToolStart.input`
+/// (file content is still delivered in full through `FileWrite`).
+pub const MAX_INLINE_INPUT_BYTES: usize = 64 * 1024;
+
+/// Longest `ToolEnd.output_preview`, in characters (including the trailing `…` when cut).
+pub const MAX_OUTPUT_PREVIEW_CHARS: usize = 400;
+
+/// Largest `CommandOutput.stdout` / `stderr`, in bytes. Longer output keeps its tail.
+pub const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Most in-flight JSON-RPC requests remembered per normaliser (oldest evicted first).
+pub const MAX_PENDING_RPC: usize = 4096;
+
+/// Tool-name prefix GlassBox uses for its own MCP tools on [`Source::Mcp`] events.
+pub const GLASSBOX_TOOL_PREFIX: &str = "mcp__glassbox__";
+
+/// Sessions remembered for "first sight" detection.
+const MAX_TRACKED_SESSIONS: usize = 1024;
+/// (session, agent) pairs remembered for "first sight" detection.
+const MAX_TRACKED_AGENTS: usize = 4096;
+/// Most messages processed from one JSON-RPC batch.
+const MAX_BATCH_ITEMS: usize = 1024;
+/// Most `Usage` events produced from one OTLP request.
+const MAX_OTEL_RECORDS: usize = 10_000;
+/// Longest one-line summary (`ToolStart.summary`, `McpMessage.summary`), in characters.
+const MAX_SUMMARY_CHARS: usize = 160;
+/// Longest prompt / assistant text / status text carried in one event, in bytes.
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+/// Longest shell command carried in a `Command` event, in bytes.
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
+/// Code-like argument names whose value is streamed into the code panel for proxied tools.
+const CODE_ARG_KEYS: [&str; 4] = ["code", "script", "python", "source"];
+
+/// Stateful normaliser (tracks sessions, subagents and in-flight JSON-RPC ids).
+pub struct Normalizer {
+    file_reader: Option<FileReader>,
+    /// Sessions already announced with `SessionStart`.
+    sessions: BoundedMap<String, ()>,
+    /// (session, agent id) pairs already announced with `SubagentStart`.
+    agents: BoundedMap<(String, String), ()>,
+    /// Sessions in which a `MessageDisplay` hook was seen (so `Stop` must not repeat the text).
+    message_display: BoundedMap<String, ()>,
+    /// In-flight proxied JSON-RPC requests, keyed by (server, proxy pid, request direction,
+    /// id JSON).
+    pending: BoundedMap<PendingKey, PendingRpc>,
+    /// Live proxy process ids per server name (most recent last).
+    proxy_pids: HashMap<String, Vec<u32>>,
+    /// Counter for synthesised ids.
+    next_id: u64,
+}
+
+/// (server, proxy pid, request direction, JSON-RPC id as compact JSON).
+type PendingKey = (String, u32, Direction, String);
+
+/// Most servers whose proxy processes are tracked.
+const MAX_TRACKED_SERVERS: usize = 256;
+/// Most live proxy processes remembered per server.
+const MAX_PIDS_PER_SERVER: usize = 16;
+
+/// A proxied request awaiting its response.
+#[derive(Clone, Debug)]
+struct PendingRpc {
+    method: String,
+    /// For `tools/call`: (event id, full tool name).
+    tool: Option<(String, String)>,
+    ts_ms: u64,
+}
+
+impl Default for Normalizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Normalizer {
+    /// Creates a normaliser without a file reader.
+    pub fn new() -> Self {
+        Self {
+            file_reader: None,
+            sessions: BoundedMap::new(MAX_TRACKED_SESSIONS),
+            agents: BoundedMap::new(MAX_TRACKED_AGENTS),
+            message_display: BoundedMap::new(MAX_TRACKED_SESSIONS),
+            pending: BoundedMap::new(MAX_PENDING_RPC),
+            proxy_pids: HashMap::new(),
+            next_id: 0,
+        }
+    }
+
+    /// Enables reading edited files from disk after `Edit`/`MultiEdit`/`Write` so the code panel
+    /// can show the whole file.
+    pub fn with_file_reader(mut self, reader: FileReader) -> Self {
+        self.file_reader = Some(reader);
+        self
+    }
+
+    /// Converts one envelope into zero or more events. Never panics on malformed input.
+    pub fn normalize(&mut self, env: &Envelope) -> Vec<Event> {
+        match env.src {
+            Source::Hook => self.hook(env, Origin::ClaudeCode),
+            Source::Mcp => self.mcp(env, Origin::McpClient),
+            Source::Proxy => self.proxy(env),
+            Source::Otel => otel(env),
+            Source::Demo => {
+                if env.payload.get("hook_event_name").is_some() {
+                    self.hook(env, Origin::Demo)
+                } else if env.payload.get("tool").is_some() {
+                    self.mcp(env, Origin::Demo)
+                } else {
+                    Vec::new()
+                }
+            }
+            Source::Control => match ControlPayload::deserialize(&env.payload) {
+                Ok(ControlPayload::Reset) => {
+                    self.reset_state();
+                    vec![Event::new(
+                        env.ts_ms,
+                        Origin::Demo,
+                        SessionKey::new("glassbox"),
+                        EventKind::Reset,
+                    )]
+                }
+                Ok(ControlPayload::Focus | ControlPayload::Ping) | Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    /// Forgets all sessions, agents and pending requests (after a `Reset`).
+    fn reset_state(&mut self) {
+        self.sessions.clear();
+        self.agents.clear();
+        self.message_display.clear();
+        self.pending.clear();
+        self.proxy_pids.clear();
+    }
+
+    fn synth_id(&mut self, prefix: &str) -> String {
+        self.next_id = self.next_id.wrapping_add(1);
+        format!("{prefix}-{}", self.next_id)
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Claude Code hooks
+    // ------------------------------------------------------------------------------------------
+
+    fn hook(&mut self, env: &Envelope, origin: Origin) -> Vec<Event> {
+        let Some(obj) = env.payload.as_object() else {
+            return Vec::new();
+        };
+        let event_name = str_field(obj, "hook_event_name").unwrap_or("");
+        let session_id = str_field(obj, "session_id")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let mut out = Out::new(env.ts_ms, origin, SessionKey::new(session_id.clone()));
+
+        if self.sessions.insert(session_id.clone(), ()) {
+            out.push(EventKind::SessionStart {
+                cwd: str_field(obj, "cwd").map(str::to_string),
+                label: "Claude Code".to_string(),
+            });
+        }
+
+        if let Some(agent_id) = str_field(obj, "agent_id").filter(|s| !s.is_empty()) {
+            out.agent = Some(agent_id.to_string());
+            if self
+                .agents
+                .insert((session_id.clone(), agent_id.to_string()), ())
+            {
+                out.push(EventKind::SubagentStart {
+                    agent_id: agent_id.to_string(),
+                    agent_type: str_field(obj, "agent_type").map(str::to_string),
+                });
+            }
+        }
+
+        match event_name {
+            "PreToolUse" => self.hook_pre_tool(obj, &mut out),
+            "PostToolUse" => self.hook_post_tool(obj, &mut out),
+            "PostToolUseFailure" => self.hook_post_tool_failure(obj, &mut out),
+            "MessageDisplay" => {
+                self.message_display.insert(session_id, ());
+                let delta = str_field(obj, "delta").unwrap_or("");
+                let final_ = obj.get("final").and_then(Value::as_bool).unwrap_or(false);
+                if !delta.is_empty() || final_ {
+                    out.push(EventKind::AssistantText {
+                        message_id: str_field(obj, "message_id").map(str::to_string),
+                        text: clip_bytes(delta, MAX_TEXT_BYTES),
+                        final_,
+                    });
+                }
+            }
+            "Stop" => {
+                if !self.message_display.contains(&session_id) {
+                    let text = str_field(obj, "last_assistant_message").unwrap_or("");
+                    if !text.trim().is_empty() {
+                        out.push(EventKind::AssistantText {
+                            message_id: None,
+                            text: clip_bytes(text, MAX_TEXT_BYTES),
+                            final_: true,
+                        });
+                    }
+                }
+            }
+            "UserPromptSubmit" => {
+                if let Some(prompt) = str_field(obj, "prompt") {
+                    out.push(EventKind::UserPrompt {
+                        text: clip_bytes(prompt, MAX_TEXT_BYTES),
+                    });
+                }
+            }
+            "Notification" => {
+                let message = str_field(obj, "message").unwrap_or("").trim();
+                if !message.is_empty() {
+                    let text = match str_field(obj, "title").map(str::trim) {
+                        Some(title) if !title.is_empty() && title != message => {
+                            format!("{title}: {message}")
+                        }
+                        _ => message.to_string(),
+                    };
+                    out.push(EventKind::Status {
+                        text: clip_bytes(&text, MAX_TEXT_BYTES),
+                        level: Level::Info,
+                    });
+                }
+            }
+            "SessionEnd" => {
+                out.push(EventKind::SessionEnd {
+                    reason: str_field(obj, "reason").map(str::to_string),
+                });
+                self.forget_session(&session_id);
+            }
+            "SubagentStop" => {
+                if let Some(agent_id) = str_field(obj, "agent_id").filter(|s| !s.is_empty()) {
+                    out.push(EventKind::SubagentStop {
+                        agent_id: agent_id.to_string(),
+                    });
+                    self.agents
+                        .remove(&(session_id.clone(), agent_id.to_string()));
+                }
+            }
+            // SessionStart and SubagentStart were handled by the first-sight logic above; every
+            // other hook event (PreCompact, PermissionRequest, ...) produces nothing.
+            _ => {}
+        }
+        out.events
+    }
+
+    fn forget_session(&mut self, session_id: &str) {
+        self.sessions.remove(&session_id.to_string());
+        self.message_display.remove(&session_id.to_string());
+        self.agents.remove_where(|(s, _), _| s == session_id);
+    }
+
+    fn tool_use_id(&mut self, obj: &Map<String, Value>) -> String {
+        match str_field(obj, "tool_use_id").filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => self.synth_id("tool"),
+        }
+    }
+
+    fn hook_pre_tool(&mut self, obj: &Map<String, Value>, out: &mut Out) {
+        let tool = str_field(obj, "tool_name").unwrap_or("unknown").to_string();
+        let input = obj.get("tool_input").unwrap_or(&Value::Null);
+        let id = self.tool_use_id(obj);
+        out.push(EventKind::ToolStart {
+            id: id.clone(),
+            tool: tool.clone(),
+            summary: summarize_tool_input(&tool, input),
+            input: truncate_value(input, MAX_INLINE_INPUT_BYTES),
+        });
+        if is_glassbox_tool(&tool) {
+            return;
+        }
+        let Some(input) = input.as_object() else {
+            return;
+        };
+        match tool.as_str() {
+            "Write" => {
+                if let (Some(path), Some(content)) =
+                    (str_field(input, "file_path"), str_field(input, "content"))
+                {
+                    out.push(EventKind::FileWrite {
+                        path: path.to_string(),
+                        content: content.to_string(),
+                        language: language_for_path(path).to_string(),
+                        preview_root: None,
+                    });
+                }
+            }
+            "Edit" => {
+                if let (Some(path), Some(edit)) = (str_field(input, "file_path"), text_edit(input))
+                {
+                    out.push(EventKind::FileEdit {
+                        path: path.to_string(),
+                        edits: vec![edit],
+                        language: language_for_path(path).to_string(),
+                    });
+                }
+            }
+            "MultiEdit" => {
+                let path = str_field(input, "file_path");
+                let edits: Vec<TextEdit> = input
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_object)
+                            .filter_map(text_edit)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(path) = path
+                    && !edits.is_empty()
+                {
+                    out.push(EventKind::FileEdit {
+                        path: path.to_string(),
+                        edits,
+                        language: language_for_path(path).to_string(),
+                    });
+                }
+            }
+            t if is_shell_tool(t) => {
+                if let Some(command) = str_field(input, "command") {
+                    out.push(EventKind::Command {
+                        id,
+                        command: clip_bytes(command, MAX_COMMAND_BYTES),
+                        description: str_field(input, "description")
+                            .filter(|d| !d.is_empty())
+                            .map(str::to_string),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hook_post_tool(&mut self, obj: &Map<String, Value>, out: &mut Out) {
+        let tool = str_field(obj, "tool_name").unwrap_or("unknown").to_string();
+        let id = self.tool_use_id(obj);
+        let response = obj.get("tool_response").unwrap_or(&Value::Null);
+        let duration_ms = u64_field(obj, "duration_ms");
+        let own = is_glassbox_tool(&tool);
+
+        if !own
+            && is_shell_tool(&tool)
+            && let Some(kind) = command_output(&id, response)
+        {
+            out.push(kind);
+        }
+
+        if !own {
+            self.reread_edited_file(&tool, obj, response, out);
+        }
+
+        out.push(EventKind::ToolEnd {
+            id,
+            tool,
+            ok: true,
+            output_preview: output_preview(response),
+            duration_ms,
+        });
+    }
+
+    /// After `Write`/`Edit`/`MultiEdit` (successful or not), emits the file's real content from
+    /// disk when a file reader is set. File changes are shown at `PreToolUse`, before the tool
+    /// runs, so this both completes snippet-only edits and undoes edits that never happened.
+    fn reread_edited_file(
+        &self,
+        tool: &str,
+        obj: &Map<String, Value>,
+        response: &Value,
+        out: &mut Out,
+    ) {
+        if !matches!(tool, "Write" | "Edit" | "MultiEdit") {
+            return;
+        }
+        let Some(reader) = &self.file_reader else {
+            return;
+        };
+        let path = obj
+            .get("tool_input")
+            .and_then(Value::as_object)
+            .and_then(|i| str_field(i, "file_path"))
+            .or_else(|| response.as_object().and_then(|r| str_field(r, "filePath")));
+        if let Some(path) = path
+            && let Some(content) = reader(path)
+        {
+            out.push(EventKind::FileWrite {
+                path: path.to_string(),
+                content,
+                language: language_for_path(path).to_string(),
+                preview_root: None,
+            });
+        }
+    }
+
+    fn hook_post_tool_failure(&mut self, obj: &Map<String, Value>, out: &mut Out) {
+        let tool = str_field(obj, "tool_name").unwrap_or("unknown").to_string();
+        let id = self.tool_use_id(obj);
+        if !is_glassbox_tool(&tool) {
+            self.reread_edited_file(&tool, obj, &Value::Null, out);
+        }
+        let error = match obj.get("error") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => "tool failed".to_string(),
+            Some(other) => compact_json(other, MAX_OUTPUT_PREVIEW_CHARS * 4),
+        };
+        let interrupted = obj
+            .get("is_interrupt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_glassbox_tool(&tool) && is_shell_tool(&tool) {
+            out.push(EventKind::CommandOutput {
+                id: id.clone(),
+                stdout: String::new(),
+                stderr: tail_bytes(&error, MAX_COMMAND_OUTPUT_BYTES),
+                exit_code: parse_exit_code(&error),
+                interrupted,
+            });
+        }
+        out.push(EventKind::ToolEnd {
+            id,
+            tool,
+            ok: false,
+            output_preview: clip(error.trim(), MAX_OUTPUT_PREVIEW_CHARS),
+            duration_ms: u64_field(obj, "duration_ms"),
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // GlassBox MCP tool calls
+    // ------------------------------------------------------------------------------------------
+
+    fn mcp(&mut self, env: &Envelope, origin: Origin) -> Vec<Event> {
+        let session = format!("mcp:{}", env.pid);
+        let label = env
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("MCP client")
+            .to_string();
+        let mut out = Out::new(env.ts_ms, origin, SessionKey::new(session.clone()));
+        if self.sessions.insert(session, ()) {
+            out.push(EventKind::SessionStart { cwd: None, label });
+        }
+        let Ok(payload) = McpToolPayload::deserialize(&env.payload) else {
+            return out.events;
+        };
+        let id = self.synth_id(&format!("mcp:{}", env.pid));
+        let tool = format!("{GLASSBOX_TOOL_PREFIX}{}", payload.tool);
+        let mut shown_input = payload.arguments.clone();
+        if let Some(o) = shown_input.as_object_mut() {
+            o.remove("_root");
+            o.remove("_open");
+        }
+        out.push(EventKind::ToolStart {
+            id: id.clone(),
+            tool: tool.clone(),
+            summary: summarize_tool_input(&tool, &shown_input),
+            input: truncate_value(&shown_input, MAX_INLINE_INPUT_BYTES),
+        });
+        let result = glassbox_tool_events(&payload.tool, &payload.arguments, &mut out);
+        let (ok, output_preview) = match result {
+            Ok(p) => (true, p),
+            Err(e) => (false, clip(&e, MAX_OUTPUT_PREVIEW_CHARS)),
+        };
+        out.push(EventKind::ToolEnd {
+            id,
+            tool,
+            ok,
+            output_preview,
+            duration_ms: None,
+        });
+        out.events
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Proxied JSON-RPC
+    // ------------------------------------------------------------------------------------------
+
+    fn proxy(&mut self, env: &Envelope) -> Vec<Event> {
+        let server = env
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let session = format!("proxy:{server}");
+        let label = format!("proxy: {server}");
+        let pid = env.pid;
+        let mut out = Out::new(env.ts_ms, Origin::Proxy, SessionKey::new(session.clone()));
+
+        if let Some(kind) = env
+            .payload
+            .get("glassbox_proxy_event")
+            .and_then(Value::as_str)
+        {
+            match kind {
+                "start" => {
+                    self.note_proxy_pid(&server, pid);
+                    self.sessions.insert(session, ());
+                    out.push(EventKind::SessionStart { cwd: None, label });
+                }
+                "exit" => {
+                    let flushed = self
+                        .pending
+                        .remove_where(|(s, p, _, _), _| *s == server && *p == pid);
+                    for (_, p) in flushed {
+                        if let Some((id, tool)) = p.tool {
+                            out.push(EventKind::ToolEnd {
+                                id,
+                                tool,
+                                ok: false,
+                                output_preview: "server exited before responding".to_string(),
+                                duration_ms: Some(env.ts_ms.saturating_sub(p.ts_ms)),
+                            });
+                        }
+                    }
+                    // Another process for the same server (e.g. a restart that overlapped the
+                    // old one) keeps the session alive.
+                    if self.forget_proxy_pid(&server, pid) {
+                        let reason = match env.payload.get("code").and_then(Value::as_i64) {
+                            Some(code) => format!("exit code {code}"),
+                            None => "exited".to_string(),
+                        };
+                        out.push(EventKind::SessionEnd {
+                            reason: Some(reason),
+                        });
+                        self.sessions.remove(&session);
+                    }
+                }
+                _ => {}
+            }
+            return out.events;
+        }
+
+        self.note_proxy_pid(&server, pid);
+        if self.sessions.insert(session, ()) {
+            out.push(EventKind::SessionStart { cwd: None, label });
+        }
+
+        let rpc = Rpc {
+            server: &server,
+            pid,
+            dir: env.dir,
+            ts_ms: env.ts_ms,
+        };
+        match &env.payload {
+            Value::Array(items) => {
+                for item in items.iter().take(MAX_BATCH_ITEMS) {
+                    self.proxy_message(&rpc, item, &mut out);
+                }
+            }
+            Value::String(_) => out.push(EventKind::McpMessage {
+                server: server.clone(),
+                direction: env.dir.unwrap_or(Direction::ServerToClient),
+                method: None,
+                summary: "non-JSON line".to_string(),
+            }),
+            other => self.proxy_message(&rpc, other, &mut out),
+        }
+        out.events
+    }
+
+    /// Records `pid` as a live proxy process for `server`.
+    fn note_proxy_pid(&mut self, server: &str, pid: u32) {
+        if !self.proxy_pids.contains_key(server) && self.proxy_pids.len() >= MAX_TRACKED_SERVERS {
+            // Forget servers without a live session first, else an arbitrary one.
+            let victim = self
+                .proxy_pids
+                .keys()
+                .find(|s| !self.sessions.contains(&format!("proxy:{s}")))
+                .or_else(|| self.proxy_pids.keys().next())
+                .cloned();
+            if let Some(v) = victim {
+                self.proxy_pids.remove(&v);
+            }
+        }
+        let pids = self.proxy_pids.entry(server.to_string()).or_default();
+        if !pids.contains(&pid) {
+            pids.push(pid);
+            if pids.len() > MAX_PIDS_PER_SERVER {
+                pids.remove(0);
+            }
+        }
+    }
+
+    /// Forgets `pid` for `server`; returns true if no live process for the server remains.
+    fn forget_proxy_pid(&mut self, server: &str, pid: u32) -> bool {
+        let Some(pids) = self.proxy_pids.get_mut(server) else {
+            return true;
+        };
+        pids.retain(|p| *p != pid);
+        if pids.is_empty() {
+            self.proxy_pids.remove(server);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Event id for a proxied tool call: `<server>:<id>`, qualified with the proxy pid while more
+    /// than one process for the server is live (their JSON-RPC ids overlap).
+    fn proxy_event_id(&self, rpc: &Rpc<'_>, id: &Value) -> String {
+        let shared = self
+            .proxy_pids
+            .get(rpc.server)
+            .is_some_and(|pids| pids.len() > 1);
+        if shared {
+            format!("{}@{}:{}", rpc.server, rpc.pid, id_display(id))
+        } else {
+            format!("{}:{}", rpc.server, id_display(id))
+        }
+    }
+
+    fn proxy_message(&mut self, rpc: &Rpc<'_>, msg: &Value, out: &mut Out) {
+        let (server, ts_ms) = (rpc.server, rpc.ts_ms);
+        let dir = rpc.dir;
+        let Some(obj) = msg.as_object() else {
+            out.push(EventKind::McpMessage {
+                server: server.to_string(),
+                direction: dir.unwrap_or(Direction::ServerToClient),
+                method: None,
+                summary: "invalid JSON-RPC message".to_string(),
+            });
+            return;
+        };
+        let method = str_field(obj, "method");
+        let id = obj.get("id").filter(|v| !v.is_null());
+        // Without an explicit direction, requests/notifications are assumed to come from the
+        // client and responses from the server (the common case).
+        let dir = dir.unwrap_or(if method.is_some() {
+            Direction::ClientToServer
+        } else {
+            Direction::ServerToClient
+        });
+        let params = obj.get("params").unwrap_or(&Value::Null);
+
+        match (method, id) {
+            (Some(method), Some(id)) => {
+                let id_key = compact_json(id, 256);
+                if method == "tools/call" && dir == Direction::ClientToServer {
+                    let name = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown");
+                    let empty = Value::Object(Map::new());
+                    let args = params.get("arguments").unwrap_or(&empty);
+                    let event_id = self.proxy_event_id(rpc, id);
+                    let tool = format!("mcp__{server}__{name}");
+                    out.push(EventKind::ToolStart {
+                        id: event_id.clone(),
+                        tool: tool.clone(),
+                        summary: summarize_tool_input(&tool, args),
+                        input: truncate_value(args, MAX_INLINE_INPUT_BYTES),
+                    });
+                    if let Some((key, code)) = find_code_arg(args) {
+                        let language = guess_code_language(server, name, key, args);
+                        out.push(EventKind::FileWrite {
+                            path: format!("{server}/{name}.{}", extension_for(language)),
+                            content: code.to_string(),
+                            language: language.to_string(),
+                            preview_root: None,
+                        });
+                    }
+                    self.pending.insert(
+                        (server.to_string(), rpc.pid, dir, id_key),
+                        PendingRpc {
+                            method: method.to_string(),
+                            tool: Some((event_id, tool)),
+                            ts_ms,
+                        },
+                    );
+                } else {
+                    out.push(EventKind::McpMessage {
+                        server: server.to_string(),
+                        direction: dir,
+                        method: Some(method.to_string()),
+                        summary: clip(&request_summary(method, params), MAX_SUMMARY_CHARS),
+                    });
+                    self.pending.insert(
+                        (server.to_string(), rpc.pid, dir, id_key),
+                        PendingRpc {
+                            method: method.to_string(),
+                            tool: None,
+                            ts_ms,
+                        },
+                    );
+                }
+            }
+            (Some(method), None) => {
+                out.push(EventKind::McpMessage {
+                    server: server.to_string(),
+                    direction: dir,
+                    method: Some(method.to_string()),
+                    summary: clip(&notification_summary(method, params), MAX_SUMMARY_CHARS),
+                });
+                if method == "notifications/cancelled" {
+                    self.cancel_pending(rpc, dir, params, out);
+                }
+            }
+            (None, Some(id)) => {
+                let request_dir = match dir {
+                    Direction::ClientToServer => Direction::ServerToClient,
+                    Direction::ServerToClient => Direction::ClientToServer,
+                };
+                let key = (
+                    server.to_string(),
+                    rpc.pid,
+                    request_dir,
+                    compact_json(id, 256),
+                );
+                let pending = self.pending.remove(&key);
+                let error = obj.get("error").filter(|e| !e.is_null());
+                let result = obj.get("result").unwrap_or(&Value::Null);
+                match pending {
+                    Some(PendingRpc {
+                        tool: Some((event_id, tool)),
+                        ts_ms: started,
+                        ..
+                    }) => {
+                        let is_error = result
+                            .get("isError")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let ok = error.is_none() && !is_error;
+                        let output_preview = match error {
+                            Some(e) => clip(&rpc_error_text(e), MAX_OUTPUT_PREVIEW_CHARS),
+                            None => clip(&mcp_result_text(result), MAX_OUTPUT_PREVIEW_CHARS),
+                        };
+                        out.push(EventKind::ToolEnd {
+                            id: event_id,
+                            tool,
+                            ok,
+                            output_preview,
+                            duration_ms: Some(ts_ms.saturating_sub(started)),
+                        });
+                    }
+                    other => {
+                        let method = other.map(|p| p.method);
+                        let summary = match error {
+                            Some(e) => rpc_error_text(e),
+                            None => response_summary(method.as_deref(), result),
+                        };
+                        out.push(EventKind::McpMessage {
+                            server: server.to_string(),
+                            direction: dir,
+                            method,
+                            summary: clip(&summary, MAX_SUMMARY_CHARS),
+                        });
+                    }
+                }
+            }
+            (None, None) => {
+                let summary = match obj.get("error").filter(|e| !e.is_null()) {
+                    Some(e) => rpc_error_text(e),
+                    None => "invalid JSON-RPC message".to_string(),
+                };
+                out.push(EventKind::McpMessage {
+                    server: server.to_string(),
+                    direction: dir,
+                    method: None,
+                    summary: clip(&summary, MAX_SUMMARY_CHARS),
+                });
+            }
+        }
+    }
+}
+
+/// Where a proxied message came from.
+struct Rpc<'a> {
+    server: &'a str,
+    /// The proxy process (envelope `pid`).
+    pid: u32,
+    dir: Option<Direction>,
+    ts_ms: u64,
+}
+
+impl Normalizer {
+    /// Handles `notifications/cancelled`: the request it names gets no response (MCP says the
+    /// receiver should not answer), so a pending `tools/call` is ended here as failed. The
+    /// cancellation travels in the same direction as the request it cancels. If a response
+    /// still arrives later it is shown as an ordinary message.
+    fn cancel_pending(&mut self, rpc: &Rpc<'_>, dir: Direction, params: &Value, out: &mut Out) {
+        let Some(request_id) = params.get("requestId").filter(|v| !v.is_null()) else {
+            return;
+        };
+        let key = (
+            rpc.server.to_string(),
+            rpc.pid,
+            dir,
+            compact_json(request_id, 256),
+        );
+        let Some(pending) = self.pending.remove(&key) else {
+            return;
+        };
+        if let Some((id, tool)) = pending.tool {
+            let output_preview = match params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                Some(reason) => clip(&format!("cancelled: {reason}"), MAX_OUTPUT_PREVIEW_CHARS),
+                None => "cancelled".to_string(),
+            };
+            out.push(EventKind::ToolEnd {
+                id,
+                tool,
+                ok: false,
+                output_preview,
+                duration_ms: Some(rpc.ts_ms.saturating_sub(pending.ts_ms)),
+            });
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Event building helpers
+// ----------------------------------------------------------------------------------------------
+
+/// Collects events that share a timestamp, origin, session and agent.
+struct Out {
+    ts_ms: u64,
+    origin: Origin,
+    session: SessionKey,
+    agent: Option<String>,
+    events: Vec<Event>,
+}
+
+impl Out {
+    fn new(ts_ms: u64, origin: Origin, session: SessionKey) -> Self {
+        Self {
+            ts_ms,
+            origin,
+            session,
+            agent: None,
+            events: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, kind: EventKind) {
+        self.events.push(Event {
+            seq: 0,
+            ts_ms: self.ts_ms,
+            origin: self.origin,
+            session: self.session.clone(),
+            agent: self.agent.clone(),
+            kind,
+        });
+    }
+}
+
+/// Domain events for one GlassBox MCP tool call. Returns the `ToolEnd` preview on success or an
+/// error message.
+fn glassbox_tool_events(tool: &str, args: &Value, out: &mut Out) -> Result<String, String> {
+    match tool {
+        TOOL_SCENE_APPLY => {
+            let a = SceneApplyArgs::deserialize(args)
+                .map_err(|e| format!("invalid scene_apply arguments: {e}"))?;
+            let n = a.ops.len();
+            out.push(EventKind::Scene { ops: a.ops });
+            Ok(format!("applied {n} op{}", plural(n)))
+        }
+        TOOL_CODE_SHOW => {
+            let a = CodeShowArgs::deserialize(args)
+                .map_err(|e| format!("invalid code_show arguments: {e}"))?;
+            let language = a
+                .language
+                .as_deref()
+                .and_then(canonical_language)
+                .unwrap_or_else(|| language_for_path(&a.path))
+                .to_string();
+            let preview = format!("showing {}", a.path);
+            out.push(EventKind::FileWrite {
+                path: a.path,
+                content: a.content,
+                language,
+                preview_root: None,
+            });
+            Ok(preview)
+        }
+        TOOL_PREVIEW_WRITE => {
+            let mut stripped = args.clone();
+            let (root, open) = match stripped.as_object_mut() {
+                Some(o) => (
+                    o.remove("_root")
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .filter(|s| !s.is_empty()),
+                    o.remove("_open").and_then(|v| v.as_bool()),
+                ),
+                None => (None, None),
+            };
+            let a = PreviewWriteArgs::deserialize(&stripped)
+                .map_err(|e| format!("invalid preview_write arguments: {e}"))?;
+            let n = a.files.len();
+            for f in a.files {
+                let language = language_for_path(&f.path).to_string();
+                out.push(EventKind::FileWrite {
+                    path: f.path,
+                    content: f.content,
+                    language,
+                    preview_root: root.clone(),
+                });
+            }
+            if let Some(root) = root {
+                out.push(EventKind::PreviewUpdate {
+                    root,
+                    entry: Some(
+                        a.entry
+                            .filter(|e| !e.is_empty())
+                            .unwrap_or_else(|| "index.html".to_string()),
+                    ),
+                    open: open.or(a.open).unwrap_or(false),
+                });
+            }
+            Ok(format!("wrote {n} file{}", plural(n)))
+        }
+        TOOL_STATUS_NOTE => {
+            let a = StatusNoteArgs::deserialize(args)
+                .map_err(|e| format!("invalid status_note arguments: {e}"))?;
+            out.push(EventKind::Status {
+                text: clip_bytes(&a.text, MAX_TEXT_BYTES),
+                level: a.level.unwrap_or_default(),
+            });
+            Ok("noted".to_string())
+        }
+        other => Err(format!("unknown GlassBox tool '{other}'")),
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn text_edit(o: &Map<String, Value>) -> Option<TextEdit> {
+    Some(TextEdit {
+        old: str_field(o, "old_string")?.to_string(),
+        new: str_field(o, "new_string")?.to_string(),
+        replace_all: o
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(tool, "Bash" | "PowerShell")
+}
+
+/// Builds `CommandOutput` from a shell tool's `tool_response`.
+fn command_output(id: &str, response: &Value) -> Option<EventKind> {
+    match response {
+        Value::Object(o) => {
+            let stdout = str_field(o, "stdout").unwrap_or("");
+            let stderr = str_field(o, "stderr").unwrap_or("");
+            let exit_code = ["exit_code", "exitCode", "returnCode", "return_code", "code"]
+                .iter()
+                .find_map(|k| o.get(*k).and_then(Value::as_i64))
+                .and_then(|c| i32::try_from(c).ok());
+            Some(EventKind::CommandOutput {
+                id: id.to_string(),
+                stdout: tail_bytes(stdout, MAX_COMMAND_OUTPUT_BYTES),
+                stderr: tail_bytes(stderr, MAX_COMMAND_OUTPUT_BYTES),
+                exit_code,
+                interrupted: o
+                    .get("interrupted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        }
+        Value::String(s) => Some(EventKind::CommandOutput {
+            id: id.to_string(),
+            stdout: tail_bytes(s, MAX_COMMAND_OUTPUT_BYTES),
+            stderr: String::new(),
+            exit_code: None,
+            interrupted: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses "Exit code N" at the start of a Claude Code shell error.
+fn parse_exit_code(error: &str) -> Option<i32> {
+    let rest = error.trim_start().strip_prefix("Exit code")?.trim_start();
+    let end = rest
+        .char_indices()
+        .find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && *c == '-')))
+        .map_or(rest.len(), |(i, _)| i);
+    rest[..end].parse().ok()
+}
+
+/// Short text preview of a tool response.
+fn output_preview(response: &Value) -> String {
+    let text = match response {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => content_text(items).unwrap_or_else(|| compact_json(response, 2048)),
+        Value::Object(o) => {
+            if let Some(text) = o
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|c| content_text(c))
+            {
+                text
+            } else if let Some(s) = ["stdout", "output", "result", "text", "message", "content"]
+                .iter()
+                .find_map(|k| str_field(o, k).filter(|s| !s.trim().is_empty()))
+            {
+                s.to_string()
+            } else if let Some(s) = str_field(o, "stderr").filter(|s| !s.trim().is_empty()) {
+                s.to_string()
+            } else {
+                compact_json(response, 2048)
+            }
+        }
+        other => compact_json(other, 2048),
+    };
+    clip(text.trim(), MAX_OUTPUT_PREVIEW_CHARS)
+}
+
+/// Joins the text of MCP-style content items (`[{type:"text",text}, {type:"image"}, ...]`).
+fn content_text(items: &[Value]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for item in items {
+        let part = match item {
+            Value::String(s) => s.clone(),
+            Value::Object(o) => match str_field(o, "type") {
+                Some("text") => str_field(o, "text").unwrap_or("").to_string(),
+                Some("image") => "[image]".to_string(),
+                Some("audio") => "[audio]".to_string(),
+                Some("resource") => {
+                    let uri = o
+                        .get("resource")
+                        .and_then(|r| r.get("uri"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    format!("[resource {uri}]")
+                }
+                Some("resource_link") => {
+                    format!("[link {}]", str_field(o, "uri").unwrap_or(""))
+                }
+                Some(t) => format!("[{t}]"),
+                None => continue,
+            },
+            _ => continue,
+        };
+        total += part.len();
+        parts.push(part);
+        if total > 4 * MAX_OUTPUT_PREVIEW_CHARS {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+/// Text of an MCP `tools/call` result.
+fn mcp_result_text(result: &Value) -> String {
+    if let Some(text) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|c| content_text(c))
+    {
+        return text;
+    }
+    match result.get("structuredContent") {
+        Some(s) if !s.is_null() => compact_json(s, 2048),
+        _ => String::new(),
+    }
+}
+
+fn rpc_error_text(e: &Value) -> String {
+    match e {
+        Value::Object(o) => {
+            let msg = str_field(o, "message").unwrap_or("error");
+            match o.get("code").and_then(Value::as_i64) {
+                Some(code) => format!("error {code}: {msg}"),
+                None => format!("error: {msg}"),
+            }
+        }
+        Value::String(s) => format!("error: {s}"),
+        other => format!("error: {}", compact_json(other, 200)),
+    }
+}
+
+fn request_summary(method: &str, params: &Value) -> String {
+    match method {
+        "initialize" => {
+            let info = params.get("clientInfo");
+            let name = info
+                .and_then(|i| i.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("client");
+            let version = info
+                .and_then(|i| i.get("version"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("initialize from {name} {version}")
+                .trim_end()
+                .to_string()
+        }
+        "tools/list" => "list tools".to_string(),
+        "resources/list" => "list resources".to_string(),
+        "prompts/list" => "list prompts".to_string(),
+        "resources/read" => format!(
+            "read {}",
+            params.get("uri").and_then(Value::as_str).unwrap_or("")
+        ),
+        "prompts/get" => format!(
+            "get prompt {}",
+            params.get("name").and_then(Value::as_str).unwrap_or("")
+        ),
+        "ping" => "ping".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn notification_summary(method: &str, params: &Value) -> String {
+    match method {
+        "notifications/progress" => {
+            let progress = params.get("progress").and_then(Value::as_f64);
+            let total = params.get("total").and_then(Value::as_f64);
+            let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+            let numbers = match (progress, total) {
+                (Some(p), Some(t)) => format!("{p}/{t}"),
+                (Some(p), None) => format!("{p}"),
+                _ => String::new(),
+            };
+            format!("progress {numbers} {message}")
+                .trim_end()
+                .to_string()
+        }
+        "notifications/message" => {
+            let level = params.get("level").and_then(Value::as_str).unwrap_or("log");
+            let data = match params.get("data") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => compact_json(v, 400),
+                None => String::new(),
+            };
+            format!("{level}: {data}")
+        }
+        "notifications/cancelled" => {
+            let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
+            format!("cancelled {reason}").trim_end().to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn response_summary(method: Option<&str>, result: &Value) -> String {
+    let count = |key: &str| result.get(key).and_then(Value::as_array).map(Vec::len);
+    match method {
+        Some("initialize") => {
+            let info = result.get("serverInfo");
+            let name = info
+                .and_then(|i| i.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("server");
+            let version = info
+                .and_then(|i| i.get("version"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("{name} {version} ready").replace("  ", " ")
+        }
+        Some("tools/list") => match count("tools") {
+            Some(n) => format!("{n} tool{}", plural(n)),
+            None => "tools".to_string(),
+        },
+        Some("resources/list") => match count("resources") {
+            Some(n) => format!("{n} resource{}", plural(n)),
+            None => "resources".to_string(),
+        },
+        Some("prompts/list") => match count("prompts") {
+            Some(n) => format!("{n} prompt{}", plural(n)),
+            None => "prompts".to_string(),
+        },
+        _ => "ok".to_string(),
+    }
+}
+
+/// JSON-RPC id as shown to humans (`1`, `abc`).
+fn id_display(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        other => compact_json(other, 256),
+    }
+}
+
+/// Finds a multi-line code-like string argument (`code`, `script`, `python`, `source`).
+fn find_code_arg(args: &Value) -> Option<(&'static str, &str)> {
+    let obj = args.as_object()?;
+    CODE_ARG_KEYS.iter().find_map(|key| {
+        let s = obj.get(*key)?.as_str()?;
+        (s.lines().take(2).count() >= 2).then_some((*key, s))
+    })
+}
+
+/// Language of a proxied code argument.
+fn guess_code_language(server: &str, tool: &str, key: &str, args: &Value) -> &'static str {
+    if let Some(lang) = args
+        .get("language")
+        .or_else(|| args.get("lang"))
+        .and_then(Value::as_str)
+        .and_then(canonical_language)
+    {
+        return lang;
+    }
+    let server = server.to_ascii_lowercase();
+    let tool = tool.to_ascii_lowercase();
+    let pythonish = ["blender", "python", "bpy", "jupyter", "notebook"];
+    if key == "python"
+        || key == "script"
+        || pythonish
+            .iter()
+            .any(|p| server.contains(p) || tool.contains(p))
+    {
+        "python"
+    } else {
+        "text"
+    }
+}
+
+/// File extension for a language id.
+fn extension_for(language: &str) -> &'static str {
+    match language {
+        "rust" => "rs",
+        "typescript" => "ts",
+        "javascript" => "js",
+        "python" => "py",
+        "html" => "html",
+        "css" => "css",
+        "json" => "json",
+        "markdown" => "md",
+        "toml" => "toml",
+        "yaml" => "yaml",
+        "shell" => "sh",
+        "go" => "go",
+        "java" => "java",
+        "c" => "c",
+        "csharp" => "cs",
+        "swift" => "swift",
+        "ruby" => "rb",
+        "sql" => "sql",
+        "shader" => "glsl",
+        _ => "txt",
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// OpenTelemetry
+// ----------------------------------------------------------------------------------------------
+
+/// Converts an OTLP/HTTP JSON `ExportLogsServiceRequest` into `Usage` events.
+fn otel(env: &Envelope) -> Vec<Event> {
+    let mut out = Vec::new();
+    for rl in array_field(&env.payload, "resourceLogs") {
+        let resource_attrs = rl
+            .get("resource")
+            .map_or(&[][..], |r| array_field(r, "attributes"));
+        for sl in array_field(rl, "scopeLogs") {
+            for lr in array_field(sl, "logRecords") {
+                if out.len() >= MAX_OTEL_RECORDS {
+                    return out;
+                }
+                let attrs = array_field(lr, "attributes");
+                let get =
+                    |key: &str| otel_attr(attrs, key).or_else(|| otel_attr(resource_attrs, key));
+                let name = get("event.name")
+                    .and_then(any_value_str)
+                    .or_else(|| lr.get("body").and_then(any_value_str));
+                let Some(name) = name else { continue };
+                let name = name.strip_prefix("claude_code.").unwrap_or(name);
+                if name != "api_request" {
+                    continue;
+                }
+                let u = |key: &str| get(key).and_then(any_value_u64).unwrap_or(0);
+                let cost_usd = get("cost_usd")
+                    .and_then(any_value_f64)
+                    .or_else(|| {
+                        get("cost_usd_micros")
+                            .and_then(any_value_f64)
+                            .map(|m| m / 1e6)
+                    })
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .unwrap_or(0.0);
+                let session = get("session.id")
+                    .and_then(any_value_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("telemetry");
+                let ts_ms = ["timeUnixNano", "observedTimeUnixNano"]
+                    .iter()
+                    .find_map(|k| {
+                        let v = lr.get(*k)?;
+                        let nanos = match v {
+                            Value::String(s) => s.parse::<u64>().ok()?,
+                            other => other.as_u64()?,
+                        };
+                        (nanos > 0).then_some(nanos / 1_000_000)
+                    })
+                    .unwrap_or(env.ts_ms);
+                out.push(Event::new(
+                    ts_ms,
+                    Origin::Telemetry,
+                    SessionKey::new(session),
+                    EventKind::Usage {
+                        model: get("model")
+                            .and_then(any_value_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        input_tokens: u("input_tokens"),
+                        output_tokens: u("output_tokens"),
+                        cache_read_tokens: u("cache_read_tokens"),
+                        cost_usd,
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn array_field<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Looks up an OTLP `KeyValue` list entry and returns its `AnyValue`.
+fn otel_attr<'a>(attrs: &'a [Value], key: &str) -> Option<&'a Value> {
+    attrs
+        .iter()
+        .find(|kv| kv.get("key").and_then(Value::as_str) == Some(key))
+        .and_then(|kv| kv.get("value"))
+}
+
+fn any_value_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s),
+        other => other.get("stringValue").and_then(Value::as_str),
+    }
+}
+
+fn any_value_f64(v: &Value) -> Option<f64> {
+    let num = |x: &Value| match x {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    if let Value::Number(_) = v {
+        return num(v);
+    }
+    ["doubleValue", "intValue", "stringValue"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(num))
+        .filter(|f| f.is_finite())
+}
+
+fn any_value_u64(v: &Value) -> Option<u64> {
+    let int = |x: &Value| match x {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        }),
+        Value::String(s) => s.trim().parse::<u64>().ok().or_else(|| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        }),
+        _ => None,
+    };
+    if let Value::Number(_) = v {
+        return int(v);
+    }
+    ["intValue", "doubleValue", "stringValue"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(int))
+}
+
+// ----------------------------------------------------------------------------------------------
+// Public helpers
+// ----------------------------------------------------------------------------------------------
+
+/// True for Claude Code tool names of GlassBox's own MCP tools: `^mcp__(plugin_[^_]+_)?glassbox__`.
+pub fn is_glassbox_tool(tool: &str) -> bool {
+    let Some(rest) = tool.strip_prefix("mcp__") else {
+        return false;
+    };
+    if rest.starts_with("glassbox__") {
+        return true;
+    }
+    let Some(after) = rest.strip_prefix("plugin_") else {
+        return false;
+    };
+    match after.find('_') {
+        Some(i) if i > 0 => after[i + 1..].starts_with("glassbox__"),
+        _ => false,
+    }
+}
+
+/// One-line human summary of a tool input (e.g. the file path for `Write`, the command for `Bash`).
+pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
+    let s = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
+    let summary = match tool {
+        "Write" | "Edit" | "MultiEdit" | "Read" | "NotebookRead" => short_path(s("file_path")),
+        "NotebookEdit" => short_path(if s("notebook_path").is_empty() {
+            s("file_path")
+        } else {
+            s("notebook_path")
+        }),
+        "LS" => short_path(s("path")),
+        "Bash" | "PowerShell" => {
+            let cmd = s("command");
+            let first = cmd
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            return clip(first, 80);
+        }
+        "Grep" | "Glob" => s("pattern").to_string(),
+        "WebFetch" => s("url").to_string(),
+        "WebSearch" => s("query").to_string(),
+        "Task" | "Agent" => s("description").to_string(),
+        "TodoWrite" => match input.get("todos").and_then(Value::as_array) {
+            Some(t) => format!("{} todo{}", t.len(), plural(t.len())),
+            None => String::new(),
+        },
+        t if is_glassbox_tool(t) || t.starts_with(GLASSBOX_TOOL_PREFIX) => {
+            glassbox_summary(t.rsplit("__").next().unwrap_or(""), input)
+        }
+        t if t.starts_with("mcp__") => first_short_string(input),
+        _ => String::new(),
+    };
+    clip(
+        summary.lines().next().unwrap_or("").trim(),
+        MAX_SUMMARY_CHARS,
+    )
+}
+
+fn glassbox_summary(tool: &str, input: &Value) -> String {
+    let count = |key: &str| input.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+    match tool {
+        TOOL_SCENE_APPLY => {
+            let n = count("ops");
+            format!("{n} op{}", plural(n))
+        }
+        TOOL_CODE_SHOW => short_path(input.get("path").and_then(Value::as_str).unwrap_or("")),
+        TOOL_PREVIEW_WRITE => {
+            let n = count("files");
+            format!("{n} file{}", plural(n))
+        }
+        TOOL_STATUS_NOTE => input
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => first_short_string(input),
+    }
+}
+
+/// First short single-line string argument of an object (depth one).
+fn first_short_string(input: &Value) -> String {
+    input
+        .as_object()
+        .and_then(|o| {
+            o.values().find_map(|v| {
+                let s = v.as_str()?.trim();
+                (!s.is_empty() && !s.contains('\n') && s.chars().count() <= 200)
+                    .then(|| clip(s, 80))
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// Last three components of a path, `/`-separated.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let start = parts.len().saturating_sub(3);
+    parts[start..].join("/")
+}
+
+/// Truncates to at most `max_chars` characters, appending `…` when cut.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut it = s.char_indices();
+    match it.nth(max_chars) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// Like [`truncate_chars`] but the result (ellipsis included) has at most `max_chars` chars.
+fn clip(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    match s.char_indices().nth(max_chars) {
+        Some(_) => truncate_chars(s, max_chars - 1),
+        None => s.to_string(),
+    }
+}
+
+/// Largest char boundary `<= i`.
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Keeps the head of `s` within `max` bytes (plus an ellipsis when cut).
+fn clip_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let end = floor_boundary(s, max.saturating_sub(3));
+    format!("{}…", &s[..end])
+}
+
+/// Keeps the tail of `s` within `max` bytes, prefixed with a marker when cut.
+fn tail_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    const MARK: &str = "… (earlier output truncated)\n";
+    let keep = max.saturating_sub(MARK.len());
+    let mut start = s.len() - keep;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{MARK}{}", &s[start..])
+}
+
+fn str_field<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    o.get(key).and_then(Value::as_str)
+}
+
+fn u64_field(o: &Map<String, Value>, key: &str) -> Option<u64> {
+    let v = o.get(key)?;
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64)
+    })
+}
+
+/// Counts serialised bytes without allocating the output.
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len(v: &Value) -> usize {
+    let mut c = ByteCounter(0);
+    match serde_json::to_writer(&mut c, v) {
+        Ok(()) => c.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Compact JSON, cut to at most `max_chars` characters.
+fn compact_json(v: &Value, max_chars: usize) -> String {
+    let s = serde_json::to_string(v).unwrap_or_default();
+    clip(&s, max_chars)
+}
+
+/// Returns `v` unchanged if its JSON is at most `max_bytes`; otherwise shortens long strings
+/// (and, as a last resort, replaces the value with a truncated JSON preview).
+pub(crate) fn truncate_value(v: &Value, max_bytes: usize) -> Value {
+    if json_len(v) <= max_bytes {
+        return v.clone();
+    }
+    let mut limit = (max_bytes / 4).max(64);
+    let mut current = shrink_strings(v, limit);
+    for _ in 0..8 {
+        if json_len(&current) <= max_bytes {
+            return current;
+        }
+        if limit <= 64 {
+            break;
+        }
+        limit = (limit / 4).max(64);
+        current = shrink_strings(v, limit);
+    }
+    let preview = serde_json::to_string(&current).unwrap_or_default();
+    let mut o = Map::new();
+    o.insert("_truncated".to_string(), Value::Bool(true));
+    o.insert(
+        "preview".to_string(),
+        Value::String(clip_bytes(&preview, max_bytes / 2)),
+    );
+    Value::Object(o)
+}
+
+fn shrink_strings(v: &Value, limit: usize) -> Value {
+    match v {
+        Value::String(s) if s.len() > limit => {
+            let end = floor_boundary(s, limit);
+            Value::String(format!(
+                "{}… [{} bytes truncated]",
+                &s[..end],
+                s.len() - end
+            ))
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|x| shrink_strings(x, limit)).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, x)| (k.clone(), shrink_strings(x, limit)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Bounded insertion-ordered map
+// ----------------------------------------------------------------------------------------------
+
+/// A hash map with a capacity; inserting beyond it evicts the oldest-inserted entry.
+struct BoundedMap<K, V> {
+    cap: usize,
+    map: HashMap<K, (u64, V)>,
+    order: VecDeque<(u64, K)>,
+    stamp: u64,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            stamp: 0,
+        }
+    }
+
+    /// Inserts or replaces; returns true if the key was not present.
+    fn insert(&mut self, key: K, value: V) -> bool {
+        self.stamp = self.stamp.wrapping_add(1);
+        let fresh = self.map.insert(key.clone(), (self.stamp, value)).is_none();
+        self.order.push_back((self.stamp, key));
+        while self.map.len() > self.cap {
+            let Some((stamp, k)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&k).is_some_and(|(s, _)| *s == stamp) {
+                self.map.remove(&k);
+            }
+        }
+        if self.order.len() > self.cap * 2 + 16 {
+            let map = &self.map;
+            self.order
+                .retain(|(stamp, k)| map.get(k).is_some_and(|(s, _)| s == stamp));
+        }
+        fresh
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.map.remove(key).map(|(_, v)| v)
+    }
+
+    /// Removes and returns every entry matching `pred`.
+    fn remove_where(&mut self, mut pred: impl FnMut(&K, &V) -> bool) -> Vec<(K, V)> {
+        let keys: Vec<K> = self
+            .map
+            .iter()
+            .filter(|(k, (_, v))| pred(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.map.remove(&k).map(|(_, v)| (k, v)))
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn env(src: Source, payload: Value) -> Envelope {
+        Envelope {
+            v: crate::protocol::WIRE_VERSION,
+            src,
+            ts_ms: 1_000,
+            server: None,
+            dir: None,
+            pid: 42,
+            payload,
+        }
+    }
+
+    fn proxy_env(dir: Direction, payload: Value) -> Envelope {
+        let mut e = env(Source::Proxy, payload);
+        e.server = Some("blender".into());
+        e.dir = Some(dir);
+        e
+    }
+
+    fn kinds(events: &[Event]) -> Vec<&EventKind> {
+        events.iter().map(|e| &e.kind).collect()
+    }
+
+    #[test]
+    fn glassbox_tool_detection() {
+        assert!(is_glassbox_tool("mcp__glassbox__scene_apply"));
+        assert!(is_glassbox_tool("mcp__plugin_gb_glassbox__code_show"));
+        assert!(!is_glassbox_tool("mcp__plugin__glassbox__x"));
+        assert!(!is_glassbox_tool("mcp__plugin_a_b_glassbox__x"));
+        assert!(!is_glassbox_tool("mcp__blender__execute"));
+        assert!(!is_glassbox_tool("Write"));
+    }
+
+    #[test]
+    fn summaries() {
+        assert_eq!(
+            summarize_tool_input("Write", &json!({"file_path":"/a/b/c/d/e.rs"})),
+            "c/d/e.rs"
+        );
+        assert_eq!(
+            summarize_tool_input("Edit", &json!({"file_path":"C:\\x\\y\\z.ts"})),
+            "x/y/z.ts"
+        );
+        let long = "x".repeat(200);
+        let s = summarize_tool_input("Bash", &json!({"command": format!("\n  {long}\nsecond")}));
+        assert_eq!(s.chars().count(), 80);
+        assert!(s.ends_with('…'));
+        assert_eq!(
+            summarize_tool_input("Grep", &json!({"pattern":"fn main"})),
+            "fn main"
+        );
+        assert_eq!(
+            summarize_tool_input("WebFetch", &json!({"url":"https://x.y"})),
+            "https://x.y"
+        );
+        assert_eq!(
+            summarize_tool_input("WebSearch", &json!({"query":"q"})),
+            "q"
+        );
+        assert_eq!(
+            summarize_tool_input("Task", &json!({"description":"d"})),
+            "d"
+        );
+        assert_eq!(
+            summarize_tool_input("mcp__srv__do", &json!({"a": "multi\nline", "b": "short"})),
+            "short"
+        );
+        assert_eq!(
+            summarize_tool_input("mcp__glassbox__scene_apply", &json!({"ops":[{}, {}]})),
+            "2 ops"
+        );
+        assert_eq!(summarize_tool_input("Unknown", &json!({"x":"y"})), "");
+        assert_eq!(summarize_tool_input("Write", &Value::Null), "");
+    }
+
+    #[test]
+    fn truncation_helpers() {
+        assert_eq!(truncate_chars("héllo", 2), "hé…");
+        assert_eq!(truncate_chars("hi", 5), "hi");
+        assert_eq!(clip("abcdef", 4), "abc…");
+        assert_eq!(clip("abcd", 4), "abcd");
+        let t = tail_bytes(&"é".repeat(100_000), 1000);
+        assert!(t.len() <= 1000);
+        assert!(t.starts_with("…"));
+        let c = clip_bytes(&"🙂".repeat(100), 10);
+        assert!(c.len() <= 10);
+    }
+
+    #[test]
+    fn truncate_value_bounds_size() {
+        let big = json!({"content": "x".repeat(MAX_INLINE_INPUT_BYTES * 3), "file_path": "a.rs"});
+        let t = truncate_value(&big, MAX_INLINE_INPUT_BYTES);
+        assert!(json_len(&t) <= MAX_INLINE_INPUT_BYTES);
+        assert_eq!(t["file_path"], "a.rs");
+        let arr = Value::Array((0..100_000).map(|i| json!(i)).collect());
+        let t = truncate_value(&arr, 1024);
+        assert!(json_len(&t) <= 1024);
+        assert_eq!(t["_truncated"], true);
+        let small = json!({"a": 1});
+        assert_eq!(truncate_value(&small, 1024), small);
+    }
+
+    #[test]
+    fn hook_session_and_agent_first_sight() {
+        let mut n = Normalizer::new();
+        let p = json!({"session_id":"s1","cwd":"/w","hook_event_name":"UserPromptSubmit","prompt":"hi"});
+        let ev = n.normalize(&env(Source::Hook, p.clone()));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::SessionStart { .. }, EventKind::UserPrompt { .. }]
+        ));
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert_eq!(ev.len(), 1);
+        let p = json!({"session_id":"s1","hook_event_name":"PreToolUse","agent_id":"a1","agent_type":"Explore",
+            "tool_name":"Read","tool_input":{"file_path":"/x"},"tool_use_id":"t1"});
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::SubagentStart { .. }, EventKind::ToolStart { .. }]
+        ));
+        assert!(ev.iter().all(|e| e.agent.as_deref() == Some("a1")));
+        let p = json!({"session_id":"s1","hook_event_name":"SubagentStop","agent_id":"a1"});
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert!(matches!(kinds(&ev)[..], [EventKind::SubagentStop { .. }]));
+        let p = json!({"session_id":"s1","hook_event_name":"SessionEnd","reason":"other"});
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert!(matches!(kinds(&ev)[..], [EventKind::SessionEnd { .. }]));
+        // After the end the session is announced again.
+        let p = json!({"session_id":"s1","hook_event_name":"Notification","message":"m"});
+        let ev = n.normalize(&env(Source::Hook, p));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::SessionStart { .. }, EventKind::Status { .. }]
+        ));
+    }
+
+    #[test]
+    fn stop_only_without_message_display() {
+        let mut n = Normalizer::new();
+        let stop =
+            json!({"session_id":"s","hook_event_name":"Stop","last_assistant_message":"done"});
+        let ev = n.normalize(&env(Source::Hook, stop.clone()));
+        assert!(matches!(
+            ev.last().map(|e| &e.kind),
+            Some(EventKind::AssistantText { final_: true, .. })
+        ));
+        let md = json!({"session_id":"s","hook_event_name":"MessageDisplay","message_id":"m","index":0,"final":false,"delta":"a\n"});
+        let ev = n.normalize(&env(Source::Hook, md));
+        assert!(matches!(
+            &ev[0].kind,
+            EventKind::AssistantText { message_id: Some(m), final_: false, .. } if m == "m"
+        ));
+        let ev = n.normalize(&env(Source::Hook, stop));
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn glassbox_tools_via_hook_only_start_end() {
+        let mut n = Normalizer::new().with_file_reader(Box::new(|_| Some("x".into())));
+        let pre = json!({"session_id":"s","hook_event_name":"PreToolUse","tool_name":"mcp__glassbox__code_show",
+            "tool_input":{"path":"a.rs","content":"fn main(){}"},"tool_use_id":"t"});
+        let ev = n.normalize(&env(Source::Hook, pre));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::SessionStart { .. }, EventKind::ToolStart { .. }]
+        ));
+        let post = json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"mcp__plugin_x_glassbox__preview_write",
+            "tool_input":{"files":[]},"tool_response":[{"type":"text","text":"ok"}],"tool_use_id":"t"});
+        let ev = n.normalize(&env(Source::Hook, post));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::ToolEnd { ok: true, .. }]
+        ));
+    }
+
+    #[test]
+    fn mcp_preview_write_contract() {
+        let mut n = Normalizer::new();
+        let mut e = env(
+            Source::Mcp,
+            json!({"tool":"preview_write","arguments":{
+                "files":[{"path":"index.html","content":"<p>"},{"path":"css/a.css","content":"p{}"}],
+                "_root":"/data/preview/default","_open":true}}),
+        );
+        e.server = Some("claude-ai".into());
+        let ev = n.normalize(&e);
+        assert_eq!(ev[0].session.as_str(), "mcp:42");
+        assert!(
+            matches!(&ev[0].kind, EventKind::SessionStart { label, .. } if label == "claude-ai")
+        );
+        assert!(
+            matches!(&ev[1].kind, EventKind::ToolStart { tool, input, .. }
+            if tool == "mcp__glassbox__preview_write" && input.get("_root").is_none())
+        );
+        assert!(
+            matches!(&ev[2].kind, EventKind::FileWrite { path, preview_root: Some(r), language, .. }
+            if path == "index.html" && r == "/data/preview/default" && language == "html")
+        );
+        assert!(matches!(&ev[3].kind, EventKind::FileWrite { path, .. } if path == "css/a.css"));
+        assert!(
+            matches!(&ev[4].kind, EventKind::PreviewUpdate { root, entry: Some(en), open: true }
+            if root == "/data/preview/default" && en == "index.html")
+        );
+        assert!(matches!(&ev[5].kind, EventKind::ToolEnd { ok: true, .. }));
+        assert!(ev.iter().all(|e| e.origin == Origin::McpClient));
+    }
+
+    #[test]
+    fn mcp_other_tools_and_invalid_args() {
+        let mut n = Normalizer::new();
+        let ev = n.normalize(&env(
+            Source::Mcp,
+            json!({"tool":"scene_apply","arguments":{"ops":[{"op":"clear"}]}}),
+        ));
+        assert!(matches!(&ev[2].kind, EventKind::Scene { ops } if ops.len() == 1));
+        let ev = n.normalize(&env(
+            Source::Mcp,
+            json!({"tool":"code_show","arguments":{"path":"x","content":"print(1)","language":"Py"}}),
+        ));
+        assert!(
+            matches!(&ev[1].kind, EventKind::FileWrite { language, .. } if language == "python")
+        );
+        let ev = n.normalize(&env(
+            Source::Mcp,
+            json!({"tool":"status_note","arguments":{"text":"hi","level":"warning"}}),
+        ));
+        assert!(matches!(
+            &ev[1].kind,
+            EventKind::Status {
+                level: Level::Warning,
+                ..
+            }
+        ));
+        let ev = n.normalize(&env(
+            Source::Mcp,
+            json!({"tool":"scene_apply","arguments":{"ops":"nope"}}),
+        ));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [
+                EventKind::ToolStart { .. },
+                EventKind::ToolEnd { ok: false, .. }
+            ]
+        ));
+        let ev = n.normalize(&env(Source::Mcp, json!({"tool":"bogus","arguments":{}})));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [
+                EventKind::ToolStart { .. },
+                EventKind::ToolEnd { ok: false, .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn proxy_tool_call_roundtrip() {
+        let mut n = Normalizer::new();
+        let start = proxy_env(
+            Direction::ServerToClient,
+            json!({"glassbox_proxy_event":"start","command":"uvx blender-mcp"}),
+        );
+        let ev = n.normalize(&start);
+        assert!(
+            matches!(&ev[0].kind, EventKind::SessionStart { label, .. } if label == "proxy: blender")
+        );
+        assert_eq!(ev[0].session.as_str(), "proxy:blender");
+
+        let req = proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"execute_blender_code",
+                "arguments":{"code":"import bpy\nbpy.ops.mesh.primitive_cube_add()"}}}),
+        );
+        let ev = n.normalize(&req);
+        assert!(matches!(&ev[0].kind, EventKind::ToolStart { id, tool, .. }
+            if id == "blender:7" && tool == "mcp__blender__execute_blender_code"));
+        assert!(
+            matches!(&ev[1].kind, EventKind::FileWrite { path, language, .. }
+            if path == "blender/execute_blender_code.py" && language == "python")
+        );
+
+        let mut resp = proxy_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"done"},{"type":"image","data":"..."}]}}),
+        );
+        resp.ts_ms = 1_250;
+        let ev = n.normalize(&resp);
+        assert!(
+            matches!(&ev[0].kind, EventKind::ToolEnd { ok: true, output_preview, duration_ms: Some(250), .. }
+            if output_preview == "done\n[image]")
+        );
+
+        let req = proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"t"}}),
+        );
+        n.normalize(&req);
+        let resp = proxy_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":"x","result":{"isError":true,"content":[{"type":"text","text":"bad"}]}}),
+        );
+        let ev = n.normalize(&resp);
+        assert!(matches!(&ev[0].kind, EventKind::ToolEnd { ok: false, .. }));
+
+        // A call left pending is failed when the server exits.
+        n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"slow"}}),
+        ));
+        let ev = n.normalize(&proxy_env(
+            Direction::ServerToClient,
+            json!({"glassbox_proxy_event":"exit","code":1}),
+        ));
+        assert!(
+            matches!(&ev[0].kind, EventKind::ToolEnd { ok: false, id, .. } if id == "blender:9")
+        );
+        assert!(
+            matches!(&ev[1].kind, EventKind::SessionEnd { reason: Some(r) } if r == "exit code 1")
+        );
+    }
+
+    #[test]
+    fn failed_edit_rereads_the_file() {
+        let mut n = Normalizer::new().with_file_reader(Box::new(|p| {
+            (p == "/w/a.rs").then(|| "on disk\n".to_string())
+        }));
+        let fail = json!({"session_id":"s","hook_event_name":"PostToolUseFailure","tool_name":"Edit",
+            "tool_input":{"file_path":"/w/a.rs","old_string":"x","new_string":"y"},
+            "error":"String to replace not found","tool_use_id":"t"});
+        let ev = n.normalize(&env(Source::Hook, fail));
+        assert!(
+            matches!(&kinds(&ev)[..], [EventKind::SessionStart { .. }, EventKind::FileWrite { path, content, .. }, EventKind::ToolEnd { ok: false, .. }]
+                if path == "/w/a.rs" && content == "on disk\n"),
+            "{ev:?}"
+        );
+        // Other tools, GlassBox's own tools and unreadable files produce no FileWrite.
+        for (tool, path) in [
+            ("Bash", "/w/a.rs"),
+            ("mcp__glassbox__code_show", "/w/a.rs"),
+            ("Write", "/w/missing.rs"),
+        ] {
+            let fail = json!({"session_id":"s","hook_event_name":"PostToolUseFailure","tool_name":tool,
+                "tool_input":{"file_path":path,"command":"x"},"error":"boom","tool_use_id":"u"});
+            let ev = n.normalize(&env(Source::Hook, fail));
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e.kind, EventKind::FileWrite { .. })),
+                "{tool}: {ev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_tool_calls_end() {
+        let mut n = Normalizer::new();
+        n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"render"}}),
+        ));
+        let mut cancel = proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5,"reason":"User stopped"}}),
+        );
+        cancel.ts_ms = 4_000;
+        let ev = n.normalize(&cancel);
+        assert!(
+            matches!(&kinds(&ev)[..], [EventKind::McpMessage { .. }, EventKind::ToolEnd { id, ok: false, output_preview, duration_ms: Some(3_000), .. }]
+                if id == "blender:5" && output_preview == "cancelled: User stopped"),
+            "{ev:?}"
+        );
+        // A late response is just a message now; a second cancel is a no-op.
+        let ev = n.normalize(&proxy_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":5,"result":{"content":[]}}),
+        ));
+        assert!(matches!(&kinds(&ev)[..], [EventKind::McpMessage { .. }]));
+        let ev = n.normalize(&cancel);
+        assert!(matches!(&kinds(&ev)[..], [EventKind::McpMessage { .. }]));
+        // Without a reason.
+        n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":"k","method":"tools/call","params":{"name":"render"}}),
+        ));
+        let ev = n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"k"}}),
+        ));
+        assert!(
+            matches!(&kinds(&ev)[..], [_, EventKind::ToolEnd { output_preview, .. }] if output_preview == "cancelled")
+        );
+    }
+
+    #[test]
+    fn overlapping_proxy_processes_stay_apart() {
+        let mut n = Normalizer::new();
+        let at = |pid: u32, dir: Direction, payload: Value| {
+            let mut e = proxy_env(dir, payload);
+            e.pid = pid;
+            e
+        };
+        let start = json!({"glassbox_proxy_event":"start"});
+        n.normalize(&at(1, Direction::ServerToClient, start.clone()));
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow"}});
+        let ev = n.normalize(&at(1, Direction::ClientToServer, call.clone()));
+        assert!(matches!(&ev[0].kind, EventKind::ToolStart { id, .. } if id == "blender:1"));
+
+        // A second process for the same server starts (restart overlapping the old one).
+        n.normalize(&at(2, Direction::ServerToClient, start));
+        let ev = n.normalize(&at(2, Direction::ClientToServer, call));
+        assert!(matches!(&ev[0].kind, EventKind::ToolStart { id, .. } if id == "blender@2:1"));
+
+        // Process 2's response completes only its own call.
+        let ev = n.normalize(&at(
+            2,
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":1,"result":{"content":[]}}),
+        ));
+        assert!(
+            matches!(&ev[0].kind, EventKind::ToolEnd { id, ok: true, .. } if id == "blender@2:1")
+        );
+
+        // Process 1 exits: its pending call fails, but the session lives on for process 2.
+        let ev = n.normalize(&at(
+            1,
+            Direction::ServerToClient,
+            json!({"glassbox_proxy_event":"exit","code":0}),
+        ));
+        assert!(
+            matches!(&kinds(&ev)[..], [EventKind::ToolEnd { id, ok: false, .. }] if id == "blender:1"),
+            "{ev:?}"
+        );
+        // Process 2 exits: now the session ends.
+        let ev = n.normalize(&at(
+            2,
+            Direction::ServerToClient,
+            json!({"glassbox_proxy_event":"exit","code":0}),
+        ));
+        assert!(matches!(&kinds(&ev)[..], [EventKind::SessionEnd { .. }]));
+    }
+
+    #[test]
+    fn proxy_other_messages() {
+        let mut n = Normalizer::new();
+        let ev = n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!([{"jsonrpc":"2.0","id":1,"method":"tools/list"},{"jsonrpc":"2.0","method":"notifications/initialized"}]),
+        ));
+        assert!(matches!(&ev[0].kind, EventKind::SessionStart { .. }));
+        assert!(
+            matches!(&ev[1].kind, EventKind::McpMessage { method: Some(m), .. } if m == "tools/list")
+        );
+        assert!(
+            matches!(&ev[2].kind, EventKind::McpMessage { method: Some(m), .. } if m == "notifications/initialized")
+        );
+        let ev = n.normalize(&proxy_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{},{}]}}),
+        ));
+        assert!(
+            matches!(&ev[0].kind, EventKind::McpMessage { method: Some(m), summary, .. }
+            if m == "tools/list" && summary == "2 tools")
+        );
+        let ev = n.normalize(&proxy_env(Direction::ServerToClient, json!("garbage {")));
+        assert!(
+            matches!(&ev[0].kind, EventKind::McpMessage { summary, .. } if summary == "non-JSON line")
+        );
+    }
+
+    #[test]
+    fn pending_map_is_bounded() {
+        let mut n = Normalizer::new();
+        for i in 0..(MAX_PENDING_RPC + 500) {
+            n.normalize(&proxy_env(
+                Direction::ClientToServer,
+                json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"t"}}),
+            ));
+        }
+        assert_eq!(n.pending.len(), MAX_PENDING_RPC);
+        assert!(n.pending.order.len() <= MAX_PENDING_RPC * 2 + 16);
+    }
+
+    #[test]
+    fn bounded_map_reinsert_does_not_grow() {
+        let mut m: BoundedMap<u32, ()> = BoundedMap::new(4);
+        for _ in 0..1000 {
+            m.insert(1, ());
+            m.remove(&1);
+        }
+        assert!(m.order.len() <= 4 * 2 + 16);
+        for i in 0..10 {
+            m.insert(i, ());
+        }
+        assert_eq!(m.len(), 4);
+        assert!(m.contains(&9) && !m.contains(&0));
+    }
+
+    #[test]
+    fn otel_usage() {
+        let mut n = Normalizer::new();
+        let p = json!({"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},
+            "scopeLogs":[{"logRecords":[
+                {"timeUnixNano":"1700000000000000000","body":{"stringValue":"claude_code.api_request"},
+                 "attributes":[{"key":"event.name","value":{"stringValue":"api_request"}},
+                    {"key":"session.id","value":{"stringValue":"sess"}},
+                    {"key":"model","value":{"stringValue":"claude-opus-5"}},
+                    {"key":"input_tokens","value":{"intValue":"120"}},
+                    {"key":"output_tokens","value":{"intValue":45}},
+                    {"key":"cache_read_tokens","value":{"intValue":"9"}},
+                    {"key":"cost_usd","value":{"doubleValue":0.0123}}]},
+                {"body":{"stringValue":"claude_code.user_prompt"}}]}]}]});
+        let ev = n.normalize(&env(Source::Otel, p));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].ts_ms, 1_700_000_000_000);
+        assert_eq!(ev[0].session.as_str(), "sess");
+        assert!(
+            matches!(&ev[0].kind, EventKind::Usage { model: Some(m), input_tokens: 120, output_tokens: 45,
+            cache_read_tokens: 9, cost_usd } if m == "claude-opus-5" && (*cost_usd - 0.0123).abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn control_and_demo() {
+        let mut n = Normalizer::new();
+        let ev = n.normalize(&env(Source::Control, json!({"cmd":"reset"})));
+        assert!(matches!(kinds(&ev)[..], [EventKind::Reset]));
+        assert!(
+            n.normalize(&env(Source::Control, json!({"cmd":"ping"})))
+                .is_empty()
+        );
+        assert!(n.normalize(&env(Source::Control, json!(5))).is_empty());
+        let ev = n.normalize(&env(
+            Source::Demo,
+            json!({"session_id":"demo","hook_event_name":"UserPromptSubmit","prompt":"p"}),
+        ));
+        assert!(ev.iter().all(|e| e.origin == Origin::Demo));
+        let ev = n.normalize(&env(
+            Source::Demo,
+            json!({"tool":"status_note","arguments":{"text":"x"}}),
+        ));
+        assert!(ev.iter().all(|e| e.origin == Origin::Demo));
+        assert!(n.normalize(&env(Source::Demo, json!({"x":1}))).is_empty());
+    }
+
+    #[test]
+    fn exit_code_parsing() {
+        assert_eq!(parse_exit_code("Exit code 1\nError"), Some(1));
+        assert_eq!(parse_exit_code("Exit code 127"), Some(127));
+        assert_eq!(parse_exit_code("Exit code -2 x"), Some(-2));
+        assert_eq!(parse_exit_code("boom"), None);
+    }
+
+    /// Deterministic pseudo-random JSON for robustness tests.
+    fn random_value(seed: &mut u64, depth: u32) -> Value {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        let r = *seed;
+        let keys = [
+            "hook_event_name",
+            "session_id",
+            "tool_name",
+            "tool_input",
+            "tool_response",
+            "agent_id",
+            "id",
+            "method",
+            "params",
+            "result",
+            "error",
+            "name",
+            "arguments",
+            "content",
+            "code",
+            "file_path",
+            "edits",
+            "old_string",
+            "new_string",
+            "delta",
+            "final",
+            "tool",
+            "ops",
+            "files",
+            "_root",
+            "resourceLogs",
+            "scopeLogs",
+            "logRecords",
+            "attributes",
+            "cmd",
+            "glassbox_proxy_event",
+            "command",
+            "stdout",
+            "isError",
+            "text",
+            "type",
+        ];
+        let strings = [
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "MessageDisplay",
+            "Stop",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "Bash",
+            "tools/call",
+            "start",
+            "exit",
+            "reset",
+            "scene_apply",
+            "preview_write",
+            "code_show",
+            "status_note",
+            "a\nb\nc",
+            "é✓🙂",
+            "",
+            "api_request",
+            "mcp__glassbox__x",
+            "SubagentStop",
+            "SessionEnd",
+        ];
+        if depth == 0 {
+            return match r % 5 {
+                0 => Value::Null,
+                1 => json!(r % 1000),
+                2 => json!(-((r % 7) as i64)),
+                3 => Value::Bool(r.is_multiple_of(2)),
+                _ => json!(strings[(r as usize / 5) % strings.len()]),
+            };
+        }
+        match r % 4 {
+            0 => Value::Array(
+                (0..(r % 4))
+                    .map(|_| random_value(seed, depth - 1))
+                    .collect(),
+            ),
+            1 | 2 => {
+                let mut o = Map::new();
+                for _ in 0..(r % 7) {
+                    let k = keys[(*seed as usize) % keys.len()];
+                    let v = random_value(seed, depth - 1);
+                    o.insert(k.to_string(), v);
+                }
+                Value::Object(o)
+            }
+            _ => random_value(seed, 0),
+        }
+    }
+
+    #[test]
+    fn never_panics_on_random_input() {
+        let mut n = Normalizer::new().with_file_reader(Box::new(|p| Some(p.to_string())));
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let sources = [
+            Source::Hook,
+            Source::Mcp,
+            Source::Proxy,
+            Source::Otel,
+            Source::Demo,
+            Source::Control,
+        ];
+        for i in 0..20_000usize {
+            let payload = random_value(&mut seed, 4);
+            let mut e = env(sources[i % sources.len()], payload);
+            if i % 3 == 0 {
+                e.server = Some("s".into());
+            }
+            e.dir = match i % 3 {
+                0 => Some(Direction::ClientToServer),
+                1 => Some(Direction::ServerToClient),
+                _ => None,
+            };
+            let _ = n.normalize(&e);
+        }
+    }
+}

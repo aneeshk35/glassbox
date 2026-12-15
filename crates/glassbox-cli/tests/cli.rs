@@ -1,0 +1,689 @@
+//! End-to-end tests of the `glassbox` binary.
+//!
+//! Every test runs the real binary with all config locations redirected into a temp dir
+//! (`GLASSBOX_CLAUDE_DESKTOP_CONFIG`, `CLAUDE_CONFIG_DIR`, `GLASSBOX_DATA_DIR`, `GLASSBOX_SOCKET`,
+//! plus HOME/APPDATA/... for good measure) and a `PATH` that only contains what the test puts
+//! there. The user's real Claude configuration is never read or written.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct Sandbox {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    desktop: PathBuf,
+    claude_dir: PathBuf,
+    bin: PathBuf,
+    path_dir: PathBuf,
+    socket: String,
+}
+
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let bin = root.join("bin dir");
+        fs::create_dir_all(&bin).unwrap();
+        for name in [
+            "glassbox",
+            "glassbox-app",
+            "glassbox-mcp",
+            "glassbox-proxy",
+            "glassbox-hook",
+        ] {
+            fs::write(bin.join(exe(name)), "fake binary").unwrap();
+        }
+        let path_dir = root.join("path");
+        fs::create_dir_all(&path_dir).unwrap();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let socket = if cfg!(windows) {
+            format!("glassbox-test-{}-{n}", std::process::id())
+        } else {
+            root.join(format!("gb-{n}.sock"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        Self {
+            desktop: root.join("Claude").join("claude_desktop_config.json"),
+            claude_dir: root.join(".claude"),
+            bin,
+            path_dir,
+            socket,
+            root,
+            _tmp: tmp,
+        }
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.claude_dir.join("settings.json")
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_glassbox"));
+        c.args(args)
+            .env("GLASSBOX_CLAUDE_DESKTOP_CONFIG", &self.desktop)
+            .env("CLAUDE_CONFIG_DIR", &self.claude_dir)
+            .env("GLASSBOX_DATA_DIR", self.root.join("data"))
+            .env("GLASSBOX_SOCKET", &self.socket)
+            .env("PATH", &self.path_dir)
+            .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
+            .env("APPDATA", self.root.join("appdata"))
+            .env("LOCALAPPDATA", self.root.join("localappdata"))
+            .env("XDG_CONFIG_HOME", self.root.join("xdg"))
+            .env("GLASSBOX_AUTOLAUNCH", "0");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn run_ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            o.status.success(),
+            "glassbox {args:?} failed\nstdout:\n{out}\nstderr:\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        out
+    }
+
+    fn bin_arg(&self) -> String {
+        self.bin.to_string_lossy().into_owned()
+    }
+
+    fn mcp_path(&self) -> String {
+        self.bin
+            .join(exe("glassbox-mcp"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn hook_path(&self) -> String {
+        self.bin
+            .join(exe("glassbox-hook"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn proxy_path(&self) -> String {
+        self.bin
+            .join(exe("glassbox-proxy"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn backups(&self, file: &Path) -> usize {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        fs::read_dir(file.parent().unwrap())
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(&format!("{name}.glassbox-backup-"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn read_json(p: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+}
+
+fn pretty(v: &Value) -> String {
+    let mut s = serde_json::to_string_pretty(v).unwrap();
+    s.push('\n');
+    s
+}
+
+#[test]
+fn version_flag() {
+    let sb = Sandbox::new();
+    let out = sb.run_ok(&["--version"]);
+    assert!(out.contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn install_fresh_creates_configs_and_is_idempotent() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    let out = sb.run_ok(&["install", "--bin-dir", &bin]);
+    // No `claude` on PATH: the command is printed for the user.
+    assert!(
+        out.contains("claude mcp add --scope user glassbox --"),
+        "{out}"
+    );
+
+    let desk = read_json(&sb.desktop);
+    assert_eq!(
+        desk["mcpServers"]["glassbox"],
+        json!({"command": sb.mcp_path(), "args": [], "env": {}})
+    );
+    let settings = read_json(&sb.settings());
+    for event in [
+        "SessionStart",
+        "SessionEnd",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "SubagentStart",
+        "SubagentStop",
+        "Notification",
+        "Stop",
+    ] {
+        let groups = settings["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{event}");
+        let h = &groups[0]["hooks"][0];
+        assert_eq!(h["command"], sb.hook_path());
+        assert_eq!(h["async"], true);
+        assert_eq!(h["type"], "command");
+    }
+    // MessageDisplay sits on Claude Code's text-render path: opt-in only.
+    assert!(settings["hooks"].get("MessageDisplay").is_none());
+    let desk_text = fs::read_to_string(&sb.desktop).unwrap();
+    let settings_text = fs::read_to_string(sb.settings()).unwrap();
+    assert!(desk_text.starts_with("{\n  \""), "two-space indentation");
+
+    let out = sb.run_ok(&["install", "--bin-dir", &bin]);
+    assert!(out.contains("already up to date"), "{out}");
+    assert_eq!(fs::read_to_string(&sb.desktop).unwrap(), desk_text);
+    assert_eq!(fs::read_to_string(sb.settings()).unwrap(), settings_text);
+    assert_eq!(sb.backups(&sb.desktop), 0);
+    assert_eq!(sb.backups(&sb.settings()), 0);
+}
+
+#[test]
+fn install_preserves_existing_config_and_uninstall_restores_it() {
+    let sb = Sandbox::new();
+    let desk_original = json!({
+        "globalShortcut": "Ctrl+Space",
+        "mcpServers": {
+            "blender": {"command": "uvx", "args": ["blender-mcp"], "env": {"BLENDER_PORT": "9876"}},
+            "remote": {"url": "https://example.com/mcp"}
+        },
+        "zzz": {"unknown": [1, 2, 3]}
+    });
+    let settings_original = json!({
+        "model": "opus",
+        "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]}]
+        },
+        "permissions": {"allow": []}
+    });
+    fs::create_dir_all(sb.desktop.parent().unwrap()).unwrap();
+    fs::create_dir_all(&sb.claude_dir).unwrap();
+    fs::write(&sb.desktop, pretty(&desk_original)).unwrap();
+    fs::write(sb.settings(), pretty(&settings_original)).unwrap();
+
+    let bin = sb.bin_arg();
+    sb.run_ok(&["install", "--bin-dir", &bin]);
+    let desk = read_json(&sb.desktop);
+    let keys: Vec<&String> = desk.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["globalShortcut", "mcpServers", "zzz"]);
+    let servers: Vec<&String> = desk["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(servers, ["blender", "remote", "glassbox"]);
+    let settings = read_json(&sb.settings());
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "guard.sh"
+    );
+    assert_eq!(sb.backups(&sb.desktop), 1);
+    assert_eq!(sb.backups(&sb.settings()), 1);
+
+    sb.run_ok(&["wrap", "blender", "--bin-dir", &bin]);
+    assert_eq!(
+        read_json(&sb.desktop)["mcpServers"]["blender"]["command"],
+        sb.proxy_path()
+    );
+
+    // Uninstall removes our entries and unwraps: byte-identical to the original files.
+    sb.run_ok(&["uninstall"]);
+    assert_eq!(
+        fs::read_to_string(&sb.desktop).unwrap(),
+        pretty(&desk_original)
+    );
+    assert_eq!(
+        fs::read_to_string(sb.settings()).unwrap(),
+        pretty(&settings_original)
+    );
+}
+
+#[test]
+fn dry_run_changes_nothing() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.desktop.parent().unwrap()).unwrap();
+    fs::write(&sb.desktop, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+    let bin = sb.bin_arg();
+    let out = sb.run_ok(&["install", "--dry-run", "--bin-dir", &bin]);
+    assert!(out.contains("would change"), "{out}");
+    assert!(out.contains("+    \"glassbox\": {"), "{out}");
+    assert!(out.contains("Dry run"), "{out}");
+    assert_eq!(
+        fs::read_to_string(&sb.desktop).unwrap(),
+        "{\n  \"mcpServers\": {}\n}\n"
+    );
+    assert!(!sb.settings().exists());
+    assert_eq!(sb.backups(&sb.desktop), 0);
+}
+
+#[test]
+fn invalid_config_is_reported_and_untouched() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.desktop.parent().unwrap()).unwrap();
+    fs::write(&sb.desktop, "{ \"mcpServers\": { ,").unwrap();
+    let bin = sb.bin_arg();
+    let o = sb.run(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(!o.status.success());
+    assert_eq!(
+        fs::read_to_string(&sb.desktop).unwrap(),
+        "{ \"mcpServers\": { ,"
+    );
+    assert_eq!(sb.backups(&sb.desktop), 0);
+}
+
+#[test]
+fn install_fails_cleanly_without_binaries() {
+    let sb = Sandbox::new();
+    let empty = sb.root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let o = sb.run(&["install", "--bin-dir", &empty.to_string_lossy()]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("glassbox-mcp not found"), "{err}");
+    assert!(!sb.desktop.exists());
+}
+
+#[test]
+fn no_hooks_and_code_only() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    sb.run_ok(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
+    assert!(!sb.settings().exists());
+    assert!(!sb.desktop.exists());
+    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(sb.settings().exists());
+    assert!(!sb.desktop.exists());
+}
+
+#[test]
+fn stream_text_is_opt_in_and_removed_on_reinstall() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    sb.run_ok(&["install", "--code", "--stream-text", "--bin-dir", &bin]);
+    let settings = read_json(&sb.settings());
+    assert_eq!(
+        settings["hooks"]["MessageDisplay"][0]["hooks"][0]["command"],
+        sb.hook_path()
+    );
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(out.contains("hooks installed for all 11 events"), "{out}");
+    assert!(out.contains("live assistant text: on"), "{out}");
+
+    // Installing again without the flag (an upgrade) takes the MessageDisplay hook out.
+    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    let settings = read_json(&sb.settings());
+    assert!(settings["hooks"].get("MessageDisplay").is_none());
+    assert!(settings["hooks"]["Stop"].is_array());
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(out.contains("hooks installed for all 10 events"), "{out}");
+    assert!(out.contains("live assistant text: off"), "{out}");
+}
+
+#[test]
+fn doctor_accepts_claude_code_plugin() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    fs::create_dir_all(&sb.claude_dir).unwrap();
+    fs::write(
+        sb.settings(),
+        pretty(&json!({"enabledPlugins": {"glassbox@glassbox": true}})),
+    )
+    .unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains("GlassBox plugin enabled (glassbox@glassbox)"),
+        "{out}"
+    );
+    assert!(!out.contains("not connected to any Claude app"), "{out}");
+    assert!(
+        !out.contains("glassbox install"),
+        "never advise the duplicating route: {out}"
+    );
+    // The plugin runs glassbox-hook / glassbox-mcp from PATH; the sandbox PATH has neither.
+    assert!(out.contains("glassbox-hook is not on PATH"), "{out}");
+
+    // Plugin and settings hooks together: flagged as duplicates.
+    let o = sb.run(&["install", "--code", "--bin-dir", &bin]);
+    let install_out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{install_out}");
+    assert!(
+        install_out.contains("GlassBox Claude Code plugin (glassbox@glassbox) is enabled"),
+        "{install_out}"
+    );
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("every event is forwarded twice"), "{out}");
+    assert!(out.contains("glassbox uninstall --code"), "{out}");
+    assert!(!out.contains("Run `glassbox install"), "{out}");
+
+    // `glassbox uninstall --code` resolves it and keeps the plugin setting.
+    sb.run_ok(&["uninstall", "--code"]);
+    let settings = read_json(&sb.settings());
+    assert_eq!(
+        settings,
+        json!({"enabledPlugins": {"glassbox@glassbox": true}})
+    );
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(!out.contains("forwarded twice"), "{out}");
+}
+
+#[test]
+fn doctor_accepts_desktop_extension() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    let config_dir = sb.desktop.parent().unwrap().to_path_buf();
+    let ext = config_dir
+        .join("Claude Extensions")
+        .join("local.mcpb.glassbox-contributors.glassbox");
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(
+        ext.join("manifest.json"),
+        pretty(&json!({"manifest_version": "0.3", "name": "glassbox", "version": "0.1.0"})),
+    )
+    .unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains("GlassBox extension (.mcpb) installed"),
+        "{out}"
+    );
+    assert!(!out.contains("install --desktop"), "{out}");
+    assert!(!out.contains("not connected to any Claude app"), "{out}");
+
+    // The extension plus mcpServers.glassbox: two GlassBox servers in Claude Desktop.
+    sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(out.contains("lists two GlassBox servers"), "{out}");
+    assert!(out.contains("glassbox uninstall --desktop"), "{out}");
+    assert!(!out.contains("Run `glassbox install --desktop`"), "{out}");
+
+    // A disabled extension does not count.
+    sb.run_ok(&["uninstall", "--desktop"]);
+    let settings_dir = config_dir.join("Claude Extensions Settings");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(
+        settings_dir.join("local.mcpb.glassbox-contributors.glassbox.json"),
+        "{\"isEnabled\": false}",
+    )
+    .unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("installed but disabled"), "{out}");
+}
+
+#[test]
+fn wrap_unwrap_list() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.desktop.parent().unwrap()).unwrap();
+    let original = json!({
+        "mcpServers": {
+            "fs": {"command": r"C:\Program Files\nodejs\npx.cmd", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\My Files"]},
+            "blender": {"command": "uvx", "args": ["blender-mcp"]},
+            "remote": {"type": "http", "url": "https://example.com/mcp"}
+        }
+    });
+    fs::write(&sb.desktop, pretty(&original)).unwrap();
+    let bin = sb.bin_arg();
+
+    let out = sb.run_ok(&["wrap", "--all", "--bin-dir", &bin]);
+    assert!(out.contains("fs: wrapped"), "{out}");
+    assert!(out.contains("remote: skipped (remote server"), "{out}");
+    let cfg = read_json(&sb.desktop);
+    assert_eq!(
+        cfg["mcpServers"]["fs"]["args"],
+        json!([
+            "--name",
+            "fs",
+            "--",
+            r"C:\Program Files\nodejs\npx.cmd",
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            "C:\\My Files"
+        ])
+    );
+    assert_eq!(
+        cfg["mcpServers"]["remote"],
+        original["mcpServers"]["remote"]
+    );
+
+    let out = sb.run_ok(&["wrap", "blender", "--bin-dir", &bin]);
+    assert!(out.contains("already wrapped"), "{out}");
+
+    let out = sb.run_ok(&["list"]);
+    assert!(out.contains("wrapped"), "{out}");
+    assert!(out.contains("uvx blender-mcp"), "{out}");
+    assert!(out.contains("remote"), "{out}");
+
+    sb.run_ok(&["unwrap", "fs"]);
+    assert_eq!(
+        read_json(&sb.desktop)["mcpServers"]["fs"],
+        original["mcpServers"]["fs"]
+    );
+    sb.run_ok(&["unwrap", "--all"]);
+    assert_eq!(fs::read_to_string(&sb.desktop).unwrap(), pretty(&original));
+
+    let out = sb.run_ok(&["wrap", "nope", "--bin-dir", &bin]);
+    assert!(out.contains("nope: not found"), "{out}");
+}
+
+#[test]
+fn wrap_with_explicit_config() {
+    let sb = Sandbox::new();
+    let other = sb.root.join("other.json");
+    fs::write(
+        &other,
+        "{\"mcpServers\":{\"x\":{\"command\":\"x-server\"}}}",
+    )
+    .unwrap();
+    let bin = sb.bin_arg();
+    sb.run_ok(&[
+        "wrap",
+        "x",
+        "--config",
+        &other.to_string_lossy(),
+        "--bin-dir",
+        &bin,
+    ]);
+    assert_eq!(
+        read_json(&other)["mcpServers"]["x"]["command"],
+        sb.proxy_path()
+    );
+    assert!(!sb.desktop.exists());
+    let missing = sb.root.join("missing.json");
+    let o = sb.run(&["unwrap", "--all", "--config", &missing.to_string_lossy()]);
+    assert!(!o.status.success());
+}
+
+#[test]
+fn doctor_reports_health() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    let o = sb.run(&["doctor", "--bin-dir", &bin]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("not connected to any Claude app"), "{out}");
+
+    sb.run_ok(&["install", "--bin-dir", &bin]);
+    let o = sb.run(&["doctor", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(out.contains("hooks installed for all 10 events"), "{out}");
+    assert!(out.contains("app is not running"), "{out}");
+
+    // A hook path that no longer exists is a failure.
+    fs::remove_file(sb.bin.join(exe("glassbox-hook"))).unwrap();
+    let o = sb.run(&["doctor", "--bin-dir", &bin]);
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn demo_print_emits_valid_envelopes() {
+    let sb = Sandbox::new();
+    let out = sb.run_ok(&["demo", "--print", "--preview"]);
+    let mut n = 0;
+    let mut saw_scene = false;
+    let mut saw_hook = false;
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let env = glassbox_core::protocol::Envelope::decode_line(line.as_bytes()).unwrap();
+        assert_eq!(env.src, glassbox_core::protocol::Source::Demo);
+        saw_scene |= env.payload["tool"] == "scene_apply";
+        saw_hook |= env.payload.get("hook_event_name").is_some();
+        n += 1;
+    }
+    assert!(n > 40, "{n}");
+    assert!(saw_scene && saw_hook);
+    // --preview wrote the landing page into the sandbox under GLASSBOX_DATA_DIR.
+    let root = sb.root.join("data").join("preview").join("demo");
+    assert!(root.join("index.html").is_file());
+    assert!(root.join("app.js").is_file());
+}
+
+#[test]
+fn demo_without_app_and_no_launch_fails() {
+    let sb = Sandbox::new();
+    let o = sb.run(&["demo", "--no-launch"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not running"));
+}
+
+#[test]
+fn demo_sends_over_ipc() {
+    use interprocess::local_socket::{ListenerOptions, prelude::*};
+    let sb = Sandbox::new();
+    let name = if cfg!(windows) {
+        sb.socket
+            .as_str()
+            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+            .unwrap()
+    } else {
+        Path::new(&sb.socket)
+            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+            .unwrap()
+    };
+    let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(conn).lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let o = sb.run(&["demo", "--scenario", "city", "--speed", "50", "--no-launch"]);
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut got = Vec::new();
+    while let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) {
+        got.push(glassbox_core::protocol::Envelope::decode_line(line.as_bytes()).unwrap());
+        if got.len() == 14 {
+            break;
+        }
+    }
+    // 7 status notes + 7 scene batches, in scripted order.
+    assert_eq!(got.len(), 14);
+    assert_eq!(got[0].payload["tool"], "status_note");
+    assert_eq!(got[1].payload["tool"], "scene_apply");
+    assert_eq!(got[1].payload["arguments"]["ops"][0]["op"], "clear");
+    assert!(
+        got.iter()
+            .all(|e| e.server.as_deref() == Some("GlassBox demo"))
+    );
+}
+
+#[test]
+fn fake_claude_cli_is_invoked() {
+    let sb = Sandbox::new();
+    let log = sb.path_dir.join("claude-args.txt");
+    if cfg!(windows) {
+        fs::write(
+            sb.path_dir.join("claude.cmd"),
+            "@echo off\r\necho %*>>\"%~dp0claude-args.txt\"\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+    } else {
+        let script = sb.path_dir.join("claude");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/claude-args.txt\"\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let bin = sb.bin_arg();
+    let mut c = sb.cmd(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
+    // The shell script needs a PATH with `dirname`; cmd.exe is found via the system directory.
+    if !cfg!(windows) {
+        c.env(
+            "PATH",
+            std::env::join_paths([
+                sb.path_dir.clone(),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ])
+            .unwrap(),
+        );
+    }
+    let o = c.output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out.contains("registered (user scope)"), "{out}");
+    let calls = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = calls.lines().map(str::trim).collect();
+    assert_eq!(lines[0], "mcp remove --scope user glassbox");
+    assert!(
+        lines[1].starts_with("mcp add --scope user glassbox --"),
+        "{calls}"
+    );
+    assert!(lines[1].contains("glassbox-mcp"), "{calls}");
+}

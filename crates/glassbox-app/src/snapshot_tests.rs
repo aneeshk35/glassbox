@@ -1,0 +1,582 @@
+//! Headless UI rendering of the real app (no window is ever created).
+//!
+//! The app is driven by `egui_kittest` with an offscreen wgpu renderer, fed the scripted demo
+//! through the real ingest thread, and rendered at many window shapes and DPI scales. Every
+//! render must succeed without panicking; PNGs are written to `GLASSBOX_UI_SNAPSHOT_DIR` when it
+//! is set, for visual review.
+
+use crate::app::{GlassBoxApp, StartOptions};
+use crate::settings::{QualitySetting, Settings};
+use egui::vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use glassbox_cli::demo::{DemoOptions, Scenario, build_timeline};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// One window shape to render: `w`×`h` physical pixels at `ppp` pixels per point.
+struct Shape {
+    name: &'static str,
+    w: f32,
+    h: f32,
+    ppp: f32,
+}
+
+const SHAPES: &[Shape] = &[
+    Shape {
+        name: "qhd_2560x1440_x1_25",
+        w: 2560.0,
+        h: 1440.0,
+        ppp: 1.25,
+    },
+    Shape {
+        name: "portrait_monitor_1440x2560",
+        w: 1440.0,
+        h: 2560.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "square_900x900",
+        w: 900.0,
+        h: 900.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "min_window_360x260",
+        w: 360.0,
+        h: 260.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "desktop_1440x900",
+        w: 1440.0,
+        h: 900.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "fullhd_1920x1080",
+        w: 1920.0,
+        h: 1080.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "4k_hidpi_3840x2160_x2",
+        w: 3840.0,
+        h: 2160.0,
+        ppp: 2.0,
+    },
+    Shape {
+        name: "ultrawide_3440x1440",
+        w: 3440.0,
+        h: 1440.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "laptop_1920x1080_x1_5",
+        w: 1920.0,
+        h: 1080.0,
+        ppp: 1.5,
+    },
+    Shape {
+        name: "vertical_1080x1920",
+        w: 1080.0,
+        h: 1920.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "tall_narrow_480x1000",
+        w: 480.0,
+        h: 1000.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "side_strip_360x900",
+        w: 360.0,
+        h: 900.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "small_800x500",
+        w: 800.0,
+        h: 500.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "wide_short_1600x360",
+        w: 1600.0,
+        h: 360.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "tiny_320x240",
+        w: 320.0,
+        h: 240.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "minimal_120x80",
+        w: 120.0,
+        h: 80.0,
+        ppp: 1.0,
+    },
+];
+
+fn out_dir() -> Option<PathBuf> {
+    std::env::var_os("GLASSBOX_UI_SNAPSHOT_DIR").map(PathBuf::from)
+}
+
+/// GPU device creation is not reliably thread-safe across parallel harnesses on every driver.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
+    GPU.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// True when wgpu finds an adapter (a GPU or a software rasterizer such as WARP or lavapipe).
+/// Without one the rendering tests skip themselves instead of failing on GPU-less machines.
+fn gpu_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let ok = std::panic::catch_unwind(|| {
+            egui_kittest::wgpu::create_render_state(
+                egui_kittest::wgpu::default_wgpu_setup(),
+                eframe::egui_wgpu::RendererOptions::default(),
+            )
+        })
+        .is_ok();
+        if !ok {
+            eprintln!("no wgpu adapter: skipping offscreen UI rendering tests");
+        }
+        ok
+    })
+}
+
+/// Skips the calling test (returns early) when there is no wgpu adapter.
+macro_rules! require_gpu {
+    () => {
+        if !gpu_available() {
+            return;
+        }
+    };
+}
+
+fn make_harness(
+    w: f32,
+    h: f32,
+    ppp: f32,
+    data_dir: &std::path::Path,
+) -> Harness<'static, GlassBoxApp> {
+    let settings_path = data_dir.join("settings.json");
+    Harness::builder()
+        .with_size(vec2(w, h))
+        .with_pixels_per_point(ppp)
+        .with_step_dt(1.0 / 30.0)
+        .with_max_steps(2000)
+        .wgpu()
+        .build_eframe(move |cc| {
+            // As eframe does natively: system fonts for scripts the bundled fonts lack.
+            cc.egui_ctx.add_font_provider(std::sync::Arc::new(
+                egui_system_font_provider::SystemFontProvider::new(),
+            ));
+            GlassBoxApp::new(
+                cc,
+                StartOptions {
+                    settings: Settings::default(),
+                    settings_path,
+                    hud: false,
+                    pinned: false,
+                    quality: QualitySetting::Medium,
+                    ipc: Err("headless".into()),
+                    transparent_surface: true,
+                    headless: true,
+                },
+            )
+        })
+}
+
+fn wait_ingest(h: &mut Harness<'static, GlassBoxApp>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.state().test_ingest_idle() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
+    // The ingest thread may still hold the last envelope it took off the queue.
+    std::thread::sleep(Duration::from_millis(30));
+    h.step();
+}
+
+/// Plays the scripted demo into the app, stepping simulated frames between batches so typing and
+/// build-out animations progress.
+fn play_demo(h: &mut Harness<'static, GlassBoxApp>, scenario: Scenario, frames_per_step: usize) {
+    let mut opts = DemoOptions::new(scenario);
+    opts.session_id = "demo-snapshot".into();
+    for step in build_timeline(&opts) {
+        h.state().test_send(step.envelope);
+        if step.delay_ms > 200 {
+            wait_ingest(h);
+            for _ in 0..frames_per_step {
+                h.step();
+            }
+        }
+    }
+    wait_ingest(h);
+    // Let typing and spawn animations finish (simulated time).
+    for _ in 0..240 {
+        h.step();
+    }
+}
+
+/// Applies a shape. The scale goes first: egui re-derives the screen rect when the zoom changes,
+/// which would otherwise swallow a size set in the same frame.
+fn resize(h: &mut Harness<'static, GlassBoxApp>, s: &Shape) {
+    h.set_pixels_per_point(s.ppp);
+    h.step();
+    h.set_size(vec2(s.w, s.h) / s.ppp);
+    for _ in 0..6 {
+        h.step();
+    }
+    let got = h.ctx.content_rect().size() * h.ctx.pixels_per_point();
+    assert!(
+        (got.x - s.w).abs() < 2.0 && (got.y - s.h).abs() < 2.0,
+        "{}: rendered {got:?}",
+        s.name
+    );
+}
+
+fn save(h: &mut Harness<'static, GlassBoxApp>, name: &str) {
+    let img = h.render().expect("render");
+    assert!(img.width() > 0 && img.height() > 0);
+    if let Some(dir) = out_dir() {
+        std::fs::create_dir_all(&dir).expect("snapshot dir");
+        img.save(dir.join(format!("{name}.png"))).expect("save png");
+    }
+}
+
+/// Every window shape renders the populated app without panicking.
+#[test]
+fn renders_every_window_shape() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    h.step();
+    save(&mut h, "empty_desktop_1440x900");
+    play_demo(&mut h, Scenario::All, 3);
+    assert!(
+        h.state().test_event_count() > 20,
+        "demo events reached the model"
+    );
+    for s in SHAPES {
+        resize(&mut h, s);
+        save(&mut h, s.name);
+    }
+    // HUD mode at two shapes.
+    h.state_mut().test_set_hud(true);
+    for s in [&SHAPES[0], &SHAPES[6]] {
+        resize(&mut h, s);
+        save(&mut h, &format!("hud_{}", s.name));
+    }
+}
+
+/// Rapid resizing through degenerate sizes never panics.
+#[test]
+fn survives_resize_storm() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(800.0, 600.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::City, 1);
+    let sizes = [
+        (1.0, 1.0),
+        (2.0, 900.0),
+        (900.0, 2.0),
+        (5000.0, 3000.0),
+        (40.0, 40.0),
+        (41.0, 300.0),
+        (300.0, 41.0),
+        (1024.0, 768.0),
+    ];
+    for (w, hgt) in sizes {
+        h.set_size(vec2(w, hgt));
+        h.step();
+        h.step();
+    }
+    for ppp in [0.5, 1.25, 3.0] {
+        h.set_pixels_per_point(ppp);
+        h.step();
+    }
+    save(&mut h, "after_resize_storm");
+}
+
+/// Each demo scenario alone renders (exercises empty panels next to populated ones).
+#[test]
+fn renders_each_scenario() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    for (sc, name) in [
+        (Scenario::Code, "scenario_code"),
+        (Scenario::City, "scenario_city"),
+        (Scenario::Agents, "scenario_agents"),
+    ] {
+        let data = tempfile::tempdir().expect("tempdir");
+        let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+        play_demo(&mut h, sc, 2);
+        save(&mut h, name);
+    }
+}
+
+/// In a window small enough for a single tabbed slot, every panel is reachable by its tab, and
+/// the folded toolbar menu opens.
+#[test]
+fn tabs_and_menu_are_usable_when_small() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(360.0, 260.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::All, 1);
+    for (tab, name) in [
+        ("Scene", "small_tab_scene"),
+        ("Activity", "small_tab_activity"),
+        ("Terminal", "small_tab_terminal"),
+        ("Files", "small_tab_files"),
+        ("Code", "small_tab_code"),
+    ] {
+        h.get_by_label(tab).click();
+        for _ in 0..4 {
+            h.step();
+        }
+        save(&mut h, name);
+    }
+    h.get_by_label("Menu").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "small_menu_open");
+    assert!(
+        h.query_by_label_contains("Fullscreen").is_some(),
+        "menu lists fullscreen"
+    );
+}
+
+/// The settings window fits and scrolls at any size; warnings show as toasts.
+#[test]
+fn settings_and_toasts_render() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    h.state_mut().test_notice(
+        "preview server failed to start: address in use",
+        glassbox_core::event::Level::Error,
+    );
+    h.state_mut().test_notice(
+        "hotkey Ctrl+Alt+H is taken by another app",
+        glassbox_core::event::Level::Warning,
+    );
+    for _ in 0..12 {
+        h.step();
+    }
+    save(&mut h, "toasts_desktop");
+    let bash = h
+        .state()
+        .test_tool_index("Bash")
+        .expect("demo runs a Bash command");
+    h.state_mut().test_open_tool_detail(bash);
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "tool_detail_desktop");
+    h.state_mut().test_close_tool_detail();
+    h.state_mut().test_open_settings();
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "settings_desktop");
+    for s in [
+        Shape {
+            name: "settings_small_360x260",
+            w: 360.0,
+            h: 260.0,
+            ppp: 1.0,
+        },
+        Shape {
+            name: "settings_tall_480x1000",
+            w: 480.0,
+            h: 1000.0,
+            ppp: 1.0,
+        },
+    ] {
+        resize(&mut h, &s);
+        save(&mut h, s.name);
+    }
+}
+
+/// Hostile content: thousands of tool calls, very long and non-Latin names, a huge file, a failed
+/// command with a large output and a call that never finishes. Nothing may panic or overflow.
+#[test]
+fn survives_extreme_content() {
+    use glassbox_core::protocol::{Envelope, Source};
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let long_dir = format!(
+        "C:\\Users\\someone\\{}\\プロジェクト\\تطبيق",
+        "very_long_directory_name_".repeat(12)
+    );
+    let base = |event: &str| {
+        json!({
+            "session_id": format!("stress-{}", "x".repeat(200)),
+            "transcript_path": "",
+            "cwd": long_dir,
+            "hook_event_name": event,
+        })
+    };
+    let send =
+        |h: &Harness<'static, GlassBoxApp>, mut p: serde_json::Value, extra: serde_json::Value| {
+            if let (Some(o), serde_json::Value::Object(e)) = (p.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            h.state().test_send(Envelope::new(Source::Demo, p));
+        };
+    send(
+        &h,
+        base("UserPromptSubmit"),
+        json!({"prompt": format!("请重构整个项目 🚀 {}", "and make it fast ".repeat(400))}),
+    );
+    for i in 0..2500 {
+        let id = format!("toolu_stress_{i}");
+        let (tool, input) = match i % 5 {
+            0 => (
+                "Read",
+                json!({"file_path": format!("{long_dir}\\src\\module_{i}\\{}.rs", "nested".repeat(8))}),
+            ),
+            1 => (
+                "Grep",
+                json!({"pattern": "日本語|한국어|العربية|\u{202e}reversed"}),
+            ),
+            2 => (
+                "Bash",
+                json!({"command": format!("cargo test --workspace -- --nocapture {}", "-q ".repeat(60))}),
+            ),
+            3 => (
+                "mcp__some_really_long_server_name_here__and_an_even_longer_tool_name",
+                json!({"x": i}),
+            ),
+            _ => (
+                "Edit",
+                json!({"file_path": format!("{long_dir}\\file_{}.txt", i % 40), "old_string": "a", "new_string": "b"}),
+            ),
+        };
+        send(
+            &h,
+            base("PreToolUse"),
+            json!({"tool_name": tool, "tool_input": input, "tool_use_id": id}),
+        );
+        send(
+            &h,
+            base("PostToolUse"),
+            json!({"tool_name": tool, "tool_input": input, "tool_use_id": id, "tool_response": "ok"}),
+        );
+        if i % 500 == 0 {
+            wait_ingest(&mut h);
+        }
+    }
+    let huge: String = (0..20_000)
+        .map(|n| format!("line {n}: {}\n", "█".repeat(n % 300)))
+        .collect();
+    let path = format!("{long_dir}\\huge.txt");
+    send(
+        &h,
+        base("PreToolUse"),
+        json!({"tool_name": "Write", "tool_input": {"file_path": path, "content": huge}, "tool_use_id": "w1"}),
+    );
+    send(
+        &h,
+        base("PostToolUse"),
+        json!({"tool_name": "Write", "tool_input": {"file_path": path, "content": huge}, "tool_use_id": "w1", "tool_response": {"type": "create"}}),
+    );
+    let out: String = (0..5_000)
+        .map(|n| {
+            format!(
+                "error[E{n:04}]: something went wrong in a very long line {}\n",
+                "~".repeat(200)
+            )
+        })
+        .collect();
+    send(
+        &h,
+        base("PreToolUse"),
+        json!({"tool_name": "Bash", "tool_input": {"command": "cargo build"}, "tool_use_id": "b1"}),
+    );
+    send(
+        &h,
+        base("PostToolUseFailure"),
+        json!({"tool_name": "Bash", "tool_input": {"command": "cargo build"}, "tool_use_id": "b1", "error": out}),
+    );
+    send(
+        &h,
+        base("PreToolUse"),
+        json!({"tool_name": "Bash", "tool_input": {"command": "sleep 99999"}, "tool_use_id": "never"}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "stress_desktop");
+    for s in SHAPES.iter().filter(|s| {
+        [
+            "tiny_320x240",
+            "side_strip_360x900",
+            "wide_short_1600x360",
+            "4k_hidpi_3840x2160_x2",
+        ]
+        .contains(&s.name)
+    }) {
+        resize(&mut h, s);
+        save(&mut h, &format!("stress_{}", s.name));
+    }
+    let write = h.state().test_tool_index("Write").expect("write");
+    h.state_mut().test_open_tool_detail(write);
+    h.step();
+    h.step();
+    save(&mut h, "stress_detail");
+}
+
+/// Measures what the on-demand system font fallback costs (run with `--ignored --nocapture`).
+#[test]
+#[ignore = "measurement, not a check"]
+fn measure_system_font_provider() {
+    use egui::epaint::text::{FallbackRequest, FontProvider};
+    let mb = || memory_stats::memory_stats().map_or(0.0, |m| m.physical_mem as f64 / 1048576.0);
+    let before = mb();
+    let p = egui_system_font_provider::SystemFontProvider::new();
+    let fam = egui::FontFamily::Proportional;
+    let t = Instant::now();
+    let _ = p.font_for(&FallbackRequest {
+        cluster: "a",
+        family: &fam,
+    });
+    let enumerated = mb();
+    println!(
+        "enumerate: {:?}, {:.1} MB -> {:.1} MB",
+        t.elapsed(),
+        before,
+        enumerated
+    );
+    let t = Instant::now();
+    let cjk = p.font_for(&FallbackRequest {
+        cluster: "请",
+        family: &fam,
+    });
+    println!(
+        "CJK lookup: {:?}, found {:?}, now {:.1} MB",
+        t.elapsed(),
+        cjk.map(|f| f.name),
+        mb()
+    );
+}

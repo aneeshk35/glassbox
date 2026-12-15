@@ -1,0 +1,1 @@
+{"v":1,"src":"mcp","ts_ms":1765400000000,"server":"claude-ai","pid":4242,"payload":{"tool":"scene_apply","arguments":{"ops":[{"op":"add","id":"tower","shape":{"kind":"box","size":[1,4,1]},"color":"glass"},{"op":"camera","fit_all":true}]}}}

@@ -1,0 +1,37 @@
+[package]
+name = "glassbox-core"
+description = "GlassBox shared core: wire protocol, local IPC, event model, scene schema, parsers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+interprocess.workspace = true
+crossbeam-channel.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+log.workspace = true
+directories.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1.2.1"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

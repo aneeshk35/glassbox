@@ -1,0 +1,15 @@
+{
+  "session_id": "abc123",
+  "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transcript_path": "/Users/dev/.claude/projects/my-project/00893aaf-19fa-41d2-8238-13269b9b3ca0.jsonl",
+  "cwd": "/Users/dev/my-project",
+  "permission_mode": "acceptEdits",
+  "effort": {"level": "high"},
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/Users/dev/my-project/src/factorial.py",
+    "content": "def factorial(n: int) -> int:\n    if n < 2:\n        return 1\n    return n * factorial(n - 1)\n"
+  },
+  "tool_use_id": "toolu_01WRITE"
+}

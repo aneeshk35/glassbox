@@ -1,0 +1,57 @@
+{
+  "manifest_version": "0.3",
+  "name": "glassbox",
+  "display_name": "GlassBox",
+  "version": "0.1.0",
+  "description": "Show Claude's work live in the GlassBox app: 3D scenes, streamed code, web previews and status notes.",
+  "long_description": "GlassBox is a native, low-memory visualizer for what Claude is doing. This extension installs only the GlassBox MCP server, which gives Claude four tools: scene_apply (build a 3D scene block by block), code_show (stream a file into the code panel), preview_write (write HTML/CSS/JS into a private sandbox and show it live in your browser) and status_note. The GlassBox app itself, the Claude Code hook and the MCP proxy come from the main GlassBox installer. Everything stays on your machine: no network access except the localhost preview server, and no LLM calls.",
+  "author": {
+    "name": "GlassBox contributors"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aneeshk35/glassbox"
+  },
+  "homepage": "https://github.com/aneeshk35/glassbox",
+  "documentation": "https://github.com/aneeshk35/glassbox#readme",
+  "support": "https://github.com/aneeshk35/glassbox/issues",
+  "license": "MIT",
+  "keywords": ["visualization", "3d", "preview", "developer-tools", "local"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/glassbox-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/glassbox-mcp",
+      "args": [],
+      "env": {},
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/glassbox-mcp.exe"
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "scene_apply",
+      "description": "Build or update a 3D scene in the GlassBox viewport with a batch of ops."
+    },
+    {
+      "name": "code_show",
+      "description": "Stream a file's contents into the GlassBox code panel (display only)."
+    },
+    {
+      "name": "preview_write",
+      "description": "Write HTML/CSS/JS into a private GlassBox preview folder and show it live."
+    },
+    {
+      "name": "status_note",
+      "description": "Show a one-line status in the GlassBox HUD."
+    }
+  ],
+  "tools_generated": false,
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin", "win32"]
+  }
+}

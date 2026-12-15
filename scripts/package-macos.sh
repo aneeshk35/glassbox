@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Builds the macOS release artifacts (run on macOS with Xcode command line tools):
+#
+#   dist/GlassBox.app                               universal (arm64 + x86_64), ad-hoc signed
+#   dist/GlassBox-<version>-macos-universal.dmg     the app, an Applications symlink, install.sh
+#   dist/glassbox-<version>-macos.mcpb              Claude Desktop extension (MCP server only)
+#
+# Usage: scripts/package-macos.sh [--skip-build]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+SKIP_BUILD=0
+[[ "${1:-}" == "--skip-build" ]] && SKIP_BUILD=1
+
+[[ "$(uname -s)" == Darwin ]] || { echo "error: package-macos.sh must run on macOS" >&2; exit 1; }
+for tool in lipo codesign hdiutil zip; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "error: '$tool' not found" >&2; exit 1; }
+done
+
+NAMES=(glassbox glassbox-app glassbox-mcp glassbox-proxy glassbox-hook)
+TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+[[ -n "$VERSION" ]] || { echo "error: cannot read the workspace version from Cargo.toml" >&2; exit 1; }
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+DIST="$ROOT/dist"
+export MACOSX_DEPLOYMENT_TARGET=11.0
+
+echo "==> GlassBox $VERSION for macOS (universal)"
+
+# --- 1. Build both architectures -----------------------------------------------------------------
+if [[ "$SKIP_BUILD" == 0 ]]; then
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target add "${TARGETS[@]}"
+  fi
+  for t in "${TARGETS[@]}"; do
+    echo "==> cargo build --release --target $t"
+    cargo build --release --workspace --target "$t"
+  done
+fi
+
+# --- 2. lipo into universal binaries -------------------------------------------------------------
+UNIVERSAL="$DIST/universal"
+rm -rf "$UNIVERSAL"
+mkdir -p "$UNIVERSAL"
+for n in "${NAMES[@]}"; do
+  inputs=()
+  for t in "${TARGETS[@]}"; do
+    f="$TARGET_DIR/$t/release/$n"
+    [[ -f "$f" ]] || { echo "error: missing $f (build failed?)" >&2; exit 1; }
+    inputs+=("$f")
+  done
+  lipo -create -output "$UNIVERSAL/$n" "${inputs[@]}"
+  chmod 0755 "$UNIVERSAL/$n"
+done
+lipo -info "$UNIVERSAL/glassbox-app"
+
+# --- 3. Assemble GlassBox.app --------------------------------------------------------------------
+APP="$DIST/GlassBox.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+for n in "${NAMES[@]}"; do
+  cp "$UNIVERSAL/$n" "$APP/Contents/MacOS/$n"
+done
+sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+if [[ -f packaging/macos/GlassBox.icns ]]; then
+  cp packaging/macos/GlassBox.icns "$APP/Contents/Resources/GlassBox.icns"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist"
+fi
+plutil -lint "$APP/Contents/Info.plist"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+# Ad-hoc signature: required for arm64 binaries to run; not notarized (see README).
+codesign --force --deep -s - "$APP"
+codesign --verify --deep --strict "$APP"
+
+# --- 4. DMG --------------------------------------------------------------------------------------
+STAGE="$DIST/dmg-stage"
+DMG="$DIST/GlassBox-$VERSION-macos-universal.dmg"
+rm -rf "$STAGE" "$DMG"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/GlassBox.app"
+ln -s /Applications "$STAGE/Applications"
+cp scripts/install.sh scripts/uninstall.sh "$STAGE/"
+chmod 0755 "$STAGE/install.sh" "$STAGE/uninstall.sh"
+cp README.md LICENSE "$STAGE/"
+hdiutil create -volname "GlassBox $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+rm -rf "$STAGE"
+
+# --- 5. MCPB (Claude Desktop extension: MCP server only) -----------------------------------------
+MCPB_STAGE="$DIST/mcpb-macos"
+MCPB="$DIST/glassbox-$VERSION-macos.mcpb"
+rm -rf "$MCPB_STAGE" "$MCPB"
+mkdir -p "$MCPB_STAGE/server"
+sed -e "s/\"version\": \"[^\"]*\"/\"version\": \"$VERSION\"/" \
+    -e 's/"platforms": \[[^]]*\]/"platforms": ["darwin"]/' \
+    packaging/mcpb/manifest.json > "$MCPB_STAGE/manifest.json"
+cp "$UNIVERSAL/glassbox-mcp" "$MCPB_STAGE/server/glassbox-mcp"
+codesign --force -s - "$MCPB_STAGE/server/glassbox-mcp"
+(cd "$MCPB_STAGE" && zip -X -r "$MCPB" manifest.json server)
+rm -rf "$MCPB_STAGE"
+
+echo
+echo "==> Artifacts:"
+ls -lh "$DMG" "$MCPB"

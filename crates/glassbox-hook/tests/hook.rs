@@ -1,0 +1,264 @@
+//! Integration tests: run the built `glassbox-hook` binary against an in-process GlassBox IPC
+//! listener bound to a unique endpoint (never the real app's).
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use glassbox_core::ipc::IpcServer;
+use glassbox_core::paths::ENV_SOCKET;
+use glassbox_core::protocol::{Envelope, Source};
+use serde_json::{Value, json};
+
+const HOOK: &str = env!("CARGO_BIN_EXE_glassbox-hook");
+
+/// Envelopes received by the shared test listener.
+struct Sink {
+    got: Mutex<Vec<Envelope>>,
+    cv: Condvar,
+}
+
+/// Starts (once) a listener on a unique endpoint and points `GLASSBOX_SOCKET` at it, so every
+/// hook process spawned by these tests inherits it. Every test calls this first, before spawning
+/// anything, so the environment is written before any test reads it.
+fn sink() -> &'static Sink {
+    static SINK: OnceLock<&'static Sink> = OnceLock::new();
+    SINK.get_or_init(|| {
+        test_env::set(ENV_SOCKET, &unique_endpoint("hooktest"));
+        let server = IpcServer::bind().expect("bind test listener");
+        let (tx, rx) = crossbeam_channel::bounded::<Envelope>(1024);
+        server.spawn(tx, || {}).expect("spawn listener");
+        let sink: &'static Sink = Box::leak(Box::new(Sink {
+            got: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        }));
+        std::thread::spawn(move || {
+            for env in rx {
+                if let Ok(mut got) = sink.got.lock() {
+                    got.push(env);
+                }
+                sink.cv.notify_all();
+            }
+        });
+        sink
+    })
+}
+
+fn unique_endpoint(tag: &str) -> String {
+    let name = format!(
+        "glassbox-{tag}-{}-{}",
+        std::process::id(),
+        glassbox_core::now_ms()
+    );
+    if cfg!(windows) {
+        name
+    } else {
+        std::env::temp_dir()
+            .join(format!("{name}.sock"))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Waits until `n` envelopes from producer `pid` arrived (or `timeout` passed) and returns them.
+fn wait_for(pid: u32, n: usize, timeout: Duration) -> Vec<Envelope> {
+    let s = sink();
+    let start = Instant::now();
+    let mut got = s.got.lock().expect("sink lock");
+    loop {
+        let mine: Vec<Envelope> = got.iter().filter(|e| e.pid == pid).cloned().collect();
+        let left = timeout.saturating_sub(start.elapsed());
+        if mine.len() >= n || left.is_zero() {
+            return mine;
+        }
+        got = s.cv.wait_timeout(got, left).expect("sink wait").0;
+    }
+}
+
+/// Runs the hook with `stdin` piped in; returns the hook's pid and output.
+fn run_hook(stdin: Vec<u8>, envs: &[(&str, &str)], args: &[&str]) -> (u32, Output, Duration) {
+    let start = Instant::now();
+    let mut cmd = Command::new(HOOK);
+    cmd.args(args)
+        .env("GLASSBOX_HOOK_TIMEOUT_MS", "2000")
+        .env_remove("GLASSBOX_HOOK_DEBUG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn hook");
+    let pid = child.id();
+    let mut child_stdin = child.stdin.take().expect("stdin");
+    let writer = std::thread::spawn(move || {
+        let _ = child_stdin.write_all(&stdin);
+    });
+    let out = child.wait_with_output().expect("wait hook");
+    let _ = writer.join();
+    (pid, out, start.elapsed())
+}
+
+fn sample_payload() -> Value {
+    json!({
+        "session_id": "sess-1",
+        "transcript_path": "C:\\Users\\x\\t.jsonl",
+        "cwd": "C:\\proj dir",
+        "permission_mode": "default",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": "C:\\proj dir\\a.rs", "content": "x".repeat(1800)},
+        "tool_use_id": "toolu_01"
+    })
+}
+
+#[test]
+fn forwards_payload_to_listener() {
+    sink();
+    let payload = sample_payload();
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    assert!(raw.len() > 1900);
+    let (pid, out, _) = run_hook(raw, &[], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "stdout must stay empty");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must stay empty without debug"
+    );
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].src, Source::Hook);
+    assert_eq!(got[0].payload, payload);
+}
+
+#[test]
+fn invalid_json_is_forwarded_as_string() {
+    sink();
+    let (pid, out, _) = run_hook(b"definitely {not json".to_vec(), &[], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, json!("definitely {not json"));
+}
+
+#[test]
+fn lone_surrogate_escape_is_repaired_not_stringified() {
+    sink();
+    // What Node's JSON.stringify writes for a string cut in the middle of an emoji.
+    let raw = br#"{"session_id":"sur","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"content":"x\ud800y"}}"#;
+    let (pid, out, _) = run_hook(raw.to_vec(), &[], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].payload,
+        json!({"session_id":"sur","hook_event_name":"PreToolUse","tool_name":"Write",
+               "tool_input":{"content":"x\u{FFFD}y"}})
+    );
+}
+
+#[test]
+fn empty_stdin_forwards_nothing() {
+    sink();
+    let (pid, out, _) = run_hook(Vec::new(), &[], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(wait_for(pid, 1, Duration::from_millis(500)).is_empty());
+}
+
+#[test]
+fn no_listener_exits_zero_quickly() {
+    sink();
+    let raw = serde_json::to_vec(&sample_payload()).expect("encode");
+    let missing = unique_endpoint("nobody");
+    let (_, out, took) = run_hook(
+        raw,
+        &[(ENV_SOCKET, &missing), ("GLASSBOX_HOOK_TIMEOUT_MS", "150")],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    // Generous: the first launch of a freshly linked binary can be slowed by antivirus scanning.
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+}
+
+#[test]
+fn debug_flag_writes_one_stderr_line() {
+    sink();
+    let missing = unique_endpoint("nobody-debug");
+    let (_, out, _) = run_hook(
+        b"{}".to_vec(),
+        &[(ENV_SOCKET, &missing), ("GLASSBOX_HOOK_DEBUG", "1")],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("app not reachable"), "{err}");
+}
+
+#[test]
+fn oversized_input_forwards_summary() {
+    sink();
+    let mut raw = br#"{"session_id":"big","hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"content":""#.to_vec();
+    raw.resize(33 * 1024 * 1024, b'a');
+    let (pid, out, _) = run_hook(raw, &[], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(10));
+    assert_eq!(got.len(), 1);
+    let p = &got[0].payload;
+    assert_eq!(p["glassbox_truncated"], json!(true));
+    assert_eq!(p["original_bytes"], json!(33 * 1024 * 1024));
+    assert_eq!(p["session_id"], json!("big"));
+    assert_eq!(p["hook_event_name"], json!("PostToolUse"));
+    assert_eq!(p["tool_name"], json!("Write"));
+    assert!(
+        p["head"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("{\"session_id\""))
+    );
+}
+
+#[test]
+fn check_flag_reports_reachability() {
+    sink();
+    let (_, yes, _) = run_hook(Vec::new(), &[], &["--check"]);
+    assert_eq!(yes.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&yes.stdout).trim(),
+        "GlassBox app reachable: yes"
+    );
+    let missing = unique_endpoint("nobody-check");
+    let (_, no, _) = run_hook(Vec::new(), &[(ENV_SOCKET, &missing)], &["--check"]);
+    assert_eq!(no.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&no.stdout).trim(),
+        "GlassBox app reachable: no"
+    );
+}
+
+#[test]
+fn version_flag() {
+    sink();
+    let (_, out, _) = run_hook(Vec::new(), &[], &["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("glassbox-hook "), "{text}");
+}
+
+/// Test-only environment mutation, isolated so the `unsafe` stays out of the binary.
+#[allow(unsafe_code)]
+mod test_env {
+    pub fn set(key: &str, value: &str) {
+        // SAFETY: called exactly once, inside the `OnceLock` initialiser that every test runs
+        // before it spawns a process or reads the environment, so no other thread is reading or
+        // writing the environment concurrently.
+        unsafe { std::env::set_var(key, value) };
+    }
+}

@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Release metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: No placeholder repository URLs
+        # The plugin and .mcpb manifests are shown to users (Claude Desktop's extension page, the
+        # plugin marketplace) and the README's install commands use the same repository.
+        run: |
+          if grep -rn 'your-org' packaging .claude-plugin README.md Cargo.toml; then
+            echo "::error::Placeholder repository 'your-org/glassbox' found (listed above). Set the real repository before releasing."
+            exit 1
+          fi
+
+  macos:
+    name: macOS (universal dmg + mcpb)
+    needs: preflight
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Package
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-macos
+          path: |
+            dist/*.dmg
+            dist/*.mcpb
+          if-no-files-found: error
+
+  windows:
+    name: Windows (zip + mcpb)
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-windows
+          path: |
+            dist/*.zip
+            dist/*.mcpb
+          if-no-files-found: error
+
+  linux:
+    name: Linux (tar.gz)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+      - name: Package
+        run: bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3.0.5
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

@@ -1,0 +1,33 @@
+[package]
+name = "glassbox-cli"
+description = "GlassBox command line: install/uninstall, wrap MCP servers, doctor, demo."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "glassbox_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glassbox"
+path = "src/main.rs"
+
+[dependencies]
+glassbox-core.workspace = true
+serde.workspace = true
+# preserve_order: rewriting a user's Claude config must not reorder their keys.
+serde_json = { workspace = true, features = ["preserve_order"] }
+clap.workspace = true
+anyhow.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+interprocess.workspace = true
+
+[lints]
+workspace = true

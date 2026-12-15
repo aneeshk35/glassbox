@@ -1,0 +1,587 @@
+//! `glassbox doctor`: checks the installation and explains how to fix what is wrong.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::bins::{self, BinDir};
+use crate::claude_cli;
+use crate::desktop;
+use crate::hooks;
+use crate::jsonfile::read_doc;
+
+/// Severity of one check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// Informational.
+    Info,
+    /// Fine.
+    Ok,
+    /// Works, but something could be better.
+    Warn,
+    /// Broken: `doctor` exits with 1.
+    Fail,
+}
+
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Level::Info => "[info]",
+            Level::Ok => "[ ok ]",
+            Level::Warn => "[warn]",
+            Level::Fail => "[FAIL]",
+        }
+    }
+}
+
+/// One result line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    /// Severity.
+    pub level: Level,
+    /// What was found.
+    pub message: String,
+}
+
+/// Collected results plus next-step advice.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// Titled groups of checks, in order.
+    pub sections: Vec<(String, Vec<Check>)>,
+    /// Next steps for the user, deduplicated.
+    pub advice: Vec<String>,
+    /// Some Claude integration (Desktop entry or extension, Code hooks, plugin or MCP) is
+    /// configured.
+    pub connected: bool,
+}
+
+impl Report {
+    fn section(&mut self, title: &str) -> &mut Vec<Check> {
+        self.sections.push((title.to_string(), Vec::new()));
+        let last = self.sections.len() - 1;
+        &mut self.sections[last].1
+    }
+
+    fn advise(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if !self.advice.contains(&s) {
+            self.advice.push(s);
+        }
+    }
+
+    /// True when no check failed.
+    pub fn healthy(&self) -> bool {
+        self.sections
+            .iter()
+            .flat_map(|(_, c)| c)
+            .all(|c| c.level != Level::Fail)
+    }
+
+    /// Prints the report.
+    pub fn print(&self) {
+        for (title, checks) in &self.sections {
+            println!("{title}");
+            for c in checks {
+                println!("  {} {}", c.level.tag(), c.message);
+            }
+            println!();
+        }
+        if self.advice.is_empty() {
+            println!("Everything looks good.");
+        } else {
+            println!("Next steps:");
+            for a in &self.advice {
+                println!("  * {a}");
+            }
+        }
+    }
+}
+
+fn check(level: Level, message: impl Into<String>) -> Check {
+    Check {
+        level,
+        message: message.into(),
+    }
+}
+
+fn path_exists(cmd: &str) -> bool {
+    Path::new(cmd).is_file()
+}
+
+/// Runs every check. `run_claude` controls whether `claude mcp get` is executed.
+pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
+    let mut r = Report::default();
+
+    // Binaries.
+    let mut missing_bins = false;
+    {
+        let s = r.section(&format!("Binaries ({})", bin_dir.dir().display()));
+        for name in bins::ALL {
+            let p = bin_dir.path(name);
+            if p.is_file() {
+                s.push(check(Level::Ok, name.to_string()));
+            } else {
+                s.push(check(
+                    Level::Fail,
+                    format!("{name} missing ({})", p.display()),
+                ));
+                missing_bins = true;
+            }
+        }
+    }
+    if missing_bins {
+        r.advise(
+            "Reinstall GlassBox (scripts/install.ps1 or scripts/install.sh) so all five binaries sit in one directory, or pass --bin-dir.",
+        );
+    }
+
+    // App.
+    let running = glassbox_core::ipc::is_app_running();
+    {
+        let endpoint = glassbox_core::paths::ipc_endpoint().to_string();
+        let s = r.section("GlassBox app");
+        s.push(check(Level::Info, format!("endpoint: {endpoint}")));
+        if running {
+            s.push(check(Level::Ok, "app is running and accepting events"));
+        } else {
+            s.push(check(
+                Level::Warn,
+                "app is not running (the MCP server starts it on demand; or run `glassbox launch`)",
+            ));
+        }
+    }
+
+    // Claude Desktop.
+    let mut desktop_registered = false;
+    let mut desktop_extension = false;
+    let mut desktop_advice: Vec<String> = Vec::new();
+    {
+        let candidates = desktop::config_candidates();
+        let s = r.section("Claude Desktop");
+        if desktop::config_overridden() {
+            s.push(check(
+                Level::Info,
+                format!("config overridden by {}", desktop::ENV_DESKTOP_CONFIG),
+            ));
+        }
+        // The .mcpb extension registers the GlassBox server itself (not in mcpServers).
+        let mut extensions: Vec<desktop::InstalledExtension> = Vec::new();
+        for c in &candidates {
+            for e in desktop::glassbox_extensions(c) {
+                if !extensions.iter().any(|x| x.dir == e.dir) {
+                    extensions.push(e);
+                }
+            }
+        }
+        for e in &extensions {
+            if e.enabled {
+                desktop_extension = true;
+                s.push(check(
+                    Level::Ok,
+                    format!("GlassBox extension (.mcpb) installed: {}", e.dir.display()),
+                ));
+            } else {
+                s.push(check(
+                    Level::Warn,
+                    format!(
+                        "GlassBox extension (.mcpb) installed but disabled: {}",
+                        e.dir.display()
+                    ),
+                ));
+                desktop_advice.push(
+                    "Enable the GlassBox extension in Claude Desktop (Settings -> Extensions)."
+                        .into(),
+                );
+            }
+        }
+        let mut found = false;
+        for c in &candidates {
+            if !c.is_file() {
+                let dir_note = if c.parent().is_some_and(Path::is_dir) {
+                    " (directory exists, no config file yet)"
+                } else {
+                    ""
+                };
+                s.push(check(
+                    Level::Info,
+                    format!("{} not present{dir_note}", c.display()),
+                ));
+                continue;
+            }
+            found = true;
+            match read_doc(c) {
+                Err(e) => {
+                    s.push(check(Level::Fail, format!("{}: {e:#}", c.display())));
+                    desktop_advice.push(format!(
+                        "Fix the JSON syntax of {} (Claude Desktop ignores an invalid config).",
+                        c.display()
+                    ));
+                }
+                Ok(doc) => {
+                    s.push(check(Level::Info, format!("{}", c.display())));
+                    match desktop::glassbox_command(&doc.value) {
+                        None if desktop_extension => {
+                            s.push(check(
+                                Level::Info,
+                                "  no mcpServers.glassbox entry (the GlassBox extension provides the server)",
+                            ));
+                        }
+                        None => {
+                            s.push(check(Level::Warn, "  GlassBox MCP server not registered"));
+                            desktop_advice.push(
+                                "Run `glassbox install --desktop`, then restart Claude Desktop."
+                                    .into(),
+                            );
+                        }
+                        Some(cmd) if desktop_extension => {
+                            desktop_registered |= path_exists(&cmd);
+                            s.push(check(
+                                Level::Warn,
+                                format!(
+                                    "  glassbox -> {cmd}, and the GlassBox extension is installed too: Claude Desktop lists two GlassBox servers and every tool call is shown twice"
+                                ),
+                            ));
+                            desktop_advice.push(
+                                "Keep only one GlassBox server in Claude Desktop: remove the GlassBox extension (Settings -> Extensions), or run `glassbox uninstall --desktop` to drop mcpServers.glassbox (it also unwraps wrapped servers; re-run `glassbox wrap --all` afterwards if you use them)."
+                                    .into(),
+                            );
+                        }
+                        Some(cmd) if path_exists(&cmd) => {
+                            desktop_registered = true;
+                            s.push(check(Level::Ok, format!("  glassbox -> {cmd}")));
+                        }
+                        Some(cmd) => {
+                            s.push(check(
+                                Level::Fail,
+                                format!("  glassbox -> {cmd} (file does not exist)"),
+                            ));
+                            desktop_advice.push(
+                                "Re-run `glassbox install --desktop` to point Claude Desktop at the current glassbox-mcp."
+                                    .into(),
+                            );
+                        }
+                    }
+                    let wrapped: Vec<String> = desktop::list_servers(&doc.value)
+                        .into_iter()
+                        .filter(|sv| matches!(sv.kind, desktop::ServerKind::Wrapped { .. }))
+                        .map(|sv| sv.name)
+                        .collect();
+                    if wrapped.is_empty() {
+                        s.push(check(Level::Info, "  no wrapped servers"));
+                    } else {
+                        s.push(check(
+                            Level::Info,
+                            format!("  wrapped servers: {}", wrapped.join(", ")),
+                        ));
+                    }
+                    for p in desktop::proxy_commands(&doc.value) {
+                        if !path_exists(&p) {
+                            s.push(check(
+                                Level::Fail,
+                                format!(
+                                    "  proxy {p} does not exist: wrapped servers will fail to start"
+                                ),
+                            ));
+                            desktop_advice.push(
+                                "Run `glassbox unwrap --all` then `glassbox wrap --all` to repoint wrapped servers at the current glassbox-proxy."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !found && !desktop_extension {
+            s.push(check(
+                Level::Warn,
+                "no Claude Desktop config found (Claude Desktop not installed, or never opened)",
+            ));
+        }
+        if cfg!(windows) && candidates.len() > 1 {
+            s.push(check(
+                Level::Info,
+                "Microsoft Store (MSIX) installs read the config under %LOCALAPPDATA%\\Packages\\Claude_*",
+            ));
+        }
+    }
+    for a in desktop_advice {
+        r.advise(a);
+    }
+
+    // Claude Code.
+    let mut hooks_ok = false;
+    let mut plugins: Vec<String> = Vec::new();
+    let mut code_advice: Vec<String> = Vec::new();
+    {
+        let s = r.section("Claude Code");
+        match glassbox_core::paths::claude_code_settings_file() {
+            None => s.push(check(
+                Level::Warn,
+                "cannot determine the Claude Code config directory",
+            )),
+            Some(settings) if !settings.is_file() => {
+                s.push(check(
+                    Level::Warn,
+                    format!("{} not present: no hooks installed", settings.display()),
+                ));
+                code_advice
+                    .push("Run `glassbox install --code` to add the Claude Code hooks.".into());
+            }
+            Some(settings) => match read_doc(&settings) {
+                Err(e) => {
+                    s.push(check(Level::Fail, format!("{}: {e:#}", settings.display())));
+                    code_advice.push(format!("Fix the JSON syntax of {}.", settings.display()));
+                }
+                Ok(doc) => {
+                    s.push(check(Level::Info, format!("{}", settings.display())));
+                    plugins = hooks::enabled_glassbox_plugins(&doc.value);
+                    let plugin = !plugins.is_empty();
+                    if plugin {
+                        s.push(check(
+                            Level::Ok,
+                            format!(
+                                "  GlassBox plugin enabled ({}): it provides the hooks and the MCP server",
+                                plugins.join(", ")
+                            ),
+                        ));
+                        for name in [bins::HOOK, bins::MCP] {
+                            if claude_cli::find_on_path(name).is_none() {
+                                s.push(check(
+                                    Level::Warn,
+                                    format!(
+                                        "  {name} is not on PATH here; the plugin runs it from PATH"
+                                    ),
+                                ));
+                                code_advice.push(format!(
+                                    "The GlassBox plugin needs the GlassBox binaries on PATH: add {} to PATH (install.ps1 -AddToPath, or install.sh), then restart Claude Code.",
+                                    bin_dir.dir().display()
+                                ));
+                            }
+                        }
+                    }
+                    let st = hooks::hook_status(&doc.value);
+                    if st.present.is_empty() {
+                        if !plugin {
+                            s.push(check(Level::Warn, "  GlassBox hooks not installed"));
+                            code_advice.push(
+                                "Run `glassbox install --code` to add the Claude Code hooks."
+                                    .into(),
+                            );
+                        }
+                    } else if plugin {
+                        s.push(check(
+                            Level::Warn,
+                            format!(
+                                "  settings.json also has GlassBox hooks ({} events): every event is forwarded twice and appears twice in the app",
+                                st.present.len()
+                            ),
+                        ));
+                        code_advice.push(
+                            "Use either the GlassBox plugin or `glassbox install --code`, not both: run `glassbox uninstall --code` to remove the settings hooks and the `claude mcp` registration (or disable the plugin)."
+                                .into(),
+                        );
+                    } else if !st.missing.is_empty() {
+                        s.push(check(
+                            Level::Warn,
+                            format!("  hooks missing for: {}", st.missing.join(", ")),
+                        ));
+                        code_advice.push(
+                            "Re-run `glassbox install --code` to add the missing hooks.".into(),
+                        );
+                    } else {
+                        s.push(check(
+                            Level::Ok,
+                            format!("  hooks installed for all {} events", st.present.len()),
+                        ));
+                    }
+                    if !st.present.is_empty() {
+                        s.push(check(
+                            Level::Info,
+                            if st.stream_text {
+                                "  live assistant text: on (MessageDisplay hook)"
+                            } else {
+                                "  live assistant text: off (text appears at the end of each turn; `glassbox install --code --stream-text` turns it on)"
+                            },
+                        ));
+                    }
+                    let mut paths_ok = !st.commands.is_empty();
+                    for c in &st.commands {
+                        if path_exists(c) {
+                            s.push(check(Level::Ok, format!("  hook -> {c}")));
+                        } else {
+                            paths_ok = false;
+                            s.push(check(
+                                Level::Fail,
+                                format!("  hook -> {c} (file does not exist)"),
+                            ));
+                            code_advice.push(if plugin {
+                                "Run `glassbox uninstall --code` to remove the stale settings hooks (the GlassBox plugin already provides them)."
+                                    .into()
+                            } else {
+                                "Re-run `glassbox install --code` to repoint the hooks at the current glassbox-hook."
+                                    .into()
+                            });
+                        }
+                    }
+                    hooks_ok = paths_ok && !st.present.is_empty();
+                }
+            },
+        }
+    }
+    let plugin = !plugins.is_empty();
+
+    // Claude Code CLI.
+    let mut code_mcp = false;
+    {
+        let s = r.section("Claude Code CLI");
+        match claude_cli::find_on_path("claude") {
+            None => {
+                s.push(check(Level::Info, "`claude` is not on PATH"));
+                if !plugin {
+                    code_advice.push(format!(
+                        "If you use Claude Code, register the GlassBox tools with: {}",
+                        claude_cli::display_command(
+                            "claude",
+                            &claude_cli::mcp_add_args(&bins::path_string(&bin_dir.path(bins::MCP)))
+                        )
+                    ));
+                }
+            }
+            Some(claude) => {
+                s.push(check(Level::Ok, format!("claude: {}", claude.display())));
+                if run_claude {
+                    match claude_cli::run_claude(&claude, &claude_cli::mcp_get_args()) {
+                        Ok(out) if out.success() => {
+                            code_mcp = true;
+                            let first = first_line(&out.stdout);
+                            if plugin {
+                                s.push(check(
+                                    Level::Warn,
+                                    format!(
+                                        "`claude mcp get glassbox`: {first}; the GlassBox plugin adds its own server, so Claude Code has two sets of GlassBox tools"
+                                    ),
+                                ));
+                                code_advice.push(
+                                    "Use either the GlassBox plugin or `glassbox install --code`, not both: run `glassbox uninstall --code` to remove the settings hooks and the `claude mcp` registration (or disable the plugin)."
+                                        .into(),
+                                );
+                            } else {
+                                s.push(check(
+                                    Level::Ok,
+                                    format!("`claude mcp get glassbox`: {first}"),
+                                ));
+                            }
+                        }
+                        Ok(out) if out.timed_out => {
+                            s.push(check(Level::Warn, "`claude mcp get glassbox` timed out"))
+                        }
+                        Ok(_) if plugin => {
+                            check_plugin_mcp(&claude, s, &mut code_mcp);
+                        }
+                        Ok(_) => {
+                            s.push(check(
+                                Level::Warn,
+                                "GlassBox MCP server not registered with Claude Code",
+                            ));
+                            code_advice.push(
+                                "Run `glassbox install --code` to register the GlassBox tools with Claude Code."
+                                    .into(),
+                            );
+                        }
+                        Err(e) => s.push(check(Level::Warn, format!("cannot run claude: {e:#}"))),
+                    }
+                }
+            }
+        }
+    }
+    for a in code_advice {
+        r.advise(a);
+    }
+
+    // Data.
+    {
+        let data = glassbox_core::paths::data_dir();
+        let preview = glassbox_core::paths::preview_sandbox_dir();
+        let s = r.section("Data");
+        s.push(check(
+            Level::Info,
+            format!(
+                "data dir: {}{}",
+                data.display(),
+                if data.is_dir() {
+                    ""
+                } else {
+                    " (not created yet)"
+                }
+            ),
+        ));
+        s.push(check(
+            Level::Info,
+            format!("preview sandbox: {}", preview.display()),
+        ));
+    }
+
+    r.connected = desktop_registered || desktop_extension || hooks_ok || plugin || code_mcp;
+    if !r.connected {
+        let s = r.section("Summary");
+        s.push(check(
+            Level::Fail,
+            "GlassBox is not connected to any Claude app",
+        ));
+        r.advise("Run `glassbox install` to connect Claude Desktop and Claude Code.");
+    }
+    if !running && r.connected {
+        r.advise("Run `glassbox demo` to see the app in action.");
+    }
+    r
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("registered")
+        .to_string()
+}
+
+/// Checks the GlassBox plugin's MCP server (`claude mcp get plugin:glassbox:glassbox`).
+fn check_plugin_mcp(claude: &Path, s: &mut Vec<Check>, code_mcp: &mut bool) {
+    let args: Vec<String> = ["mcp", "get", hooks::PLUGIN_MCP_NAME]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    match claude_cli::run_claude(claude, &args) {
+        Ok(out) if out.success() => {
+            *code_mcp = true;
+            s.push(check(
+                Level::Ok,
+                format!(
+                    "`claude mcp get {}`: {}",
+                    hooks::PLUGIN_MCP_NAME,
+                    first_line(&out.stdout)
+                ),
+            ));
+        }
+        Ok(out) if out.timed_out => s.push(check(
+            Level::Warn,
+            format!("`claude mcp get {}` timed out", hooks::PLUGIN_MCP_NAME),
+        )),
+        Ok(_) => s.push(check(
+            Level::Warn,
+            format!(
+                "`claude mcp get {}` did not find the plugin's MCP server (restart Claude Code after enabling the plugin)",
+                hooks::PLUGIN_MCP_NAME
+            ),
+        )),
+        Err(e) => s.push(check(Level::Warn, format!("cannot run claude: {e:#}"))),
+    }
+}
+
+/// Runs `glassbox doctor`; returns the process exit code (0 healthy, 1 otherwise).
+pub fn doctor(bin_dir: Option<PathBuf>, skip_claude: bool) -> Result<i32> {
+    let bin_dir = BinDir::resolve(bin_dir.as_deref())?;
+    println!("GlassBox {} doctor\n", env!("CARGO_PKG_VERSION"));
+    let report = diagnose(&bin_dir, !skip_claude);
+    report.print();
+    Ok(if report.healthy() { 0 } else { 1 })
+}

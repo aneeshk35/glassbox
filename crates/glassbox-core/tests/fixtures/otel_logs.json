@@ -1,0 +1,55 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "claude-code"}},
+          {"key": "service.version", "value": {"stringValue": "2.1.300"}}
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {"name": "com.anthropic.claude_code.events", "version": "2.1.300"},
+          "logRecords": [
+            {
+              "timeUnixNano": "1765400000123000000",
+              "observedTimeUnixNano": "1765400000124000000",
+              "body": {"stringValue": "claude_code.api_request"},
+              "attributes": [
+                {"key": "event.name", "value": {"stringValue": "api_request"}},
+                {"key": "event.timestamp", "value": {"stringValue": "2025-12-10T21:33:20.123Z"}},
+                {"key": "session.id", "value": {"stringValue": "abc123"}},
+                {"key": "model", "value": {"stringValue": "claude-opus-5"}},
+                {"key": "cost_usd", "value": {"doubleValue": 0.0421}},
+                {"key": "duration_ms", "value": {"intValue": "5321"}},
+                {"key": "input_tokens", "value": {"intValue": "1200"}},
+                {"key": "output_tokens", "value": {"intValue": "350"}},
+                {"key": "cache_read_tokens", "value": {"intValue": "20480"}},
+                {"key": "cache_creation_tokens", "value": {"intValue": "0"}}
+              ]
+            },
+            {
+              "timeUnixNano": "1765400000200000000",
+              "body": {"stringValue": "claude_code.tool_result"},
+              "attributes": [
+                {"key": "event.name", "value": {"stringValue": "tool_result"}},
+                {"key": "tool_name", "value": {"stringValue": "Bash"}}
+              ]
+            },
+            {
+              "timeUnixNano": "1765400000300000000",
+              "body": {"stringValue": "claude_code.api_request"},
+              "attributes": [
+                {"key": "session.id", "value": {"stringValue": "abc123"}},
+                {"key": "model", "value": {"stringValue": "claude-haiku-5"}},
+                {"key": "cost_usd_micros", "value": {"intValue": "1500"}},
+                {"key": "input_tokens", "value": {"intValue": 10}},
+                {"key": "output_tokens", "value": {"intValue": 5}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

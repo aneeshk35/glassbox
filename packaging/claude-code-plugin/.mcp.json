@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "glassbox": {
+      "command": "glassbox-mcp",
+      "args": [],
+      "env": {}
+    }
+  }
+}

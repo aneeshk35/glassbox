@@ -1,0 +1,16 @@
+{
+  "session_id": "abc123",
+  "transcript_path": "/Users/dev/.claude/projects/my-project/00893aaf-19fa-41d2-8238-13269b9b3ca0.jsonl",
+  "cwd": "/Users/dev/my-project",
+  "permission_mode": "acceptEdits",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "MultiEdit",
+  "tool_input": {
+    "file_path": "C:\\project\\src\\index.ts",
+    "edits": [
+      {"old_string": "const a = 1;", "new_string": "const a = 2;"},
+      {"old_string": "foo", "new_string": "bar", "replace_all": true}
+    ]
+  },
+  "tool_use_id": "toolu_01MULTI"
+}

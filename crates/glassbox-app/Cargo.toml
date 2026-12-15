@@ -1,0 +1,45 @@
+[package]
+name = "glassbox-app"
+description = "GlassBox desktop app: real-time HUD for Claude activity."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "glassbox-app"
+path = "src/main.rs"
+
+[dependencies]
+glassbox-core.workspace = true
+glassbox-viewport.workspace = true
+eframe.workspace = true
+egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+tiny_http.workspace = true
+global-hotkey.workspace = true
+webbrowser.workspace = true
+log.workspace = true
+env_logger = { version = "0.11.13", default-features = false, features = ["auto-color", "humantime"] }
+memory-stats = "1.2.0"
+getrandom = "0.4.4"
+raw-window-handle = "0.6.2"
+# Icon font; the `subset` feature embeds only the glyphs the UI uses (see theme.rs).
+egui-phosphor = { version = "0.15.0", default-features = false, features = ["subset"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+# Headless rendering of the real app (no window) for UI snapshot checks.
+egui_kittest = { version = "0.38.0", features = ["wgpu", "eframe", "snapshot"] }
+egui_system_font_provider = "0.38.0"
+glassbox-cli = { path = "../glassbox-cli" }
+
+[lints]
+workspace = true

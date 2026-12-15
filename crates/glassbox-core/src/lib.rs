@@ -1,0 +1,41 @@
+//! GlassBox shared core.
+//!
+//! Everything that more than one GlassBox binary needs lives here:
+//!
+//! * [`protocol`]: the newline-delimited JSON wire format (one [`protocol::Envelope`] per line)
+//!   that the hook, MCP server, proxy and CLI use to talk to the app.
+//! * [`ipc`]: the local socket transport (a named pipe on Windows, a Unix domain socket elsewhere),
+//!   with a never-blocking client for producers and a threaded listener for the app.
+//! * [`event`]: the normalised event model the app renders.
+//! * [`normalize`]: turns raw envelopes (Claude Code hook payloads, proxied MCP JSON-RPC lines,
+//!   GlassBox MCP tool calls, OTLP logs) into [`event::Event`]s.
+//! * [`scene`]: the 3D scene operation schema Claude uses through the `scene_apply` tool, plus the
+//!   CPU-side scene state the viewport renders.
+//! * [`mcp_tools`]: names, JSON Schemas and typed arguments of the GlassBox MCP tools.
+//! * [`model`]: the bounded event store and the derived state (sessions, tool calls, files, agents).
+//! * [`layout`]: the adaptive panel layout engine (horizontal, vertical, ultrawide, compact).
+//! * [`highlight`]: a small, allocation-light syntax highlighter for the code stream.
+//! * [`paths`]: platform paths (Claude Desktop config candidates, Claude Code settings, data dirs).
+
+// The MCP tool schemas are large `json!` literals.
+#![recursion_limit = "512"]
+
+pub mod event;
+pub mod highlight;
+pub mod ipc;
+mod ipc_auth;
+pub mod layout;
+pub mod mcp_tools;
+pub mod model;
+pub mod normalize;
+pub mod paths;
+pub mod protocol;
+pub mod scene;
+
+/// Milliseconds since the Unix epoch, saturating to 0 if the clock is before 1970.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Builds the Linux release artifact:
+#
+#   dist/GlassBox-<version>-linux-<arch>.tar.gz
+#     GlassBox-<version>-linux-<arch>/bin/{glassbox,glassbox-app,glassbox-mcp,glassbox-proxy,glassbox-hook}
+#     GlassBox-<version>-linux-<arch>/{install.sh,uninstall.sh,README.md,LICENSE}
+#
+# Usage: scripts/package-linux.sh [--skip-build]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+SKIP_BUILD=0
+[[ "${1:-}" == "--skip-build" ]] && SKIP_BUILD=1
+
+NAMES=(glassbox glassbox-app glassbox-mcp glassbox-proxy glassbox-hook)
+VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+[[ -n "$VERSION" ]] || { echo "error: cannot read the workspace version from Cargo.toml" >&2; exit 1; }
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=x64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) ARCH="$(uname -m)" ;;
+esac
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+DIST="$ROOT/dist"
+PKG="GlassBox-$VERSION-linux-$ARCH"
+
+echo "==> GlassBox $VERSION for Linux $ARCH"
+if [[ "$SKIP_BUILD" == 0 ]]; then
+  cargo build --release --workspace
+fi
+
+STAGE="$DIST/$PKG"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/bin"
+for n in "${NAMES[@]}"; do
+  f="$TARGET_DIR/release/$n"
+  [[ -f "$f" ]] || { echo "error: missing $f (build failed?)" >&2; exit 1; }
+  install -m 0755 "$f" "$STAGE/bin/$n"
+done
+install -m 0755 scripts/install.sh scripts/uninstall.sh "$STAGE/"
+install -m 0644 README.md LICENSE "$STAGE/"
+tar -C "$DIST" -czf "$DIST/$PKG.tar.gz" "$PKG"
+rm -rf "$STAGE"
+
+echo "==> Artifact:"
+ls -lh "$DIST/$PKG.tar.gz"

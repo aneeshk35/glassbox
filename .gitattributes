@@ -1,0 +1,13 @@
+# Normalise text files in the repository.
+* text=auto
+
+# Shell scripts must keep LF endings to run on macOS / Linux.
+*.sh eol=lf
+
+# PowerShell scripts use CRLF (Windows PowerShell 5.1 friendly).
+*.ps1 eol=crlf
+
+# Binary assets.
+*.icns binary
+*.png binary
+*.gif binary

@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Pinned by design: dtolnay/rust-toolchain selects the toolchain from the ref.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      # winit / eframe (X11 + Wayland), wgpu (Vulkan/GL loaders) and global-hotkey (X11).
+      # mesa-vulkan-drivers provides lavapipe, a software Vulkan device for the offscreen UI tests.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev \
+            mesa-vulkan-drivers
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  packaging:
+    name: Packaging files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Shell scripts parse and pass shellcheck
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+          shellcheck -S warning scripts/*.sh
+
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($f in Get-ChildItem scripts/*.ps1) {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error "$($f.Name): $_" }; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+      - name: JSON manifests parse
+        run: |
+          for f in packaging/mcpb/manifest.json \
+                   packaging/claude-code-plugin/.claude-plugin/plugin.json \
+                   packaging/claude-code-plugin/hooks/hooks.json \
+                   packaging/claude-code-plugin/.mcp.json \
+                   .claude-plugin/marketplace.json; do
+            python3 -m json.tool "$f" > /dev/null && echo "ok $f"
+          done
+
+      - name: No placeholder repository URLs
+        # Warns on ordinary pushes; the release workflow refuses to build a tag until it is fixed.
+        run: |
+          if grep -rn 'your-org' packaging .claude-plugin README.md Cargo.toml; then
+            echo "::warning::Placeholder repository 'your-org/glassbox' found (listed above); set the real repository before tagging a release."
+          fi
+
+      - name: Info.plist is well-formed XML
+        run: python3 -c "import plistlib,sys; plistlib.load(open('packaging/macos/Info.plist','rb'))"

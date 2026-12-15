@@ -1,0 +1,667 @@
+//! Claude Desktop `claude_desktop_config.json` edits: registering the GlassBox MCP server and
+//! wrapping / unwrapping other stdio MCP servers with `glassbox-proxy`.
+//!
+//! Every function here is pure: it takes the parsed config as a [`Value`] and reports what it
+//! changed. File I/O is done by [`crate::jsonfile::edit_json_file`].
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde_json::{Map, Value, json};
+
+use crate::bins;
+use crate::jsonfile::object_entry;
+
+/// Overrides the Claude Desktop config location with a single file (used by tests and by users
+/// with unusual installs).
+pub const ENV_DESKTOP_CONFIG: &str = "GLASSBOX_CLAUDE_DESKTOP_CONFIG";
+
+/// Key of the GlassBox server under `mcpServers`.
+pub const SERVER_NAME: &str = "glassbox";
+
+/// Key holding MCP servers in the config.
+pub const MCP_SERVERS: &str = "mcpServers";
+
+/// Separator between proxy options and the wrapped command in a wrapped server's `args`.
+pub const PROXY_SEPARATOR: &str = "--";
+
+/// Every Claude Desktop config location to consider: the override if set, else
+/// [`glassbox_core::paths::claude_desktop_config_candidates`].
+pub fn config_candidates() -> Vec<PathBuf> {
+    match std::env::var_os(ENV_DESKTOP_CONFIG).filter(|v| !v.is_empty()) {
+        Some(p) => vec![PathBuf::from(p)],
+        None => glassbox_core::paths::claude_desktop_config_candidates(),
+    }
+}
+
+/// True when the config location comes from [`ENV_DESKTOP_CONFIG`].
+pub fn config_overridden() -> bool {
+    std::env::var_os(ENV_DESKTOP_CONFIG).is_some_and(|v| !v.is_empty())
+}
+
+/// Chooses the config files to edit from `candidates`.
+///
+/// * Every candidate that exists as a file is returned.
+/// * If none exists and `create` is set, the first candidate whose directory exists (Claude
+///   Desktop is installed but has no config yet) is returned so it can be created. With
+///   `force_first` (an explicit override) the first candidate is returned even if its directory
+///   does not exist yet.
+pub fn select_targets(candidates: &[PathBuf], create: bool, force_first: bool) -> Vec<PathBuf> {
+    let existing: Vec<PathBuf> = candidates.iter().filter(|p| p.is_file()).cloned().collect();
+    if !existing.is_empty() || !create {
+        return existing;
+    }
+    if force_first {
+        return candidates.first().cloned().into_iter().collect();
+    }
+    candidates
+        .iter()
+        .find(|p| p.parent().is_some_and(Path::is_dir))
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
+/// The `mcpServers.glassbox` entry for an MCP server binary at `mcp_path`.
+pub fn glassbox_server_entry(mcp_path: &str) -> Value {
+    json!({"command": mcp_path, "args": [], "env": {}})
+}
+
+/// Registers (or updates) `mcpServers.glassbox`. An existing entry keeps its position, its `env`
+/// object (users may set e.g. `GLASSBOX_AUTOLAUNCH`) and any extra keys; `command` and `args` are
+/// replaced. Returns whether anything changed.
+pub fn set_glassbox_server(cfg: &mut Value, mcp_path: &str) -> Result<bool> {
+    let servers = object_entry(cfg, MCP_SERVERS)?;
+    let desired = glassbox_server_entry(mcp_path);
+    let new_entry = match servers.get(SERVER_NAME) {
+        Some(Value::Object(existing)) => {
+            let mut e = existing.clone();
+            e.insert("command".into(), json!(mcp_path));
+            e.insert("args".into(), json!([]));
+            if !e.get("env").is_some_and(Value::is_object) {
+                e.insert("env".into(), json!({}));
+            }
+            Value::Object(e)
+        }
+        _ => desired,
+    };
+    if servers.get(SERVER_NAME) == Some(&new_entry) {
+        return Ok(false);
+    }
+    servers.insert(SERVER_NAME.into(), new_entry);
+    Ok(true)
+}
+
+/// Removes `mcpServers.glassbox`, keeping the order of the remaining servers. Returns whether it
+/// was present.
+pub fn remove_glassbox_server(cfg: &mut Value) -> bool {
+    cfg.get_mut(MCP_SERVERS)
+        .and_then(Value::as_object_mut)
+        .and_then(|s| s.shift_remove(SERVER_NAME))
+        .is_some()
+}
+
+/// Result of wrapping one server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WrapStatus {
+    /// Rewritten to run through `glassbox-proxy`.
+    Wrapped,
+    /// Already runs through `glassbox-proxy`; left alone.
+    AlreadyWrapped,
+    /// No server of that name.
+    NotFound,
+    /// The GlassBox server itself is never wrapped.
+    IsGlassbox,
+    /// A remote (`url` / http / sse) server: there is no stdio to proxy.
+    Remote,
+    /// The entry is malformed (reason given); left alone.
+    Invalid(String),
+}
+
+impl WrapStatus {
+    /// Short human description.
+    pub fn describe(&self) -> String {
+        match self {
+            WrapStatus::Wrapped => "wrapped".into(),
+            WrapStatus::AlreadyWrapped => "already wrapped".into(),
+            WrapStatus::NotFound => "not found".into(),
+            WrapStatus::IsGlassbox => "skipped (GlassBox's own server)".into(),
+            WrapStatus::Remote => {
+                "skipped (remote server: GlassBox can only proxy stdio servers)".into()
+            }
+            WrapStatus::Invalid(why) => format!("skipped ({why})"),
+        }
+    }
+}
+
+/// Result of unwrapping one server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnwrapStatus {
+    /// Restored to the original command.
+    Unwrapped,
+    /// Not wrapped; left alone.
+    NotWrapped,
+    /// No server of that name.
+    NotFound,
+    /// Wrapped, but the proxy args cannot be decoded (reason given); left alone.
+    Invalid(String),
+}
+
+impl UnwrapStatus {
+    /// Short human description.
+    pub fn describe(&self) -> String {
+        match self {
+            UnwrapStatus::Unwrapped => "unwrapped".into(),
+            UnwrapStatus::NotWrapped => "not wrapped".into(),
+            UnwrapStatus::NotFound => "not found".into(),
+            UnwrapStatus::Invalid(why) => format!("skipped ({why})"),
+        }
+    }
+}
+
+fn is_remote(entry: &Map<String, Value>) -> bool {
+    if entry.contains_key("url") {
+        return true;
+    }
+    matches!(
+        entry.get("type").and_then(Value::as_str),
+        Some("sse" | "http" | "streamable-http" | "streamableHttp" | "ws")
+    )
+}
+
+fn string_args(entry: &Map<String, Value>) -> Result<Vec<String>, String> {
+    match entry.get("args") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| "args contains a non-string value".to_string())
+            })
+            .collect(),
+        Some(_) => Err("args is not an array".into()),
+    }
+}
+
+/// Wraps `mcpServers.<name>` with the proxy at `proxy_path`: `command` becomes the proxy and
+/// `args` becomes `["--name", name, "--", <original command>, <original args>...]`. `env` and
+/// every other key are kept.
+pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus {
+    let Some(servers) = cfg.get_mut(MCP_SERVERS).and_then(Value::as_object_mut) else {
+        return WrapStatus::NotFound;
+    };
+    let Some(entry_value) = servers.get_mut(name) else {
+        return WrapStatus::NotFound;
+    };
+    let Some(entry) = entry_value.as_object_mut() else {
+        return WrapStatus::Invalid("entry is not an object".into());
+    };
+    if is_remote(entry) {
+        return WrapStatus::Remote;
+    }
+    let Some(command) = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return WrapStatus::Invalid("no \"command\"".into());
+    };
+    if bins::command_is(&command, bins::PROXY) {
+        return WrapStatus::AlreadyWrapped;
+    }
+    if name == SERVER_NAME || bins::command_is(&command, bins::MCP) {
+        return WrapStatus::IsGlassbox;
+    }
+    let args = match string_args(entry) {
+        Ok(a) => a,
+        Err(why) => return WrapStatus::Invalid(why),
+    };
+    let mut new_args: Vec<Value> = vec![
+        json!("--name"),
+        json!(name),
+        json!(PROXY_SEPARATOR),
+        json!(command),
+    ];
+    new_args.extend(args.into_iter().map(Value::String));
+    entry.insert("command".into(), json!(proxy_path));
+    entry.insert("args".into(), Value::Array(new_args));
+    WrapStatus::Wrapped
+}
+
+/// Decodes a wrapped server's original command line from the proxy `args`.
+pub fn original_command(args: &[String]) -> Option<(String, Vec<String>)> {
+    let sep = args.iter().position(|a| a == PROXY_SEPARATOR)?;
+    let mut rest = args[sep + 1..].iter().cloned();
+    let command = rest.next()?;
+    Some((command, rest.collect()))
+}
+
+/// Restores `mcpServers.<name>` from the proxy args (see [`wrap_server`]).
+pub fn unwrap_server(cfg: &mut Value, name: &str) -> UnwrapStatus {
+    let Some(servers) = cfg.get_mut(MCP_SERVERS).and_then(Value::as_object_mut) else {
+        return UnwrapStatus::NotFound;
+    };
+    let Some(entry) = servers.get_mut(name).and_then(Value::as_object_mut) else {
+        return if servers.contains_key(name) {
+            UnwrapStatus::Invalid("entry is not an object".into())
+        } else {
+            UnwrapStatus::NotFound
+        };
+    };
+    let is_wrapped = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| bins::command_is(c, bins::PROXY));
+    if !is_wrapped {
+        return UnwrapStatus::NotWrapped;
+    }
+    let args = match string_args(entry) {
+        Ok(a) => a,
+        Err(why) => return UnwrapStatus::Invalid(why),
+    };
+    let Some((command, orig_args)) = original_command(&args) else {
+        return UnwrapStatus::Invalid("no original command after \"--\" in args".into());
+    };
+    entry.insert("command".into(), json!(command));
+    entry.insert(
+        "args".into(),
+        Value::Array(orig_args.into_iter().map(Value::String).collect()),
+    );
+    UnwrapStatus::Unwrapped
+}
+
+/// Names of all servers in the config, in file order.
+pub fn server_names(cfg: &Value) -> Vec<String> {
+    cfg.get(MCP_SERVERS)
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// How a server runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    /// The GlassBox MCP server.
+    GlassBox {
+        /// Path of `glassbox-mcp`.
+        command: String,
+    },
+    /// A stdio server running through `glassbox-proxy`; `command` is the original command line.
+    Wrapped {
+        /// The original command line.
+        command: String,
+    },
+    /// A plain stdio server.
+    Stdio {
+        /// The command line.
+        command: String,
+    },
+    /// A remote server.
+    Remote {
+        /// The server URL.
+        url: String,
+    },
+    /// Something GlassBox does not understand.
+    Unknown,
+}
+
+/// One row of `glassbox list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerInfo {
+    /// Key under `mcpServers`.
+    pub name: String,
+    /// How it runs.
+    pub kind: ServerKind,
+}
+
+fn command_line(command: &str, args: &[String]) -> String {
+    std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .map(|a| {
+            if a.is_empty() || a.contains(char::is_whitespace) {
+                format!("\"{a}\"")
+            } else {
+                a.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Describes every server in the config.
+pub fn list_servers(cfg: &Value) -> Vec<ServerInfo> {
+    let Some(servers) = cfg.get(MCP_SERVERS).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .map(|(name, v)| {
+            let kind = match v.as_object() {
+                None => ServerKind::Unknown,
+                Some(e) if is_remote(e) => ServerKind::Remote {
+                    url: e
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                },
+                Some(e) => match e.get("command").and_then(Value::as_str) {
+                    None => ServerKind::Unknown,
+                    Some(cmd) => {
+                        let args = string_args(e).unwrap_or_default();
+                        if bins::command_is(cmd, bins::PROXY) {
+                            match original_command(&args) {
+                                Some((c, a)) => ServerKind::Wrapped {
+                                    command: command_line(&c, &a),
+                                },
+                                None => ServerKind::Unknown,
+                            }
+                        } else if name == SERVER_NAME || bins::command_is(cmd, bins::MCP) {
+                            ServerKind::GlassBox {
+                                command: cmd.to_string(),
+                            }
+                        } else {
+                            ServerKind::Stdio {
+                                command: command_line(cmd, &args),
+                            }
+                        }
+                    }
+                },
+            };
+            ServerInfo {
+                name: name.clone(),
+                kind,
+            }
+        })
+        .collect()
+}
+
+/// The `command` of `mcpServers.glassbox`, if registered.
+pub fn glassbox_command(cfg: &Value) -> Option<String> {
+    cfg.get(MCP_SERVERS)?
+        .get(SERVER_NAME)?
+        .get("command")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The proxy path used by wrapped servers (the first one found), to check it still exists.
+pub fn proxy_commands(cfg: &Value) -> Vec<String> {
+    let Some(servers) = cfg.get(MCP_SERVERS).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = servers
+        .values()
+        .filter_map(|v| v.get("command")?.as_str())
+        .filter(|c| bins::command_is(c, bins::PROXY))
+        .map(str::to_string)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// Directory next to `claude_desktop_config.json` where Claude Desktop unpacks `.mcpb`
+/// extensions, one sub-directory (named after the extension id) each.
+pub const EXTENSIONS_DIR: &str = "Claude Extensions";
+
+/// Directory next to `claude_desktop_config.json` holding per-extension settings
+/// (`<extension id>.json`, with `isEnabled`).
+pub const EXTENSION_SETTINGS_DIR: &str = "Claude Extensions Settings";
+
+/// A GlassBox `.mcpb` extension installed in Claude Desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledExtension {
+    /// The unpacked extension directory.
+    pub dir: PathBuf,
+    /// Extension id (the directory name).
+    pub id: String,
+    /// False only when Claude Desktop's settings for it say `"isEnabled": false`.
+    pub enabled: bool,
+}
+
+/// Finds GlassBox `.mcpb` extensions installed for the Claude Desktop whose config file is
+/// `config_file` (whether or not that file exists): every `<config dir>/Claude Extensions/*/`
+/// whose `manifest.json` has `"name": "glassbox"`. Unreadable entries are skipped.
+pub fn glassbox_extensions(config_file: &Path) -> Vec<InstalledExtension> {
+    let Some(config_dir) = config_file.parent() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(config_dir.join(EXTENSIONS_DIR)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<InstalledExtension> = rd
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let dir = e.path();
+            let manifest = crate::jsonfile::read_doc(&dir.join("manifest.json")).ok()?;
+            if !manifest.existed
+                || manifest.value.get("name").and_then(Value::as_str) != Some(SERVER_NAME)
+            {
+                return None;
+            }
+            let id = e.file_name().to_string_lossy().into_owned();
+            let settings = config_dir
+                .join(EXTENSION_SETTINGS_DIR)
+                .join(format!("{id}.json"));
+            let enabled = crate::jsonfile::read_doc(&settings)
+                .ok()
+                .and_then(|d| d.value.get("isEnabled").and_then(Value::as_bool))
+                .unwrap_or(true);
+            Some(InstalledExtension { dir, id, enabled })
+        })
+        .collect();
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROXY: &str = r"C:\Program Files\GlassBox\glassbox-proxy.exe";
+
+    #[test]
+    fn set_preserves_order_and_env() {
+        let mut cfg = json!({
+            "globalShortcut": "",
+            "mcpServers": {
+                "a": {"command": "x"},
+                "glassbox": {"command": "old", "args": ["--x"], "env": {"GLASSBOX_AUTOLAUNCH": "0"}},
+                "b": {"command": "y"}
+            },
+            "z": 1
+        });
+        assert!(set_glassbox_server(&mut cfg, "/new/glassbox-mcp").unwrap());
+        assert_eq!(server_names(&cfg), ["a", "glassbox", "b"]);
+        assert_eq!(
+            cfg["mcpServers"]["glassbox"],
+            json!({"command":"/new/glassbox-mcp","args":[],"env":{"GLASSBOX_AUTOLAUNCH":"0"}})
+        );
+        assert!(!set_glassbox_server(&mut cfg, "/new/glassbox-mcp").unwrap());
+        let keys: Vec<&String> = cfg.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["globalShortcut", "mcpServers", "z"]);
+    }
+
+    #[test]
+    fn set_creates_servers_and_remove_restores() {
+        let mut cfg = json!({"other": true});
+        assert!(set_glassbox_server(&mut cfg, r"C:\a b\glassbox-mcp.exe").unwrap());
+        assert_eq!(
+            cfg["mcpServers"]["glassbox"]["command"],
+            r"C:\a b\glassbox-mcp.exe"
+        );
+        assert!(remove_glassbox_server(&mut cfg));
+        assert!(!remove_glassbox_server(&mut cfg));
+        assert_eq!(cfg, json!({"other": true, "mcpServers": {}}));
+    }
+
+    #[test]
+    fn set_refuses_non_object_servers() {
+        let mut cfg = json!({"mcpServers": []});
+        assert!(set_glassbox_server(&mut cfg, "x").is_err());
+    }
+
+    #[test]
+    fn wrap_and_unwrap_round_trip() {
+        let original = json!({
+            "mcpServers": {
+                "blender": {"command": "uvx", "args": ["blender-mcp"], "env": {"K": "v"}, "extra": 1}
+            }
+        });
+        let mut cfg = original.clone();
+        assert_eq!(wrap_server(&mut cfg, "blender", PROXY), WrapStatus::Wrapped);
+        assert_eq!(
+            cfg["mcpServers"]["blender"],
+            json!({"command": PROXY, "args": ["--name","blender","--","uvx","blender-mcp"], "env": {"K":"v"}, "extra": 1})
+        );
+        assert_eq!(
+            wrap_server(&mut cfg, "blender", PROXY),
+            WrapStatus::AlreadyWrapped
+        );
+        assert_eq!(unwrap_server(&mut cfg, "blender"), UnwrapStatus::Unwrapped);
+        assert_eq!(cfg, original);
+        assert_eq!(unwrap_server(&mut cfg, "blender"), UnwrapStatus::NotWrapped);
+    }
+
+    #[test]
+    fn wrap_skips_special_servers() {
+        let mut cfg = json!({
+            "mcpServers": {
+                "glassbox": {"command": "glassbox-mcp"},
+                "remote": {"url": "https://example.com/mcp"},
+                "typed": {"type": "sse", "command": "x"},
+                "broken": {"args": []},
+                "badargs": {"command": "x", "args": [1]},
+                "notobj": 3
+            }
+        });
+        let before = cfg.clone();
+        assert_eq!(
+            wrap_server(&mut cfg, "glassbox", PROXY),
+            WrapStatus::IsGlassbox
+        );
+        assert_eq!(wrap_server(&mut cfg, "remote", PROXY), WrapStatus::Remote);
+        assert_eq!(wrap_server(&mut cfg, "typed", PROXY), WrapStatus::Remote);
+        assert!(matches!(
+            wrap_server(&mut cfg, "broken", PROXY),
+            WrapStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            wrap_server(&mut cfg, "badargs", PROXY),
+            WrapStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            wrap_server(&mut cfg, "notobj", PROXY),
+            WrapStatus::Invalid(_)
+        ));
+        assert_eq!(
+            wrap_server(&mut cfg, "missing", PROXY),
+            WrapStatus::NotFound
+        );
+        assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn wrap_without_args_and_windows_command() {
+        let mut cfg = json!({"mcpServers": {"fs": {"command": r"C:\Tools\fs server.exe"}}});
+        assert_eq!(wrap_server(&mut cfg, "fs", PROXY), WrapStatus::Wrapped);
+        assert_eq!(
+            cfg["mcpServers"]["fs"]["args"],
+            json!(["--name", "fs", "--", r"C:\Tools\fs server.exe"])
+        );
+        assert_eq!(unwrap_server(&mut cfg, "fs"), UnwrapStatus::Unwrapped);
+        assert_eq!(
+            cfg["mcpServers"]["fs"],
+            json!({"command": r"C:\Tools\fs server.exe", "args": []})
+        );
+    }
+
+    #[test]
+    fn unwrap_rejects_malformed_proxy_args() {
+        let mut cfg = json!({"mcpServers": {"x": {"command": PROXY, "args": ["--name", "x"]}}});
+        assert!(matches!(
+            unwrap_server(&mut cfg, "x"),
+            UnwrapStatus::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn list_describes_servers() {
+        let mut cfg = json!({
+            "mcpServers": {
+                "glassbox": {"command": "/b/glassbox-mcp"},
+                "blender": {"command": "uvx", "args": ["blender-mcp"]},
+                "fs": {"command": "npx", "args": ["-y", "@x/fs", "/my dir"]},
+                "remote": {"url": "https://e.com"},
+                "odd": 1
+            }
+        });
+        wrap_server(&mut cfg, "blender", PROXY);
+        let l = list_servers(&cfg);
+        assert_eq!(l.len(), 5);
+        assert!(matches!(&l[0].kind, ServerKind::GlassBox { .. }));
+        assert_eq!(
+            l[1].kind,
+            ServerKind::Wrapped {
+                command: "uvx blender-mcp".into()
+            }
+        );
+        assert_eq!(
+            l[2].kind,
+            ServerKind::Stdio {
+                command: "npx -y @x/fs \"/my dir\"".into()
+            }
+        );
+        assert!(matches!(&l[3].kind, ServerKind::Remote { .. }));
+        assert_eq!(l[4].kind, ServerKind::Unknown);
+        assert_eq!(proxy_commands(&cfg), [PROXY]);
+        assert_eq!(glassbox_command(&cfg).as_deref(), Some("/b/glassbox-mcp"));
+    }
+
+    #[test]
+    fn target_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A").join("claude_desktop_config.json");
+        let b = dir.path().join("B").join("claude_desktop_config.json");
+        let cands = vec![a.clone(), b.clone()];
+        assert!(select_targets(&cands, true, false).is_empty());
+        assert_eq!(select_targets(&cands, true, true), vec![a.clone()]);
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        assert_eq!(select_targets(&cands, true, false), vec![b.clone()]);
+        assert!(select_targets(&cands, false, false).is_empty());
+        std::fs::write(&b, "{}").unwrap();
+        assert_eq!(select_targets(&cands, false, false), vec![b]);
+    }
+
+    #[test]
+    fn finds_installed_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("claude_desktop_config.json");
+        assert!(glassbox_extensions(&cfg).is_empty());
+        let ext = dir.path().join(EXTENSIONS_DIR);
+        std::fs::create_dir_all(ext.join("local.mcpb.glassbox")).unwrap();
+        std::fs::write(
+            ext.join("local.mcpb.glassbox").join("manifest.json"),
+            r#"{"name": "glassbox", "version": "0.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(ext.join("other")).unwrap();
+        std::fs::write(ext.join("other").join("manifest.json"), r#"{"name": "x"}"#).unwrap();
+        std::fs::create_dir_all(ext.join("broken")).unwrap();
+        std::fs::write(ext.join("broken").join("manifest.json"), "{nope").unwrap();
+        let found = glassbox_extensions(&cfg);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "local.mcpb.glassbox");
+        assert!(found[0].enabled);
+        let settings = dir.path().join(EXTENSION_SETTINGS_DIR);
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(
+            settings.join("local.mcpb.glassbox.json"),
+            r#"{"isEnabled": false}"#,
+        )
+        .unwrap();
+        assert!(!glassbox_extensions(&cfg)[0].enabled);
+    }
+}
