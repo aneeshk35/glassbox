@@ -1041,12 +1041,19 @@ fn terminal_blocks_render() {
     save(&mut h, "terminal_blocks_hud_expanded");
 }
 
-/// Whether the app is idle: it wants no frame, or only one a minute or more away (a state that
-/// changes on its own later, such as a finished turn fading to idle, wakes the UI once then).
+/// Whether the app is idle: it wants no frame, or only the one wake for when the glance changes
+/// on its own (a finished turn fading to idle wakes the UI once then), give or take the real
+/// time since the frame.
 fn is_idle(h: &Harness<'static, GlassBoxApp>) -> bool {
-    h.state()
-        .test_next_frame_in()
-        .is_none_or(|(after, _)| after >= Duration::from_secs(60))
+    let app = h.state();
+    match app.test_next_frame_in() {
+        None => true,
+        Some((after, crate::motion::Class::Afterglow)) => app
+            .test_glance_changes_at()
+            .and_then(|at| at.checked_sub(app.test_now_ms()))
+            .is_some_and(|due| after.abs_diff(Duration::from_millis(due)) < Duration::from_secs(1)),
+        Some(_) => false,
+    }
 }
 
 /// Runs the app's clock past the status bar's minute-long sparkline, then steps until the app is
@@ -1232,18 +1239,16 @@ fn done_turn_wakes_the_ui_when_it_fades() {
     wait_ingest(&mut h);
     settle_idle(&mut h, "a finished turn keeps asking for frames");
     assert_eq!(h.state().test_glance().shown_kind(), RunKind::Done);
-    // About four minutes left once the sparkline's minute has passed (a few seconds go by in
-    // real time meanwhile).
+    // The one wake left is when the turn fades (`is_idle` checked it against the app's clock).
+    assert_eq!(
+        h.state().test_glance_changes_at(),
+        Some(end + DONE_FADES_AFTER_MS)
+    );
     let (after, class) = h
         .state()
         .test_next_frame_in()
         .expect("a wake when the turn fades");
     assert_eq!(class, crate::motion::Class::Afterglow);
-    let left = Duration::from_millis(DONE_FADES_AFTER_MS / 2) - Duration::from_secs(61);
-    assert!(
-        after <= left && after + Duration::from_secs(10) > left,
-        "{after:?}"
-    );
     h.state_mut()
         .test_skip_time(after + Duration::from_millis(500));
     h.step();
@@ -1253,6 +1258,34 @@ fn done_turn_wakes_the_ui_when_it_fades() {
         h.step();
     }
     assert_eq!(h.state().test_pending_frame(), None);
+}
+
+/// A session that never sends a turn end (here, events without a prompt) with a call left open
+/// past the spin limit (a request never answered) and a later finished call settles as done:
+/// the glance does not wait on a settle time already past, which asked for a frame every few
+/// dozen milliseconds until the spin limit. Runs without a graphics device.
+#[test]
+fn hung_call_does_not_keep_an_implicit_turn_finishing() {
+    use glassbox_core::model::{RunKind, SPIN_LIMIT_MS};
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let hung = glassbox_core::now_ms().saturating_sub(SPIN_LIMIT_MS + 60_000);
+    let query = || ("Read", json!({"file_path": "db/schema.sql"}));
+    send_call(&h, "hung-call", "hung", query(), hung, None);
+    send_call(
+        &h,
+        "hung-call",
+        "late",
+        query(),
+        hung + 9 * 60_000,
+        Some((100, None)),
+    );
+    wait_ingest(&mut h);
+    settle_idle(&mut h, "a hung call keeps asking for frames");
+    let g = h.state().test_glance();
+    assert_eq!((g.view.kind, g.settling), (RunKind::Done, false), "{g:?}");
 }
 
 /// Enter on the "Clear session…" menu item opens the "Clear the session?" dialog without also
@@ -1353,6 +1386,47 @@ fn undo_lasts_as_long_as_its_toast() {
         h.step();
     }
     assert_eq!(h.state().test_event_count(), all, "undo restores it all");
+
+    // A clear confirmed in the dialog (too big to keep beside the copy) is final: the older
+    // toast's Undo goes with that copy rather than answering "nothing to undo".
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    h.state_mut().test_set_undo_limit(1);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    assert!(h.state().test_clear_dialog_open());
+    h.state_mut().test_apply(&ctx, UiAction::ConfirmClear);
+    std::thread::sleep(crate::motion::FAST + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.query_by_label("Undo").is_none(), "no Undo left to offer");
+
+    // A toast paused while the window shows no toasts (resting on it, then HUD mode) keeps the
+    // copy for at most a minute: then both go.
+    h.state_mut().test_set_undo_limit(usize::MAX);
+    send_hook(
+        &h,
+        "late",
+        "UserPromptSubmit",
+        json!({"prompt": "And another"}),
+        glassbox_core::now_ms(),
+    );
+    wait_ingest(&mut h);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    std::thread::sleep(crate::motion::BASE + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Undo").hover();
+    for _ in 0..3 {
+        h.step();
+    }
+    enter_hud(&mut h);
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut().test_apply(&ctx, UiAction::UndoClear);
+    assert_eq!(h.state().test_event_count(), 0, "the copy went");
 }
 
 /// A HUD entered before the work area of the window's monitor was known (at start-up) was left in

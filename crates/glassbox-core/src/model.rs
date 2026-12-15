@@ -721,6 +721,18 @@ impl Model {
         self.turns.iter().rev().find(|t| t.session == *key)
     }
 
+    /// Whether a tool call of session `key` is still running at `now_ms`: started, not ended, and
+    /// under [`SPIN_LIMIT_MS`] ago (an older one probably lost its end, as when the terminal
+    /// closed mid-command or a proxied request was never answered).
+    pub fn has_running_tool(&self, key: &SessionKey, now_ms: u64) -> bool {
+        self.tool_calls.iter().rev().any(|t| {
+            t.session == *key
+                && t.ok.is_none()
+                && t.ended_ms.is_none()
+                && now_ms.saturating_sub(t.started_ms) < SPIN_LIMIT_MS
+        })
+    }
+
     /// The session's plan, if Claude made one.
     pub fn plan(&self, key: &SessionKey) -> Option<&Plan> {
         self.plans.get(key)
@@ -758,9 +770,10 @@ impl Model {
     /// The session's run state as of `now_ms` (an unknown session is idle). A working session
     /// with no running tool and no event for [`QUIET_AFTER_MS`] is quiet. The implicit turn of a
     /// session that never sends a turn end (not Claude Code) reads as done (or as an error when
-    /// its last tool call failed) once no tool runs for [`IMPLICIT_SETTLE_MS`]. Done, error and
-    /// quiet states older than [`DONE_FADES_AFTER_MS`] read as idle, and so does a working session
-    /// silent for [`SPIN_LIMIT_MS`] with a tool whose end never came.
+    /// its last tool call failed) once no tool runs for [`IMPLICIT_SETTLE_MS`] (a call open for
+    /// [`SPIN_LIMIT_MS`] no longer counts as running, see [`Model::has_running_tool`]). Done,
+    /// error and quiet states older than [`DONE_FADES_AFTER_MS`] read as idle, and so does a
+    /// working session silent for [`SPIN_LIMIT_MS`] with a tool whose end never came.
     pub fn run_state(&self, key: &SessionKey, now_ms: u64) -> RunStateView {
         match self.sessions.get(key) {
             Some(s) => self.view_of(s, now_ms),
@@ -824,10 +837,12 @@ impl Model {
         let faded = |at_ms: u64| now_ms.saturating_sub(at_ms) >= DONE_FADES_AFTER_MS;
         // MCP clients and proxied servers never send a turn end: their implicit turn is over once
         // nothing runs for a while.
+        // A request left unanswered for SPIN_LIMIT_MS probably lost its end: it does not hold the
+        // turn open (the scan only runs once all else says settled).
         let settled = s.origin != Origin::ClaudeCode
-            && s.open_tools == 0
             && idle_for >= IMPLICIT_SETTLE_MS
-            && turn.is_some_and(|t| t.implicit && t.end_ms.is_none());
+            && turn.is_some_and(|t| t.implicit && t.end_ms.is_none())
+            && (s.open_tools == 0 || !self.has_running_tool(&s.key, now_ms));
         let (kind, since_ms, text, tools, failed) = match &s.state {
             RunState::Idle => (RunKind::Idle, s.last_ms, "", tools, failed),
             RunState::Working { .. } if settled => {
@@ -4048,6 +4063,20 @@ mod tests {
             kind_at(&m, "mcp:42", t + 200 + QUIET_AFTER_MS),
             RunKind::Working
         );
+        // ...until it has been open for the spin limit (its end was probably lost): a later
+        // finished call then settles the turn, as the glance expects.
+        let hung = t + 200;
+        let late = hung + SPIN_LIMIT_MS - 60_000;
+        m.push(mcp(late, tool_call("n4", note, json!({}))));
+        m.push(mcp(late + 100, end_of("n4", note, true)));
+        assert!(m.has_running_tool(&key("mcp:42"), hung + SPIN_LIMIT_MS - 1));
+        assert_eq!(
+            kind_at(&m, "mcp:42", hung + SPIN_LIMIT_MS - 1),
+            RunKind::Working
+        );
+        assert!(!m.has_running_tool(&key("mcp:42"), hung + SPIN_LIMIT_MS));
+        let v = m.run_state(&key("mcp:42"), hung + SPIN_LIMIT_MS);
+        assert_eq!((v.kind, v.since_ms), (RunKind::Done, late + 100));
 
         // Claude Code sends its TurnEnd: an implicit turn there goes quiet, not done.
         let mut m = Model::default();

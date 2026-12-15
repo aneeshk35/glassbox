@@ -1442,12 +1442,19 @@ fn header_stats(
         theme::DIM,
         "Tool calls".into(),
     ));
-    // Counted as the status bar counts them, for the same sessions as the tools.
-    let files = crate::status::changed_files(view, |k| f.is_none_or(|sel| sel == k)).count();
+    // Counted as the status bar counts them, for the same session (with none selected, the
+    // most recently active one), so the two never disagree.
+    let files = crate::status::shown_session(view, f)
+        .map_or(0, |s| crate::status::changed_files(view, &s.key).count());
+    let tip = if f.is_some() {
+        "Files changed"
+    } else {
+        "Files changed in the latest session"
+    };
     stats.push((
         format!("{} {files}", icon::FILE_CODE),
         theme::DIM,
-        "Files changed".into(),
+        tip.into(),
     ));
     if agents > 0 {
         stats.push((
@@ -1938,19 +1945,34 @@ mod tests {
             },
         ));
         assert_eq!(m.files().len(), 2);
-        let files = |f: Option<&SessionKey>| {
-            header_stats(&m, f, 10_000)
+        let files = |m: &Model, f: Option<&SessionKey>| {
+            header_stats(m, f, 10_000)
                 .into_iter()
-                .find(|(_, _, tip)| tip == "Files changed")
+                .find(|(_, _, tip)| tip.starts_with("Files changed"))
                 .map(|(text, _, _)| text)
         };
-        let one = Some(format!("{} 1", icon::FILE_CODE));
-        assert_eq!(files(Some(&SessionKey::new("s"))), one);
-        assert_eq!(files(None), one, "a file only shown was not changed");
-        assert_eq!(
-            files(Some(&SessionKey::new("other"))),
-            Some(format!("{} 0", icon::FILE_CODE))
+        let (one, none) = (
+            Some(format!("{} 1", icon::FILE_CODE)),
+            Some(format!("{} 0", icon::FILE_CODE)),
         );
+        assert_eq!(files(&m, Some(&SessionKey::new("s"))), one);
+        assert_eq!(
+            files(&m, None),
+            one,
+            "the latest session, as on the status bar"
+        );
+        assert_eq!(files(&m, Some(&SessionKey::new("other"))), none);
+        // With nothing selected, the status bar describes the most recent session: so does the
+        // header, rather than adding up every session.
+        m.push(Event::new(
+            90_000,
+            Origin::ClaudeCode,
+            SessionKey::new("other"),
+            EventKind::UserPrompt {
+                text: "look".into(),
+            },
+        ));
+        assert_eq!(files(&m, None), none);
     }
 
     fn usage_ev(ts_ms: u64, session: &str, cost_usd: f64, model: &str) -> Event {

@@ -200,14 +200,20 @@ impl Glance {
 
 /// True when `v` is an implicit turn (MCP clients and proxied servers never say when they are
 /// done) that is still Working with nothing running: it only waits for the model to settle it.
+/// Agrees with the model, which settles it [`glassbox_core::model::IMPLICIT_SETTLE_MS`] after
+/// its last event: a call open for [`SPIN_LIMIT_MS`] or more (its end was probably lost) does
+/// not hold it up.
 pub fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
     v.kind == RunKind::Working
         && view
-            .sessions()
-            .get(&v.session)
-            .is_some_and(|s| s.origin != Origin::ClaudeCode)
-        && view.current_turn(&v.session).is_some_and(|t| t.implicit)
+            .current_turn(&v.session)
+            .is_some_and(|t| t.implicit && t.end_ms.is_none())
         && running_tool(view, &v.session, now_ms).0.is_none()
+        && view.sessions().get(&v.session).is_some_and(|s| {
+            s.origin != Origin::ClaudeCode
+                // The search above stops after RUNNING_SEARCH calls; the model's does not.
+                && (s.open_tools == 0 || !view.has_running_tool(&s.key, now_ms))
+        })
 }
 
 /// The most urgent shown session that is neither settling nor idle (ties: the most recent), as
@@ -872,6 +878,7 @@ fn pill_tooltip(ui: &mut egui::Ui, g: &Glance) {
 mod tests {
     use super::*;
     use glassbox_core::event::{Event, EventKind, Origin};
+    use glassbox_core::model::IMPLICIT_SETTLE_MS;
     use serde_json::json;
 
     fn call(tool: &str, input: Value) -> ToolCall {
@@ -1020,6 +1027,60 @@ mod tests {
         assert_eq!(settling.timer, None);
         assert_eq!(settling.headline, FINISHING);
         assert_eq!(settling.shown_kind(), RunKind::Idle, "no frozen spinner");
+    }
+
+    /// A proxied request never answered stops holding its turn open once it is older than the
+    /// spin limit: the glance and the model agree, so "Finishing…" ends in "Done" (it never
+    /// waits on a settle time already past, which would ask for frames until the spin limit).
+    #[test]
+    fn a_hung_request_does_not_keep_a_turn_finishing() {
+        let mut m = Model::new(1000);
+        let mcp = |id: &str, end: bool, ts: u64| {
+            let kind = if end {
+                EventKind::ToolEnd {
+                    id: id.into(),
+                    tool: "query".into(),
+                    ok: true,
+                    output_preview: String::new(),
+                    duration_ms: None,
+                }
+            } else {
+                EventKind::ToolStart {
+                    id: id.into(),
+                    tool: "query".into(),
+                    summary: String::new(),
+                    input: json!({}),
+                }
+            };
+            Event::new(ts, Origin::Proxy, SessionKey::new("proxy:db"), kind)
+        };
+        m.push(mcp("hung", false, 1_000));
+        let late = 1_000 + 9 * 60_000;
+        m.push(mcp("late", false, late));
+        m.push(mcp("late", true, late + 100));
+        // Within the settle time of the late call, the hung one still runs.
+        let g = build(&m, None, late + 1_000);
+        assert_eq!(g.view.kind, RunKind::Working);
+        assert!(!g.settling, "a request under the spin limit runs");
+        assert_eq!(g.running_tool.as_deref(), Some("hung"));
+        // Past the spin limit it no longer counts: the turn settles at once.
+        let now = 1_000 + SPIN_LIMIT_MS + 1_000;
+        let g = build(&m, None, now);
+        assert_eq!(g.view.kind, RunKind::Done, "{g:?}");
+        assert!(!g.settling);
+        // Another call ends: settling until its settle time, which lies ahead.
+        let mut fresh = m.clone();
+        fresh.push(mcp("next", false, now));
+        fresh.push(mcp("next", true, now + 100));
+        let g = build(&fresh, None, now + 200);
+        assert!(g.settling, "{g:?}");
+        assert_eq!(g.headline, FINISHING);
+        assert_eq!(
+            build(&fresh, None, now + 100 + IMPLICIT_SETTLE_MS)
+                .view
+                .kind,
+            RunKind::Done
+        );
     }
 
     #[test]
