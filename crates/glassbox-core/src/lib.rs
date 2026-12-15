@@ -16,6 +16,9 @@
 //! * [`layout`]: the adaptive panel layout engine (horizontal, vertical, ultrawide, compact).
 //! * [`highlight`]: a small, allocation-light syntax highlighter for the code stream.
 //! * [`paths`]: platform paths (Claude Desktop config candidates, Claude Code settings, data dirs).
+//! * [`testparse`]: reads pass / fail / skip counts from test-runner output (cargo, jest, vitest,
+//!   pytest, TAP).
+//! * [`loopwatch`]: problems (failed calls, error statuses) and doom-loop detection.
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
@@ -25,12 +28,14 @@ pub mod highlight;
 pub mod ipc;
 mod ipc_auth;
 pub mod layout;
+pub mod loopwatch;
 pub mod mcp_tools;
 pub mod model;
 pub mod normalize;
 pub mod paths;
 pub mod protocol;
 pub mod scene;
+pub mod testparse;
 
 /// Milliseconds since the Unix epoch, saturating to 0 if the clock is before 1970.
 pub fn now_ms() -> u64 {
