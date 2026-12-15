@@ -685,6 +685,8 @@ impl GlassBoxApp {
 
     /// Scrolls the feed to a tool call and selects it.
     fn jump_to_tool(&mut self, id: String) {
+        // The row flashes once the feed draws it, so bring the feed on screen.
+        self.activity.jump_to(&id);
         self.selected = Some(id);
         self.focus_panel = Some(PanelId::Activity);
     }
@@ -877,6 +879,7 @@ impl GlassBoxApp {
             UiAction::PillClicked => self.pill_clicked(),
             UiAction::DismissLoop(key) => {
                 self.dismissed_loops.insert(key);
+                self.activity.dismiss_loop(key);
             }
             UiAction::CopyText(text) => ctx.copy_text(text),
             UiAction::SetDensity(d) => {

@@ -731,12 +731,18 @@ fn survives_extreme_content() {
             "hook_event_name": event,
         })
     };
+    // Everything happened two minutes ago, a millisecond apart, so the call that never finishes
+    // is long-running by the time it is drawn.
+    let clock = std::cell::Cell::new(glassbox_core::now_ms().saturating_sub(120_000));
     let send =
         |h: &Harness<'static, GlassBoxApp>, mut p: serde_json::Value, extra: serde_json::Value| {
             if let (Some(o), serde_json::Value::Object(e)) = (p.as_object_mut(), extra) {
                 o.extend(e);
             }
-            h.state().test_send(Envelope::new(Source::Demo, p));
+            let mut env = Envelope::new(Source::Demo, p);
+            env.ts_ms = clock.get();
+            clock.set(env.ts_ms + 1);
+            h.state().test_send(env);
         };
     send(
         &h,
@@ -1065,6 +1071,64 @@ fn assert_demo_goes_idle(mut h: Harness<'static, GlassBoxApp>) {
     }
 }
 
+/// An expanded plan whose step started an hour ago (Claude exited mid-step) neither spins nor
+/// ticks: once ingestion's own animations end, the app asks for no frames. Runs without a
+/// graphics device.
+#[test]
+fn stale_expanded_plan_requests_no_frames() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let t0 = glassbox_core::now_ms().saturating_sub(3_600_000);
+    send_hook(
+        &h,
+        "stale-plan",
+        "UserPromptSubmit",
+        json!({"prompt": "Write the parser"}),
+        t0,
+    );
+    let todos = json!([
+        {"content": "Read the grammar", "activeForm": "Reading the grammar", "status": "completed"},
+        {"content": "Write the parser", "activeForm": "Writing the parser", "status": "in_progress"},
+        {"content": "Test it", "activeForm": "Testing it", "status": "pending"},
+    ]);
+    send_call(
+        &h,
+        "stale-plan",
+        "plan",
+        ("TodoWrite", json!({"todos": todos})),
+        t0 + 10,
+        Some((5, None)),
+    );
+    wait_ingest(&mut h);
+    h.get_by_role_and_label(egui::Role::Button, "Plan").click();
+    // The status bar's events-per-second sparkline ticks for a minute after events arrive.
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a stale plan keeps asking for frames: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        h.query_by_role_and_label(egui::Role::Button, "Write the parser")
+            .is_some(),
+        "the expanded list shows the started step"
+    );
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(h.state().test_pending_frame(), None);
+    }
+}
+
 /// The UI zoom setting is applied and a zoomed desktop window renders.
 #[test]
 fn renders_zoomed_ui() {
@@ -1355,4 +1419,330 @@ fn status_bar_and_toasts_render() {
     }
     save(&mut h, "status_toasts_hud_not_connected_900x600");
     assert!(h.query_by_label("Not connected: Diagnostics").is_some());
+}
+
+/// Sends one Claude Code hook payload for `session`, stamped `ts_ms`.
+fn send_hook(
+    h: &Harness<'static, GlassBoxApp>,
+    session: &str,
+    event: &str,
+    extra: serde_json::Value,
+    ts_ms: u64,
+) {
+    use glassbox_core::protocol::{Envelope, Source};
+    let mut p = serde_json::json!({
+        "session_id": session,
+        "transcript_path": "",
+        "cwd": "C:\\work\\parser",
+        "hook_event_name": event,
+    });
+    if let (Some(o), serde_json::Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    let mut env = Envelope::new(Source::Demo, p);
+    env.ts_ms = ts_ms;
+    h.state().test_send(env);
+}
+
+/// A tool call from `PreToolUse` at `start` to its end `dur_ms` later (`PostToolUseFailure` with
+/// `error` when given); no end at all when `dur_ms` is `None`.
+fn send_call(
+    h: &Harness<'static, GlassBoxApp>,
+    session: &str,
+    id: &str,
+    (tool, input): (&str, serde_json::Value),
+    start: u64,
+    end: Option<(u64, Option<&str>)>,
+) {
+    use serde_json::json;
+    let call = json!({"tool_name": tool, "tool_input": input, "tool_use_id": id});
+    send_hook(h, session, "PreToolUse", call.clone(), start);
+    if let Some((dur, error)) = end {
+        let (event, extra) = match error {
+            Some(e) => ("PostToolUseFailure", json!({"error": e})),
+            None => ("PostToolUse", json!({"tool_response": "ok"})),
+        };
+        let mut payload = call;
+        if let (Some(o), serde_json::Value::Object(e)) = (payload.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        send_hook(h, session, event, payload, start + dur);
+    }
+}
+
+/// Feed rows: tool calls are buttons, and only rows on screen are in the accessibility tree.
+fn button_count(h: &Harness<'static, GlassBoxApp>) -> usize {
+    h.query_all_by_role(egui::Role::Button).count()
+}
+
+/// The feed at its extremes: a 64-step plan, a 300-row feed, a doom loop, slow, failed, running
+/// and background calls. Renders at many shapes and in HUD mode, expands the plan, walks the
+/// failures with `E`, filters to the loop's failures and dismisses the banner, without panicking.
+#[test]
+fn feed_rows_plan_and_loop_render() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let now = glassbox_core::now_ms();
+    let t0 = now.saturating_sub(200_000);
+    let s = "feed-extremes";
+    send_hook(
+        &h,
+        s,
+        "UserPromptSubmit",
+        json!({"prompt": "Write the parser and its tests"}),
+        t0,
+    );
+    let todos: Vec<serde_json::Value> = (0..64)
+        .map(|k| {
+            let status = match k {
+                0..20 => "completed",
+                20 => "in_progress",
+                _ => "pending",
+            };
+            json!({
+                "content": format!("Step {k}: {}", if k % 9 == 0 { "a very long step description that will not fit on one line of the plan list at any reasonable width" } else { "write the parser tests" }),
+                "activeForm": format!("Writing the parser tests ({k})"),
+                "status": status,
+            })
+        })
+        .collect();
+    send_call(
+        &h,
+        s,
+        "plan1",
+        ("TodoWrite", json!({"todos": todos})),
+        t0 + 10,
+        Some((5, None)),
+    );
+    for i in 0..320u64 {
+        let ts = t0 + 1_000 + i * 400;
+        let id = format!("toolu_feed_{i}");
+        let (tool, dur) = match i % 4 {
+            0 => (
+                (
+                    "Read",
+                    json!({"file_path": format!("C:\\work\\parser\\src\\deeply\\nested\\module_{i}\\grammar_rules.rs")}),
+                ),
+                12,
+            ),
+            1 => (
+                (
+                    "Edit",
+                    json!({"file_path": format!("C:\\work\\parser\\src\\lib_{}.rs", i % 6), "old_string": "fn a() {}\n", "new_string": "fn a() {\n    b();\n}\n"}),
+                ),
+                40,
+            ),
+            2 => (("Grep", json!({"pattern": "fn parse_"})), 3),
+            _ => (
+                ("Bash", json!({"command": "cargo check"})),
+                if i == 315 {
+                    14_200
+                } else {
+                    1_800 + (i % 5) * 100
+                },
+            ),
+        };
+        send_call(&h, s, &id, tool, ts, Some((dur, None)));
+        if i % 100 == 0 {
+            wait_ingest(&mut h);
+        }
+    }
+    send_call(
+        &h,
+        s,
+        "hung",
+        ("Bash", json!({"command": "sleep 99999"})),
+        now - 65_000,
+        None,
+    );
+    for k in 0..3u64 {
+        send_call(
+            &h,
+            s,
+            &format!("npm{k}"),
+            ("Bash", json!({"command": "npm test"})),
+            now - 60_000 + k * 5_000,
+            Some((
+                1_200,
+                Some(
+                    "Exit code 1\n> parser@1.0.0 test\nFAIL src/parser.test.ts\n  ● parses › empty input",
+                ),
+            )),
+        );
+    }
+    send_call(
+        &h,
+        s,
+        "new1",
+        (
+            "Write",
+            json!({"file_path": "C:\\work\\parser\\src\\tokens.rs", "content": "pub enum Token {\n    Ident,\n    Number,\n}\n"}),
+        ),
+        now - 40_000,
+        Some((8, None)),
+    );
+    send_call(
+        &h,
+        s,
+        "dev",
+        (
+            "Bash",
+            json!({"command": "npm run dev", "run_in_background": true}),
+        ),
+        now - 30_000,
+        None,
+    );
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    save(&mut h, "feed_desktop_1440x900");
+    assert!(
+        h.query_by_label("Show failures").is_some(),
+        "the npm test loop shows its banner"
+    );
+
+    // The plan expands into a scrolling list.
+    h.get_by_role_and_label(egui::Role::Button, "Plan").click();
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "feed_plan_expanded_desktop_1440x900");
+
+    // E walks to the newest failure and flashes it.
+    let over_feed = h
+        .get_by_role_and_label(egui::Role::Button, "Plan")
+        .rect()
+        .center();
+    h.hover_at(over_feed);
+    h.step();
+    h.key_press(egui::Key::E);
+    for _ in 0..3 {
+        h.step();
+    }
+    save(&mut h, "feed_e_jump_desktop_1440x900");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::E);
+    h.step();
+
+    // Only the loop's failures, then everything again.
+    h.get_by_label("Show failures").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "feed_failures_only_desktop_1440x900");
+    assert!(h.query_by_label("Show all").is_some(), "the toggle flips");
+    h.get_by_label("Show all").click();
+    for _ in 0..4 {
+        h.step();
+    }
+
+    for s in SHAPES.iter().filter(|s| {
+        [
+            "side_strip_360x900",
+            "tiny_320x240",
+            "4k_hidpi_3840x2160_x2",
+            "wide_short_1600x360",
+            "minimal_120x80",
+            "ultrawide_3440x1440",
+        ]
+        .contains(&s.name)
+    }) {
+        resize(&mut h, s);
+        save(&mut h, &format!("feed_{}", s.name));
+        // In a single tabbed slot, the feed itself.
+        if let Some(tab) = h.query_by_role_and_label(egui::Role::Tab, "Activity") {
+            tab.click();
+            for _ in 0..4 {
+                h.step();
+            }
+            save(&mut h, &format!("feed_{}_activity", s.name));
+        }
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::SetDensity(crate::settings::Density::Compact),
+    );
+    for s in SHAPES.iter().filter(|s| {
+        [
+            "side_strip_360x900",
+            "desktop_1440x900",
+            "ultrawide_3440x1440",
+        ]
+        .contains(&s.name)
+    }) {
+        resize(&mut h, s);
+        save(&mut h, &format!("feed_compact_{}", s.name));
+    }
+    h.state_mut().test_set_hud(true);
+    resize(&mut h, &SHAPES[4]);
+    save(&mut h, "feed_hud_desktop_1440x900");
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, &SHAPES[4]);
+
+    // Dismissing the banner hides it for good (the loop's warning toast has its own Dismiss).
+    h.get_by_label("Dismiss loop alert").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label("Show failures").is_none(),
+        "the banner is dismissed"
+    );
+}
+
+/// Compact density fits more feed rows into the side strip than Comfortable.
+#[test]
+fn compact_density_shows_more_rows() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(360.0, 900.0, 1.0, data.path());
+    // A scripted feed (the demo's prose can fill the small slot on its own): 80 finished reads.
+    let t0 = glassbox_core::now_ms().saturating_sub(60_000);
+    for i in 0..80u64 {
+        send_call(
+            &h,
+            "density",
+            &format!("toolu_density_{i}"),
+            (
+                "Read",
+                serde_json::json!({"file_path": format!("C:\\work\\src\\mod_{i}.rs")}),
+            ),
+            t0 + i * 100,
+            Some((20, None)),
+        );
+    }
+    wait_ingest(&mut h);
+    let strip = SHAPES
+        .iter()
+        .find(|s| s.name == "side_strip_360x900")
+        .expect("side strip shape");
+    resize(&mut h, strip);
+    if let Some(tab) = h.query_by_role_and_label(egui::Role::Tab, "Activity") {
+        tab.click();
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+    save(&mut h, "side_strip_360x900_comfortable");
+    let comfortable = button_count(&h);
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::SetDensity(crate::settings::Density::Compact),
+    );
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "side_strip_360x900_compact");
+    let compact = button_count(&h);
+    assert!(
+        compact > comfortable,
+        "compact shows more rows: {compact} vs {comfortable}"
+    );
 }
