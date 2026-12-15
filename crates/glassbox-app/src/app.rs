@@ -50,8 +50,9 @@ const ZOOM_HINT_WIDTH: f32 = 2800.0;
 const ZOOM_HINT_SCALE: f32 = 1.25;
 /// One keyboard zoom step.
 const ZOOM_STEP: f32 = 0.1;
-/// How long a clear can be undone.
-const UNDO_CLEAR_FOR: Duration = Duration::from_secs(6);
+/// How long a clear can be undone: as long as its toast (and the toast's Undo button) shows,
+/// plus a moment so the button never outlives the copy.
+const UNDO_CLEAR_FOR: Duration = motion::NOTICE_TTL.saturating_add(Duration::from_millis(250));
 /// Largest model (event log plus file contents) a clear keeps a copy of for undo; clearing a
 /// bigger one asks first instead.
 const UNDO_CLEAR_MAX_BYTES: usize = 24 * 1024 * 1024;
@@ -152,9 +153,12 @@ impl FrameStats {
     }
 }
 
-/// What a clear removed, kept for [`UNDO_CLEAR_FOR`].
+/// What a clear removed, kept for [`UNDO_CLEAR_FOR`]: the events and the view onto them.
 struct ClearUndo {
     model: Box<Model>,
+    session_filter: Option<SessionKey>,
+    selected: Option<String>,
+    files_selected: Option<String>,
     at: Instant,
 }
 
@@ -214,9 +218,13 @@ pub struct GlassBoxApp {
     dismissed_loops: HashSet<u64>,
     /// The window title as last sent.
     title: TitleTracker,
-    /// The state the taskbar icon shows.
-    badge: RunKind,
+    /// The window and taskbar icon (the state badge).
+    icon: attention::WindowIcon,
     ladder: Ladder,
+    /// The attention glow to paint, from the ladder's last step.
+    glow: Option<(Color32, f32)>,
+    /// Mouse passthrough (HUD click-through) as last sent to the window.
+    passthrough: bool,
     /// The last clear, undoable for a few seconds.
     undo: Option<ClearUndo>,
     /// Largest model whose clear can be undone (see [`UNDO_CLEAR_MAX_BYTES`]).
@@ -344,8 +352,10 @@ impl GlassBoxApp {
             loop_alerted: None,
             dismissed_loops: HashSet::new(),
             title: TitleTracker::default(),
-            badge: RunKind::Idle,
+            icon: attention::WindowIcon::default(),
             ladder: Ladder::default(),
+            glow: None,
+            passthrough: false,
             undo: None,
             undo_limit: UNDO_CLEAR_MAX_BYTES,
             clear_confirm: false,
@@ -388,8 +398,8 @@ impl GlassBoxApp {
 
     fn set_hud(&mut self, ctx: &egui::Context, on: bool) {
         self.hud = on;
+        self.sync_passthrough(ctx);
         let passthrough = on && self.hotkeys.hud_escape_available();
-        ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(passthrough));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(!on));
         let level = if on || self.pinned {
             WindowLevel::AlwaysOnTop
@@ -403,6 +413,19 @@ impl GlassBoxApp {
                 Level::Warning,
                 Some(NoticeAction::ChangeShortcut),
             );
+        }
+    }
+
+    /// Sends HUD click-through (see [`wants_passthrough`]) when it changes.
+    fn sync_passthrough(&mut self, ctx: &egui::Context) {
+        let want = wants_passthrough(
+            self.hud,
+            self.hotkeys.hud_escape_available(),
+            self.clear_confirm,
+        );
+        if want != self.passthrough {
+            self.passthrough = want;
+            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(want));
         }
     }
 
@@ -473,6 +496,9 @@ impl GlassBoxApp {
         let n = self.model.events().len();
         self.undo = Some(ClearUndo {
             model: Box::new(self.model.clone()),
+            session_filter: self.session_filter.clone(),
+            selected: self.selected.clone(),
+            files_selected: self.files_selected.clone(),
             at: Instant::now(),
         });
         self.reset();
@@ -483,7 +509,8 @@ impl GlassBoxApp {
         self.notice(text, Level::Info, Some(NoticeAction::UndoClear));
     }
 
-    /// Brings back what the last clear removed; events that arrived since are kept.
+    /// Brings back what the last clear removed, with the session filter and selections; events
+    /// that arrived since are kept, and so is anything picked since.
     fn undo_clear(&mut self) {
         let Some(undo) = self.undo.take() else {
             self.notice("nothing to undo", Level::Info, None);
@@ -495,6 +522,12 @@ impl GlassBoxApp {
             self.model.push(e);
         }
         self.replay_cache = None;
+        self.session_filter = self.session_filter.take().or(undo.session_filter);
+        self.selected = self.selected.take().or(undo.selected);
+        self.files_selected = self.files_selected.take().or(undo.files_selected);
+        if let Some(p) = &self.files_selected {
+            self.code.focus(p);
+        }
     }
 
     /// The "clear everything?" dialog, while open.
@@ -521,6 +554,15 @@ impl GlassBoxApp {
                 ))
                 .color(theme::DIM),
             );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Enter to clear \u{b7} Esc to cancel")
+                    .font(theme::caption())
+                    .color(theme::FAINT),
+            );
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirm = true;
+            }
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let clear =
@@ -574,16 +616,31 @@ impl GlassBoxApp {
         self.notice(text, Level::Warning, None);
     }
 
-    /// Mirrors the state into the window title and the taskbar icon, only when it changes.
-    fn mirror_state(&mut self, ctx: &egui::Context) {
+    /// The live state and all that mirrors it: problems and loop alerts, the glance, the window
+    /// title and icon, and the attention ladder. Runs in `logic`, so it keeps running while the
+    /// window is minimised or hidden (eframe then skips `ui`), which is when the taskbar flash
+    /// matters most. `frame` is `None` in tests.
+    fn update_live_state(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        let now = self.clock.now();
+        let now_ms = glassbox_core::now_ms();
+        self.problems.update(
+            &self.model,
+            self.session_filter.as_ref(),
+            &Thresholds::default(),
+        );
+        self.alert_loops();
+        self.glance = glance::build(&self.model, self.session_filter.as_ref(), now_ms);
         if let Some(title) = self.title.update(&self.glance) {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
-        let kind = self.glance.view.kind;
-        if kind != self.badge {
-            self.badge = kind;
-            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(attention::badge_icon(kind))));
-        }
+        self.icon.update(ctx, frame, self.glance.shown_kind());
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.ladder.reduce_motion = self.reduce_motion(now);
+        let out = self
+            .ladder
+            .step(&self.glance, now_ms, focused, &self.settings);
+        self.apply_ladder(ctx, &out, now, now_ms);
+        self.glow = out.glow;
     }
 
     /// Requests what the attention ladder asks for: a taskbar flash, the sound, its next step.
@@ -594,13 +651,12 @@ impl GlassBoxApp {
         now: Instant,
         now_ms: u64,
     ) {
-        if !self.headless {
-            if let Some(kind) = out.attention {
-                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(kind));
-            }
-            if out.beep {
-                attention::beep();
-            }
+        if let Some(kind) = out.attention {
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(kind));
+        }
+        // Headless renders (tests) never make a sound.
+        if out.beep && !self.headless {
+            attention::beep();
         }
         if let Some(at) = out.next_wake_ms {
             let wait = Duration::from_millis(at.saturating_sub(now_ms));
@@ -920,6 +976,13 @@ impl GlassBoxApp {
                 self.clock.want(until, Class::Indicator);
             }
         }
+    }
+
+    /// Everything that runs whether or not the window is drawn (see [`eframe::App::logic`]).
+    fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        self.pump(ctx);
+        self.update_live_state(ctx, frame);
+        self.sync_passthrough(ctx);
         // A window that is hidden gets no `ui` pass: hand the wants to egui now.
         self.clock.flush(ctx);
     }
@@ -989,13 +1052,18 @@ impl GlassBoxApp {
         }
     }
 
-    /// Applies Reduce Motion and the UI zoom to egui when they changed.
-    fn apply_motion_and_zoom(&mut self, ctx: &egui::Context, now: Instant) -> bool {
-        let reduce = match self.settings.reduce_motion {
+    /// Reduce Motion as the settings (and, on Auto, the OS) ask for it.
+    fn reduce_motion(&mut self, now: Instant) -> bool {
+        match self.settings.reduce_motion {
             ReduceMotionSetting::Auto => self.os_motion.reduced(now),
             ReduceMotionSetting::On => true,
             ReduceMotionSetting::Off => false,
-        };
+        }
+    }
+
+    /// Applies Reduce Motion and the UI zoom to egui when they changed.
+    fn apply_motion_and_zoom(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        let reduce = self.reduce_motion(now);
         if self.reduce_applied != Some(reduce) {
             let t = if reduce {
                 0.0
@@ -1127,6 +1195,12 @@ fn paint_glow(ctx: &egui::Context, rect: Rect, color: Color32, alpha: f32) {
     );
 }
 
+/// HUD click-through is on in HUD mode when its hotkey (`escape`) can turn it off again, except
+/// while a dialog asks something: its buttons must take clicks.
+fn wants_passthrough(hud: bool, escape: bool, dialog: bool) -> bool {
+    hud && escape && !dialog
+}
+
 /// True when a screen `logical_width` points wide at `ui_scale` deserves the zoom hint.
 fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
     logical_width > ZOOM_HINT_WIDTH && ui_scale < ZOOM_HINT_SCALE
@@ -1164,8 +1238,8 @@ pub fn human_count(n: u64) -> String {
 }
 
 impl eframe::App for GlassBoxApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.pump(ctx);
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.logic_pass(ctx, Some(frame));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1239,27 +1313,17 @@ impl eframe::App for GlassBoxApp {
         if status_h > 0.0 {
             self.status.ui(ui, status_rect, &self.status_cx(now));
         }
-        // The live state, mirrored into the window title, the taskbar icon and the attention
-        // ladder (the replay never alerts).
-        self.problems.update(
-            &self.model,
-            self.session_filter.as_ref(),
-            &Thresholds::default(),
-        );
-        self.alert_loops();
-        self.glance = glance::build(&self.model, self.session_filter.as_ref(), now_ms);
-        self.mirror_state(&ctx);
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        self.ladder.reduce_motion = reduce_motion;
-        let ladder = self
-            .ladder
-            .step(&self.glance, now_ms, focused, &self.settings);
-        self.apply_ladder(&ctx, &ladder, now, now_ms);
+        // The live state (glance, title, icon, attention ladder) was updated in `logic`; the
+        // replay never alerts.
         {
             let view: &Model = replay.as_ref().map_or(&self.model, |(_, m)| m);
-            let replay_glance = replay
-                .as_ref()
-                .map(|(_, m)| glance::build(m, self.session_filter.as_ref(), now_ms));
+            let replay_glance = replay.as_ref().map(|(_, m)| {
+                // The replay's clock stands at its cursor: timers read as they did then.
+                let at = m.events().back().map_or(now_ms, |e| e.ts_ms);
+                let mut g = glance::build(m, self.session_filter.as_ref(), at);
+                g.ticking = false;
+                g
+            });
             let opacity = self.panel_opacity();
             let see_through = self.see_through_panels();
             let info = HeaderInfo {
@@ -1421,7 +1485,7 @@ impl eframe::App for GlassBoxApp {
             self.status.overlay(ui, full, self.stats.fps(), &fx);
         }
         self.replay_cache = replay;
-        if let Some((color, alpha)) = ladder.glow {
+        if let Some((color, alpha)) = self.glow {
             paint_glow(&ctx, full, color, alpha);
         }
         if !actions.is_empty() {
@@ -1433,6 +1497,7 @@ impl eframe::App for GlassBoxApp {
         }
         self.settings_window(&ctx);
         self.clear_dialog(&ctx);
+        self.sync_passthrough(&ctx);
         self.clock.flush(&ctx);
     }
 
@@ -1534,6 +1599,11 @@ impl GlassBoxApp {
     pub(crate) fn test_glance(&self) -> &Glance {
         &self.glance
     }
+
+    /// Test hook: what `logic` does, as for a minimised window (no `ui` pass, no native window).
+    pub(crate) fn test_logic_only(&mut self, ctx: &egui::Context) {
+        self.logic_pass(ctx, None);
+    }
 }
 
 #[cfg(test)]
@@ -1545,6 +1615,20 @@ mod tests {
         assert_eq!(human_count(999), "999");
         assert_eq!(human_count(1234), "1.2k");
         assert_eq!(human_count(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn hud_click_through_pauses_while_the_clear_dialog_asks() {
+        assert!(wants_passthrough(true, true, false));
+        assert!(
+            !wants_passthrough(true, true, true),
+            "the dialog takes clicks"
+        );
+        assert!(
+            !wants_passthrough(true, false, false),
+            "no hotkey to leave HUD"
+        );
+        assert!(!wants_passthrough(false, true, false));
     }
 
     #[test]

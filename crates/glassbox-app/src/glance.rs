@@ -7,10 +7,11 @@
 //! paired with a shape; the window title ([`TitleTracker`]) and the taskbar badge mirror it.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, CornerRadius, Galley, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2};
 use glassbox_core::event::{AttentionKind, Origin, SessionKey};
 use glassbox_core::model::{Model, PlanStatus, RunKind, RunState, RunStateView, Session, ToolCall};
 use glassbox_core::normalize::truncate_chars;
@@ -28,7 +29,7 @@ const MAX_HEADLINE_CHARS: usize = 120;
 const RUNNING_SEARCH: usize = 200;
 /// Sessions listed in the pill's tooltip.
 const MAX_TOOLTIP_SESSIONS: usize = 8;
-/// Windows narrower than this show the compact pill (glyph and timer only).
+/// Windows narrower than this show the compact pill (glyph, short headline, timer digits).
 pub const COMPACT_BELOW_W: f32 = 360.0;
 /// Narrowest full pill.
 pub const MIN_PILL_W: f32 = 120.0;
@@ -36,6 +37,10 @@ pub const MIN_PILL_W: f32 = 120.0;
 pub const MAX_PILL_W: f32 = 440.0;
 /// A full pill narrower than this shows only the timer's digits ("0:37", not "waiting 0:37").
 const NARROW_PILL_W: f32 = 260.0;
+/// The headline of an implicit turn (MCP, proxy) that ended but is not settled yet.
+const FINISHING: &str = "Finishing\u{2026}";
+/// How far past the pill's edge the "needs you" rings reach.
+const RING_OVERSHOOT: f32 = 3.0;
 /// The headline crossfade when it changes.
 const CROSSFADE: Duration = Duration::from_millis(150);
 /// Radius of the state glyph in the pill.
@@ -55,8 +60,10 @@ pub struct Glance {
     pub urgent: usize,
     /// Why Claude waits on the user (NeedsYou only).
     pub attention: Option<AttentionKind>,
-    /// One verb-first line ("Running npm test", "Needs permission: Bash rm -rf build").
+    /// One verb-first line ("Running npm test", "Needs permission: Bash \u{b7} rm -rf build").
     pub headline: String,
+    /// The headline cut to its point, for narrow pills ("npm test", "Allow Bash?").
+    pub short: String,
     /// The full request or error behind a shortened headline, for tooltips.
     pub detail: Option<String>,
     /// Mono clock: the turn's elapsed time (Working), the wait (NeedsYou, "waiting 0:37") or the
@@ -71,8 +78,11 @@ pub struct Glance {
     /// How long the finished turn took (Done only).
     pub took_ms: Option<u64>,
     /// Working on an implicit turn (MCP clients and proxied servers never say when they are
-    /// done) with nothing running: shown without motion or timer until the model settles it.
+    /// done) with nothing running, and no other session to show: "Finishing…", without motion
+    /// or timer, until the model settles it.
     pub settling: bool,
+    /// The timer runs with the wall clock (false for a replay, whose clock stands still).
+    pub ticking: bool,
     /// The shown session's project (its working directory's name, else its label).
     pub project: String,
     /// Recently active sessions: (project, state), newest first.
@@ -81,7 +91,13 @@ pub struct Glance {
 
 /// Builds the glance for the sessions passing `filter` (all when `None`) as of `now_ms`.
 pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
-    let (state, urgent) = view.global_run_state(filter, now_ms);
+    let (picked, urgent) = view.global_run_state(filter, now_ms);
+    // An implicit turn that only waits to be settled must not hide a session that has news.
+    let state = if is_settling(view, &picked, now_ms) {
+        pick_unsettled(view, filter, now_ms).unwrap_or(picked)
+    } else {
+        picked
+    };
     let session = view.sessions().get(&state.session);
     let turn = view.current_turn(&state.session);
     let attention = match session.map(|s| &s.state) {
@@ -96,28 +112,36 @@ pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
         _ => turn.map(|t| state.since_ms.saturating_sub(t.prompt_ts)),
     };
     let since = now_ms.saturating_sub(state.since_ms);
-    let settling = state.kind == RunKind::Working
-        && running.is_none()
-        && session.is_some_and(|s| s.origin != Origin::ClaudeCode)
-        && turn.is_some_and(|t| t.implicit);
-    let headline = match state.kind {
+    let settling = is_settling(view, &state, now_ms);
+    let same = |s: String| (s.clone(), s);
+    let (headline, short) = match state.kind {
+        RunKind::Working if settling => same(FINISHING.to_string()),
         RunKind::Working => match (running, &plan) {
             (Some(t), _) => verb_target(t, subagents),
-            (None, Some((_, _, doing))) if !doing.is_empty() => doing.clone(),
-            _ => "Working\u{2026}".to_string(),
+            (None, Some((_, _, doing))) if !doing.is_empty() => same(doing.clone()),
+            _ => same("Working\u{2026}".to_string()),
         },
         RunKind::NeedsYou => needs_headline(attention, &state.text),
-        RunKind::Done => done_headline(took_ms.unwrap_or(0), state.tools),
+        RunKind::Done => {
+            let took = took_ms.unwrap_or(0);
+            (
+                done_headline(took, state.tools),
+                format!("Done in {}", duration_words(took)),
+            )
+        }
         RunKind::Error => {
             let line = first_line(&state.text);
             if line.is_empty() {
-                "Something failed".to_string()
+                same("Something failed".to_string())
             } else {
-                truncate_chars(line, MAX_HEADLINE_CHARS)
+                same(truncate_chars(line, MAX_HEADLINE_CHARS))
             }
         }
-        RunKind::Quiet => format!("No events for {}", clock(since)),
-        RunKind::Idle => "Listening".to_string(),
+        RunKind::Quiet => (
+            format!("No events for {}", clock(since)),
+            "Quiet".to_string(),
+        ),
+        RunKind::Idle => same("Listening".to_string()),
     };
     let timer = match state.kind {
         RunKind::Working if settling => None,
@@ -148,6 +172,7 @@ pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
         urgent,
         attention,
         headline,
+        short,
         detail,
         timer,
         cost,
@@ -155,10 +180,50 @@ pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
         running_tool: running.map(|t| t.id.clone()),
         took_ms,
         settling,
+        ticking: true,
         project: session.map(project_label).unwrap_or_default(),
         sessions,
         view: state,
     }
+}
+
+impl Glance {
+    /// The state the pill, the title and the badge show: a settling turn reads as idle.
+    pub fn shown_kind(&self) -> RunKind {
+        if self.settling {
+            RunKind::Idle
+        } else {
+            self.view.kind
+        }
+    }
+}
+
+/// True when `v` is an implicit turn (MCP clients and proxied servers never say when they are
+/// done) that is still Working with nothing running: it only waits for the model to settle it.
+fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
+    v.kind == RunKind::Working
+        && view
+            .sessions()
+            .get(&v.session)
+            .is_some_and(|s| s.origin != Origin::ClaudeCode)
+        && view.current_turn(&v.session).is_some_and(|t| t.implicit)
+        && running_tool(view, &v.session, now_ms).0.is_none()
+}
+
+/// The most urgent shown session that is neither settling nor idle (ties: the most recent), as
+/// [`Model::global_run_state`] would pick it.
+fn pick_unsettled(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Option<RunStateView> {
+    view.sessions()
+        .values()
+        .filter(|s| filter.is_none_or(|f| *f == s.key))
+        .map(|s| (view.run_state(&s.key, now_ms), s))
+        .filter(|(v, s)| {
+            (v.kind == RunKind::NeedsYou || s.tool_count > 0 || view.current_turn(&s.key).is_some())
+                && v.kind != RunKind::Idle
+                && !is_settling(view, v, now_ms)
+        })
+        .max_by_key(|(v, s)| (v.kind.urgency(), s.last_ms))
+        .map(|(v, _)| v)
 }
 
 /// The newest running tool call of `session` (calls whose end was probably lost stop counting
@@ -213,9 +278,10 @@ fn project_label(s: &Session) -> String {
 }
 
 /// What a running tool call does, verb first: "Running cargo test", "Editing app.rs +12 −3",
-/// "Searching TODO", "3 subagents working", "github: create_issue". `subagents` is the number
-/// of subagents running (for `Task` / `Agent`).
-pub fn verb_target(t: &ToolCall, subagents: usize) -> String {
+/// "Searching TODO", "3 subagents working", "github: create_issue"; and its short form, the
+/// target alone ("cargo test", "app.rs +12 −3", "3 subagents", "create_issue"). `subagents` is
+/// the number of subagents running (for `Task` / `Agent`).
+pub fn verb_target(t: &ToolCall, subagents: usize) -> (String, String) {
     let field = |k: &str| {
         t.input
             .get(k)
@@ -229,57 +295,78 @@ pub fn verb_target(t: &ToolCall, subagents: usize) -> String {
             .or_else(|| field("path"))
             .map_or_else(|| short(&t.summary), |p| short(file_name(p)))
     };
+    let verb = |v: &str, target: String| (format!("{v} {target}"), target);
     match t.tool.as_str() {
-        "Bash" => format!("Running {}", short(field("command").unwrap_or(&t.summary))),
+        "Bash" => verb("Running", short(field("command").unwrap_or(&t.summary))),
         "Edit" | "MultiEdit" | "NotebookEdit" => match t.diffstat {
-            Some((added, removed)) => format!("Editing {} +{added} \u{2212}{removed}", file()),
-            None => format!("Editing {}", file()),
+            Some((added, removed)) => {
+                verb("Editing", format!("{} +{added} \u{2212}{removed}", file()))
+            }
+            None => verb("Editing", file()),
         },
-        "Write" => format!("Writing {}", file()),
-        "Read" => format!("Reading {}", file()),
-        "Grep" | "Glob" => format!(
-            "Searching {}",
-            short(field("pattern").unwrap_or(&t.summary))
+        "Write" => verb("Writing", file()),
+        "Read" => verb("Reading", file()),
+        "Grep" | "Glob" => verb("Searching", short(field("pattern").unwrap_or(&t.summary))),
+        "Task" | "Agent" => {
+            let agents = match subagents.max(1) {
+                1 => "1 subagent".to_string(),
+                n => format!("{n} subagents"),
+            };
+            (format!("{agents} working"), agents)
+        }
+        "WebFetch" => verb("Fetching", short(host(field("url").unwrap_or(&t.summary)))),
+        "WebSearch" => verb(
+            "Searching the web for",
+            short(field("query").unwrap_or(&t.summary)),
         ),
-        "Task" | "Agent" => match subagents.max(1) {
-            1 => "1 subagent working".to_string(),
-            n => format!("{n} subagents working"),
-        },
-        "WebFetch" => format!(
-            "Fetching {}",
-            short(host(field("url").unwrap_or(&t.summary)))
-        ),
-        "WebSearch" => format!(
-            "Searching the web for {}",
-            short(field("query").unwrap_or(&t.summary))
-        ),
-        "TodoWrite" => "Updating the plan".to_string(),
+        "TodoWrite" => ("Updating the plan".to_string(), "Plan".to_string()),
         tool => match tool
             .strip_prefix("mcp__")
             .and_then(|rest| rest.split_once("__"))
         {
-            Some((server, name)) => format!("{}: {}", short(server), short(name)),
-            None if t.summary.trim().is_empty() => format!("Running {}", short(tool)),
-            None => format!("{} {}", short(tool), short(&t.summary)),
+            Some((server, name)) => (format!("{}: {}", short(server), short(name)), short(name)),
+            None if t.summary.trim().is_empty() => verb("Running", short(tool)),
+            None => (
+                format!("{} {}", short(tool), short(&t.summary)),
+                short(tool),
+            ),
         },
     }
 }
 
-/// The NeedsYou headline: "Needs permission: Bash rm -rf build" or "Waiting for your input".
-fn needs_headline(attention: Option<AttentionKind>, text: &str) -> String {
+/// The NeedsYou headline and its short form: ("Needs permission: Bash · rm -rf build",
+/// "Allow Bash?") or ("Waiting for your input", "Your turn").
+fn needs_headline(attention: Option<AttentionKind>, text: &str) -> (String, String) {
     let text = first_line(text);
     match attention {
         Some(AttentionKind::Permission) => match text.strip_prefix("Allow ") {
-            // "Allow Bash: rm -rf build" reads "Needs permission: Bash rm -rf build".
-            Some(what) if !what.trim().is_empty() => format!(
-                "Needs permission: {}",
-                truncate_chars(&what.replacen(": ", " ", 1), MAX_HEADLINE_CHARS)
+            // "Allow Bash: rm -rf build" reads "Needs permission: Bash · rm -rf build".
+            Some(what) if !what.trim().is_empty() => {
+                let tool = what.split_once(": ").map_or(what, |(tool, _)| tool);
+                (
+                    format!(
+                        "Needs permission: {}",
+                        truncate_chars(&what.replacen(": ", " \u{b7} ", 1), MAX_HEADLINE_CHARS)
+                    ),
+                    format!("Allow {}?", truncate_chars(tool.trim(), MAX_TARGET_CHARS)),
+                )
+            }
+            _ => (
+                "Needs your permission".to_string(),
+                "Needs permission".to_string(),
             ),
-            _ => "Needs your permission".to_string(),
         },
-        Some(AttentionKind::Idle) | None => "Waiting for your input".to_string(),
-        Some(AttentionKind::Other) if text.is_empty() => "Needs you".to_string(),
-        Some(AttentionKind::Other) => truncate_chars(text, MAX_HEADLINE_CHARS),
+        Some(AttentionKind::Idle) | None => (
+            "Waiting for your input".to_string(),
+            "Your turn".to_string(),
+        ),
+        Some(AttentionKind::Other) if text.is_empty() => {
+            ("Needs you".to_string(), "Needs you".to_string())
+        }
+        Some(AttentionKind::Other) => {
+            let line = truncate_chars(text, MAX_HEADLINE_CHARS);
+            (line.clone(), line)
+        }
     }
 }
 
@@ -408,7 +495,7 @@ pub struct TitleTracker {
 impl TitleTracker {
     /// The new title for `g`, or `None` if the window already shows it.
     pub fn update(&mut self, g: &Glance) -> Option<String> {
-        let title = window_title(g.view.kind, &g.project, g.urgent);
+        let title = window_title(g.shown_kind(), &g.project, g.urgent);
         if self.last.as_deref() == Some(title.as_str()) {
             return None;
         }
@@ -438,40 +525,129 @@ fn headline_key(kind: RunKind, headline: &str) -> u64 {
     h.finish()
 }
 
-/// The timer as the pill shows it: none when the Quiet headline already says it; compact, the
-/// digits only ("waiting 0:37" → "0:37").
-fn pill_timer(g: &Glance, compact: bool) -> Option<&str> {
-    let t = g.timer.as_deref()?;
-    if compact {
-        t.rsplit(' ').next()
-    } else {
-        (g.view.kind != RunKind::Quiet).then_some(t)
+/// The pill's parts, measured once per frame (egui caches the layouts).
+struct PillParts {
+    full: f32,
+    short: f32,
+    /// The timer's word ("waiting"), in caption type.
+    word: Option<Arc<Galley>>,
+    /// The timer's digits ("0:37"), mono.
+    digits: Option<Arc<Galley>>,
+    cost: Option<Arc<Galley>>,
+}
+
+impl PillParts {
+    fn measure(painter: &egui::Painter, g: &Glance) -> PillParts {
+        let text_w = |s: &str| {
+            painter
+                .layout_no_wrap(s.to_owned(), theme::label(), theme::TEXT)
+                .size()
+                .x
+        };
+        let num = |s: &str| painter.layout_no_wrap(s.to_owned(), theme::num(12.0), theme::DIM);
+        let (word, digits) = match g.timer.as_deref() {
+            // "waiting 0:37": the word in caption type, the digits mono.
+            Some(t) => match t.rsplit_once(' ') {
+                Some((w, d)) => (
+                    Some(painter.layout_no_wrap(w.to_owned(), theme::caption(), theme::FAINT)),
+                    Some(num(d)),
+                ),
+                None => (None, Some(num(t))),
+            },
+            None => (None, None),
+        };
+        PillParts {
+            full: text_w(&g.headline),
+            short: text_w(&g.short),
+            word,
+            digits,
+            cost: g.cost.as_deref().map(num),
+        }
     }
 }
 
-/// The width the pill wants: its full content, or (compact) the glyph and timer.
-pub fn pill_width(painter: &egui::Painter, g: &Glance, compact: bool) -> f32 {
-    let num_w = |s: &str| {
-        painter
-            .layout_no_wrap(s.to_owned(), theme::num(12.0), theme::DIM)
-            .size()
-            .x
-    };
-    let timer = pill_timer(g, compact).map_or(0.0, |t| num_w(t) + GAP);
-    if compact {
-        return PAD_L + 2.0 * GLYPH_R + timer + PAD_R;
+/// What a pill of a given width shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PillFit {
+    /// The full headline (else the short one).
+    full: bool,
+    word: bool,
+    digits: bool,
+    cost: bool,
+}
+
+impl PillFit {
+    /// Width of the numbers at the right, with their gaps.
+    fn right_w(self, p: &PillParts) -> f32 {
+        let w = |g: &Option<Arc<Galley>>, on: bool, gap: f32| {
+            g.as_ref().filter(|_| on).map_or(0.0, |g| g.size().x + gap)
+        };
+        w(&p.digits, self.digits, GAP) + w(&p.word, self.word, 4.0) + w(&p.cost, self.cost, GAP)
     }
-    let head = painter
-        .layout_no_wrap(g.headline.clone(), theme::label(), theme::TEXT)
-        .size()
-        .x;
-    let cost = g.cost.as_deref().map_or(0.0, |c| num_w(c) + GAP);
-    PAD_L + 2.0 * GLYPH_R + GAP + head + 3.0 + timer + cost + PAD_R
+
+    /// The pill's whole width.
+    fn width(self, p: &PillParts) -> f32 {
+        let text = if self.full { p.full } else { p.short };
+        PILL_FRAME_W + text + self.right_w(p)
+    }
+}
+
+/// The pill's width without its headline and numbers: padding, glyph and gaps.
+const PILL_FRAME_W: f32 = PAD_L + 2.0 * GLYPH_R + GAP + 3.0 + PAD_R;
+
+/// Fits the pill's content to `width`: the full headline with every number if it fits, else the
+/// short headline, dropping the cost and then the timer's word. Compact pills show the short
+/// headline and the timer's digits only. The Quiet headline already says the time, so its
+/// timer shows only beside the short form.
+fn fit(g: &Glance, p: &PillParts, width: f32, compact: bool) -> PillFit {
+    let narrow = compact || width < NARROW_PILL_W;
+    if !compact {
+        let quiet = g.view.kind == RunKind::Quiet;
+        let all = PillFit {
+            full: true,
+            word: !narrow && !quiet,
+            digits: !quiet,
+            cost: true,
+        };
+        if all.width(p) <= width {
+            return all;
+        }
+    }
+    let mut f = PillFit {
+        full: false,
+        word: !narrow,
+        digits: true,
+        cost: !compact,
+    };
+    if f.width(p) > width {
+        f.cost = false;
+    }
+    if f.width(p) > width {
+        f.word = false;
+    }
+    // The digits stay unless they would squeeze the headline to nothing.
+    let min_head = if compact { 0.0 } else { 40.0 };
+    if width - PILL_FRAME_W - f.right_w(p) < min_head {
+        f.digits = false;
+    }
+    f
+}
+
+/// The width the pill wants: its full content, or (compact) the glyph, short headline and timer.
+pub fn pill_width(painter: &egui::Painter, g: &Glance, compact: bool) -> f32 {
+    let p = PillParts::measure(painter, g);
+    fit(g, &p, f32::INFINITY, compact).width(&p)
+}
+
+/// The width a pill given `width` actually needs: less when only the short headline fits.
+pub fn fitted_width(painter: &egui::Painter, g: &Glance, width: f32, compact: bool) -> f32 {
+    let p = PillParts::measure(painter, g);
+    fit(g, &p, width, compact).width(&p).min(width)
 }
 
 /// Paints the state pill into `rect` (a [`theme::PILL_H`] capsule centred vertically) and
 /// returns its response (click: [`crate::actions::UiAction::PillClicked`], hover: details).
-/// `compact` shows the glyph and timer only.
+/// `compact` shows the glyph, the short headline and the timer's digits only.
 pub fn paint_pill(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -488,7 +664,8 @@ pub fn paint_pill(
     if !ui.is_rect_visible(r) || r.width() < 2.0 * GLYPH_R {
         return resp;
     }
-    let color = state_color(g.view.kind);
+    let kind = g.shown_kind();
+    let color = state_color(kind);
     let radius = CornerRadius::same(theme::PILL_ROUNDING);
     if resp.hovered() {
         ui.painter().add(theme::ELEV_RAISED.as_shape(r, radius));
@@ -505,7 +682,7 @@ pub fn paint_pill(
 
     // Glyph, with its motion: the spinner turns at 10 fps; "needs you" sends out three rings.
     let center = pos2(r.min.x + PAD_L + GLYPH_R, r.center().y);
-    let spin = if fx.reduce_motion || g.settling {
+    let spin = if fx.reduce_motion {
         0.0
     } else {
         // Only the fractional part matters; taking it first keeps f32 precision.
@@ -513,17 +690,18 @@ pub fn paint_pill(
         let t = fx.time_s.fract() as f32;
         t
     };
-    match g.view.kind {
-        RunKind::Working if !fx.reduce_motion && !g.settling => {
-            fx.clock.want_in(Duration::ZERO, Class::Indicator)
+    match kind {
+        RunKind::Working if !fx.reduce_motion => {
+            fx.clock.want_in(Duration::ZERO, Class::Indicator);
         }
         RunKind::NeedsYou if !fx.reduce_motion => {
             let age = Duration::from_millis(fx.now_ms.saturating_sub(g.view.since_ms));
             if let Some(phase) = motion::pulse_phase(age) {
-                let ring = GLYPH_R + 1.0 + phase * (h / 2.0 - GLYPH_R - 1.0);
-                painter.circle_stroke(
+                // Unclipped, so the rings fade out past the pill's edge instead of being cut.
+                let reach = h / 2.0 + RING_OVERSHOOT - GLYPH_R - 1.0;
+                ui.painter().circle_stroke(
                     center,
-                    ring,
+                    GLYPH_R + 1.0 + phase * reach,
                     Stroke::new(1.5, theme::tint(color, 0.8 * (1.0 - phase))),
                 );
                 fx.clock.want_in(Duration::ZERO, Class::Arrival);
@@ -531,85 +709,89 @@ pub fn paint_pill(
         }
         _ => {}
     }
-    theme::state_glyph(
-        &painter,
-        center,
-        GLYPH_R,
-        state_glyph(g.view.kind, spin),
-        color,
-    );
+    theme::state_glyph(&painter, center, GLYPH_R, state_glyph(kind, spin), color);
 
-    // Numbers at the right: timer then cost; dropped (cost first) when the headline needs room.
+    // Numbers at the right: "waiting 0:37  ~$0.41"; what does not fit is dropped (see `fit`).
+    let parts = PillParts::measure(&painter, g);
+    let shown = fit(g, &parts, r.width(), compact);
+    let cy = r.center().y;
     let mut right = r.max.x - PAD_R;
-    let mut nums = Vec::new();
-    // A narrow pill keeps the timer's digits only, leaving the headline more room.
-    let timer = pill_timer(g, compact).map(|t| {
-        if r.width() < NARROW_PILL_W {
-            t.rsplit(' ').next().unwrap_or(t)
-        } else {
-            t
-        }
-    });
-    let cost = g.cost.as_deref().filter(|_| !compact);
-    let text_x = center.x + GLYPH_R + GAP;
-    let min_head = if compact { 0.0 } else { 40.0 };
-    for s in [cost, timer].into_iter().flatten() {
-        let gal = painter.layout_no_wrap(s.to_owned(), theme::num(12.0), theme::DIM);
-        if right - gal.size().x < text_x + min_head {
-            continue;
-        }
+    let mut place = |gal: &Arc<Galley>, gap: f32| {
         right -= gal.size().x;
-        nums.push((right, gal));
-        right -= GAP;
+        painter.galley(
+            pos2(right, cy - gal.size().y / 2.0),
+            Arc::clone(gal),
+            theme::DIM,
+        );
+        right -= gap;
+    };
+    if let Some(c) = parts.cost.as_ref().filter(|_| shown.cost) {
+        place(c, GAP);
     }
-    for (x, gal) in nums {
-        painter.galley(pos2(x, r.center().y - gal.size().y / 2.0), gal, theme::DIM);
+    if let Some(d) = parts.digits.as_ref().filter(|_| shown.digits) {
+        place(d, 4.0);
+        if let Some(w) = parts.word.as_ref().filter(|_| shown.word) {
+            place(w, 4.0);
+        }
+        right -= GAP - 4.0;
     }
-    if g.timer.is_some() {
+    if g.timer.is_some() && g.ticking {
         fx.clock.want_in(Duration::ZERO, Class::Ticker);
     }
 
     // Headline, crossfaded when it changes.
-    if !compact {
-        let avail = (right - text_x - 3.0).max(0.0);
-        let key = headline_key(g.view.kind, &g.headline);
-        let now = fx.time_s;
-        let fade = ui.data_mut(|d| {
-            let f = d.get_temp_mut_or_default::<Fade>(id);
-            if f.key != key {
-                let first = f.current.is_empty();
-                f.previous = (!first).then(|| std::mem::take(&mut f.current));
-                f.key = key;
-                f.at = now;
-            }
-            f.current.clone_from(&g.headline);
-            f.clone()
-        });
-        let t = if fx.reduce_motion {
-            1.0
-        } else {
-            #[allow(clippy::cast_possible_truncation)]
-            let t = ((now - fade.at) / CROSSFADE.as_secs_f64()).clamp(0.0, 1.0) as f32;
-            t
-        };
-        if t < 1.0 {
-            fx.clock.want_in(Duration::ZERO, Class::Arrival);
-            if let Some(prev) = &fade.previous {
-                headline(&painter, text_x, r.center().y, avail, prev, 1.0 - t);
-            }
+    let text = if shown.full { &g.headline } else { &g.short };
+    let text_x = center.x + GLYPH_R + GAP;
+    let avail = (right - text_x - 3.0).max(0.0);
+    let key = headline_key(kind, text);
+    let now = fx.time_s;
+    let fade = ui.data_mut(|d| {
+        let f = d.get_temp_mut_or_default::<Fade>(id);
+        if f.key != key {
+            let first = f.current.is_empty();
+            f.previous = (!first).then(|| std::mem::take(&mut f.current));
+            f.key = key;
+            f.at = now;
         }
-        headline(&painter, text_x, r.center().y, avail, &g.headline, t);
+        f.current.clone_from(text);
+        f.clone()
+    });
+    let t = if fx.reduce_motion {
+        1.0
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let t = ((now - fade.at) / CROSSFADE.as_secs_f64()).clamp(0.0, 1.0) as f32;
+        t
+    };
+    // A settling turn reads quietly.
+    let ink = if g.settling {
+        theme::FAINT
+    } else {
+        theme::TEXT
+    };
+    if t < 1.0 {
+        fx.clock.want_in(Duration::ZERO, Class::Arrival);
+        if let Some(prev) = &fade.previous {
+            headline(
+                &painter,
+                text_x,
+                cy,
+                avail,
+                prev,
+                ink.gamma_multiply(1.0 - t),
+            );
+        }
     }
+    headline(&painter, text_x, cy, avail, text, ink.gamma_multiply(t));
 
     resp.on_hover_ui(|ui| pill_tooltip(ui, g))
 }
 
-/// One ellipsised headline at `alpha`, left-centred at (`x`, `cy`).
-fn headline(painter: &egui::Painter, x: f32, cy: f32, avail: f32, text: &str, alpha: f32) {
-    if avail < 8.0 || alpha <= 0.0 {
+/// One ellipsised headline in `color`, left-centred at (`x`, `cy`).
+fn headline(painter: &egui::Painter, x: f32, cy: f32, avail: f32, text: &str, color: Color32) {
+    if avail < 8.0 || color.a() == 0 {
         return;
     }
-    let color = theme::TEXT.gamma_multiply(alpha);
     let mut job = LayoutJob::simple_singleline(text.to_owned(), theme::label(), color);
     job.wrap = TextWrapping::truncate_at_width(avail);
     let gal = painter.layout_job(job);
@@ -708,8 +890,9 @@ mod tests {
 
     #[test]
     fn verb_target_for_each_tool_family() {
+        let vt = |t: &ToolCall, n: usize| verb_target(t, n).0;
         let long = "cargo test --workspace --all-targets -- --nocapture --test-threads 1";
-        let bash = verb_target(&call("Bash", json!({"command": long})), 0);
+        let bash = vt(&call("Bash", json!({"command": long})), 0);
         assert!(bash.starts_with("Running cargo test"), "{bash}");
         assert_eq!(
             bash.chars().count(),
@@ -717,53 +900,56 @@ mod tests {
         );
         assert!(bash.ends_with('\u{2026}'));
         let mut edit = call("Edit", json!({"file_path": "C:\\src\\app.rs"}));
-        assert_eq!(verb_target(&edit, 0), "Editing app.rs");
+        assert_eq!(vt(&edit, 0), "Editing app.rs");
         edit.diffstat = Some((12, 3));
-        assert_eq!(verb_target(&edit, 0), "Editing app.rs +12 \u{2212}3");
+        assert_eq!(vt(&edit, 0), "Editing app.rs +12 \u{2212}3");
         let multi = call("MultiEdit", json!({"file_path": "/a/b/lib.rs"}));
-        assert_eq!(verb_target(&multi, 0), "Editing lib.rs");
+        assert_eq!(vt(&multi, 0), "Editing lib.rs");
         assert_eq!(
-            verb_target(&call("Write", json!({"file_path": "/x/new.md"})), 0),
+            vt(&call("Write", json!({"file_path": "/x/new.md"})), 0),
             "Writing new.md"
         );
         assert_eq!(
-            verb_target(&call("Read", json!({"file_path": "/x/main.rs"})), 0),
+            vt(&call("Read", json!({"file_path": "/x/main.rs"})), 0),
             "Reading main.rs"
         );
         assert_eq!(
-            verb_target(&call("Grep", json!({"pattern": "TODO"})), 0),
+            vt(&call("Grep", json!({"pattern": "TODO"})), 0),
             "Searching TODO"
         );
         assert_eq!(
-            verb_target(&call("Glob", json!({"pattern": "**/*.rs"})), 0),
+            vt(&call("Glob", json!({"pattern": "**/*.rs"})), 0),
             "Searching **/*.rs"
         );
+        assert_eq!(vt(&call("Task", json!({})), 3), "3 subagents working");
+        assert_eq!(vt(&call("Agent", json!({})), 1), "1 subagent working");
         assert_eq!(
-            verb_target(&call("Task", json!({})), 3),
-            "3 subagents working"
-        );
-        assert_eq!(
-            verb_target(&call("Agent", json!({})), 1),
-            "1 subagent working"
-        );
-        assert_eq!(
-            verb_target(
+            vt(
                 &call("WebFetch", json!({"url": "https://user@docs.rs/egui?x=1"})),
                 0
             ),
             "Fetching docs.rs"
         );
         assert_eq!(
-            verb_target(&call("mcp__github__create_issue", json!({})), 0),
+            vt(&call("mcp__github__create_issue", json!({})), 0),
             "github: create_issue"
         );
-        assert_eq!(
-            verb_target(&call("Frobnicate", json!({})), 0),
-            "Frobnicate summary"
-        );
+        assert_eq!(vt(&call("Frobnicate", json!({})), 0), "Frobnicate summary");
         // A multi-byte command is cut on a character boundary.
-        let wide = verb_target(&call("Bash", json!({"command": "é".repeat(100)})), 0);
+        let wide = vt(&call("Bash", json!({"command": "é".repeat(100)})), 0);
         assert!(wide.ends_with('\u{2026}'));
+        // The short form keeps the point for narrow pills.
+        let short = |t: &ToolCall, n: usize| verb_target(t, n).1;
+        assert_eq!(
+            short(&call("Bash", json!({"command": "npm test"})), 0),
+            "npm test"
+        );
+        assert_eq!(short(&edit, 0), "app.rs +12 \u{2212}3");
+        assert_eq!(short(&call("Task", json!({})), 2), "2 subagents");
+        assert_eq!(
+            short(&call("mcp__github__create_issue", json!({})), 0),
+            "create_issue"
+        );
     }
 
     fn push(m: &mut Model, ts: u64, kind: EventKind) {
@@ -826,6 +1012,53 @@ mod tests {
         assert_eq!(settling.view.kind, RunKind::Working);
         assert!(settling.settling);
         assert_eq!(settling.timer, None);
+        assert_eq!(settling.headline, FINISHING);
+        assert_eq!(settling.shown_kind(), RunKind::Idle, "no frozen spinner");
+    }
+
+    #[test]
+    fn a_settling_mcp_turn_does_not_hide_a_finished_session() {
+        let mut m = Model::new(1000);
+        push(
+            &mut m,
+            1_000,
+            EventKind::UserPrompt {
+                text: "build it".into(),
+            },
+        );
+        push(
+            &mut m,
+            5_000,
+            EventKind::TurnEnd {
+                stop_hook_active: false,
+            },
+        );
+        let mcp = |id: &str, end: bool, ts: u64| {
+            let kind = if end {
+                EventKind::ToolEnd {
+                    id: id.into(),
+                    tool: "scene_apply".into(),
+                    ok: true,
+                    output_preview: String::new(),
+                    duration_ms: None,
+                }
+            } else {
+                EventKind::ToolStart {
+                    id: id.into(),
+                    tool: "scene_apply".into(),
+                    summary: String::new(),
+                    input: json!({}),
+                }
+            };
+            Event::new(ts, Origin::McpClient, SessionKey::new("mcp:1"), kind)
+        };
+        m.push(mcp("a", false, 6_000));
+        m.push(mcp("a", true, 6_100));
+        let g = build(&m, None, 6_500);
+        assert_eq!(g.view.kind, RunKind::Done, "{g:?}");
+        assert!(!g.settling);
+        assert!(g.headline.starts_with("Done in 4s"), "{}", g.headline);
+        assert_eq!(g.view.session, SessionKey::new("s"));
     }
 
     #[test]
@@ -858,19 +1091,20 @@ mod tests {
 
     #[test]
     fn needs_you_headlines() {
-        assert_eq!(
-            needs_headline(Some(AttentionKind::Permission), "Allow Bash: rm -rf build"),
-            "Needs permission: Bash rm -rf build"
-        );
+        let (head, short) =
+            needs_headline(Some(AttentionKind::Permission), "Allow Bash: rm -rf build");
+        assert_eq!(head, "Needs permission: Bash \u{b7} rm -rf build");
+        assert_eq!(short, "Allow Bash?");
         assert_eq!(
             needs_headline(
                 Some(AttentionKind::Permission),
                 "Claude needs your permission"
-            ),
+            )
+            .0,
             "Needs your permission"
         );
         assert_eq!(
-            needs_headline(Some(AttentionKind::Idle), "Waiting for your input"),
+            needs_headline(Some(AttentionKind::Idle), "Waiting for your input").0,
             "Waiting for your input"
         );
     }
@@ -897,6 +1131,7 @@ mod tests {
             urgent,
             attention: None,
             headline: format!("headline {timer}"),
+            short: String::new(),
             detail: None,
             timer: Some(timer.into()),
             cost: None,
@@ -904,6 +1139,7 @@ mod tests {
             running_tool: None,
             took_ms: None,
             settling: false,
+            ticking: true,
             project: project.into(),
             sessions: Vec::new(),
         }

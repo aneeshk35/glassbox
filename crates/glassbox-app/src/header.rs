@@ -1,10 +1,10 @@
 //! Header bar: brand, the "Now" state pill, problems, session picker, stats and window controls.
 //!
 //! Responsive: everything is placed by measured width with explicit priorities, so nothing ever
-//! overlaps. The state pill is measured first and never dropped (below 360pt it shows only its
-//! glyph and timer); then come the problems chip, the session picker (a two-letter monogram at
-//! 520pt and below), the stats (from 1100pt) and last the wordmark. Below 600pt the toolbar folds
-//! into a single menu.
+//! overlaps. The state pill is measured first and never dropped (below 360pt it is compact: its
+//! glyph, short headline and timer, and the wordmark makes way); then come the problems chip,
+//! the session picker (a two-letter monogram at 520pt and below), the stats (from 1100pt) and
+//! last the wordmark. Below 600pt the toolbar folds into a single menu.
 //!
 //! Drawing never mutates app state directly (the model being drawn may be borrowed); it pushes
 //! [`UiAction`]s that the app applies after the frame's panels are drawn.
@@ -162,6 +162,8 @@ pub fn header_ui(
     let mut left = avail - pill_w;
 
     let unresolved: Vec<&Problem> = info.problems.unresolved().collect();
+    // Counted every frame, so a problem after the chip was hidden (count 0) still pulses.
+    let chip_pulse = problems_pulse(ui, unresolved.len(), fx.time_s);
     let chip_text = format!("\u{d7} {}", unresolved.len());
     let chip_w = if unresolved.is_empty() {
         0.0
@@ -226,8 +228,17 @@ pub fn header_ui(
     let grow = (pill_want - pill_w).clamp(0.0, left.max(0.0));
     pill_w += grow;
     left -= grow;
+    // A pill too narrow for its full headline shows the short one: no empty capsule after it.
+    let fitted = glance::fitted_width(&painter, g, pill_w, compact).max(if compact {
+        0.0
+    } else {
+        glance::MIN_PILL_W.min(pill_w)
+    });
+    left += pill_w - fitted.min(pill_w);
+    pill_w = fitted.min(pill_w);
     let wordmark = painter.layout_no_wrap("GlassBox".to_owned(), theme::heading(), theme::TEXT);
-    let show_wordmark = show_logo && wordmark.size().x + 16.0 <= left;
+    // The wordmark ranks last: a compact pill gets the room first.
+    let show_wordmark = show_logo && !compact && wordmark.size().x + 16.0 <= left;
 
     // ---- Place, left to right -------------------------------------------------------------
     if show_logo {
@@ -265,7 +276,15 @@ pub fn header_ui(
     x = pill_rect.max.x;
     if show_chip {
         x += 8.0;
-        problems_chip(ui, pos2(x, cy), &chip_text, &unresolved, info.now_ms, fx);
+        problems_chip(
+            ui,
+            pos2(x, cy),
+            &chip_text,
+            &unresolved,
+            chip_pulse,
+            info.now_ms,
+            fx,
+        );
         x += chip_w;
     }
     if show_replay {
@@ -513,13 +532,28 @@ fn header_stats(
     stats
 }
 
-/// The problems chip ("× 3", left-centred at `pos`): pulses once when the count goes up; a click
-/// lists the problems, and a row jumps to its tool call.
+/// Tracks the unresolved problem count (every frame, shown or not) and returns when it last
+/// went up (egui time, seconds). Not when the app starts with problems.
+fn problems_pulse(ui: &egui::Ui, n: usize, now: f64) -> Option<f64> {
+    let id = ui.scope_id().with("hdr_problems_count");
+    ui.data_mut(|d| {
+        let slot = d.get_temp_mut_or_insert_with::<(usize, Option<f64>)>(id, || (n, None));
+        if n > slot.0 {
+            slot.1 = Some(now);
+        }
+        slot.0 = n;
+        slot.1
+    })
+}
+
+/// The problems chip ("× 3", left-centred at `pos`): pulses once (from `pulse_at`, see
+/// [`problems_pulse`]); a click lists the problems, and a row jumps to its tool call.
 fn problems_chip(
     ui: &mut egui::Ui,
     pos: egui::Pos2,
     text: &str,
     problems: &[&Problem],
+    pulse_at: Option<f64>,
     now_ms: u64,
     fx: &mut FrameCtx,
 ) {
@@ -532,17 +566,8 @@ fn problems_chip(
         theme::ERR,
         theme::tint(theme::ERR, theme::TINT_CHIP),
     );
-    // One pulse when the count goes up (not when the app starts with problems).
     let n = problems.len();
     let now = fx.time_s;
-    let pulse_at = ui.data_mut(|d| {
-        let slot = d.get_temp_mut_or_insert_with::<(usize, Option<f64>)>(id, || (n, None));
-        if n > slot.0 {
-            slot.1 = Some(now);
-        }
-        slot.0 = n;
-        slot.1
-    });
     if let Some(at) = pulse_at
         && !fx.reduce_motion
     {
@@ -580,12 +605,17 @@ fn problems_chip(
             } else {
                 Sense::hover()
             };
+            // The hover wash goes in a slot reserved under the row's text.
+            let wash = ui.painter().add(egui::Shape::Noop);
             let r = ui.add(egui::Label::new(row).sense(sense).selectable(false));
             if r.hovered() && clickable {
-                ui.painter().rect_filled(
-                    r.rect.expand(2.0),
-                    CornerRadius::same(theme::CHIP_ROUNDING),
-                    theme::tint(theme::TEXT, 0.06),
+                ui.painter().set(
+                    wash,
+                    egui::epaint::RectShape::filled(
+                        r.rect.expand(2.0),
+                        CornerRadius::same(theme::CHIP_ROUNDING),
+                        theme::tint(theme::TEXT, 0.06),
+                    ),
                 );
             }
             if r.clicked() {
@@ -855,17 +885,9 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
             .font(theme::caption())
             .color(theme::FAINT),
     );
-    ui.horizontal(|ui| {
-        for q in [
-            QualitySetting::Low,
-            QualitySetting::Medium,
-            QualitySetting::High,
-        ] {
-            if ui.radio(info.quality == q, q.label()).clicked() && info.quality != q {
-                actions.push(UiAction::SetQuality(q));
-            }
-        }
-    });
+    if let Some(q) = quality_segments(ui, info.quality) {
+        actions.push(UiAction::SetQuality(q));
+    }
     if item(ui, icon::MOON, theme::DIM, "Do not disturb", info.dnd, true) {
         actions.push(UiAction::ToggleDnd);
     }
@@ -883,6 +905,65 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
     if item(ui, icon::GEAR_SIX, theme::DIM, "Settings", false, true) {
         actions.push(UiAction::ToggleAbout);
     }
+}
+
+/// The 3D quality as a three-way segmented control; returns a newly picked tier.
+fn quality_segments(ui: &mut egui::Ui, current: QualitySetting) -> Option<QualitySetting> {
+    const TIERS: [QualitySetting; 3] = [
+        QualitySetting::Low,
+        QualitySetting::Medium,
+        QualitySetting::High,
+    ];
+    let (track, _) = ui.allocate_exact_size(vec2(210.0, theme::CONTROL_H - 2.0), Sense::hover());
+    let painter = ui.painter();
+    let radius = CornerRadius::same(theme::CONTROL_ROUNDING);
+    painter.rect_filled(track, radius, theme::SURFACE_2);
+    painter.rect_stroke(
+        track,
+        radius,
+        Stroke::new(1.0, theme::BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+    let seg_w = track.width() / 3.0;
+    let mut picked = None;
+    for (i, q) in TIERS.into_iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let x = track.min.x + seg_w * i as f32;
+        let seg =
+            Rect::from_min_size(pos2(x, track.min.y), vec2(seg_w, track.height())).shrink(2.0);
+        let resp = ui.interact(seg, ui.scope_id().with(("quality_seg", i)), Sense::click());
+        let on = q == current;
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, q.label())
+        });
+        let seg_radius = CornerRadius::same(theme::CONTROL_ROUNDING.saturating_sub(2));
+        if on {
+            painter.rect_filled(
+                seg,
+                seg_radius,
+                theme::tint(theme::ACCENT, theme::TINT_CHIP),
+            );
+            painter.rect_stroke(
+                seg,
+                seg_radius,
+                Stroke::new(1.0, theme::tint(theme::ACCENT, 0.6)),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            painter.rect_filled(seg, seg_radius, theme::SURFACE_3);
+        }
+        painter.text(
+            seg.center(),
+            egui::Align2::CENTER_CENTER,
+            q.label(),
+            theme::body(),
+            if on { theme::TEXT } else { theme::DIM },
+        );
+        if resp.clicked() && !on {
+            picked = Some(q);
+        }
+    }
+    picked
 }
 
 #[cfg(test)]

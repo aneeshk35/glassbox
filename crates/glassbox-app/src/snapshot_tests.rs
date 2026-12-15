@@ -388,6 +388,7 @@ fn renders_each_scenario() {
         label.contains("needs you") && label.contains("Needs permission: Bash"),
         "pill label: {label}"
     );
+    let desktop_pill = h.get_by_label_contains("Claude state").rect().width();
     for s in SHAPES.iter().filter(|s| {
         [
             "desktop_1440x900",
@@ -407,9 +408,10 @@ fn renders_each_scenario() {
             s.name
         );
         if s.w < crate::glance::COMPACT_BELOW_W {
+            // Compact: the short headline ("Allow Bash?") and the timer's digits only.
             assert!(
-                r.width() < crate::glance::MIN_PILL_W,
-                "{}: compact pill",
+                r.width() < desktop_pill * 0.6,
+                "{}: compact pill {r:?}, desktop {desktop_pill}",
                 s.name
             );
         } else {
@@ -427,6 +429,65 @@ fn renders_each_scenario() {
         glassbox_core::model::RunKind::Done
     );
     save(&mut h, "scenario_agents");
+}
+
+/// While the window is minimised eframe runs only `logic` (no `ui` pass): a permission prompt
+/// must still retitle the window, badge its icon and flash the taskbar. Runs without a graphics
+/// device.
+#[test]
+fn needs_you_alerts_while_minimised() {
+    use egui::{UserAttentionType, ViewportCommand, ViewportId, ViewportInfo};
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let mut steps = demo_steps(Scenario::Agents);
+    let ask = steps
+        .iter()
+        .position(|s| s.envelope.payload["hook_event_name"] == "PermissionRequest")
+        .expect("the agents scenario asks for permission");
+    steps.truncate(ask + 1);
+    for step in steps {
+        h.state().test_send(step.envelope);
+    }
+    let mut raw = egui::RawInput::default();
+    raw.viewports.insert(
+        ViewportId::ROOT,
+        ViewportInfo {
+            focused: Some(false),
+            minimized: Some(true),
+            ..ViewportInfo::default()
+        },
+    );
+    let ctx = h.ctx.clone();
+    let mut commands = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = ctx.run_logic(&raw, |ctx| h.state_mut().test_logic_only(ctx));
+        commands.extend(out.viewport_commands.into_values().flatten());
+        let kind = h.state().test_glance().view.kind;
+        if h.state().test_ingest_idle() && kind == glassbox_core::model::RunKind::NeedsYou {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the prompt never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        commands.contains(&ViewportCommand::RequestUserAttention(
+            UserAttentionType::Informational
+        )),
+        "taskbar flash: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Title(t) if t.contains("Needs you"))),
+        "title: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Icon(Some(_)))),
+        "badge"
+    );
 }
 
 /// Clearing a small model is undoable for a few seconds; a model too big to keep a copy of asks

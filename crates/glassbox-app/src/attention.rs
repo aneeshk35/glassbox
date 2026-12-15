@@ -5,11 +5,12 @@
 //! mid-turn) gets an amber glow around the window at once and a taskbar flash if the window is
 //! not focused; after 20 seconds still unfocused, a critical flash and (only if enabled) a
 //! sound. A long turn that finishes gets one short green glow. Do-not-disturb silences it all.
-//! Nothing here ever takes focus. [`badge_icon`] renders the taskbar icon with a state dot.
+//! Nothing here ever takes focus. [`badge_icon`] renders the taskbar icon with a state dot, and
+//! [`WindowIcon`] puts it on the window.
 
 use std::sync::{Arc, LazyLock};
 
-use egui::{Color32, IconData, UserAttentionType};
+use egui::{Color32, IconData, UserAttentionType, ViewportCommand};
 use glassbox_core::event::{AttentionKind, SessionKey};
 use glassbox_core::model::RunKind;
 
@@ -217,29 +218,167 @@ pub fn beep() {
     imp::beep();
 }
 
+/// The window's icon (title bar and taskbar): the badge of the state shown, set only when it
+/// changes.
+#[derive(Debug, Default)]
+pub struct WindowIcon {
+    shown: Option<RunKind>,
+    native: imp::NativeIcons,
+}
+
+impl WindowIcon {
+    /// Shows the badge of `kind` unless it already shows (the first call always sets it, so the
+    /// window never keeps the generic icon). On Windows the title-bar (16 px) and taskbar (32 px)
+    /// icons are set on the window itself; elsewhere, or without a native window, through egui.
+    pub fn update(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>, kind: RunKind) {
+        if self.shown == Some(kind) {
+            return;
+        }
+        self.shown = Some(kind);
+        if frame.is_some_and(|f| self.native.set(f, kind)) {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Icon(Some(badge_icon(kind))));
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
+    use egui::IconData;
+    use glassbox_core::model::RunKind;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, MB_ICONASTERISK, SendMessageW,
+        WM_SETICON,
+    };
+
+    use super::{SMALL_BADGE, badge_icon, render_badge};
 
     pub fn beep() {
         // SAFETY: MessageBeep takes a sound type by value and touches no caller memory; it
         // queues the sound and returns at once.
         let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
     }
+
+    /// The icons this app made and set on its window (as `HICON` addresses), freed once
+    /// replaced. winit only sets the small icon, so the taskbar's big one is set here.
+    #[derive(Debug, Default)]
+    pub struct NativeIcons {
+        owned: Vec<usize>,
+    }
+
+    impl NativeIcons {
+        /// Sets both icons of the frame's window to the badge of `kind`; false when there is no
+        /// native window (headless) or Windows refused.
+        pub fn set(&mut self, frame: &eframe::Frame, kind: RunKind) -> bool {
+            let Ok(handle) = frame.window_handle() else {
+                return false;
+            };
+            let RawWindowHandle::Win32(h) = handle.as_raw() else {
+                return false;
+            };
+            let hwnd = h.hwnd.get() as HWND;
+            let Some(small) = hicon(&render_badge(kind, SMALL_BADGE)) else {
+                return false;
+            };
+            let Some(big) = hicon(&badge_icon(kind)) else {
+                destroy(small);
+                return false;
+            };
+            // SAFETY: `hwnd` is the live top-level window owned by this thread's event loop
+            // (eframe hands it out for the duration of this frame); WM_SETICON takes the icon
+            // handles by value, and they stay alive until a later call replaces them.
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+            }
+            for old in std::mem::replace(&mut self.owned, vec![small as usize, big as usize]) {
+                destroy(old as HICON);
+            }
+            true
+        }
+    }
+
+    /// An `HICON` from straight-alpha RGBA.
+    fn hicon(icon: &IconData) -> Option<HICON> {
+        let (w, h) = (icon.width as usize, icon.height as usize);
+        if w == 0 || h == 0 || icon.rgba.len() != w * h * 4 {
+            return None;
+        }
+        let bgra: Vec<u8> = icon
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|[r, g, b, a]| [*b, *g, *r, *a])
+            .collect();
+        // The 1 bpp AND mask (rows padded to 16 bits) marks the transparent pixels.
+        let stride = w.div_ceil(16) * 2;
+        let mut mask = vec![0u8; stride * h];
+        for (i, [_, _, _, a]) in icon.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if *a < 128 {
+                let (x, y) = (i % w, i / w);
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        let (Ok(wi), Ok(hi)) = (i32::try_from(w), i32::try_from(h)) else {
+            return None;
+        };
+        // SAFETY: both buffers are sized for a w×h icon (32 bpp colour; 1 bpp mask with
+        // word-aligned rows) and outlive the call, which copies them.
+        let handle = unsafe {
+            CreateIcon(
+                std::ptr::null_mut(),
+                wi,
+                hi,
+                1,
+                32,
+                mask.as_ptr(),
+                bgra.as_ptr(),
+            )
+        };
+        (!handle.is_null()).then_some(handle)
+    }
+
+    fn destroy(icon: HICON) {
+        // SAFETY: `icon` was made by CreateIcon above and is no longer set on the window.
+        unsafe {
+            DestroyIcon(icon);
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    use glassbox_core::model::RunKind;
+
     pub fn beep() {}
+
+    /// No native icons outside Windows: egui sets the window icon.
+    #[derive(Debug, Default)]
+    pub struct NativeIcons;
+
+    impl NativeIcons {
+        pub fn set(&mut self, _frame: &eframe::Frame, _kind: RunKind) -> bool {
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Taskbar badge
 
-/// Side of the badge icon, pixels.
+/// Side of the badge icon (the taskbar's), pixels.
 const BADGE: usize = 32;
+/// Side of the title-bar badge, drawn at its own size so its lines stay crisp.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows sets the small icon itself")
+)]
+const SMALL_BADGE: usize = 16;
 /// The kinds a badge exists for, in cache order.
 const BADGE_KINDS: [RunKind; 6] = [
     RunKind::Idle,
@@ -252,7 +391,7 @@ const BADGE_KINDS: [RunKind; 6] = [
 
 /// The six badges, rendered on first use.
 static BADGES: LazyLock<[Arc<IconData>; 6]> =
-    LazyLock::new(|| BADGE_KINDS.map(|k| Arc::new(render_badge(k))));
+    LazyLock::new(|| BADGE_KINDS.map(|k| Arc::new(render_badge(k, BADGE))));
 
 /// The window icon for a state: the GlassBox cube on a panel square, with a state mark at the
 /// bottom right (none when idle). Rendered once per kind and shared.
@@ -311,12 +450,17 @@ fn blend(dst: [f32; 4], top: Color32, a: f32) -> [f32; 4] {
     ]
 }
 
-/// Renders one 32×32 RGBA badge in software.
-fn render_badge(kind: RunKind) -> IconData {
-    let half = BADGE as f32 / 2.0;
+/// Renders one `size`×`size` RGBA badge in software (designed at 32 px; smaller sizes keep
+/// their lines at least a pixel wide).
+fn render_badge(kind: RunKind, size: usize) -> IconData {
+    #[allow(clippy::cast_precision_loss)]
+    let px = size as f32 / BADGE as f32;
+    let half = size as f32 / 2.0;
     let center = (half, half);
     // The cube: a hexagon with a "Y" from its front corner, left of centre so the mark fits.
-    let (cx, cy, s) = (14.0, 14.5, 9.5);
+    let (cx, cy, s) = (14.0 * px, 14.5 * px, 9.5 * px);
+    // Half the line width: 2 px lines at 32 px, 1.2 px at 16 px.
+    let line_half = (1.0 * px).max(0.6);
     let k = s * 0.866;
     let hex = [
         (cx, cy - s),
@@ -335,45 +479,45 @@ fn render_badge(kind: RunKind) -> IconData {
         RunKind::Quiet => Some(Mark::Ring),
         RunKind::Working | RunKind::Done | RunKind::Error => Some(Mark::Dot),
     };
-    let mark_c = (24.5, 24.5);
-    let mark_r = 6.5;
-    let mut rgba = Vec::with_capacity(BADGE * BADGE * 4);
-    for y in 0..BADGE {
-        for x in 0..BADGE {
+    let mark_c = (24.5 * px, 24.5 * px);
+    let mark_r = 6.5 * px;
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
             #[allow(clippy::cast_precision_loss)]
             let p = (x as f32 + 0.5, y as f32 + 0.5);
-            let tile = cover(round_rect_dist(p, center, half, 7.0));
-            let mut px = blend([0.0; 4], theme::PANEL, tile);
+            let tile = cover(round_rect_dist(p, center, half, 7.0 * px));
+            let mut c = blend([0.0; 4], theme::PANEL, tile);
             let line = edges
                 .iter()
                 .map(|(a, b)| seg_dist(p, *a, *b))
                 .fold(f32::MAX, f32::min);
-            px = blend(px, theme::TEXT, cover(line - 1.0) * tile);
+            c = blend(c, theme::TEXT, cover(line - line_half) * tile);
             if let Some(m) = mark {
                 let color = state_color(kind);
                 let d_circle = ((p.0 - mark_c.0).powi(2) + (p.1 - mark_c.1).powi(2)).sqrt();
                 let shape = match m {
                     Mark::Dot | Mark::Ring => d_circle - mark_r,
-                    Mark::Square => round_rect_dist(p, mark_c, mark_r - 0.5, 2.5),
+                    Mark::Square => round_rect_dist(p, mark_c, mark_r - 0.5 * px, 2.5 * px),
                 };
                 // A panel-coloured moat keeps the mark clear of the cube's lines.
-                px = blend(px, theme::PANEL, cover(shape - 1.5));
+                c = blend(c, theme::PANEL, cover(shape - 1.5 * px));
                 let fill = match m {
-                    Mark::Ring => cover(shape.abs() - 1.25),
+                    Mark::Ring => cover(shape.abs() - line_half * 1.25),
                     Mark::Dot | Mark::Square => cover(shape),
                 };
-                px = blend(px, color, fill);
+                c = blend(c, color, fill);
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba.extend([byte(px[0]), byte(px[1]), byte(px[2]), byte(px[3])]);
+            rgba.extend([byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3])]);
         }
     }
     #[allow(clippy::cast_possible_truncation)]
     IconData {
         rgba,
-        width: BADGE as u32,
-        height: BADGE as u32,
+        width: size as u32,
+        height: size as u32,
     }
 }
 
@@ -395,6 +539,7 @@ mod tests {
             urgent: 0,
             attention,
             headline: String::new(),
+            short: String::new(),
             detail: None,
             timer: None,
             cost: None,
@@ -402,6 +547,7 @@ mod tests {
             running_tool: None,
             took_ms: None,
             settling: false,
+            ticking: true,
             project: String::new(),
             sessions: Vec::new(),
         }
@@ -622,5 +768,10 @@ mod tests {
         assert_eq!(idle.rgba[3], 0, "corner pixel");
         let at = |x: usize, y: usize| &idle.rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
         assert_eq!(at(28, 4)[3], 255);
+        // The title-bar size is drawn on its own, with the same mark.
+        let small = render_badge(RunKind::NeedsYou, SMALL_BADGE);
+        assert_eq!((small.width, small.height), (16, 16));
+        assert_eq!(small.rgba.len(), 16 * 16 * 4);
+        assert_ne!(small.rgba, render_badge(RunKind::Idle, SMALL_BADGE).rgba);
     }
 }
