@@ -1,22 +1,61 @@
 //! Code panel: tabs of recently changed files, the focused file with line numbers, syntax colours,
-//! a diff gutter and the typing animation.
+//! a diff gutter and the live presentation of each change.
+//!
+//! A fresh change writes itself out like a pen: the last [`TAIL_CHARS`] characters fade in behind
+//! a cursor, the changed lines glow and the glow fades over [`motion::CODE_AFTERGLOW`], and the
+//! lines the change removed stay in place as struck-through ghost rows until the glow is gone
+//! (for good in [`CodeMode::Diff`]). The view follows the reveal head on a critically damped
+//! spring ([`spring_step`]) and pauses while the user scrolls or selects text. Reduce Motion
+//! reveals instantly and keeps a steady tint on the changed lines instead.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::time::Duration;
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use egui::text::{CCursor, LayoutJob, TextFormat};
+use egui::text_selection::LabelSelectionState;
+use egui::{Color32, CornerRadius, CursorIcon, FontId, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use glassbox_core::event::EventKind;
+use glassbox_core::highlight::{Span, TokenKind};
 use glassbox_core::model::{DiffKind, FileState, Model};
+use similar::{DiffTag, TextDiff};
 
 use crate::actions::UiAction;
-use crate::hlcache::{LineIndex, MAX_HIGHLIGHT_LINE_BYTES};
-use crate::motion::{Class, FrameCtx};
+use crate::hlcache::{LineIndex, MAX_HIGHLIGHT_LINE_BYTES, clip_spans, count_lines};
+use crate::motion::{self, Class, FrameCtx};
 use crate::theme;
-use crate::typing::TypingAnim;
+use crate::typing::{TAIL_CHARS, TypingAnim, tail_alpha};
 
 /// Number of file tabs.
 pub const MAX_TABS: usize = 8;
 /// Longest line prefix rendered per row (bytes); the rest is elided.
 const MAX_RENDER_LINE_BYTES: usize = 2000;
+/// Tint of freshly changed lines while they type out; it then fades to nothing over
+/// [`motion::CODE_AFTERGLOW`].
+const GLOW_ALPHA: f32 = 0.16;
+/// Tint of the changed words inside a rewritten line, at full glow.
+const WORD_GLOW_ALPHA: f32 = 0.28;
+/// Reduce Motion: the changed lines keep this steady tint until the next change.
+const STATIC_GLOW_ALPHA: f32 = 0.10;
+/// Fill of a ghost (removed) row.
+const GHOST_ALPHA: f32 = 0.10;
+/// Fill of a line the last change added (the static diff marker).
+const ADDED_ALPHA: f32 = 0.09;
+/// Live ghost rows wait until the user has not scrolled for this long before they go.
+const GHOST_SCROLL_QUIET_S: f64 = 2.0;
+/// Following pauses for this long after the user scrolls.
+const FOLLOW_SCROLL_PAUSE_S: f64 = 3.0;
+/// Angular frequency of the follow spring: critically damped, it settles in about 0.28 s.
+const SPRING_OMEGA: f32 = std::f32::consts::TAU / 0.28;
+/// The follow spring snaps to its target once this close (points).
+const SPRING_REST: f32 = 0.5;
+/// Longest step the follow spring takes in one frame (seconds), so a stalled frame does not
+/// teleport the view.
+const SPRING_MAX_DT: f64 = 0.05;
+/// A word diff of one line pair gives up after this long.
+const WORD_DIFF_TIMEOUT: Duration = Duration::from_millis(5);
+/// Line pairs that share less than this of their tokens were rewritten, not edited: no word tint.
+const MIN_WORD_SIMILARITY: f32 = 0.3;
 
 /// Diff gutter marker for one line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,20 +85,361 @@ pub fn gutter_markers(file: &FileState) -> HashMap<usize, Marker> {
     out
 }
 
+/// How the code panel shows the lines the last change removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodeMode {
+    /// The new content; removed lines show as ghost rows only while a change is fresh.
+    #[default]
+    Live,
+    /// Removed lines stay pinned in place as ghost rows.
+    Diff,
+}
+
+/// One row of the code view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VRow {
+    /// Line `n` (0-based) of the file's current content.
+    Real(usize),
+    /// A line the last change removed: index into the file's `last_diff`.
+    Ghost(usize),
+}
+
+/// The rows of `file` in display order: every line of the current content and, in
+/// [`CodeMode::Diff`] or when `show_ghosts`, each removed line of the last diff right above the
+/// line that now takes its place. Every row has the same height, so the result can drive
+/// [`egui::ScrollArea::show_rows`] directly.
+pub fn virtual_rows(file: &FileState, mode: CodeMode, show_ghosts: bool) -> Vec<VRow> {
+    let n = count_lines(&file.content);
+    let ghosts = if mode == CodeMode::Diff || show_ghosts {
+        ghost_slots(file, n)
+    } else {
+        Vec::new()
+    };
+    let mut rows = Vec::with_capacity(n + ghosts.len());
+    let mut pending = ghosts.iter().peekable();
+    for line in 0..n {
+        while let Some(&(_, d)) = pending.next_if(|(before, _)| *before <= line) {
+            rows.push(VRow::Ghost(d));
+        }
+        rows.push(VRow::Real(line));
+    }
+    rows.extend(pending.map(|&(_, d)| VRow::Ghost(d)));
+    rows
+}
+
+/// The removed lines of `file`'s last diff: (0-based line of the current content each sits right
+/// above, clamped to `n_lines`; index into `last_diff`), ordered by position. Empty when the
+/// content is only edited snippets, whose line numbers mean nothing.
+fn ghost_slots(file: &FileState, n_lines: usize) -> Vec<(usize, usize)> {
+    if !file.content_complete {
+        return Vec::new();
+    }
+    let mut cur_new = 0usize;
+    let mut out = Vec::new();
+    for (k, d) in file.last_diff.iter().enumerate() {
+        match d.kind {
+            DiffKind::Context | DiffKind::Added => cur_new = d.line_no,
+            DiffKind::Removed => out.push((cur_new.min(n_lines), k)),
+        }
+    }
+    out.sort_by_key(|s| s.0);
+    out
+}
+
+/// One step of `dt` seconds of a critically damped spring pulling `pos` (moving at `vel` per
+/// second) towards `target`: the exact solution, so it is stable for any step and never
+/// overshoots when it starts at rest. Returns the new position and velocity.
+pub fn spring_step(pos: f32, vel: f32, target: f32, dt: f32) -> (f32, f32) {
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let w = SPRING_OMEGA;
+    let x0 = pos - target;
+    let b = vel + w * x0;
+    let decay = (-w * dt).exp();
+    (target + (x0 + b * dt) * decay, (vel - w * b * dt) * decay)
+}
+
+/// Alpha of the afterglow tint `since_done_s` seconds after the reveal finished: full
+/// ([`GLOW_ALPHA`]) while it types, then fading linearly to 0 over [`motion::CODE_AFTERGLOW`].
+fn afterglow_alpha(since_done_s: f64) -> f32 {
+    if since_done_s.is_nan() {
+        return 0.0;
+    }
+    let t = (since_done_s / motion::CODE_AFTERGLOW.as_secs_f64()).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let left = (1.0 - t) as f32;
+    GLOW_ALPHA * left
+}
+
+/// Code tokens for the word diff: runs of identifier characters, runs of whitespace, and every
+/// other character on its own.
+fn code_tokens(s: &str) -> Vec<&str> {
+    #[derive(PartialEq)]
+    enum K {
+        Word,
+        Space,
+        Other,
+    }
+    let kind = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            K::Word
+        } else if c.is_whitespace() {
+            K::Space
+        } else {
+            K::Other
+        }
+    };
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut prev: Option<K> = None;
+    for (i, c) in s.char_indices() {
+        let k = kind(c);
+        if i > start && (k == K::Other || prev.as_ref() != Some(&k)) {
+            out.push(&s[start..i]);
+            start = i;
+        }
+        prev = Some(k);
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// Byte ranges of `new` whose tokens differ from `old` (a word diff of one rewritten line).
+/// Empty when the lines have too little in common for a word diff to mean anything.
+fn word_changes(old: &str, new: &str) -> Vec<Range<usize>> {
+    let a = code_tokens(old);
+    let b = code_tokens(new);
+    let diff = TextDiff::configure()
+        .timeout(WORD_DIFF_TIMEOUT)
+        .diff_slices(&a, &b);
+    if diff.ratio() < MIN_WORD_SIMILARITY {
+        return Vec::new();
+    }
+    let mut starts = Vec::with_capacity(b.len() + 1);
+    let mut at = 0usize;
+    for t in &b {
+        starts.push(at);
+        at += t.len();
+    }
+    starts.push(at);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for op in diff.ops() {
+        let (tag, _, n) = op.as_tag_tuple();
+        if tag == DiffTag::Equal || n.is_empty() {
+            continue;
+        }
+        let (Some(&s), Some(&e)) = (starts.get(n.start), starts.get(n.end)) else {
+            continue;
+        };
+        match out.last_mut() {
+            Some(last) if last.end == s => last.end = e,
+            _ => out.push(s..e),
+        }
+    }
+    out
+}
+
+/// The changed words of every line the last change rewrote: each run of removed lines is paired
+/// with the run of added lines right after it, line by line. Keys are 1-based line numbers of
+/// the current content; values are byte ranges within that line.
+fn intra_line_changes(file: &FileState) -> HashMap<usize, Vec<Range<usize>>> {
+    let diff = &file.last_diff;
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+    while i < diff.len() {
+        if diff[i].kind != DiffKind::Removed {
+            i += 1;
+            continue;
+        }
+        let removed = i;
+        while diff.get(i).is_some_and(|d| d.kind == DiffKind::Removed) {
+            i += 1;
+        }
+        let added = i;
+        while diff.get(i).is_some_and(|d| d.kind == DiffKind::Added) {
+            i += 1;
+        }
+        for (r, a) in diff[removed..added].iter().zip(&diff[added..i]) {
+            if r.text.len().max(a.text.len()) > MAX_HIGHLIGHT_LINE_BYTES {
+                continue;
+            }
+            let words = word_changes(&r.text, &a.text);
+            if !words.is_empty() {
+                out.insert(a.line_no, words);
+            }
+        }
+    }
+    out
+}
+
+/// Width of the line-number gutter for `digits` digits of a mono font `char_w` wide, snapped to
+/// whole physical pixels at `ppp` so the code column starts on the pixel grid.
+fn gutter_width(digits: usize, char_w: f32, ppp: f32) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let w = digits as f32 * char_w + 16.0;
+    if ppp > 0.0 && ppp.is_finite() {
+        (w * ppp).round() / ppp
+    } else {
+        w
+    }
+}
+
+/// What the panel derives from one file revision, kept until the revision changes.
+struct RevCache {
+    path: String,
+    revision: u64,
+    markers: HashMap<usize, Marker>,
+    /// Changed words of rewritten lines (see [`intra_line_changes`]).
+    words: HashMap<usize, Vec<Range<usize>>>,
+    /// Colour of the afterglow: accent for a whole-file write, green for an edit.
+    glow: Color32,
+    /// The current-content lines the removed lines sit above, sorted (empty: none removed).
+    ghost_lines: Vec<usize>,
+    /// The rows with the ghost rows in place, built the first time they show.
+    ghost_rows: Option<Vec<VRow>>,
+}
+
+impl RevCache {
+    fn build(model: &Model, file: &FileState) -> RevCache {
+        let events = model.events();
+        let write = events
+            .binary_search_by_key(&file.last_change_seq, |e| e.seq)
+            .ok()
+            .and_then(|i| events.get(i))
+            .is_some_and(|e| matches!(e.kind, EventKind::FileWrite { .. }));
+        let n_lines = count_lines(&file.content);
+        RevCache {
+            path: file.path.clone(),
+            revision: file.revision,
+            markers: gutter_markers(file),
+            words: intra_line_changes(file),
+            glow: if write { theme::ACCENT } else { theme::OK },
+            ghost_lines: ghost_slots(file, n_lines)
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect(),
+            ghost_rows: None,
+        }
+    }
+}
+
+/// The latest change of the shown file, presented live: typing, afterglow and ghost rows.
+struct LiveChange {
+    path: String,
+    revision: u64,
+    /// The reveal (`None`: shown at once, e.g. a file too large to type out).
+    anim: Option<TypingAnim>,
+    /// When the reveal finished (or will), egui seconds; the afterglow starts there.
+    done_s: f64,
+    /// The removed lines still show as ghost rows.
+    ghosts: bool,
+}
+
+impl LiveChange {
+    fn typing(&self, now_s: f64) -> bool {
+        self.anim.as_ref().is_some_and(|a| !a.finished(now_s))
+    }
+
+    fn glowing(&self, now_s: f64) -> bool {
+        now_s < self.done_s + motion::CODE_AFTERGLOW.as_secs_f64()
+    }
+}
+
+/// The tint on a change's lines this frame.
+#[derive(Clone, Copy, Debug)]
+struct Glow {
+    color: Color32,
+    alpha: f32,
+    /// Reduce Motion's steady tint, which replaces the static marker outright.
+    steady: bool,
+}
+
+impl Glow {
+    /// Strength relative to a full glow (0..=1).
+    fn strength(self) -> f32 {
+        (self.alpha / GLOW_ALPHA).min(1.0)
+    }
+
+    /// Colour and alpha of a row's fill. On lines the diff marks added the glow fades into the
+    /// static added-line tint, so nothing pops when it ends.
+    fn fill(self, added: bool) -> (Color32, f32) {
+        if !added || self.steady {
+            return (self.color, self.alpha);
+        }
+        let k = ((self.alpha - ADDED_ALPHA) / (GLOW_ALPHA - ADDED_ALPHA)).clamp(0.0, 1.0);
+        (
+            theme::OK.lerp_to_gamma(self.color, k),
+            self.alpha.max(ADDED_ALPHA),
+        )
+    }
+
+    /// Colour of the gutter bar, fading into the static marker's on added lines.
+    fn bar(self, added: bool) -> Color32 {
+        if self.steady {
+            self.color
+        } else if added {
+            theme::OK.lerp_to_gamma(self.color, self.strength())
+        } else {
+            theme::tint(self.color, self.strength())
+        }
+    }
+}
+
+/// The follow spring: the scroll offset (points) on its way to a target.
+#[derive(Clone, Copy, Debug)]
+struct Spring {
+    pos: f32,
+    vel: f32,
+    target: f32,
+    /// When it last stepped, egui seconds.
+    last_s: f64,
+}
+
+/// How this frame may move.
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    /// A replay is scrubbing: nothing animates or glows.
+    replaying: bool,
+    /// Reduce Motion: instant reveal, no blink, steady tint, ghosts only in Diff mode.
+    reduce: bool,
+    /// egui input time, seconds.
+    now_s: f64,
+}
+
+impl Motion {
+    /// No live presentation of changes.
+    fn still(self) -> bool {
+        self.replaying || self.reduce
+    }
+}
+
 /// State of the code panel.
 pub struct CodeView {
     /// Tab the user picked (used when `follow` is off).
     pub selected: Option<String>,
     /// Follow the most recently changed file.
     pub follow: bool,
+    mode: CodeMode,
     indexes: HashMap<String, LineIndex>,
-    markers: Option<(String, u64, HashMap<usize, Marker>)>,
-    anim: Option<TypingAnim>,
+    rev: Option<RevCache>,
+    live: Option<LiveChange>,
     /// Highest `last_change_seq` already shown (only newer changes animate).
     seen_seq: u64,
     shown: Option<(String, u64)>,
     scroll_to_line: Option<usize>,
     last_offset: f32,
+    spring: Option<Spring>,
+    /// When the user last scrolled the code, egui seconds.
+    last_scroll_s: f64,
+    /// The last press landed in the code body, so a text selection is the panel's.
+    press_in_body: bool,
+    /// Following is paused while the user scrolls or selects; the toggle shows off.
+    paused: bool,
+    /// What last frame showed: file, revision and whether ghost rows were in.
+    last_rows: Option<(String, u64, bool)>,
+    /// Measured advance of a mono digit, and the pixels-per-point it was measured at.
+    char_w: Option<(f32, f32)>,
 }
 
 impl CodeView {
@@ -68,32 +448,35 @@ impl CodeView {
         CodeView {
             selected: None,
             follow,
+            mode: CodeMode::Live,
             indexes: HashMap::new(),
-            markers: None,
-            anim: None,
+            rev: None,
+            live: None,
             seen_seq: 0,
             shown: None,
             scroll_to_line: None,
             last_offset: 0.0,
+            spring: None,
+            last_scroll_s: f64::NEG_INFINITY,
+            press_in_body: false,
+            paused: false,
+            last_rows: None,
+            char_w: None,
         }
     }
 
     /// Forgets everything (after a reset).
     pub fn reset(&mut self) {
-        let follow = self.follow;
+        let (follow, mode) = (self.follow, self.mode);
         *self = CodeView::new(follow);
+        self.mode = mode;
     }
 
     /// Focuses `path` (from the files panel); turns following off.
     pub fn focus(&mut self, path: &str) {
         self.selected = Some(path.to_string());
         self.follow = false;
-        self.anim = None;
-    }
-
-    /// True while the typing animation runs (it asks the frame clock for frames).
-    pub fn animating(&self) -> bool {
-        self.anim.is_some()
+        self.live = None;
     }
 
     /// The file the panel shows.
@@ -106,10 +489,11 @@ impl CodeView {
         model.focus_file()
     }
 
-    /// Draws the panel: file tabs and the focused file into `content`, the follow toggle and the
-    /// file's path into the slot's title `bar`. `replaying` (and Reduce Motion) disables the
-    /// typing animation, which otherwise asks the frame clock for up to 60 fps. A follow change
-    /// is reported as [`UiAction::FollowChanged`] (so the app can persist it).
+    /// Draws the panel: file tabs and the focused file into `content`, the Diff and Follow
+    /// toggles and the file's path into the slot's title `bar`. `replaying` (and Reduce Motion)
+    /// disables the live presentation of changes, which otherwise asks the frame clock for
+    /// typing, afterglow and follow frames until it settles. A follow change is reported as
+    /// [`UiAction::FollowChanged`] (so the app can persist it).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -119,39 +503,112 @@ impl CodeView {
         replaying: bool,
         fx: &mut FrameCtx,
     ) {
-        if let Some(f) = self.draw(ui, content, bar, model, replaying || fx.reduce_motion) {
+        let m = Motion {
+            replaying,
+            reduce: fx.reduce_motion,
+            now_s: fx.time_s,
+        };
+        if let Some(f) = self.draw(ui, content, bar, model, m) {
             fx.actions.push(UiAction::FollowChanged(f));
         }
-        if self.animating() {
-            fx.clock.want_in(std::time::Duration::ZERO, Class::Typing);
+        for (delay_s, class) in self.wakes(m.now_s) {
+            let d = Duration::try_from_secs_f64(delay_s.max(0.0)).unwrap_or(Duration::ZERO);
+            fx.clock.want_in(d, class);
         }
     }
 
-    /// [`CodeView::ui`] without the frame context; `still` disables the typing animation. Returns
-    /// the new follow state when the user changed it.
+    /// The frames the panel needs: (seconds from now, class). Empty once everything settled.
+    fn wakes(&self, now_s: f64) -> Vec<(f64, Class)> {
+        let mut out = Vec::new();
+        if let Some(l) = &self.live {
+            if l.typing(now_s) {
+                out.push((0.0, Class::Typing));
+            } else if l.glowing(now_s) {
+                // The fading tint (and the blinking cursor inside it).
+                out.push((0.0, Class::Afterglow));
+            } else if l.ghosts {
+                // Ghost rows wait for the user to stop scrolling.
+                out.push((
+                    self.last_scroll_s + GHOST_SCROLL_QUIET_S - now_s,
+                    Class::Afterglow,
+                ));
+            }
+        }
+        if self.spring.is_some() {
+            out.push((0.0, Class::Arrival));
+        }
+        let resume_s = self.last_scroll_s + FOLLOW_SCROLL_PAUSE_S;
+        if self.follow && self.paused && resume_s > now_s {
+            out.push((resume_s - now_s, Class::Afterglow));
+        }
+        out
+    }
+
+    /// Ends a pause of following (the user clicked the paused Follow toggle).
+    fn resume(&mut self) {
+        self.last_scroll_s = f64::NEG_INFINITY;
+        self.press_in_body = false;
+        self.paused = false;
+    }
+
+    /// Advance of a mono digit at the current scale, measured once per pixels-per-point.
+    fn char_width(&mut self, ctx: &egui::Context) -> f32 {
+        let ppp = ctx.pixels_per_point();
+        if let Some((p, w)) = self.char_w
+            && (p - ppp).abs() < f32::EPSILON
+        {
+            return w;
+        }
+        let w = ctx.fonts_mut(|f| f.glyph_width(&theme::mono(), '0'));
+        let w = if w.is_finite() && w > 0.0 {
+            w
+        } else {
+            theme::FONT_MONO * 0.6
+        };
+        self.char_w = Some((ppp, w));
+        w
+    }
+
+    /// [`CodeView::ui`] without the frame context. Returns the new follow state when the user
+    /// changed it.
     fn draw(
         &mut self,
         ui: &mut egui::Ui,
         content: Rect,
         bar: Rect,
         model: &Model,
-        still: bool,
+        m: Motion,
     ) -> Option<bool> {
         let painter = ui.painter_at(content);
         let mut follow_changed = None;
 
-        // Follow toggle, right of the title row.
+        // Follow toggle at the right of the title row, the Diff toggle left of it.
         let mut right = bar.max.x;
         if bar.width() > 80.0 {
             let label = if bar.width() > 260.0 { "Follow" } else { "" };
             let tip = "Follow the most recently changed file";
-            let r = toolbar_toggle(ui, bar, right, theme::icon::EYE, label, self.follow, tip);
+            let on = self.follow && !self.paused;
+            let r = toolbar_toggle(ui, bar, right, theme::icon::EYE, label, on, tip);
             if r.clicked() {
-                self.follow = !self.follow;
-                if self.follow {
-                    self.selected = None;
+                if self.follow && self.paused {
+                    self.resume();
+                } else {
+                    self.follow = !self.follow;
+                    if self.follow {
+                        self.selected = None;
+                    }
+                    follow_changed = Some(self.follow);
                 }
-                follow_changed = Some(self.follow);
+            }
+            right = r.rect.min.x - 6.0;
+        }
+        if bar.width() > 150.0 {
+            let label = if bar.width() > 300.0 { "Diff" } else { "" };
+            let tip = "Keep the removed lines in view";
+            let diff = self.mode == CodeMode::Diff;
+            let r = toolbar_toggle(ui, bar, right, theme::icon::GIT_DIFF, label, diff, tip);
+            if r.clicked() {
+                self.mode = if diff { CodeMode::Live } else { CodeMode::Diff };
             }
             right = r.rect.min.x - 8.0;
         }
@@ -165,7 +622,7 @@ impl CodeView {
                 "Waiting for code",
                 "Files Claude writes or edits stream in here, typed out live.",
             );
-            self.anim = None;
+            self.settle();
             return follow_changed;
         }
 
@@ -234,7 +691,7 @@ impl CodeView {
         let Some(file) = self.shown_file(model).filter(|_| body.height() >= 8.0) else {
             // Nothing is typed out where it cannot be seen: an unseen animation would only keep
             // asking for frames.
-            self.anim = None;
+            self.settle();
             return follow_changed;
         };
         painter.line_segment(
@@ -244,13 +701,19 @@ impl CodeView {
             ],
             Stroke::new(1.0, theme::BORDER),
         );
-        self.update_caches(ui, model, file, still);
-        self.draw_body(ui, body.shrink2(vec2(0.0, 2.0)), file);
+        self.update_caches(model, file, m);
+        self.draw_body(ui, body.shrink2(vec2(0.0, 2.0)), file, m);
         follow_changed
     }
 
-    fn update_caches(&mut self, ui: &egui::Ui, model: &Model, file: &FileState, replaying: bool) {
-        let now_s = ui.input(|i| i.time);
+    /// Stops everything that would ask for frames (nothing is on screen to move).
+    fn settle(&mut self) {
+        self.live = None;
+        self.spring = None;
+        self.paused = false;
+    }
+
+    fn update_caches(&mut self, model: &Model, file: &FileState, m: Motion) {
         // Keep indexes only for tab files.
         let keep: HashSet<&str> = model
             .files_by_recency()
@@ -273,172 +736,270 @@ impl CodeView {
                 );
             }
         }
+        if self
+            .rev
+            .as_ref()
+            .is_none_or(|r| r.path != file.path || r.revision != file.revision)
+        {
+            self.rev = Some(RevCache::build(model, file));
+        }
 
         let key = (file.path.clone(), file.revision);
         if self.shown.as_ref() != Some(&key) {
             let fresh = file.last_change_seq > self.seen_seq;
             self.seen_seq = self.seen_seq.max(file.last_change_seq);
-            self.anim = if fresh && !replaying {
-                TypingAnim::start(
+            self.live = (fresh && !m.still()).then(|| {
+                let anim = TypingAnim::start(
                     &file.path,
                     file.revision,
                     &file.content,
                     file.changed_lines,
-                    now_s,
-                )
-            } else {
-                None
-            };
+                    m.now_s,
+                );
+                LiveChange {
+                    path: file.path.clone(),
+                    revision: file.revision,
+                    done_s: anim.as_ref().map_or(m.now_s, |a| a.finished_at_s),
+                    anim,
+                    ghosts: self.rev.as_ref().is_some_and(|r| !r.ghost_lines.is_empty()),
+                }
+            });
             self.scroll_to_line = file.changed_lines.map(|(a, _)| a.saturating_sub(1));
             self.shown = Some(key);
         }
-        if replaying {
-            self.anim = None;
+        if m.still() {
+            self.live = None;
         }
-        if let Some(a) = &self.anim
-            && (a.path != file.path || a.revision != file.revision || a.finished(now_s))
+        if let Some(l) = &self.live
+            && (l.path != file.path || l.revision != file.revision)
         {
-            self.anim = None;
-        }
-        let stale = self
-            .markers
-            .as_ref()
-            .is_none_or(|(p, r, _)| *p != file.path || *r != file.revision);
-        if stale {
-            self.markers = Some((file.path.clone(), file.revision, gutter_markers(file)));
+            self.live = None;
         }
     }
 
-    fn draw_body(&mut self, ui: &mut egui::Ui, body: Rect, file: &FileState) {
-        let Some(idx) = self.indexes.get(&file.path) else {
+    fn draw_body(&mut self, ui: &mut egui::Ui, body: Rect, file: &FileState, m: Motion) {
+        let now_s = m.now_s;
+        let row_h = theme::CODE_ROW_H;
+        let view_h = body.height();
+        let ppp = ui.ctx().pixels_per_point();
+        let char_w = self.char_width(ui.ctx());
+
+        // The user's hand: scrolling, and whether a text selection is theirs in this panel.
+        let pointer_in = ui.rect_contains_pointer(body);
+        let (pressed, wheel, dragging) = ui.input(|i| {
+            (
+                i.pointer.any_pressed(),
+                i.smooth_scroll_delta != Vec2::ZERO,
+                i.pointer.primary_down(),
+            )
+        });
+        if pressed {
+            self.press_in_body = pointer_in;
+        }
+        if pointer_in && wheel {
+            self.last_scroll_s = now_s;
+        }
+        let selecting = self.press_in_body
+            && ui
+                .ctx()
+                .plugin_opt::<LabelSelectionState>()
+                .is_some_and(|p| p.lock().has_selection());
+        self.paused = selecting || now_s - self.last_scroll_s < FOLLOW_SCROLL_PAUSE_S;
+        if self.paused {
+            self.spring = None;
+            self.scroll_to_line = None;
+        }
+
+        // Live ghost rows go in one frame once the glow is over, but never under a scrolling
+        // hand; the change is then done.
+        if let Some(l) = &mut self.live
+            && !l.glowing(now_s)
+        {
+            if l.ghosts && now_s - self.last_scroll_s >= GHOST_SCROLL_QUIET_S {
+                l.ghosts = false;
+            }
+            if !l.ghosts {
+                self.live = None;
+            }
+        }
+
+        let (Some(idx), Some(rev)) = (self.indexes.get(&file.path), self.rev.as_mut()) else {
             return;
         };
-        let content = file.content.as_str();
-        let now_s = ui.input(|i| i.time);
-        let head = self.anim.as_ref().and_then(|a| a.head_byte(content, now_s));
-        let font = theme::mono();
+        let live_ghosts = self.live.as_ref().is_some_and(|l| l.ghosts);
+        let ghosts_on = !rev.ghost_lines.is_empty()
+            && (self.mode == CodeMode::Diff || (live_ghosts && !m.reduce));
+        if ghosts_on && rev.ghost_rows.is_none() {
+            rev.ghost_rows = Some(virtual_rows(file, self.mode, true));
+        }
+        let rev: &RevCache = rev;
+        let rows = rev.ghost_rows.as_deref().filter(|_| ghosts_on);
+        let ghost_lines = rev.ghost_lines.as_slice();
         let n_lines = idx.line_count();
-        let digits = n_lines.to_string().len().max(3);
-        let char_w = 7.6_f32;
+        let n_rows = rows.map_or(n_lines, <[VRow]>::len);
+        // Row of current line `line`; `above` also counts the ghost rows sitting right on it.
+        let row_of = |line: usize, above: bool| {
+            if ghosts_on {
+                line + ghost_lines.partition_point(|&b| b < line || (above && b == line))
+            } else {
+                line
+            }
+        };
+
+        // Ghost rows appearing or going (same revision) would shift everything below them: keep
+        // the line at the top of the view where it is.
+        let mut set_offset = None;
+        if let Some((p, r, was_on)) = &self.last_rows
+            && *p == file.path
+            && *r == file.revision
+            && *was_on != ghosts_on
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let top = (self.last_offset / row_h).max(0.0).floor() as usize;
+            let shifted = if ghosts_on {
+                ghost_lines.partition_point(|&b| b < top)
+            } else {
+                ghost_lines
+                    .iter()
+                    .enumerate()
+                    .take_while(|(j, b)| **b + j < top)
+                    .count()
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let delta = shifted as f32 * row_h * if ghosts_on { 1.0 } else { -1.0 };
+            match &mut self.spring {
+                Some(s) => {
+                    s.pos += delta;
+                    s.target += delta;
+                }
+                None => set_offset = Some((self.last_offset + delta).max(0.0)),
+            }
+        }
+        if self
+            .last_rows
+            .as_ref()
+            .is_none_or(|(p, r, on)| *p != file.path || *r != file.revision || *on != ghosts_on)
+        {
+            self.last_rows = Some((file.path.clone(), file.revision, ghosts_on));
+        }
+
+        // Auto-scroll: to the change on a new revision, then follow the reveal head.
+        let content = file.content.as_str();
+        let anim = self.live.as_ref().and_then(|l| l.anim.as_ref());
+        let head = anim.and_then(|a| a.head_byte(content, now_s));
+        let mut target = None;
+        if let Some(line) = self.scroll_to_line.take() {
+            #[allow(clippy::cast_precision_loss)]
+            let y = row_of(line, false) as f32 * row_h;
+            target = Some(y - view_h * 0.3);
+        }
+        if let Some(h) = head.filter(|_| !self.paused) {
+            #[allow(clippy::cast_precision_loss)]
+            let y = row_of(line_of_byte(idx, content, h), true) as f32 * row_h;
+            let top = target
+                .or(self.spring.map(|s| s.target))
+                .unwrap_or(self.last_offset);
+            if y < top || y + row_h > top + view_h - row_h {
+                target = Some(y - view_h * 0.6);
+            }
+        }
         #[allow(clippy::cast_precision_loss)]
-        let gutter_w = digits as f32 * char_w + 16.0;
+        let max_offset = (n_rows as f32 * row_h - view_h).max(0.0);
+        if let Some(t) = target {
+            let t = t.clamp(0.0, max_offset);
+            if m.reduce {
+                self.spring = None;
+                set_offset = Some(t);
+            } else {
+                let from = set_offset.unwrap_or(self.last_offset);
+                self.spring = Some(match self.spring {
+                    Some(s) => Spring { target: t, ..s },
+                    None => Spring {
+                        pos: from,
+                        vel: 0.0,
+                        target: t,
+                        last_s: now_s,
+                    },
+                });
+            }
+        }
+        if let Some(s) = self.spring {
+            #[allow(clippy::cast_possible_truncation)]
+            let dt = (now_s - s.last_s).clamp(0.0, SPRING_MAX_DT) as f32;
+            let (pos, vel) = spring_step(s.pos, s.vel, s.target, dt);
+            if (pos - s.target).abs() < SPRING_REST {
+                set_offset = Some(s.target);
+                self.spring = None;
+            } else {
+                set_offset = Some(pos);
+                self.spring = Some(Spring {
+                    pos,
+                    vel,
+                    last_s: now_s,
+                    ..s
+                });
+            }
+        }
+
+        let glow = if m.reduce {
+            file.changed_lines.map(|_| STATIC_GLOW_ALPHA)
+        } else {
+            self.live
+                .as_ref()
+                .map(|l| afterglow_alpha(now_s - l.done_s))
+        }
+        .filter(|a| *a > 0.0)
+        .map(|alpha| Glow {
+            color: rev.glow,
+            alpha,
+            steady: m.reduce,
+        });
+        let cursor = anim
+            .filter(|a| a.cursor_visible(now_s))
+            .and_then(|a| a.cursor_byte(content, now_s));
+        let digits = n_lines.to_string().len().max(3);
+        let rp = RowPainter {
+            idx,
+            content,
+            file,
+            font: theme::mono(),
+            row_h,
+            char_w,
+            gutter_w: gutter_width(digits, char_w, ppp),
+            markers: &rev.markers,
+            words: &rev.words,
+            glow,
+            anim,
+            head,
+            cursor,
+        };
 
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(2.0, 1.0))));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         child.spacing_mut().item_spacing = Vec2::ZERO;
-        let row_h = child
-            .text_style_height(&egui::TextStyle::Monospace)
-            .max(13.0)
-            + 2.0;
-        let view_h = body.height();
-
-        // Skip the animation when the user scrolls.
-        let user_scrolled = child.rect_contains_pointer(body)
-            && child.input(|i| {
-                i.smooth_scroll_delta != Vec2::ZERO
-                    || (i.pointer.primary_down() && i.pointer.is_moving())
-            });
-        if user_scrolled {
-            self.anim = None;
-            self.scroll_to_line = None;
-        }
-
-        // Auto-scroll: to the change on a new revision, then follow the reveal head.
-        let mut target = None;
-        if let Some(line) = self.scroll_to_line.take() {
-            #[allow(clippy::cast_precision_loss)]
-            let y = line as f32 * row_h;
-            target = Some((y - view_h * 0.3).max(0.0));
-        }
-        let head_line = head.map(|h| line_of_byte(idx, content, h));
-        if let Some(hl) = head_line {
-            #[allow(clippy::cast_precision_loss)]
-            let y = hl as f32 * row_h;
-            let top = target.unwrap_or(self.last_offset);
-            if y < top || y + row_h > top + view_h - row_h {
-                target = Some((y - view_h * 0.6).max(0.0));
-            }
-        }
-
-        let markers = self.markers.as_ref().map(|(_, _, m)| m);
-        let anim = self.anim.clone();
-        let blink_on = (now_s * 2.0).rem_euclid(2.0) < 1.3;
-
         let mut area = egui::ScrollArea::both()
             .id_salt("code_scroll")
             .auto_shrink([false, false]);
-        if let Some(t) = target {
-            area = area.vertical_scroll_offset(t);
+        if let Some(o) = set_offset {
+            area = area.vertical_scroll_offset(o);
         }
-        let out = area.show_rows(&mut child, row_h, n_lines, |ui, range| {
+        let out = area.show_rows(&mut child, row_h, n_rows, |ui, range| {
             let min_w = ui.available_width();
-            for i in range {
-                let (ls, le) = idx.line_range(content, i);
-                let full = content.get(ls..le).unwrap_or("");
-                let visible_len = match (&anim, head) {
-                    (Some(a), Some(h)) => a.visible_prefix(h, ls, le),
-                    _ => None,
-                };
-                let (shown, cursor_here) = match visible_len {
-                    None => (full, false),
-                    Some(k) => {
-                        let k = floor_char_boundary(full, k.min(full.len()));
-                        (&full[..k], head.is_some_and(|h| h >= ls && h <= le))
-                    }
-                };
-                let job = line_job(idx, content, i, shown, full.len(), &font);
-                let galley = ui.painter().layout_job(job);
-                let w = (gutter_w + galley.size().x + 24.0).max(min_w);
-                let (row, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
-                if !ui.is_rect_visible(row) {
-                    continue;
-                }
-                let p = ui.painter();
-                let marker = markers.and_then(|m| m.get(&(i + 1)));
-                if marker == Some(&Marker::Added) {
-                    p.rect_filled(row, CornerRadius::ZERO, theme::OK.gamma_multiply(0.09));
-                }
-                p.text(
-                    pos2(row.min.x + gutter_w - 12.0, row.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    (i + 1).to_string(),
-                    font.clone(),
-                    if marker.is_some() {
-                        theme::DIM
-                    } else {
-                        theme::FAINT_DECOR.gamma_multiply(0.8)
-                    },
-                );
-                match marker {
-                    Some(Marker::Added) => {
-                        let r = Rect::from_min_size(
-                            pos2(row.min.x + gutter_w - 7.0, row.min.y),
-                            vec2(3.0, row_h),
-                        );
-                        p.rect_filled(r, CornerRadius::ZERO, theme::OK);
-                    }
-                    Some(Marker::RemovedAbove) => {
-                        let x = row.min.x + gutter_w - 8.0;
-                        p.line_segment(
-                            [pos2(x, row.min.y), pos2(x + 6.0, row.min.y)],
-                            Stroke::new(2.0, theme::ERR),
-                        );
-                    }
-                    None => {}
-                }
-                let text_pos = pos2(row.min.x + gutter_w, row.center().y - galley.size().y / 2.0);
-                let gw = galley.size().x;
-                p.galley(text_pos, galley, theme::TEXT);
-                if cursor_here && blink_on {
-                    let c = Rect::from_min_size(
-                        pos2(text_pos.x + gw + 1.0, row.min.y + 1.0),
-                        vec2(7.0, row_h - 2.0),
-                    );
-                    p.rect_filled(c, CornerRadius::same(1), theme::ACCENT);
+            for r in range {
+                match rows.and_then(|v| v.get(r)).copied() {
+                    Some(VRow::Ghost(d)) => rp.ghost(ui, d, min_w),
+                    Some(VRow::Real(i)) => rp.line(ui, i, min_w),
+                    None => rp.line(ui, r, min_w),
                 }
             }
         });
-        self.last_offset = out.state.clamped_offset().y;
+        let offset = out.state.clamped_offset().y;
+        // A scroll bar dragged by hand counts as scrolling too.
+        if pointer_in && dragging && (offset - set_offset.unwrap_or(self.last_offset)).abs() > 0.5 {
+            self.last_scroll_s = now_s;
+            self.spring = None;
+        }
+        self.last_offset = offset;
 
         if !file.content_complete && body.width() > 220.0 {
             let painter = ui.painter_at(body);
@@ -456,7 +1017,228 @@ impl CodeView {
     }
 }
 
+/// Everything one frame needs to paint code rows.
+struct RowPainter<'a> {
+    idx: &'a LineIndex,
+    content: &'a str,
+    file: &'a FileState,
+    font: FontId,
+    row_h: f32,
+    char_w: f32,
+    gutter_w: f32,
+    markers: &'a HashMap<usize, Marker>,
+    words: &'a HashMap<usize, Vec<Range<usize>>>,
+    /// The changed lines' tint (`None`: no glow).
+    glow: Option<Glow>,
+    /// The running reveal.
+    anim: Option<&'a TypingAnim>,
+    /// Byte offset of the reveal head (`None`: everything is revealed).
+    head: Option<usize>,
+    /// Byte offset of the cursor when it shows this frame.
+    cursor: Option<usize>,
+}
+
+impl RowPainter<'_> {
+    /// Paints line `i` (0-based) of the current content.
+    fn line(&self, ui: &mut egui::Ui, i: usize, min_w: f32) {
+        let (ls, le) = self.idx.line_range(self.content, i);
+        let full = self.content.get(ls..le).unwrap_or("");
+        let visible_len = match (self.anim, self.head) {
+            (Some(a), Some(h)) => a.visible_prefix(h, ls, le),
+            _ => None,
+        };
+        let shown = match visible_len {
+            None => full,
+            Some(k) => &full[..floor_char_boundary(full, k.min(full.len()))],
+        };
+        // How far the end of the shown text is behind the head, when that is inside the tail.
+        let tail = self.head.and_then(|h| {
+            let end = ls + shown.len();
+            if h < end || h - end > TAIL_CHARS * 4 {
+                return None;
+            }
+            let behind = self.content.get(end..h)?.chars().count();
+            (behind < TAIL_CHARS).then_some(behind)
+        });
+        let job = line_job(
+            self.idx,
+            self.content,
+            i,
+            shown,
+            full.len(),
+            &self.font,
+            tail,
+        );
+        let galley = ui.painter().layout_job(job);
+        let w = (self.gutter_w + galley.size().x + 24.0).max(min_w);
+        let (row, resp) = ui.allocate_exact_size(vec2(w, self.row_h), Sense::click_and_drag());
+        if !ui.is_rect_visible(row) {
+            return;
+        }
+        let p = ui.painter();
+        let n = i + 1;
+        // Lines not typed out yet carry no marks.
+        let revealed = visible_len != Some(0);
+        let marker = self.markers.get(&n).filter(|_| revealed);
+        let added = marker == Some(&Marker::Added);
+        let changed = self
+            .file
+            .changed_lines
+            .is_some_and(|(a, b)| (a..=b).contains(&n));
+        let glow = self.glow.filter(|_| changed && revealed);
+        match glow {
+            Some(g) => {
+                let (c, a) = g.fill(added);
+                p.rect_filled(row, CornerRadius::ZERO, theme::tint(c, a));
+            }
+            None if added => {
+                p.rect_filled(row, CornerRadius::ZERO, theme::tint(theme::OK, ADDED_ALPHA));
+            }
+            None => {}
+        }
+        p.text(
+            pos2(row.min.x + self.gutter_w - 12.0, row.center().y),
+            egui::Align2::RIGHT_CENTER,
+            n.to_string(),
+            self.font.clone(),
+            if marker.is_some() || glow.is_some() {
+                theme::DIM
+            } else {
+                theme::FAINT_DECOR.gamma_multiply(0.8)
+            },
+        );
+        let gutter_bar = Rect::from_min_size(
+            pos2(row.min.x + self.gutter_w - 7.0, row.min.y),
+            vec2(3.0, self.row_h),
+        );
+        match marker {
+            Some(Marker::Added) => {
+                p.rect_filled(gutter_bar, CornerRadius::ZERO, theme::OK);
+            }
+            Some(Marker::RemovedAbove) => {
+                let x = gutter_bar.min.x - 1.0;
+                p.line_segment(
+                    [pos2(x, row.min.y), pos2(x + 6.0, row.min.y)],
+                    Stroke::new(2.0, theme::ERR),
+                );
+            }
+            None => {}
+        }
+        let text_pos = pos2(
+            row.min.x + self.gutter_w,
+            row.center().y - galley.size().y / 2.0,
+        );
+        if let Some(g) = glow {
+            p.rect_filled(gutter_bar, CornerRadius::ZERO, g.bar(added));
+            // The words the change rewrote glow stronger.
+            let word_tint = theme::tint(g.color, WORD_GLOW_ALPHA * g.strength());
+            for r in self.words.get(&n).into_iter().flatten() {
+                let end = r.end.min(shown.len());
+                let (Some(before), Some(word)) = (shown.get(..r.start), shown.get(r.start..end))
+                else {
+                    continue;
+                };
+                if word.is_empty() {
+                    continue;
+                }
+                let c0 = before.chars().count();
+                let c1 = c0 + word.chars().count();
+                let x0 = galley.pos_from_cursor(CCursor::new(c0)).min.x;
+                let x1 = galley.pos_from_cursor(CCursor::new(c1)).min.x;
+                let r = Rect::from_min_max(
+                    pos2(text_pos.x + x0, row.min.y + 1.0),
+                    pos2(text_pos.x + x1, row.max.y - 1.0),
+                );
+                p.rect_filled(r, CornerRadius::same(2), word_tint);
+            }
+        }
+        let cursor_x = self.cursor.filter(|c| (ls..=le).contains(c)).map(|c| {
+            let k = c - ls;
+            match shown.get(..k).filter(|_| k < shown.len()) {
+                Some(before) => {
+                    galley
+                        .pos_from_cursor(CCursor::new(before.chars().count()))
+                        .min
+                        .x
+                }
+                None => galley.size().x,
+            }
+        });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
+        // Painted through the label selection so code can be selected and copied.
+        LabelSelectionState::label_text_selection(
+            ui,
+            &resp,
+            text_pos,
+            galley,
+            theme::TEXT,
+            Stroke::NONE,
+        );
+        if let Some(x) = cursor_x {
+            let c = Rect::from_min_size(
+                pos2(text_pos.x + x + 1.0, row.min.y + 2.0),
+                vec2(self.char_w, self.row_h - 4.0),
+            );
+            ui.painter()
+                .rect_filled(c, CornerRadius::same(1), theme::ACCENT);
+        }
+    }
+
+    /// Paints the removed line `d` of the last diff as a ghost row.
+    fn ghost(&self, ui: &mut egui::Ui, d: usize, min_w: f32) {
+        let text = self.file.last_diff.get(d).map_or("", |l| l.text.as_str());
+        let cut = floor_char_boundary(text, text.len().min(MAX_RENDER_LINE_BYTES));
+        let plain = TextFormat {
+            font_id: self.font.clone(),
+            color: theme::FAINT,
+            ..Default::default()
+        };
+        let struck = TextFormat {
+            strikethrough: Stroke::new(1.0, theme::FAINT),
+            ..plain.clone()
+        };
+        // The indentation is not struck through, only the code.
+        let shown = &text[..cut];
+        let code = shown.trim_start();
+        let mut job = LayoutJob::default();
+        job.append(&shown[..shown.len() - code.len()], 0.0, plain.clone());
+        job.append(code, 0.0, struck);
+        if cut < text.len() {
+            job.append(" …", 0.0, plain);
+        }
+        let galley = ui.painter().layout_job(job);
+        let w = (self.gutter_w + galley.size().x + 24.0).max(min_w);
+        let (row, _) = ui.allocate_exact_size(vec2(w, self.row_h), Sense::hover());
+        if !ui.is_rect_visible(row) {
+            return;
+        }
+        let p = ui.painter();
+        p.rect_filled(
+            row,
+            CornerRadius::ZERO,
+            theme::tint(theme::ERR, GHOST_ALPHA),
+        );
+        p.text(
+            pos2(row.min.x + self.gutter_w - 12.0, row.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "\u{2212}",
+            self.font.clone(),
+            theme::ERR,
+        );
+        let text_pos = pos2(
+            row.min.x + self.gutter_w,
+            row.center().y - galley.size().y / 2.0,
+        );
+        p.galley(text_pos, galley, theme::FAINT);
+    }
+}
+
 /// Builds the coloured layout job for line `i`, showing only `shown` (a prefix of the line).
+/// `tail` is how many characters the end of `shown` is behind the reveal head when the last
+/// [`TAIL_CHARS`] revealed characters reach into this line: those fade in, one section per
+/// character, in their token colour times [`tail_alpha`].
 fn line_job(
     idx: &LineIndex,
     content: &str,
@@ -464,6 +1246,7 @@ fn line_job(
     shown: &str,
     full_len: usize,
     font: &FontId,
+    tail: Option<usize>,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     let cut = floor_char_boundary(shown, shown.len().min(MAX_RENDER_LINE_BYTES));
@@ -473,18 +1256,47 @@ fn line_job(
         color: c,
         ..Default::default()
     };
-    if full_len <= MAX_HIGHLIGHT_LINE_BYTES && !text.is_empty() {
-        for s in idx.spans(content, i) {
-            if s.start >= text.len() {
-                break;
-            }
-            let end = s.end.min(text.len());
-            if let Some(piece) = text.get(s.start..end) {
-                job.append(piece, 0.0, fmt(theme::token_color(s.kind)));
+    let highlighted = full_len <= MAX_HIGHLIGHT_LINE_BYTES && !text.is_empty();
+    let spans = if highlighted {
+        idx.spans(content, i)
+    } else {
+        vec![Span {
+            start: 0,
+            end: text.len(),
+            kind: TokenKind::Plain,
+        }]
+    };
+    let color = |kind| {
+        if highlighted {
+            theme::token_color(kind)
+        } else {
+            theme::TEXT
+        }
+    };
+    // The fading tail: its first byte and its characters' distance behind the head.
+    let tail = tail.filter(|_| cut == shown.len()).and_then(|base| {
+        let n = TAIL_CHARS.checked_sub(base).filter(|n| *n > 0)?;
+        let start = text.char_indices().rev().nth(n - 1).map_or(0, |(b, _)| b);
+        Some((start, base))
+    });
+    let split = tail.map_or(text.len(), |(start, _)| start);
+    for s in clip_spans(&spans, 0..split) {
+        if let Some(piece) = text.get(s.start..s.end) {
+            job.append(piece, 0.0, fmt(color(s.kind)));
+        }
+    }
+    if let Some((start, base)) = tail {
+        let mut behind = base + text.get(start..).map_or(0, |t| t.chars().count());
+        for s in clip_spans(&spans, start..text.len()) {
+            let Some(piece) = text.get(s.start..s.end) else {
+                continue;
+            };
+            for (b, ch) in piece.char_indices() {
+                behind = behind.saturating_sub(1);
+                let c = color(s.kind).gamma_multiply(tail_alpha(behind));
+                job.append(&piece[b..b + ch.len_utf8()], 0.0, fmt(c));
             }
         }
-    } else {
-        job.append(text, 0.0, fmt(theme::TEXT));
     }
     if cut < shown.len() {
         job.append(" …", 0.0, fmt(theme::DIM));
@@ -586,7 +1398,344 @@ pub fn file_name(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::AnimClock;
+    use glassbox_core::event::{Event, Origin, SessionKey, TextEdit};
     use glassbox_core::model::DiffLine;
+    use std::time::Instant;
+
+    /// 40 lines `let vN = N;`, then an edit that rewrites line 20 and removes line 21.
+    fn edited_model() -> Model {
+        let mut m = Model::new(1000);
+        let ev = |ts, kind| Event::new(ts, Origin::ClaudeCode, SessionKey::new("s"), kind);
+        let old: String = (1..=40).map(|i| format!("let v{i} = {i};\n")).collect();
+        m.push(ev(
+            1,
+            EventKind::FileWrite {
+                path: "src/a.rs".into(),
+                content: old,
+                language: "rust".into(),
+                preview_root: None,
+            },
+        ));
+        m.push(ev(
+            2,
+            EventKind::FileEdit {
+                path: "src/a.rs".into(),
+                edits: vec![TextEdit {
+                    old: "let v20 = 20;\nlet v21 = 21;\n".into(),
+                    new: "let v20 = 2000;\n".into(),
+                    replace_all: false,
+                }],
+                language: "rust".into(),
+            },
+        ));
+        m
+    }
+
+    #[test]
+    fn virtual_rows_place_ghosts_above_the_change() {
+        let model = edited_model();
+        let file = model.files().get("src/a.rs").expect("file");
+        assert_eq!(count_lines(&file.content), 39);
+        let removed: Vec<usize> = file
+            .last_diff
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.kind == DiffKind::Removed)
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(removed.len(), 2);
+
+        // Live without ghosts and no-diff files: exactly the current lines, numbered in order.
+        let live = virtual_rows(file, CodeMode::Live, false);
+        assert_eq!(live, (0..39).map(VRow::Real).collect::<Vec<_>>());
+        let mut plain = file.clone();
+        plain.last_diff.clear();
+        assert_eq!(virtual_rows(&plain, CodeMode::Diff, true), live);
+
+        // Diff (or live ghosts): the two removed lines sit right above new line 20 (index 19).
+        let diff = virtual_rows(file, CodeMode::Diff, false);
+        assert_eq!(diff, virtual_rows(file, CodeMode::Live, true));
+        assert_eq!(diff.len(), 41);
+        assert_eq!(
+            &diff[19..21],
+            &[VRow::Ghost(removed[0]), VRow::Ghost(removed[1])]
+        );
+        assert_eq!(diff[21], VRow::Real(19));
+        // Line numbers follow the new content: real rows count up without gaps.
+        let reals: Vec<usize> = diff
+            .iter()
+            .filter_map(|r| match r {
+                VRow::Real(i) => Some(*i),
+                VRow::Ghost(_) => None,
+            })
+            .collect();
+        assert_eq!(reals, (0..39).collect::<Vec<_>>());
+        assert_eq!(file.last_diff[removed[0]].text, "let v20 = 20;");
+
+        // Snippet-only content has no meaningful line numbers: no ghosts.
+        let mut partial = file.clone();
+        partial.content_complete = false;
+        assert_eq!(virtual_rows(&partial, CodeMode::Diff, true), live);
+    }
+
+    #[test]
+    fn ghosts_removed_at_the_end_go_last() {
+        let d = |kind, line_no: usize| DiffLine {
+            kind,
+            line_no,
+            text: format!("l{line_no}"),
+        };
+        let mut f = file_with_diff(vec![
+            d(DiffKind::Context, 2),
+            d(DiffKind::Removed, 3),
+            d(DiffKind::Removed, 4),
+        ]);
+        f.content = "a\nb\n".into();
+        assert_eq!(
+            virtual_rows(&f, CodeMode::Diff, false),
+            vec![VRow::Real(0), VRow::Real(1), VRow::Ghost(1), VRow::Ghost(2)]
+        );
+    }
+
+    #[test]
+    fn spring_settles_quickly_without_overshoot() {
+        for (from, to) in [(0.0_f32, 100.0_f32), (500.0, 400.0), (0.0, 30.0)] {
+            let (mut pos, mut vel) = (from, 0.0);
+            let dt = 1.0 / 60.0;
+            for _ in 0..18 {
+                (pos, vel) = spring_step(pos, vel, to, dt);
+                let overshoot = if to > from { pos - to } else { to - pos };
+                assert!(overshoot <= 1.0, "{from}->{to}: overshoot {overshoot}");
+            }
+            assert!(
+                (pos - to).abs() <= 1.0,
+                "{from}->{to}: at {pos} after 0.3 s"
+            );
+        }
+        // Frame-rate independent: one big step lands where many small ones do.
+        let (a, _) = spring_step(0.0, 0.0, 100.0, 0.2);
+        let (mut b, mut v) = (0.0, 0.0);
+        for _ in 0..20 {
+            (b, v) = spring_step(b, v, 100.0, 0.01);
+        }
+        assert!((a - b).abs() < 0.1, "{a} vs {b}");
+        assert_eq!(spring_step(5.0, 0.0, 5.0, 1.0), (5.0, 0.0));
+        assert_eq!(spring_step(1.0, 0.0, 5.0, f32::NAN), (1.0, 0.0));
+    }
+
+    #[test]
+    fn word_diff_picks_the_changed_token() {
+        let new = "let total = price * qty;";
+        let r = word_changes("let total = cost * qty;", new);
+        assert_eq!(r.len(), 1);
+        assert_eq!(&new[r[0].clone()], "price");
+        let new = "    foo(a, b, c);";
+        let r = word_changes("    foo(a, c);", new);
+        let picked: Vec<&str> = r.iter().map(|r| &new[r.clone()]).collect();
+        assert_eq!(picked.concat().trim(), "b,");
+        // Unrelated lines are a rewrite, not a word edit.
+        assert!(word_changes("fn main() {", "// a comment here").is_empty());
+        assert!(word_changes("same", "same").is_empty());
+        // Multibyte text keeps char boundaries.
+        let new = "let s = \"héllo wörld\";";
+        for r in word_changes("let s = \"héllo world\";", new) {
+            assert!(new.is_char_boundary(r.start) && new.is_char_boundary(r.end));
+        }
+        // The edit model pairs the removed and added line.
+        let model = edited_model();
+        let file = model.files().get("src/a.rs").expect("file");
+        let words = intra_line_changes(file);
+        let line = file.content.lines().nth(19).expect("line 20");
+        let r = &words[&20];
+        assert_eq!(&line[r[0].clone()], "2000");
+    }
+
+    #[test]
+    fn afterglow_decays_linearly() {
+        assert!(
+            (afterglow_alpha(-1.0) - GLOW_ALPHA).abs() < 1e-6,
+            "full while typing"
+        );
+        assert!((afterglow_alpha(0.0) - GLOW_ALPHA).abs() < 1e-6);
+        let half = motion::CODE_AFTERGLOW.as_secs_f64() / 2.0;
+        assert!((afterglow_alpha(half) - GLOW_ALPHA / 2.0).abs() < 1e-6);
+        assert!(afterglow_alpha(motion::CODE_AFTERGLOW.as_secs_f64()).abs() < 1e-6);
+        assert!(afterglow_alpha(1e9).abs() < 1e-6);
+        assert!(afterglow_alpha(f64::NAN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn typing_tail_fades_per_character() {
+        let content = "let answer = 42;\n";
+        let idx = LineIndex::build(content, "rust", 1);
+        let font = theme::mono();
+        let line = idx.line(content, 0);
+        // The head right after "let answer": the last 10 characters fade, one section each.
+        let job = line_job(&idx, content, 0, &line[..10], line.len(), &font, Some(0));
+        assert_eq!(job.text, "let answer");
+        assert_eq!(job.sections.len(), 10);
+        let alpha = |k: usize| job.sections[k].format.color.a();
+        assert!(alpha(9) < alpha(0), "the newest character is the faintest");
+        assert!((1..10).all(|k| alpha(k) <= alpha(k - 1)));
+        // Far behind the head: plain highlighted spans, no fade.
+        let job = line_job(&idx, content, 0, line, line.len(), &font, Some(TAIL_CHARS));
+        assert_eq!(job.text, line);
+        assert!(job.sections.iter().all(|s| s.format.color.a() == 255));
+        // Part of the tail on a previous line: only the tail end fades.
+        let job = line_job(&idx, content, 0, line, line.len(), &font, Some(20));
+        let faded = job
+            .sections
+            .iter()
+            .filter(|s| s.format.color.a() < 255)
+            .count();
+        assert_eq!(faded, 4);
+        // Never more than TAIL_CHARS sections for the tail, whatever the line.
+        let long = format!("{}\n", "x".repeat(300));
+        let idx = LineIndex::build(&long, "text", 1);
+        let l = idx.line(&long, 0);
+        let job = line_job(&idx, &long, 0, l, l.len(), &font, Some(0));
+        assert!(job.sections.len() <= TAIL_CHARS + 1);
+    }
+
+    /// The gutter is measured from the mono font at the current scale, not a hard-coded width,
+    /// and lands on whole physical pixels.
+    #[test]
+    fn gutter_uses_measured_glyph_width() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut view = CodeView::new(true);
+        for ppp in [1.25_f32, 2.0] {
+            ctx.set_pixels_per_point(ppp);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+            let w = view.char_width(&ctx);
+            let measured = ctx.fonts_mut(|f| f.glyph_width(&theme::mono(), '0'));
+            assert!((w - measured).abs() < 1e-4, "ppp {ppp}: {w} vs {measured}");
+            assert!(
+                w > 5.0 && w < 9.0 && (w - 7.6).abs() > 0.05,
+                "ppp {ppp}: {w}"
+            );
+            let g = gutter_width(3, w, ppp);
+            assert!((g - (3.0 * w + 16.0)).abs() <= 0.5 / ppp, "ppp {ppp}: {g}");
+            let px = g * ppp;
+            assert!(
+                (px - px.round()).abs() < 1e-3,
+                "ppp {ppp}: {px} physical px"
+            );
+            assert_eq!(view.char_w.map(|(p, _)| p), Some(ppp));
+        }
+    }
+
+    /// Runs one frame of the panel at `t` seconds; returns the frame it wants next, if any.
+    fn frame(
+        ctx: &egui::Context,
+        view: &mut CodeView,
+        model: &Model,
+        t: f64,
+        reduce: bool,
+    ) -> Option<(Instant, Class)> {
+        let now = Instant::now();
+        let mut clock = AnimClock::new(now, 0);
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 300.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut fx = FrameCtx {
+                now_ms: 0,
+                time_s: t,
+                clock: &mut clock,
+                reduce_motion: reduce,
+                last_event_at: None,
+                density: crate::settings::Density::default(),
+                opacity: 1.0,
+                selected: None,
+                actions: &mut actions,
+            };
+            let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 30.0));
+            let content = Rect::from_min_max(pos2(0.0, 30.0), pos2(900.0, 300.0));
+            view.ui(ui, content, bar, model, false, &mut fx);
+        });
+        out.textures_delta.clear();
+        clock.pending()
+    }
+
+    /// A fresh edit types, glows, shows ghosts and follows, and asks for frames only while it
+    /// does: 4 s after the edit the panel wants no frame. With Reduce Motion it never animates.
+    #[test]
+    fn panel_goes_idle_after_an_edit() {
+        let model = edited_model();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut view = CodeView::new(true);
+        let t0 = 10.0;
+        let first = frame(&ctx, &mut view, &model, t0, false);
+        assert!(first.is_some(), "a fresh change animates");
+        let live = view.live.as_ref().expect("live change");
+        assert!(live.ghosts && live.anim.is_some());
+        let mut t = t0;
+        let mut classes = Vec::new();
+        while t < t0 + 4.0 {
+            t += 1.0 / 30.0;
+            if let Some((_, c)) = frame(&ctx, &mut view, &model, t, false) {
+                classes.push(c);
+            }
+        }
+        assert!(classes.contains(&Class::Afterglow), "{classes:?}");
+        assert_eq!(frame(&ctx, &mut view, &model, t, false), None);
+        assert!(view.live.is_none(), "ghosts dropped with the glow");
+        assert!(view.spring.is_none());
+        assert_eq!(frame(&ctx, &mut view, &model, t + 10.0, false), None);
+
+        // Reduce Motion: instant, steady tint, no ghosts, no frames.
+        let mut view = CodeView::new(true);
+        assert_eq!(frame(&ctx, &mut view, &model, t0, true), None);
+        assert!(view.live.is_none());
+        assert_eq!(frame(&ctx, &mut view, &model, t0 + 0.1, true), None);
+
+        // Diff mode keeps the ghost rows once the change settled.
+        let mut view = CodeView::new(true);
+        view.mode = CodeMode::Diff;
+        for k in 0..200 {
+            frame(&ctx, &mut view, &model, t0 + f64::from(k) / 30.0, false);
+        }
+        let rows = view.rev.as_ref().and_then(|r| r.ghost_rows.as_ref());
+        assert_eq!(rows.map(Vec::len), Some(41));
+        assert_eq!(view.last_rows.as_ref().map(|r| r.2), Some(true));
+    }
+
+    /// Scrolling pauses following (the toggle shows off) and keeps live ghosts until the hand
+    /// has rested; the pause asks for one frame when it ends.
+    #[test]
+    fn scrolling_pauses_following() {
+        let model = edited_model();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut view = CodeView::new(true);
+        frame(&ctx, &mut view, &model, 1.0, false);
+        view.last_scroll_s = 4.0;
+        frame(&ctx, &mut view, &model, 4.6, false);
+        assert!(view.paused && view.spring.is_none());
+        assert!(
+            view.live.as_ref().is_some_and(|l| l.ghosts),
+            "the glow is over, but the hand is near"
+        );
+        let wakes = view.wakes(4.6);
+        assert!(
+            wakes
+                .iter()
+                .any(|(d, c)| *c == Class::Afterglow && (*d - 1.4).abs() < 1e-6),
+            "{wakes:?}"
+        );
+        frame(&ctx, &mut view, &model, 6.1, false);
+        assert!(view.live.is_none(), "ghosts go once the hand rested 2 s");
+        frame(&ctx, &mut view, &model, 7.1, false);
+        assert!(!view.paused);
+        assert!(view.wakes(7.1).is_empty());
+    }
 
     fn file_with_diff(diff: Vec<DiffLine>) -> FileState {
         FileState {

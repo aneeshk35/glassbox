@@ -1746,3 +1746,101 @@ fn compact_density_shows_more_rows() {
         "compact shows more rows: {compact} vs {comfortable}"
     );
 }
+
+/// Sends demo steps without the settling frames of [`play_steps`], so animations are caught
+/// mid-flight.
+fn feed_steps(h: &mut Harness<'static, GlassBoxApp>, steps: Vec<Step>) {
+    for step in steps {
+        h.state().test_send(step.envelope);
+        if step.delay_ms > 200 {
+            wait_ingest(h);
+        }
+    }
+    wait_ingest(h);
+}
+
+/// True for the end of a `tool` call on a file whose path ends with `file`.
+fn is_post_tool(step: &Step, tool: &str, file: &str) -> bool {
+    let p = &step.envelope.payload;
+    p["hook_event_name"] == "PostToolUse"
+        && p["tool_name"] == tool
+        && p["tool_input"]["file_path"]
+            .as_str()
+            .is_some_and(|f| f.ends_with(file))
+}
+
+/// Live code: a write caught mid-typing (fading tail, cursor, afterglow band) and just after,
+/// an edit's ghost rows and changed words during its afterglow, then the Diff toggle pinning the
+/// ghosts at several window shapes and in HUD mode. Afterwards the panel stops asking for
+/// frames.
+#[test]
+fn live_code_renders() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let mut steps = demo_steps(Scenario::Code);
+    let write = steps
+        .iter()
+        .position(|s| is_post_tool(s, "Write", "app.js"))
+        .expect("the code demo writes app.js");
+    let mut rest = steps.split_off(write + 1);
+    let edit = rest
+        .iter()
+        .position(|s| is_post_tool(s, "Edit", "index.html"))
+        .expect("the code demo edits index.html");
+    let after_edit = rest.split_off(edit + 1);
+
+    feed_steps(&mut h, steps);
+    h.step();
+    assert!(
+        h.state().test_pending_frame().is_some(),
+        "app.js is still typing out"
+    );
+    save(&mut h, "code_typing_mid");
+    for _ in 0..24 {
+        h.step();
+    }
+    save(&mut h, "code_typed_afterglow");
+
+    feed_steps(&mut h, rest);
+    for _ in 0..6 {
+        h.step();
+    }
+    save(&mut h, "code_edit_ghosts_live");
+    // The glow fades and the live ghosts go.
+    for _ in 0..150 {
+        h.step();
+    }
+    save(&mut h, "code_edit_settled");
+
+    h.get_by_label("Keep the removed lines in view").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    save(&mut h, "code_diff_desktop_1440x900");
+    for name in [
+        "side_strip_360x900",
+        "tiny_320x240",
+        "4k_hidpi_3840x2160_x2",
+    ] {
+        let s = SHAPES.iter().find(|s| s.name == name).expect("shape");
+        resize(&mut h, s);
+        if let Some(tab) = h.query_by_role_and_label(egui::Role::Tab, "Code") {
+            tab.click();
+            for _ in 0..3 {
+                h.step();
+            }
+        }
+        save(&mut h, &format!("code_diff_{name}"));
+    }
+    h.state_mut().test_set_hud(true);
+    resize(&mut h, &SHAPES[4]);
+    save(&mut h, "code_diff_hud_desktop_1440x900");
+
+    // The rest of the demo still renders in Diff mode.
+    play_steps(&mut h, after_edit, 1);
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, &SHAPES[4]);
+    save(&mut h, "code_diff_after_demo");
+}
