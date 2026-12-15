@@ -7,11 +7,13 @@
 //!   or whose non-zero exit is expected (see [`expected_nonzero`]). `Level::Error` statuses are
 //!   problems too (with an empty `tool_id`).
 //! * A problem is resolved once a later call in the same session with the same tool and the same
-//!   normalised command (or summary, for other tools) succeeds.
+//!   normalised command (or summary, for other tools) succeeds; an error status, once a later
+//!   `Level::Success` status of the same session arrives.
 //! * [`LoopKind::Repeat`]: the same failing call, again and again, with no success of it between.
 //! * [`LoopKind::Alternate`]: two different calls failing in turn (A, B, A, B).
 //! * [`LoopKind::Revert`]: an edit that puts back text an earlier edit of the same file removed,
-//!   with at least one failure in between.
+//!   with at least one failure in between. It ends once every failure of the session since the
+//!   first of those edits is resolved.
 //!
 //! Repetition alone never alerts: only failures do. Work is bounded by the model's own caps
 //! ([`crate::model::MAX_TOOL_CALLS`] calls, [`crate::model::DEFAULT_CAPACITY`] events), and
@@ -47,43 +49,167 @@ const ERROR_MARKERS: [&str; 8] = [
     "\u{2717}",
 ];
 
+/// Bytes at the start of each output stream searched for an error marker. Compilers and test
+/// runners print the first error early; this bounds the work for huge outputs.
+const MAX_SCAN_BYTES: usize = 16 * 1024;
+
 /// The line of a command's output that best explains its failure: the first line (stdout first,
 /// then stderr) containing an error marker such as `error[`, `error:`, `FAIL`, `Traceback` or
-/// `panicked`, otherwise the last non-empty stderr line. Trimmed, and cut to 200 chars.
+/// `panicked`, otherwise the last non-empty stderr line. Trimmed, and cut to 200 chars. Only the
+/// first 16 KiB of each stream are searched for markers.
 pub fn first_error_line<'a>(stdout: &'a str, stderr: &'a str) -> Option<&'a str> {
-    stdout
-        .lines()
-        .chain(stderr.lines())
-        .map(str::trim)
-        .find(|l| ERROR_MARKERS.iter().any(|m| l.contains(m)))
+    marker_line(stdout)
+        .or_else(|| marker_line(stderr))
         .or_else(|| stderr.lines().map(str::trim).rev().find(|l| !l.is_empty()))
         .map(|l| clip_str(l, MAX_CAUSE_CHARS))
 }
 
+/// The trimmed first line of `text` holding an error marker, searching its head only.
+fn marker_line(text: &str) -> Option<&str> {
+    let head = &text[..text.floor_char_boundary(MAX_SCAN_BYTES)];
+    // The earliest marker occurrence lies on the first line that holds any marker.
+    let at = ERROR_MARKERS.iter().filter_map(|m| head.find(m)).min()?;
+    let start = head[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    Some(text[start..end].trim())
+}
+
 /// Whether a non-zero exit is the command's normal "no" answer rather than a failure: exit 1 of
 /// `grep`, `rg`, `egrep`, `fgrep`, `diff`, `cmp`, `test`, `[` or `git diff --exit-code` (or
-/// `--quiet`) as the first command of the pipeline.
+/// `--quiet`) as the command whose status the shell returns: the last command of the last
+/// pipeline (`cat f | grep x`, `cd d && grep x`), skipping trailing `&& echo ...`-style commands
+/// that cannot fail, leading `VAR=value` assignments and git's global options.
 pub fn expected_nonzero(command: &str, exit: Option<i32>) -> bool {
     if exit != Some(1) {
         return false;
     }
-    let first = command
-        .split(['|', ';', '&', '\n'])
-        .next()
-        .unwrap_or_default();
-    let mut words = first.split_whitespace();
+    let Some(status_cmd) = status_command(command) else {
+        return false;
+    };
+    let mut words = status_cmd
+        .split_whitespace()
+        .skip_while(|w| is_assignment(w));
     let Some(program) = words.next() else {
         return false;
     };
-    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let program = program.strip_suffix(".exe").unwrap_or(program);
-    match program {
+    match program_name(program) {
         "grep" | "rg" | "egrep" | "fgrep" | "diff" | "cmp" | "test" | "[" => true,
-        "git" => {
-            words.next() == Some("diff") && words.any(|w| w == "--exit-code" || w == "--quiet")
-        }
+        "git" => loop {
+            match words.next() {
+                // Global options that take a separate value.
+                Some("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") => {
+                    words.next();
+                }
+                Some(w) if w.starts_with('-') => {}
+                Some("diff") => break words.any(|w| w == "--exit-code" || w == "--quiet"),
+                _ => break false,
+            }
+        },
         _ => false,
     }
+}
+
+/// `grep` from `/usr/bin/grep` or `grep.exe`.
+fn program_name(word: &str) -> &str {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// `NAME=value`, a variable assignment before a command.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// How a simple command is joined to the one before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joint {
+    /// `;`, a newline, `||` or `&`: the status comes from what follows.
+    List,
+    /// `&&`.
+    And,
+    /// `|` or `|&`.
+    Pipe,
+}
+
+/// Splits a shell command line at its unquoted control operators.
+fn split_commands(command: &str) -> Vec<(Joint, &str)> {
+    let b = command.as_bytes();
+    let mut out = Vec::new();
+    let (mut joint, mut start, mut i) = (Joint::List, 0, 0);
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    while let Some(&c) = b.get(i) {
+        i += 1;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        let next = b.get(i).copied();
+        let (op, len) = match c {
+            b'\\' if !single => {
+                escaped = true;
+                continue;
+            }
+            b'\'' if !double => {
+                single = !single;
+                continue;
+            }
+            b'"' if !single => {
+                double = !double;
+                continue;
+            }
+            _ if single || double => continue,
+            b'&' if next == Some(b'&') => (Joint::And, 2),
+            // Redirections: `2>&1`, `<&3`, `&>file`.
+            b'&' if next == Some(b'>') || matches!(b.get(i.wrapping_sub(2)), Some(b'>' | b'<')) => {
+                continue;
+            }
+            b'|' if next == Some(b'|') => (Joint::List, 2),
+            b'|' if next == Some(b'&') => (Joint::Pipe, 2),
+            b'|' => (Joint::Pipe, 1),
+            b';' | b'\n' | b'&' => (Joint::List, 1),
+            _ => continue,
+        };
+        out.push((joint, &command[start..i - 1]));
+        joint = op;
+        i += len - 1;
+        start = i;
+    }
+    out.push((joint, &command[start..]));
+    out.retain(|(_, cmd)| !cmd.trim().is_empty());
+    out
+}
+
+/// The simple command whose exit status the whole command line returns (see
+/// [`expected_nonzero`]).
+fn status_command(command: &str) -> Option<&str> {
+    let parts = split_commands(command);
+    let chain = &parts[parts
+        .iter()
+        .rposition(|(j, _)| *j == Joint::List)
+        .unwrap_or(0)..];
+    // The last command of each pipeline in the `&&` chain, newest first.
+    let mut ends = chain
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| chain.get(k + 1).is_none_or(|(j, _)| *j != Joint::Pipe))
+        .map(|(_, (_, cmd))| *cmd)
+        .rev();
+    let last = ends.next()?;
+    let cannot_fail = |cmd: &str| {
+        let program = cmd.split_whitespace().find(|w| !is_assignment(w));
+        matches!(
+            program.map(program_name),
+            Some("echo" | "printf" | "true" | ":")
+        )
+    };
+    if !cannot_fail(last) {
+        return Some(last);
+    }
+    // `grep -q x f && echo found`: when the echo ran, the status is 0.
+    ends.find(|cmd| !cannot_fail(cmd)).or(Some(last))
 }
 
 /// A command reduced to what identifies it: whitespace collapsed, and trailing `2>&1`,
@@ -140,7 +266,8 @@ pub struct Problem {
     pub title: String,
     /// The line that explains it ([`first_error_line`] or the tool's output preview).
     pub cause: Option<String>,
-    /// A later identical call in the same session succeeded.
+    /// A later identical call in the same session succeeded (for an error status: a later success
+    /// status of the same session arrived).
     pub resolved: bool,
 }
 
@@ -177,8 +304,8 @@ pub struct Thresholds {
     pub repeat: u32,
     /// A/B cycles that make a [`LoopKind::Alternate`].
     pub alternate_cycles: u32,
-    /// Everything in a loop happens within this span; an alert older than this (relative to the
-    /// model's latest event) is no longer active.
+    /// Everything in a loop happens within this span; an alert whose last failure is older than
+    /// this is no longer active.
     pub window_ms: u64,
 }
 
@@ -192,14 +319,21 @@ impl Default for Thresholds {
     }
 }
 
-/// Problems and the active loop, derived from a [`Model`] and cached by its `last_seq`.
+/// Problems and loops, derived from a [`Model`] and cached by its `last_seq`.
 #[derive(Clone, Debug, Default)]
 pub struct ProblemIndex {
     /// Inputs of the last computation: model `last_seq`, session filter, thresholds.
     computed_for: Option<(u64, Option<SessionKey>, Thresholds)>,
     revision: u64,
     problems: Vec<Problem>,
-    active_loop: Option<LoopAlert>,
+    /// Every loop still unbroken, active or stale.
+    alerts: Vec<LoopAlert>,
+    /// Newest event time of the filtered sessions.
+    latest_ms: u64,
+    window_ms: u64,
+    /// Causes of the listed failed calls whose shell output had arrived, by (session, tool id):
+    /// that output never changes, so its cause is worked out once.
+    causes: HashMap<(SessionKey, String), Option<String>>,
 }
 
 /// How a finished tool call counts.
@@ -220,6 +354,29 @@ struct Classified<'a> {
     loop_key: u64,
     /// Normalised command (shell calls) or `tool summary`.
     label: String,
+}
+
+impl Classified<'_> {
+    /// When the call finished (or started, if its end time is unknown).
+    fn at_ms(&self) -> u64 {
+        self.call.ended_ms.unwrap_or(self.call.started_ms)
+    }
+}
+
+/// A problem before it is materialised: causes are only worked out for the problems kept.
+enum Pending<'c, 'a> {
+    /// A failed call and whether it was resolved.
+    Call(&'c Classified<'a>, bool),
+    Status(Problem),
+}
+
+impl Pending<'_, '_> {
+    fn at_ms(&self) -> u64 {
+        match self {
+            Pending::Call(c, _) => c.at_ms(),
+            Pending::Status(p) => p.at_ms,
+        }
+    }
 }
 
 /// The current run of one repeated failing call.
@@ -278,10 +435,20 @@ impl ProblemIndex {
         self.problems.iter().filter(|p| !p.resolved)
     }
 
-    /// The most recent loop still going on (not broken by a success, and its last failure within
-    /// the window of the model's latest event).
+    /// The most recent loop still going on: not broken by a success, and its last failure within
+    /// the window of the filtered sessions' newest event. Use [`ProblemIndex::active_loop_at`]
+    /// with the wall clock to also let a loop expire while nothing happens.
     pub fn active_loop(&self) -> Option<&LoopAlert> {
-        self.active_loop.as_ref()
+        self.active_loop_at(self.latest_ms)
+    }
+
+    /// The most recent loop still going on at `now_ms` (ms since the Unix epoch): not broken by
+    /// a success, and its last failure within the window before `now_ms`. Cheap: no recompute.
+    pub fn active_loop_at(&self, now_ms: u64) -> Option<&LoopAlert> {
+        self.alerts
+            .iter()
+            .filter(|a| now_ms.saturating_sub(a.last_ms) <= self.window_ms)
+            .max_by_key(|a| (a.last_ms, a.count))
     }
 
     fn recompute(&mut self, model: &Model, filter: Option<&SessionKey>, th: &Thresholds) {
@@ -312,33 +479,65 @@ impl ProblemIndex {
             }
         }
 
-        let mut problems: Vec<Problem> = calls
-            .iter()
-            .zip(&resolved)
-            .filter(|(c, _)| c.outcome == Outcome::Failure)
-            .map(|(c, &resolved)| call_problem(c, resolved))
-            .collect();
-
-        let now = model.events().iter().map(|e| e.ts_ms).max().unwrap_or(0);
         let mut alerts = loop_alerts(&calls, th);
         let failing: HashSet<(&SessionKey, &str)> = calls
             .iter()
             .filter(|c| c.outcome == Outcome::Failure)
             .map(|c| (&c.call.session, c.call.id.as_str()))
             .collect();
-        let (statuses, reverts) = scan_events(model, &keep, &failing, th);
-        problems.extend(statuses);
-        alerts.extend(reverts);
+        let scan = scan_events(model, &keep, &failing, th);
 
+        // A revert loop is over once every failure since its first edit has been fixed.
+        let mut last_unresolved: HashMap<&SessionKey, u64> = HashMap::new();
+        for (c, _) in calls
+            .iter()
+            .zip(&resolved)
+            .filter(|&(c, &r)| c.outcome == Outcome::Failure && !r)
+        {
+            let at = last_unresolved.entry(&c.call.session).or_default();
+            *at = (*at).max(c.at_ms());
+        }
+        alerts.extend(
+            scan.reverts
+                .into_iter()
+                .filter(|(s, a)| last_unresolved.get(s).is_some_and(|&at| at >= a.first_ms))
+                .map(|(_, a)| a),
+        );
+
+        let mut pending: Vec<Pending<'_, '_>> = calls
+            .iter()
+            .zip(&resolved)
+            .filter(|(c, _)| c.outcome == Outcome::Failure)
+            .map(|(c, &resolved)| Pending::Call(c, resolved))
+            .chain(scan.statuses.into_iter().map(Pending::Status))
+            .collect();
         // Newest first; among equal times, the later-recorded first.
-        problems.reverse();
-        problems.sort_by_key(|p| std::cmp::Reverse(p.at_ms));
-        problems.truncate(MAX_PROBLEMS);
-        self.problems = problems;
-        self.active_loop = alerts
+        pending.reverse();
+        pending.sort_by_key(|p| std::cmp::Reverse(p.at_ms()));
+        pending.truncate(MAX_PROBLEMS);
+
+        let mut causes = HashMap::with_capacity(pending.len());
+        self.problems = pending
             .into_iter()
-            .filter(|a| now.saturating_sub(a.last_ms) <= th.window_ms)
-            .max_by_key(|a| (a.last_ms, a.count));
+            .map(|p| match p {
+                Pending::Status(p) => p,
+                Pending::Call(c, resolved) => {
+                    let key = (c.call.session.clone(), c.call.id.clone());
+                    let cached = self.causes.remove(&key);
+                    let cacheable =
+                        cached.is_some() || c.term.is_some_and(|t| t.ended_ms.is_some());
+                    let cause = cached.unwrap_or_else(|| call_cause(c));
+                    if cacheable {
+                        causes.insert(key, cause.clone());
+                    }
+                    call_problem(c, resolved, cause)
+                }
+            })
+            .collect();
+        self.causes = causes;
+        self.alerts = alerts;
+        self.latest_ms = scan.latest_ms;
+        self.window_ms = th.window_ms;
     }
 }
 
@@ -404,10 +603,11 @@ fn title(call: &ToolCall) -> String {
     clip_str(&t, MAX_LABEL_CHARS).to_string()
 }
 
-fn call_problem(c: &Classified<'_>, resolved: bool) -> Problem {
+/// The line that explains a failed call: [`first_error_line`] of its shell output, else of its
+/// output preview, else the preview's first non-empty line.
+fn call_cause(c: &Classified<'_>) -> Option<String> {
     let preview = c.call.output_preview.as_str();
-    let cause = c
-        .term
+    c.term
         .and_then(|t| first_error_line(&t.stdout, &t.stderr))
         .or_else(|| first_error_line(preview, ""))
         .or_else(|| {
@@ -417,11 +617,14 @@ fn call_problem(c: &Classified<'_>, resolved: bool) -> Problem {
                 .find(|l| !l.is_empty())
                 .map(|l| clip_str(l, MAX_CAUSE_CHARS))
         })
-        .map(str::to_string);
+        .map(str::to_string)
+}
+
+fn call_problem(c: &Classified<'_>, resolved: bool, cause: Option<String>) -> Problem {
     Problem {
         tool_id: c.call.id.clone(),
         session: c.call.session.clone(),
-        at_ms: c.call.ended_ms.unwrap_or(c.call.started_ms),
+        at_ms: c.at_ms(),
         title: title(c.call),
         cause,
         resolved,
@@ -434,7 +637,7 @@ fn loop_alerts(calls: &[Classified<'_>], th: &Thresholds) -> Vec<LoopAlert> {
     // Per session: the trailing A, B, A, B run of failures, as (index into calls, time).
     let mut alternations: HashMap<&SessionKey, Vec<(usize, u64)>> = HashMap::new();
     for (i, c) in calls.iter().enumerate() {
-        let t = c.call.ended_ms.unwrap_or(c.call.started_ms);
+        let t = c.at_ms();
         let run = alternations.entry(&c.call.session).or_default();
         match c.outcome {
             Outcome::Success => {
@@ -502,10 +705,17 @@ fn loop_alerts(calls: &[Classified<'_>], th: &Thresholds) -> Vec<LoopAlert> {
         else {
             continue;
         };
+        // Whichever side the run starts with, the same pair keeps its key and label.
+        let (mut a, mut b) = (&calls[a], &calls[b]);
+        if a.loop_key > b.loop_key {
+            std::mem::swap(&mut a, &mut b);
+        }
         let mut h = DefaultHasher::new();
-        calls[a].loop_key.hash(&mut h);
-        calls[b].loop_key.hash(&mut h);
-        let label = format!("{} / {}", calls[a].label, calls[b].label);
+        a.loop_key.hash(&mut h);
+        b.loop_key.hash(&mut h);
+        let mut labels = [a.label.as_str(), b.label.as_str()];
+        labels.sort_unstable();
+        let label = labels.join(" / ");
         alerts.push(LoopAlert {
             key: h.finish(),
             label: clip_str(&label, MAX_LABEL_CHARS).to_string(),
@@ -518,22 +728,36 @@ fn loop_alerts(calls: &[Classified<'_>], th: &Thresholds) -> Vec<LoopAlert> {
     alerts
 }
 
-/// One pass over the event log: `Level::Error` statuses (as problems) and edit reverts (as
-/// alerts). `failing` holds the (session, id) of the calls that count as failures.
-fn scan_events(
-    model: &Model,
+/// What [`scan_events`] found.
+struct EventScan<'m> {
+    /// `Level::Error` statuses as problems.
+    statuses: Vec<Problem>,
+    /// Revert loops, with their session.
+    reverts: Vec<(&'m SessionKey, LoopAlert)>,
+    /// Newest event time of the kept sessions.
+    latest_ms: u64,
+}
+
+/// One pass over the event log: `Level::Error` statuses (as problems, resolved by a later
+/// `Level::Success` status of the same session), edit reverts (as alerts) and the newest event
+/// time. `failing` holds the (session, id) of the calls that count as failures.
+fn scan_events<'m>(
+    model: &'m Model,
     keep: &dyn Fn(&SessionKey) -> bool,
     failing: &HashSet<(&SessionKey, &str)>,
     th: &Thresholds,
-) -> (Vec<Problem>, Vec<LoopAlert>) {
-    let mut statuses = Vec::new();
+) -> EventScan<'m> {
+    let mut statuses: Vec<(usize, Problem)> = Vec::new();
+    let mut last_success: HashMap<&SessionKey, usize> = HashMap::new();
+    let mut latest_ms = 0;
     let mut failures: HashMap<&SessionKey, u32> = HashMap::new();
     let mut edits: HashMap<(&SessionKey, String), Vec<PastEdit>> = HashMap::new();
-    let mut reverts: HashMap<u64, LoopAlert> = HashMap::new();
-    for ev in model.events() {
+    let mut reverts: HashMap<u64, (&SessionKey, LoopAlert)> = HashMap::new();
+    for (i, ev) in model.events().iter().enumerate() {
         if matches!(ev.kind, EventKind::Reset) {
             // The model dropped its derived state here; so do we.
             statuses.clear();
+            last_success.clear();
             failures.clear();
             edits.clear();
             reverts.clear();
@@ -542,20 +766,30 @@ fn scan_events(
         if !keep(&ev.session) {
             continue;
         }
+        latest_ms = latest_ms.max(ev.ts_ms);
         match &ev.kind {
             EventKind::Status {
                 text,
                 level: Level::Error,
             } => {
                 let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-                statuses.push(Problem {
-                    tool_id: String::new(),
-                    session: ev.session.clone(),
-                    at_ms: ev.ts_ms,
-                    title: clip_str(line.unwrap_or("error"), MAX_LABEL_CHARS).to_string(),
-                    cause: None,
-                    resolved: false,
-                });
+                statuses.push((
+                    i,
+                    Problem {
+                        tool_id: String::new(),
+                        session: ev.session.clone(),
+                        at_ms: ev.ts_ms,
+                        title: clip_str(line.unwrap_or("error"), MAX_LABEL_CHARS).to_string(),
+                        cause: None,
+                        resolved: false,
+                    },
+                ));
+            }
+            EventKind::Status {
+                level: Level::Success,
+                ..
+            } => {
+                last_success.insert(&ev.session, i);
             }
             EventKind::ToolEnd { id, ok: false, .. }
                 if failing.contains(&(&ev.session, id.as_str())) =>
@@ -582,20 +816,23 @@ fn scan_events(
                     let alert_key = h.finish();
                     match reverts.entry(alert_key) {
                         Entry::Occupied(mut o) => {
-                            let a = o.get_mut();
+                            let a = &mut o.get_mut().1;
                             a.count = a.count.saturating_add(1);
                             a.last_ms = ev.ts_ms;
                         }
                         Entry::Vacant(v) => {
                             let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                            v.insert(LoopAlert {
-                                key: alert_key,
-                                label: clip_str(name, MAX_LABEL_CHARS).to_string(),
-                                count: 1,
-                                first_ms,
-                                last_ms: ev.ts_ms,
-                                kind: LoopKind::Revert,
-                            });
+                            v.insert((
+                                &ev.session,
+                                LoopAlert {
+                                    key: alert_key,
+                                    label: clip_str(name, MAX_LABEL_CHARS).to_string(),
+                                    count: 1,
+                                    first_ms,
+                                    last_ms: ev.ts_ms,
+                                    kind: LoopKind::Revert,
+                                },
+                            ));
                         }
                     }
                 }
@@ -612,7 +849,18 @@ fn scan_events(
             _ => {}
         }
     }
-    (statuses, reverts.into_values().collect())
+    let statuses = statuses
+        .into_iter()
+        .map(|(i, mut p)| {
+            p.resolved = last_success.get(&p.session).is_some_and(|&s| s > i);
+            p
+        })
+        .collect();
+    EventScan {
+        statuses,
+        reverts: reverts.into_values().collect(),
+        latest_ms,
+    }
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -659,6 +907,26 @@ mod tests {
 
     /// A finished Bash call with its terminal entry.
     fn bash(m: &mut Model, id: &str, ts: u64, cmd: &str, exit: i32, interrupted: bool) {
+        let stderr = if exit == 0 {
+            String::new()
+        } else {
+            format!("Exit code {exit}\nnpm ERR! Test failed.  See above for more details.")
+        };
+        bash_output(m, id, ts, cmd, exit, interrupted, String::new(), stderr);
+    }
+
+    /// A finished Bash call with the given output.
+    #[allow(clippy::too_many_arguments)]
+    fn bash_output(
+        m: &mut Model,
+        id: &str,
+        ts: u64,
+        cmd: &str,
+        exit: i32,
+        interrupted: bool,
+        stdout: String,
+        stderr: String,
+    ) {
         push(
             m,
             ts,
@@ -678,17 +946,12 @@ mod tests {
                 description: None,
             },
         );
-        let stderr = if exit == 0 {
-            String::new()
-        } else {
-            format!("Exit code {exit}\nnpm ERR! Test failed.  See above for more details.")
-        };
         push(
             m,
             ts + 10,
             EventKind::CommandOutput {
                 id: id.into(),
-                stdout: String::new(),
+                stdout,
                 stderr,
                 exit_code: Some(exit),
                 interrupted,
@@ -754,19 +1017,20 @@ mod tests {
     #[test]
     fn grep_exit_1_is_not_a_problem() {
         let mut m = Model::default();
+        bash(&mut m, "t1", 1_000, "cd src && grep -rn needle .", 1, false);
+        bash(&mut m, "t2", 2_000, "git diff --exit-code", 1, false);
         bash(
             &mut m,
-            "t1",
-            1_000,
-            "grep -rn needle src | head -5",
+            "t3",
+            2_500,
+            "cargo tree 2>&1 | grep serde",
             1,
             false,
         );
-        bash(&mut m, "t2", 2_000, "git diff --exit-code", 1, false);
         let idx = index(&m);
         assert!(idx.problems().is_empty());
         // Exit 2 of grep is a real error.
-        bash(&mut m, "t3", 3_000, "grep -rn needle missing/", 2, false);
+        bash(&mut m, "t4", 3_000, "grep -rn needle missing/", 2, false);
         assert_eq!(index(&m).problems().len(), 1);
     }
 
@@ -869,11 +1133,36 @@ mod tests {
         let alert = idx.active_loop().expect("loop");
         assert_eq!(alert.kind, LoopKind::Alternate);
         assert_eq!(alert.count, 2);
-        assert_eq!(alert.label, "npm test / npm run build");
+        assert_eq!(alert.label, "npm run build / npm test");
         assert_eq!((alert.first_ms, alert.last_ms), (1_010, 4_010));
         // A success of one side ends it.
         bash(&mut m, "b3", 5_000, "npm run build", 0, false);
         assert!(index(&m).active_loop().is_none());
+    }
+
+    #[test]
+    fn alternation_identity_does_not_depend_on_the_side_it_starts_with() {
+        let run = |first: &str, second: &str| {
+            let mut m = Model::default();
+            for i in 0..2u64 {
+                bash(&mut m, &format!("a{i}"), 1_000 + i * 2_000, first, 1, false);
+                bash(
+                    &mut m,
+                    &format!("b{i}"),
+                    2_000 + i * 2_000,
+                    second,
+                    1,
+                    false,
+                );
+            }
+            let alert = index(&m).active_loop().cloned().expect("loop");
+            assert_eq!(alert.kind, LoopKind::Alternate);
+            (alert.key, alert.label)
+        };
+        assert_eq!(
+            run("npm test", "npm run build"),
+            run("npm run build", "npm test")
+        );
     }
 
     #[test]
@@ -927,6 +1216,22 @@ mod tests {
     }
 
     #[test]
+    fn revert_loop_ends_when_the_failure_is_fixed() {
+        let mut m = Model::default();
+        edit(&mut m, "e1", 1_000, "src/a.ts", "x=1", "x=2");
+        bash(&mut m, "t1", 2_000, "npm test", 1, false);
+        edit(&mut m, "e2", 3_000, "src/a.ts", "x=2", "x=1");
+        assert_eq!(
+            index(&m).active_loop().map(|a| a.kind),
+            Some(LoopKind::Revert)
+        );
+        bash(&mut m, "t2", 4_000, "npm test", 0, false);
+        let idx = index(&m);
+        assert_eq!(idx.unresolved().count(), 0);
+        assert!(idx.active_loop().is_none());
+    }
+
+    #[test]
     fn repetition_alone_never_alerts() {
         let mut m = Model::default();
         for i in 0..3u64 {
@@ -957,6 +1262,28 @@ mod tests {
                 false,
             );
         }
+        // Measured against the wall clock, the loop expires while nothing happens.
+        let idx = index(&m);
+        assert!(idx.active_loop().is_some());
+        assert!(idx.active_loop_at(4_000).is_some());
+        assert!(idx.active_loop_at(3_010 + 15 * 60 * 1000 + 1).is_none());
+
+        // Another session's later events do not make this session's loop stale...
+        m.push(Event::new(
+            60 * 60 * 1000,
+            Origin::ClaudeCode,
+            SessionKey::new("other"),
+            EventKind::Status {
+                text: "busy".into(),
+                level: Level::Info,
+            },
+        ));
+        let mut filtered = ProblemIndex::new();
+        let key = SessionKey::new(S);
+        filtered.update(&m, Some(&key), &Thresholds::default());
+        assert!(filtered.active_loop().is_some());
+        // ...but without a filter, the newest event is an hour after the loop.
+        assert!(index(&m).active_loop().is_none());
         bash(&mut m, "later", 60 * 60 * 1000, "ls", 0, false);
         assert!(index(&m).active_loop().is_none());
     }
@@ -989,6 +1316,20 @@ mod tests {
         // A filter change recomputes.
         assert!(filtered.update(&m, None, &Thresholds::default()));
         assert_eq!(filtered.problems().len(), 2);
+
+        // A later success status of the same session resolves the error status.
+        m.push(Event::new(
+            3_000,
+            Origin::McpClient,
+            SessionKey::new("other"),
+            EventKind::Status {
+                text: "Rendered".into(),
+                level: Level::Success,
+            },
+        ));
+        let idx = index(&m);
+        assert!(idx.problems()[1].resolved);
+        assert!(!idx.problems()[0].resolved);
     }
 
     #[test]
@@ -1031,8 +1372,25 @@ mod tests {
         assert!(!expected_nonzero("diff a b", Some(2)));
         assert!(!expected_nonzero("npm test", Some(1)));
         assert!(!expected_nonzero("git diff", Some(1)));
-        assert!(!expected_nonzero("cat f | grep x", Some(1)));
         assert!(!expected_nonzero("grep x f", None));
+        // The status is the last command's: of the pipeline, and of the `&&` / `;` list.
+        assert!(expected_nonzero("cat f | grep x", Some(1)));
+        assert!(expected_nonzero("cargo tree 2>&1 | grep serde", Some(1)));
+        assert!(expected_nonzero("cd /repo && grep -rn foo src", Some(1)));
+        assert!(expected_nonzero("npm run build; rg 'a|b' src", Some(1)));
+        assert!(expected_nonzero("LC_ALL=C grep x f", Some(1)));
+        assert!(!expected_nonzero("grep x f | wc -l", Some(1)));
+        assert!(!expected_nonzero("grep x f; npm test", Some(1)));
+        assert!(!expected_nonzero("grep x f || npm test", Some(1)));
+        assert!(!expected_nonzero("echo 'a && grep'", Some(1)));
+        // git's global options come before the subcommand.
+        assert!(expected_nonzero("git --no-pager diff --exit-code", Some(1)));
+        assert!(expected_nonzero("git -C dir diff --quiet", Some(1)));
+        assert!(expected_nonzero(
+            "git -c core.pager=cat diff --quiet",
+            Some(1)
+        ));
+        assert!(!expected_nonzero("git -C dir status", Some(1)));
     }
 
     #[test]
@@ -1050,12 +1408,24 @@ mod tests {
                     &format!("a{i}"),
                     &format!("a{}", i + 1),
                 );
+            } else if i % 4 == 1 {
+                // Failing runs with full-size output and no error marker in it.
+                let out = format!("{}\n", "running test ... ok ".repeat(40)).repeat(80);
+                let cmd = format!("npm run check{}", i % 5);
+                bash_output(&mut m, &id, ts, &cmd, 1, false, out.clone(), out);
             } else {
                 let cmd = format!("cargo test -p crate{}", i % 5);
                 bash(&mut m, &id, ts, &cmd, i32::from(i % 4 == 0), false);
             }
         }
         assert_eq!(m.tool_calls().len(), 2_000);
+        assert!(
+            m.terminal()
+                .iter()
+                .filter(|t| t.stdout.len() >= 60 * 1024)
+                .count()
+                >= 40
+        );
         let th = Thresholds::default();
         let mut idx = ProblemIndex::new();
         let start = std::time::Instant::now();
@@ -1067,8 +1437,12 @@ mod tests {
         // Same last_seq and filter: no work.
         assert!(!idx.update(&m, None, &th));
         assert_eq!(idx.revision(), 1);
+        // A new event recomputes, reusing the causes already worked out.
         bash(&mut m, "more", 10_000_000, "ls", 0, false);
+        let start = std::time::Instant::now();
         assert!(idx.update(&m, None, &th));
+        let took = start.elapsed();
+        assert!(took.as_millis() < 50, "second update took {took:?}");
         assert_eq!(idx.revision(), 2);
     }
 }

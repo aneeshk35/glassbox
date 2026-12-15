@@ -12,7 +12,8 @@
 //!   per test binary, plus doc tests).
 //! * jest: `Tests:       1 failed, 1 skipped, 3 passed, 5 total`.
 //! * vitest: `Tests  1 failed | 4 passed (5)`.
-//! * pytest: `===== 1 failed, 2 passed, 1 skipped in 0.12s =====`.
+//! * pytest: `===== 1 failed, 2 passed, 1 skipped in 0.12s =====`, or the same counts on a bare
+//!   line (`1 failed, 2 passed in 0.12s`) as `pytest -q` prints them.
 //! * TAP (e.g. `node --test`): both `# pass N` and `# fail M` are required.
 //!
 //! Go's `ok` / `FAIL` package lines carry no counts, so Go output is never parsed.
@@ -90,7 +91,7 @@ pub fn parse(stdout: &str, stderr: &str) -> Option<TestSummary> {
             && starts_with_digit(rest)
         {
             vitest = Some(rest);
-        } else if is_pytest_candidate(line) {
+        } else if is_pytest_candidate(line) || is_pytest_quiet_summary(line) {
             pytest = Some(line);
         } else if let Some(rest) = line.strip_prefix("# ") {
             tap.line(rest);
@@ -264,6 +265,16 @@ fn is_pytest_candidate(line: &str) -> bool {
         && pytest_inner(line)
             .and_then(|inner| inner.rsplit_once(" in "))
             .is_some_and(|(_, duration)| is_pytest_duration(duration))
+}
+
+/// A `pytest -q` summary: `1 failed, 2 passed in 0.12s` with no `=` rules. Unlike the ruled form,
+/// a bare look-alike that does not parse is ignored rather than ambiguous, as it is likely prose.
+fn is_pytest_quiet_summary(line: &str) -> bool {
+    starts_with_digit(line)
+        && line
+            .rsplit_once(" in ")
+            .is_some_and(|(_, duration)| is_pytest_duration(duration))
+        && parse_pytest(line).is_some()
 }
 
 /// The text between the `=` rules, if non-empty.
@@ -508,6 +519,14 @@ FAILED tests/test_a.py::test_b - assert 1 == 2
         let skip = "========= 4 passed, 2 skipped in 65.32s (0:01:05) =========\n";
         assert_eq!(parse(skip, ""), Some(summary("pytest", 4, 0, 2)));
         assert_eq!(parse("=== no tests ran in 0.01s ===\n", ""), None);
+        // `pytest -q` prints the counts without rules.
+        let quiet = "..F.s                                                                    [100%]\n\
+                     FAILED tests/test_a.py::test_b - assert 1 == 2\n\
+                     1 failed, 3 passed, 1 skipped in 0.12s\n";
+        assert_eq!(parse(quiet, ""), Some(summary("pytest", 3, 1, 1)));
+        // A bare look-alike that is not a pytest summary is ignored.
+        let prose = "test result: ok. 2 passed; 0 failed; 0 ignored\n3 files copied in 0.20s\n";
+        assert_eq!(parse(prose, ""), Some(summary("cargo", 2, 0, 0)));
     }
 
     #[test]
