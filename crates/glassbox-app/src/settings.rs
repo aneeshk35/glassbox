@@ -251,6 +251,9 @@ pub struct Settings {
     pub hud_expanded_on_hover: bool,
     /// The very-wide-screen zoom hint was offered once (it is never offered again).
     pub zoom_hint_shown: bool,
+    /// Width of the inspector docked on the right, [`Settings::MIN_INSPECTOR_W`] ..=
+    /// [`Settings::MAX_INSPECTOR_W`] points.
+    pub inspector_w: f32,
 }
 
 impl Default for Settings {
@@ -279,6 +282,7 @@ impl Default for Settings {
             hud_corner: Corner::TopRight,
             hud_expanded_on_hover: true,
             zoom_hint_shown: false,
+            inspector_w: 400.0,
         }
     }
 }
@@ -293,6 +297,10 @@ impl Settings {
     pub const MAX_UI_SCALE: f32 = 1.6;
     /// Longest "flash when done after" threshold (one hour).
     pub const MAX_FLASH_DONE_AFTER_S: u32 = 3600;
+    /// Narrowest docked inspector.
+    pub const MIN_INSPECTOR_W: f32 = 360.0;
+    /// Widest docked inspector.
+    pub const MAX_INSPECTOR_W: f32 = 480.0;
 
     /// Clamps values loaded from disk into their valid ranges.
     pub fn sanitized(mut self) -> Self {
@@ -303,7 +311,18 @@ impl Settings {
         };
         self.ui_scale = Self::clamp_ui_scale(self.ui_scale);
         self.flash_done_after_s = self.flash_done_after_s.min(Self::MAX_FLASH_DONE_AFTER_S);
+        self.inspector_w = Self::clamp_inspector_w(self.inspector_w);
         self
+    }
+
+    /// `w` clamped to the docked inspector's width range (non-finite values reset to the
+    /// default).
+    pub fn clamp_inspector_w(w: f32) -> f32 {
+        if w.is_finite() {
+            w.clamp(Self::MIN_INSPECTOR_W, Self::MAX_INSPECTOR_W)
+        } else {
+            Settings::default().inspector_w
+        }
     }
 
     /// `scale` clamped to the supported zoom range (non-finite values reset to 1.0).
@@ -441,6 +460,7 @@ mod tests {
             hud_corner: Corner::BottomLeft,
             hud_expanded_on_hover: false,
             zoom_hint_shown: true,
+            inspector_w: 420.0,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
