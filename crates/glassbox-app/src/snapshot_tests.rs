@@ -3341,3 +3341,268 @@ fn alert_and_hud_settings_are_editable() {
     );
     assert!(!h.state().test_hud_free(), "picking a corner docks the HUD");
 }
+
+/// Sends one `scene_apply` batch as the GlassBox MCP server would, stamped now.
+fn send_scene(h: &Harness<'static, GlassBoxApp>, ops: serde_json::Value) {
+    use glassbox_core::protocol::{Envelope, Source};
+    let env = Envelope::new(
+        Source::Demo,
+        serde_json::json!({"tool": "scene_apply", "arguments": {"ops": ops}}),
+    );
+    h.state().test_send(env);
+}
+
+/// Shows the 3D scene panel (picks its tab where it shares a slot).
+fn focus_scene(h: &mut Harness<'static, GlassBoxApp>) {
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::FocusPanel(glassbox_core::layout::PanelId::Viewport),
+    );
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// The scene stage mid-way through the demo city: a caption names the batch that just landed,
+/// after the narration that introduced it, and fits every window shape. Five seconds after the
+/// batch the caption is gone and the stage asks for no frames (neither the caption's fade nor the
+/// viewport's build-out); a minute later the whole app is idle.
+#[test]
+fn scene_stage_captions_the_city_build() {
+    use crate::motion::Class;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let mut steps = demo_steps(Scenario::City);
+    let third = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.envelope.payload["tool"] == "scene_apply")
+        .nth(2)
+        .map(|(i, _)| i)
+        .expect("the city has three batches");
+    steps.truncate(third + 1);
+    for step in steps {
+        h.state().test_send(step.envelope);
+        if step.delay_ms > 200 {
+            wait_ingest(&mut h);
+            h.step();
+        }
+    }
+    wait_ingest(&mut h);
+    focus_scene(&mut h);
+    // Let the build-out settle; the caption holds for four seconds.
+    h.state_mut().test_skip_time(Duration::from_millis(1500));
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "scene_caption_desktop_1440x900");
+    let caption = "Adding the financial district \u{b7} Built +14 \u{b7} 35 objects";
+    assert!(
+        h.query_by_label(caption).is_some(),
+        "the caption names the batch after its narration"
+    );
+    for name in [
+        "side_strip_360x900",
+        "tiny_320x240",
+        "small_800x500",
+        "4k_hidpi_3840x2160_x2",
+    ] {
+        resize(&mut h, shape(name));
+        focus_scene(&mut h);
+        save(&mut h, &format!("scene_caption_{name}"));
+        if let Some(node) = h.query_by_label(caption) {
+            let r = node.rect();
+            assert!(
+                h.ctx.content_rect().contains_rect(r),
+                "{name}: caption at {r:?}"
+            );
+        }
+    }
+    resize(&mut h, shape("desktop_1440x900"));
+    focus_scene(&mut h);
+
+    // Five seconds after the batch: no caption, and nothing on the stage wants a frame.
+    h.state_mut().test_skip_time(Duration::from_secs(5));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.query_by_label(caption).is_none(), "the caption expired");
+    let pending = h.state().test_pending_frame();
+    assert!(
+        pending.is_none_or(|(_, class)| !matches!(class, Class::Afterglow | Class::Arrival)),
+        "the stage still wants frames: {pending:?}"
+    );
+    save(&mut h, "scene_caption_expired_desktop_1440x900");
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
+    loop {
+        h.step();
+        let pending = h.state().test_pending_frame();
+        if pending.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still wants frames after the build: {pending:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // HUD tiers draw no 3D view and no stage.
+    enter_hud(&mut h);
+    save(&mut h, "scene_stage_hud_capsule");
+    hover_expand(&mut h);
+    save(&mut h, "scene_stage_hud_expanded");
+}
+
+/// Hostile scene content: a 900-instance array with a long non-Latin id, and ops that are
+/// skipped (an over-long id, unknown ids, unknown colours). The stage shows a persistent warning
+/// chip listing them in its tooltip until the next batch, at every window shape. Moving the
+/// camera offers Fit in the panel bar; Fit puts the camera back and hides itself.
+#[test]
+fn scene_stage_flags_skipped_ops() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    h.ctx
+        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    let long_id = "建筑_🚀_".repeat(10);
+    send_scene(
+        &h,
+        json!([
+            {"op": "array", "id": long_id, "shape": {"kind": "box", "size": [1, 1, 1]},
+             "count": [30, 1, 30], "spacing": [1.6, 0, 1.6], "origin": [-24, 0, -24],
+             "heights": [1, 3, 2, 6, 4, 9, 2], "colors": ["#ff8f40", "not-a-colour", "#5caaff"]},
+            {"op": "add", "id": "x".repeat(300), "shape": {"kind": "box", "size": [1, 1, 1]}},
+            {"op": "update", "id": "ghost", "color": "red"},
+            {"op": "remove", "ids": ["phantom"]},
+            {"op": "select", "ids": ["nobody"]},
+            {"op": "add", "id": "tower", "shape": {"kind": "box", "size": [3, 30, 3]},
+             "position": [0, 0, 30], "color": "definitely-not-a-colour"}
+        ]),
+    );
+    wait_ingest(&mut h);
+    focus_scene(&mut h);
+    // Let the build-out finish; the caption holds for four seconds.
+    h.state_mut().test_skip_time(Duration::from_secs(3));
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "scene_skipped_desktop_1440x900");
+    let chip = h
+        .query_by_label_contains("ops skipped")
+        .and_then(|n| {
+            let node = n.accesskit_node();
+            node.label().or_else(|| node.value())
+        })
+        .expect("the warning chip shows");
+    let errors: usize = chip
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    assert!(errors >= 4, "the batch reported its skipped ops: {chip}");
+    h.get_by_label(&chip).hover();
+    // Tooltips wait for the pointer to rest.
+    for _ in 0..30 {
+        h.step();
+    }
+    save(&mut h, "scene_skipped_tooltip_desktop_1440x900");
+    assert!(
+        h.query_by_label_contains("update: unknown id 'ghost'")
+            .is_some(),
+        "the tooltip lists the skipped ops"
+    );
+    h.event(egui::Event::PointerGone);
+    h.step();
+
+    // Orbit: Fit appears in the bar; Fit puts the camera back and goes away.
+    let fit = "Fit the scene in view";
+    assert!(
+        h.query_by_label(fit).is_none(),
+        "no Fit before the camera moved"
+    );
+    let stage = h.get_by_label(&chip).rect();
+    let from = stage.min + vec2(260.0, 200.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    for i in 1..=6u8 {
+        h.event(egui::Event::PointerMoved(
+            from + vec2(20.0, 6.0) * f32::from(i),
+        ));
+        h.step();
+    }
+    h.event(button(from + vec2(120.0, 36.0), false));
+    h.step();
+    h.event(egui::Event::PointerGone);
+    h.step();
+    assert!(
+        h.query_by_label(fit).is_some(),
+        "moving the camera offers Fit"
+    );
+    save(&mut h, "scene_fit_offered_desktop_1440x900");
+    h.get_by_label(fit).click();
+    for _ in 0..40 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label(fit).is_none(),
+        "Fit hides itself once used"
+    );
+
+    for name in [
+        "side_strip_360x900",
+        "tiny_320x240",
+        "minimal_120x80",
+        "4k_hidpi_3840x2160_x2",
+    ] {
+        resize(&mut h, shape(name));
+        focus_scene(&mut h);
+        save(&mut h, &format!("scene_skipped_{name}"));
+        if let Some(node) = h.query_by_label(&chip) {
+            let r = node.rect();
+            assert!(
+                h.ctx.content_rect().contains_rect(r),
+                "{name}: chip at {r:?}"
+            );
+        }
+    }
+    resize(&mut h, shape("desktop_1440x900"));
+    focus_scene(&mut h);
+    enter_hud(&mut h);
+    save(&mut h, "scene_skipped_hud_capsule");
+    h.state_mut().test_set_hud(false);
+    for _ in 0..8 {
+        h.step();
+    }
+
+    // The next clean batch clears the warning.
+    send_scene(
+        &h,
+        json!([{"op": "update", "id": "tower", "color": "#3fcf8e"}]),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label_contains("skipped").is_none(),
+        "a clean batch clears the warning"
+    );
+    save(&mut h, "scene_skipped_cleared_desktop_1440x900");
+}
