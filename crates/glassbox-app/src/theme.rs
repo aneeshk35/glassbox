@@ -8,8 +8,7 @@
 //! Type: the system UI font (Segoe UI Variable, SF, Inter/Cantarell/Noto) in three weights and
 //! the system monospace font, read once at startup; egui's bundled fonts are the fallback.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use egui::epaint::text::VariationCoords;
 use egui::text::{LayoutJob, TextFormat};
@@ -285,66 +284,117 @@ pub use icons::regular as icon;
 // ---------------------------------------------------------------------------------------------
 // Fonts
 
-/// A font file read once and shared by every face cut from it.
-struct FontFile {
-    path: PathBuf,
-    blob: egui::epaint::text::Blob,
-    /// Range of the `wght` axis, if the font is variable in weight.
-    wght: Option<(f32, f32)>,
+/// Inter 4.1 (variable, `wght` 100-900), SIL Open Font License 1.1: `assets/fonts/Inter-OFL.txt`.
+static INTER: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
+/// JetBrains Mono 2.304 (variable, `wght` 100-800), SIL Open Font License 1.1:
+/// `assets/fonts/JetBrainsMono-OFL.txt`.
+static JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf");
+
+/// The bundled fonts with their Private Use Area mappings removed (see [`strip_private_use`]),
+/// made once per process and shared by every face.
+static INTER_BLOB: LazyLock<egui::epaint::text::Blob> =
+    LazyLock::new(|| Arc::new(strip_private_use(INTER)));
+static JETBRAINS_MONO_BLOB: LazyLock<egui::epaint::text::Blob> =
+    LazyLock::new(|| Arc::new(strip_private_use(JETBRAINS_MONO)));
+
+/// A face of a bundled variable font at `weight`. Every face shares the same bytes.
+fn bundled_face(blob: &egui::epaint::text::Blob, weight: f32) -> FontData {
+    let mut data = FontData::from_blob(Arc::clone(blob), 0);
+    data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
+    data
 }
 
-impl FontFile {
-    /// Reads and validates a font file. `None` if it is missing or not a usable text font (egui
-    /// would panic on a font it cannot parse, so nothing unchecked reaches it).
-    fn read(path: &Path) -> Option<FontFile> {
-        use skrifa::MetadataProvider as _;
-        let bytes = std::fs::read(path).ok()?;
-        let font = match skrifa::FontRef::from_index(&bytes, 0) {
-            Ok(font) => font,
-            Err(e) => {
-                log::warn!("ignoring unreadable font {}: {e}", path.display());
-                return None;
-            }
-        };
-        // A text font maps basic Latin; anything else is not a UI font.
-        let charmap = font.charmap();
-        charmap.map('a')?;
-        // System fonts sit ahead of the icon font in every chain, so one that maps an icon's
-        // code point would replace that icon with its own glyph.
-        if let Some(cp) = icon_codepoints()
-            .iter()
-            .find(|cp| charmap.map(**cp).is_some())
-        {
-            log::warn!(
-                "ignoring font {}: it maps U+{cp:04X}, which the UI uses for an icon",
-                path.display()
+/// Private Use Area ranges: the BMP area and supplementary planes 15-16.
+const PRIVATE_USE: [(u32, u32); 2] = [(0xE000, 0xF8FF), (0xF_0000, 0x10_FFFF)];
+
+/// A copy of `font` whose format-12 character maps no longer map Private Use Area code points.
+///
+/// The Phosphor icons live in the Private Use Area, and the text fonts sit ahead of them in every
+/// family (they cannot go behind: the icon subset maps a-z to blank glyphs). Inter has glyphs of
+/// its own at some of the icons' code points, which would otherwise replace those icons. Text
+/// never uses these code points. Format 12 is the subtable font readers prefer when present; the
+/// bundled fonts have one (checked by a test). Anything unexpected leaves the font unchanged.
+fn strip_private_use(font: &[u8]) -> Vec<u8> {
+    let mut out = font.to_vec();
+    if strip_private_use_in_place(&mut out).is_none() {
+        log::warn!("could not read a bundled font's character map; leaving it unchanged");
+        return font.to_vec();
+    }
+    out
+}
+
+fn strip_private_use_in_place(font: &mut [u8]) -> Option<()> {
+    fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    }
+    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    }
+    let tables = usize::from(u16_at(font, 4)?);
+    let cmap = (0..tables)
+        .map(|i| 12 + 16 * i)
+        .find(|rec| font.get(*rec..rec + 4) == Some(b"cmap".as_slice()))
+        .and_then(|rec| u32_at(font, rec + 8))? as usize;
+    let records = usize::from(u16_at(font, cmap + 2)?);
+    for r in 0..records {
+        let sub = cmap + u32_at(font, cmap + 4 + 8 * r + 4)? as usize;
+        if u16_at(font, sub)? != 12 {
+            continue;
+        }
+        let count = u32_at(font, sub + 12)? as usize;
+        let mut groups = Vec::with_capacity(count);
+        for g in 0..count {
+            let at = sub + 16 + 12 * g;
+            let (start, end, glyph) = (
+                u32_at(font, at)?,
+                u32_at(font, at + 4)?,
+                u32_at(font, at + 8)?,
             );
+            // Keep the parts of each group outside the Private Use ranges.
+            let mut pieces = vec![(start, end, glyph)];
+            for (lo, hi) in PRIVATE_USE {
+                pieces = pieces
+                    .into_iter()
+                    .flat_map(|(s, e, g)| {
+                        let mut kept = Vec::new();
+                        if e < lo || s > hi {
+                            kept.push((s, e, g));
+                        } else {
+                            if s < lo {
+                                kept.push((s, lo - 1, g));
+                            }
+                            if e > hi {
+                                kept.push((hi + 1, e, g + (hi + 1 - s)));
+                            }
+                        }
+                        kept
+                    })
+                    .collect();
+            }
+            groups.extend(pieces);
+        }
+        // Rewritten in place, so it must not grow (a group split around a range would).
+        if groups.len() > count {
             return None;
         }
-        log::debug!("read font {} ({} KB)", path.display(), bytes.len() / 1024);
-        let wght = font
-            .axes()
-            .get_by_tag(skrifa::Tag::new(b"wght"))
-            .map(|a| (a.min_value(), a.max_value()));
-        Some(FontFile {
-            path: path.to_owned(),
-            blob: Arc::new(bytes),
-            wght,
-        })
-    }
-
-    /// A face of this file at `weight` (ignored by static fonts). Shares the bytes.
-    fn face(&self, weight: f32) -> FontData {
-        let mut data = FontData::from_blob(Arc::clone(&self.blob), 0);
-        if let Some((lo, hi)) = self.wght {
-            data.tweak.coords = VariationCoords::new([(b"wght", weight.clamp(lo, hi))]);
+        for (i, (start, end, glyph)) in groups.iter().enumerate() {
+            let at = sub + 16 + 12 * i;
+            font.get_mut(at..at + 12)?.copy_from_slice(
+                &[start.to_be_bytes(), end.to_be_bytes(), glyph.to_be_bytes()].concat(),
+            );
         }
-        data
+        let n = u32::try_from(groups.len()).ok()?;
+        font.get_mut(sub + 12..sub + 16)?
+            .copy_from_slice(&n.to_be_bytes());
+        font.get_mut(sub + 4..sub + 8)?
+            .copy_from_slice(&(16 + 12 * n).to_be_bytes());
     }
+    Some(())
 }
 
 /// Code points of the embedded icons (Phosphor uses the Private Use Area; its blank ASCII
 /// ligature glyphs are left out).
+#[cfg(test)]
 fn icon_codepoints() -> &'static [u32] {
     static CODEPOINTS: LazyLock<Vec<u32>> = LazyLock::new(|| {
         use skrifa::MetadataProvider as _;
@@ -362,141 +412,10 @@ fn icon_codepoints() -> &'static [u32] {
     &CODEPOINTS
 }
 
-/// Where to look for the system UI font: one variable file, or a regular and a bold file.
-enum UiCandidate {
-    Variable(PathBuf),
-    Static { regular: PathBuf, bold: PathBuf },
-}
-
-/// The system fonts GlassBox uses, read once per process.
-struct SystemFonts {
-    /// Regular (400), Medium (500) and SemiBold (600) faces of the UI font.
-    ui: Option<[FontData; 3]>,
-    /// The monospace face (400).
-    mono: Option<FontData>,
-}
-
-impl SystemFonts {
-    fn get() -> &'static SystemFonts {
-        static FONTS: OnceLock<SystemFonts> = OnceLock::new();
-        FONTS.get_or_init(SystemFonts::load)
-    }
-
-    fn load() -> SystemFonts {
-        let (ui_paths, mono_paths) = font_candidates();
-        let ui = ui_paths.iter().find_map(|c| match c {
-            UiCandidate::Variable(path) => {
-                let f = FontFile::read(path)?;
-                log::info!(
-                    "UI font: {} ({})",
-                    f.path.display(),
-                    if f.wght.is_some() {
-                        "variable, wght 400/500/600"
-                    } else {
-                        "single weight"
-                    }
-                );
-                Some([f.face(400.0), f.face(500.0), f.face(600.0)])
-            }
-            UiCandidate::Static { regular, bold } => {
-                let r = FontFile::read(regular)?;
-                let b = FontFile::read(bold);
-                let b = b.as_ref().unwrap_or(&r);
-                log::info!(
-                    "UI font: {} (400) + {} (500/600)",
-                    r.path.display(),
-                    b.path.display()
-                );
-                Some([r.face(400.0), b.face(600.0), b.face(600.0)])
-            }
-        });
-        let mono = mono_paths.iter().find_map(|p| {
-            let f = FontFile::read(p)?;
-            log::info!("mono font: {}", f.path.display());
-            Some(f.face(400.0))
-        });
-        if ui.is_none() {
-            log::info!("no system UI font found: using egui's bundled fonts");
-        }
-        if mono.is_none() {
-            log::info!("no system monospace font found: using Hack");
-        }
-        SystemFonts { ui, mono }
-    }
-}
-
-/// System font files to try, best first: (UI fonts, monospace fonts).
-fn font_candidates() -> (Vec<UiCandidate>, Vec<PathBuf>) {
-    if cfg!(windows) {
-        let Some(dir) = std::env::var_os("WINDIR")
-            .or_else(|| std::env::var_os("SystemRoot"))
-            .map(|w| PathBuf::from(w).join("Fonts"))
-        else {
-            return (Vec::new(), Vec::new());
-        };
-        (
-            vec![
-                UiCandidate::Variable(dir.join("SegUIVar.ttf")),
-                UiCandidate::Static {
-                    regular: dir.join("segoeui.ttf"),
-                    bold: dir.join("seguisb.ttf"),
-                },
-            ],
-            vec![dir.join("CascadiaMono.ttf"), dir.join("consola.ttf")],
-        )
-    } else if cfg!(target_os = "macos") {
-        (
-            vec![UiCandidate::Variable(
-                "/System/Library/Fonts/SFNS.ttf".into(),
-            )],
-            vec![
-                "/System/Library/Fonts/SFNSMono.ttf".into(),
-                "/System/Library/Fonts/Menlo.ttc".into(),
-            ],
-        )
-    } else {
-        let variable = [
-            "/usr/share/fonts/truetype/inter/InterVariable.ttf",
-            "/usr/share/fonts/inter/InterVariable.ttf",
-            "/usr/share/fonts/opentype/inter/InterVariable.ttf",
-            "/usr/share/fonts/google-inter-fonts/InterVariable.ttf",
-            "/usr/share/fonts/cantarell/Cantarell-VF.otf",
-            "/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf",
-            "/usr/share/fonts/abattis-cantarell-vf-fonts/Cantarell-VF.otf",
-            "/usr/share/fonts/truetype/noto/NotoSans[wdth,wght].ttf",
-            "/usr/share/fonts/noto/NotoSans[wdth,wght].ttf",
-        ];
-        let statics = [
-            ("/usr/share/fonts/truetype/noto", "NotoSans"),
-            ("/usr/share/fonts/noto", "NotoSans"),
-            ("/usr/share/fonts/google-noto", "NotoSans"),
-        ];
-        let ui = variable
-            .iter()
-            .map(|p| UiCandidate::Variable(p.into()))
-            .chain(statics.iter().map(|(dir, name)| UiCandidate::Static {
-                regular: Path::new(dir).join(format!("{name}-Regular.ttf")),
-                bold: Path::new(dir).join(format!("{name}-SemiBold.ttf")),
-            }))
-            .collect();
-        let mono = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-            "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
-            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
-        ]
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-        (ui, mono)
-    }
-}
-
-/// The font set: the system UI font in three weights (Proportional, `medium`, `semibold`) and
-/// the system monospace font, each followed by the phosphor icons, egui's bundled fonts and Hack
-/// so icons, emoji and symbols still render (other scripts come from the system font provider).
-/// A system font that maps any icon code point is skipped, so icons never change shape.
-/// Without system fonts every family uses egui's fonts at the same sizes.
+/// The font set: bundled Inter in three weights (Proportional 400, `medium` 500, `semibold` 600)
+/// and JetBrains Mono (400), each followed by the Phosphor icons, egui's bundled fonts and Hack
+/// so icons, emoji and symbols still render. Other scripts (CJK, Arabic, ...) come from the system
+/// font provider. Bundled rather than system fonts, so text looks the same on every machine.
 pub fn font_definitions() -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
     icons::regular::add_to_fonts(&mut defs);
@@ -514,25 +433,21 @@ pub fn font_definitions() -> egui::FontDefinitions {
         .cloned()
         .unwrap_or_default();
 
-    let sys = SystemFonts::get();
     let mut weights = [prop.clone(), prop.clone(), prop];
-    if let Some(faces) = &sys.ui {
-        for ((chain, face), name) in
-            weights
-                .iter_mut()
-                .zip(faces)
-                .zip(["ui-regular", "ui-medium", "ui-semibold"])
-        {
-            defs.font_data
-                .insert(name.to_owned(), Arc::new(face.clone()));
-            chain.insert(0, name.to_owned());
-        }
-    }
-    if let Some(face) = &sys.mono {
+    for ((chain, weight), name) in weights.iter_mut().zip([400.0, 500.0, 600.0]).zip([
+        "ui-regular",
+        "ui-medium",
+        "ui-semibold",
+    ]) {
         defs.font_data
-            .insert("ui-mono".to_owned(), Arc::new(face.clone()));
-        mono.insert(0, "ui-mono".to_owned());
+            .insert(name.to_owned(), Arc::new(bundled_face(&INTER_BLOB, weight)));
+        chain.insert(0, name.to_owned());
     }
+    defs.font_data.insert(
+        "ui-mono".to_owned(),
+        Arc::new(bundled_face(&JETBRAINS_MONO_BLOB, 400.0)),
+    );
+    mono.insert(0, "ui-mono".to_owned());
     // The icons go right behind each family's text font: ahead of egui's emoji and symbol
     // fonts and Hack (some map Private Use code points too), but never first, because the icon
     // subset maps a-z to blank ligature glyphs.
@@ -1459,7 +1374,8 @@ mod tests {
         }
     }
 
-    /// The system UI font, when present, is registered once and shared by all three weights.
+    /// Every family keeps the icons and Hack as fallbacks, and the three Inter weights are faces of
+    /// one embedded file at different `wght` coordinates.
     #[test]
     fn weights_share_one_font_file() {
         let defs = font_definitions();
@@ -1476,14 +1392,41 @@ mod tests {
                 "{family:?} keeps the icons"
             );
         }
-        if let (Some(r), Some(s)) = (
-            defs.font_data.get("ui-regular"),
-            defs.font_data.get("ui-semibold"),
-        ) {
+        let faces = ["ui-regular", "ui-medium", "ui-semibold"].map(|n| &defs.font_data[n]);
+        assert!(Arc::ptr_eq(&faces[0].font, &faces[1].font));
+        assert!(Arc::ptr_eq(&faces[0].font, &faces[2].font));
+        let weight = |n: &str| format!("{:?}", defs.font_data[n].tweak.coords);
+        assert_ne!(weight("ui-regular"), weight("ui-semibold"));
+    }
+
+    /// The bundled fonts parse and are variable in weight over the range the UI uses.
+    #[test]
+    fn bundled_fonts_are_variable() {
+        use skrifa::MetadataProvider as _;
+        use skrifa::raw::TableProvider as _;
+        for (bytes, max) in [(INTER, 600.0), (JETBRAINS_MONO, 400.0)] {
+            let font = skrifa::FontRef::new(bytes).expect("bundled font parses");
+            let axis = font
+                .axes()
+                .get_by_tag(skrifa::Tag::new(b"wght"))
+                .expect("wght axis");
+            assert!(axis.min_value() <= 400.0 && axis.max_value() >= max);
+            assert!(font.charmap().map('a').is_some());
+            // The Private Use stripping works on the format-12 map, so it must be the one in use.
             assert!(
-                Arc::ptr_eq(&r.font, &s.font) || r.tweak.coords.as_ref().is_empty(),
-                "a variable UI font is read once"
+                font.cmap()
+                    .is_ok_and(|c| c.encoding_records().iter().any(|r| r
+                        .subtable(c.offset_data())
+                        .is_ok_and(|t| matches!(
+                            t,
+                            skrifa::raw::tables::cmap::CmapSubtable::Format12(_)
+                        ))))
             );
+            let stripped = strip_private_use(bytes);
+            let font = skrifa::FontRef::new(&stripped).expect("stripped font parses");
+            let map = font.charmap();
+            assert!(map.map('a').is_some() && map.map('€').is_some() && map.map('…').is_some());
+            assert!((0xE000_u32..=0xF8FF).all(|cp| map.map(cp).is_none()));
         }
     }
 
@@ -1555,10 +1498,10 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    /// Measures the RAM the system fonts cost (run with `--ignored --nocapture`).
+    /// Measures the RAM the bundled fonts cost when rendered (run with `--ignored --nocapture`).
     #[test]
     #[ignore = "measurement, not a check"]
-    fn measure_system_font_ram() {
+    fn measure_font_ram() {
         #[allow(clippy::cast_precision_loss)]
         let mb = || memory_stats::memory_stats().map_or(0.0, |m| m.physical_mem as f64 / 1048576.0);
         let sample = "The quick brown fox jumps over the lazy dog 0123456789 +214 −38 · ~$0.31 …";
@@ -1605,35 +1548,15 @@ mod tests {
             d
         });
         let with_default = mb();
-        let _ = SystemFonts::get();
-        let read = mb();
-        // Font files are read onto the heap, so their size is the cost of reading them. Only
-        // measured on Windows (Segoe UI Variable 1.8 MB + Cascadia Mono 0.4 MB); macOS's SFNS.ttf
-        // is larger, so re-run this there before relying on the budget.
-        let (ui, mono) = font_candidates();
-        let sizes: Vec<String> = ui
-            .iter()
-            .flat_map(|c| match c {
-                UiCandidate::Variable(p) => vec![p.clone()],
-                UiCandidate::Static { regular, bold } => vec![regular.clone(), bold.clone()],
-            })
-            .chain(mono)
-            .filter_map(|p| {
-                let len = std::fs::metadata(&p).ok()?.len();
-                Some(format!("{} {} KB", p.display(), len / 1024))
-            })
-            .collect();
-        println!("font files present: {}", sizes.join(", "));
-        let _system = render(font_definitions());
-        let with_system = mb();
+        let _bundled = render(font_definitions());
+        let with_bundled = mb();
         println!(
-            "egui default fonts: +{:.1} MB; system font files read: +{:.1} MB; \
-             system fonts rendered: +{:.1} MB (total {:.1} -> {:.1} MB)",
+            "egui default fonts: +{:.1} MB; bundled Inter + JetBrains Mono: +{:.1} MB \
+             (total {:.1} -> {:.1} MB)",
             with_default - before,
-            read - with_default,
-            with_system - read,
+            with_bundled - with_default,
             before,
-            with_system
+            with_bundled
         );
     }
 }

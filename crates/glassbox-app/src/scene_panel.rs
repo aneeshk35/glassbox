@@ -1,7 +1,7 @@
 //! The 3D scene panel: the wgpu viewport, or a static illustration while the scene is empty (so
 //! an empty scene costs no GPU work at all).
 
-use egui::{Color32, CornerRadius, Rect, Stroke, vec2};
+use egui::{CornerRadius, Rect, Stroke, vec2};
 use glassbox_core::model::Model;
 use glassbox_viewport::{Viewport, ViewportOptions};
 
@@ -10,8 +10,6 @@ use crate::motion::{Class, FrameCtx};
 use crate::settings::QualitySetting;
 use crate::theme;
 
-/// Decorative strokes (grids, idle glyphs): never used for text.
-const DECOR: Color32 = Color32::from_rgb(0x67, 0x6f, 0x7c);
 /// Cells along each side of the empty-scene grid.
 const GRID_CELLS: usize = 8;
 
@@ -110,8 +108,8 @@ fn empty_grid(painter: &egui::Painter, area: Rect) {
     let cells = GRID_CELLS as f32;
     let u = vec2(half_w, half_h) / cells;
     let v = vec2(-half_w, half_h) / cells;
-    let line = Stroke::new(1.0, DECOR.gamma_multiply(0.28));
-    let edge = Stroke::new(1.0, DECOR.gamma_multiply(0.5));
+    let line = Stroke::new(1.0, theme::FAINT_DECOR.gamma_multiply(0.28));
+    let edge = Stroke::new(1.0, theme::FAINT_DECOR.gamma_multiply(0.5));
     for i in 0..=GRID_CELLS {
         #[allow(clippy::cast_precision_loss)]
         let f = i as f32;

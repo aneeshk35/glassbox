@@ -17,13 +17,12 @@ use crate::theme;
 /// Shortest time an automatically chosen tab stays before following newer activity.
 pub const MIN_DWELL_MS: u64 = 1500;
 
-/// How long the active-tab underline takes to slide to a newly chosen tab (the BASE motion
-/// duration of the design system).
-const TAB_SLIDE_S: f64 = 0.18;
+/// How long the active-tab underline takes to slide to a newly chosen tab.
+const TAB_SLIDE_S: f64 = crate::motion::BASE.as_secs_f64();
 
 /// How long a single-panel title's icon keeps its panel colour after the panel's data changed
-/// (the AFTERGLOW motion duration of the design system).
-pub const AFTERGLOW_MS: u64 = 1200;
+/// ([`crate::motion::AFTERGLOW`]).
+pub const AFTERGLOW_MS: u64 = crate::motion::AFTERGLOW.as_millis() as u64;
 
 /// A cheap fingerprint of each panel's data, so changes can be noticed without diffing.
 pub fn signature(model: &Model, id: PanelId) -> u64 {
