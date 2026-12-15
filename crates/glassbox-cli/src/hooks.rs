@@ -57,7 +57,7 @@ pub const STREAM_TEXT_EVENT: &str = "MessageDisplay";
 
 /// Every event GlassBox can register, with matcher support as documented in the Claude Code hooks
 /// reference. Events with `opt_in` set are only registered on request.
-pub const HOOK_EVENTS: [HookEvent; 11] = [
+pub const HOOK_EVENTS: [HookEvent; 12] = [
     HookEvent {
         name: "SessionStart",
         matcher: true,
@@ -100,6 +100,11 @@ pub const HOOK_EVENTS: [HookEvent; 11] = [
     },
     HookEvent {
         name: "Notification",
+        matcher: true,
+        opt_in: false,
+    },
+    HookEvent {
+        name: "PermissionRequest",
         matcher: true,
         opt_in: false,
     },
@@ -459,6 +464,23 @@ mod tests {
         assert!(!st.missing.iter().any(|e| e == STREAM_TEXT_EVENT));
         assert!(st.present.is_empty());
         assert!(!st.stream_text);
+    }
+
+    #[test]
+    fn every_event_is_registered_async() {
+        assert_eq!(HOOK_EVENTS.len(), 12);
+        assert!(
+            HOOK_EVENTS
+                .iter()
+                .any(|e| e.name == "PermissionRequest" && e.matcher)
+        );
+        let mut s = json!({});
+        install_hooks(&mut s, HOOK, true).unwrap();
+        for event in &HOOK_EVENTS {
+            let groups = s["hooks"][event.name].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "{}", event.name);
+            assert_eq!(groups[0]["hooks"][0]["async"], true, "{}", event.name);
+        }
     }
 
     #[test]

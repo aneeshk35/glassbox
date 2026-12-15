@@ -64,6 +64,19 @@ pub enum Level {
     Error,
 }
 
+/// Why a session is waiting on the user ([`EventKind::Attention`]).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// A tool call waits for the user's permission (Claude Code `PermissionRequest`, or a
+    /// `Notification` of type `permission_prompt`).
+    Permission,
+    /// Claude finished and has been waiting for the next prompt for a while (`idle_prompt`).
+    Idle,
+    /// Any other request for the user's attention.
+    Other,
+}
+
 /// What happened.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -172,6 +185,15 @@ pub enum EventKind {
         entry: Option<String>,
         open: bool,
     },
+    /// The main agent finished responding (Claude Code `Stop`): the end of a turn.
+    TurnEnd {
+        /// Claude Code's `stop_hook_active`: this turn continued because a stop hook blocked an
+        /// earlier stop.
+        #[serde(default)]
+        stop_hook_active: bool,
+    },
+    /// The session waits on the user (a permission prompt, an idle prompt).
+    Attention { kind: AttentionKind, text: String },
     /// All derived state for this session should be cleared (GlassBox `scene_apply` with a
     /// `clear` op does not use this; `glassbox demo --reset` and the Control `reset` do).
     Reset,
@@ -217,6 +239,8 @@ impl Event {
             EventKind::Status { .. } => "status",
             EventKind::Usage { .. } => "usage",
             EventKind::PreviewUpdate { .. } => "preview",
+            EventKind::TurnEnd { .. } => "turn_end",
+            EventKind::Attention { .. } => "attention",
             EventKind::Reset => "reset",
         }
     }
@@ -283,5 +307,27 @@ mod tests {
         assert_eq!(v["kind"]["final"], true);
         let back: Event = serde_json::from_value(v).unwrap();
         assert_eq!(back, e);
+
+        let a = Event::new(
+            2,
+            Origin::ClaudeCode,
+            SessionKey::new("s"),
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash: ls".into(),
+            },
+        );
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["kind"]["type"], "attention");
+        assert_eq!(v["kind"]["kind"], "permission");
+        assert_eq!(a.label(), "attention");
+        // `stop_hook_active` defaults to false when absent.
+        let t: EventKind = serde_json::from_value(serde_json::json!({"type": "turn_end"})).unwrap();
+        assert_eq!(
+            t,
+            EventKind::TurnEnd {
+                stop_hook_active: false
+            }
+        );
     }
 }
