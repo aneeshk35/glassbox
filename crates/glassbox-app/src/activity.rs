@@ -1,28 +1,41 @@
-//! Activity panel: newest-first feed of tool calls (grouped under subagents), prompts, assistant
-//! text, MCP messages and status lines.
+//! Activity panel: the story of each prompt, newest card first.
+//!
+//! A card opens with the prompt, then (once a long turn ends) a verified receipt and Claude's
+//! reply, then the turn's rows in reading order: tool calls (subagents grouped under the `Task`
+//! that started them, runs of reads and scene edits merged), Claude's prose rendered as Markdown,
+//! MCP messages and status lines, and a "Worked 4m 12s · …" footer. Older finished cards fold to
+//! their header and footer.
 //!
 //! Success is quiet (a faint check, a mono duration and a hairline duration bar); failures are
-//! loud (a red rail, a red wash and the line that explains them). A doom loop pins a banner above
-//! the feed, Claude's plan sits below it, and `E` / `Shift+E` walk the failed rows.
+//! loud (a red rail, a red wash and the line that explains them) and stay visible in folded
+//! cards. A doom loop pins a banner above the feed, Claude's plan sits below it, `E` / `Shift+E`
+//! walk the failed rows and `[` / `]` the cards.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, CornerRadius, FontId, Galley, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use glassbox_core::event::{EventKind, Level, SessionKey};
+use glassbox_core::layout::PanelId;
 use glassbox_core::loopwatch::{self, LoopAlert, LoopKind, ProblemIndex, Thresholds};
-use glassbox_core::model::{Model, RunKind, Speaker, TerminalEntry, ToolCall};
+use glassbox_core::model::{
+    Model, RunKind, Speaker, TerminalEntry, ToolCall, TranscriptEntry, Turn, UsageTotals,
+};
 use glassbox_core::normalize::truncate_chars;
+use glassbox_core::testparse::{self, TestSummary};
 use serde_json::Value;
 
 use crate::actions::UiAction;
+use crate::md;
 use crate::motion::{self, Class, FrameCtx};
 use crate::settings::Density;
 use crate::theme;
 
-/// Most rows rendered.
+/// Most feed items (the oldest cards are dropped first).
 pub const MAX_ROWS: usize = 300;
 /// Lines shown for collapsed transcript entries.
 const COLLAPSED_LINES: usize = 3;
@@ -59,57 +72,425 @@ const FEED_KEEP_H: f32 = 4.0 * theme::ROW_COMFORT;
 const TICK_GUTTER: f32 = 6.0;
 /// Height of a scrollbar error tick.
 const TICK_H: f32 = 6.0;
+/// Shortest run of same-family successful calls merged into one row.
+const MIN_RUN: usize = 3;
+/// A finished turn gets a receipt when it lasted at least this long.
+pub const RECEIPT_MIN_MS: u64 = 30_000;
+/// A finished card folds this long after a newer turn of its session started.
+const AUTO_COLLAPSE_MS: u64 = 10_000;
+/// Usage reported this long after a turn ended still counts for it.
+const USAGE_GRACE_MS: u64 = 60_000;
+/// Receipts hide in feeds narrower than this.
+const RECEIPT_MIN_W: f32 = 300.0;
+/// Indent of a subagent's calls and of an expanded merged row's calls.
+const CHILD_INDENT: f32 = 16.0;
+/// Bound on remembered per-card and per-row toggles.
+const MAX_TOGGLES: usize = 256;
+/// Laid-out Markdown entries kept.
+const MD_CACHE_LEN: usize = 64;
+/// Characters of a reply laid out while collapsed, and when expanded.
+const COLLAPSED_CHARS: usize = 4_000;
+const EXPANDED_CHARS: usize = 20_000;
+/// Longest prompt shown when its header is expanded.
+const MAX_PROMPT_CHARS: usize = 4_000;
+/// Opacity of the card's fills (header bubbles, prompt bubbles, code chips) in HUD mode.
+const HUD_FILL: f32 = 0.55;
+/// Failures listed in a copied turn summary.
+const MAX_COPIED_FAILURES: usize = 10;
 
-/// One feed row (indices refer to the model the rows were built from).
+/// The turn a card shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TurnRef {
+    /// `turns[i]` of the slice the feed was built from.
+    Turn(usize),
+    /// What a session did before its first known turn (everything, for a session without turns).
+    Earlier(SessionKey),
+}
+
+/// The family of a run-length merged row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeKind {
+    /// Consecutive `scene_apply` calls.
+    Scene,
+    /// Consecutive `Read`, `Grep` and `Glob` calls.
+    Explore,
+}
+
+/// One feed item. Tool, transcript and event indices refer to the model the feed was built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Row {
+pub enum FeedItem {
+    /// The prompt that opens a card.
+    TurnHeader { turn: TurnRef },
+    /// The end-of-turn receipt of `turns[turn]` (or, while it runs, its "needs you" line).
+    Receipt { turn: usize },
     /// `model.tool_calls()[i]`.
     Tool(usize),
+    /// Three or more consecutive successful calls of one family, shown as one row.
+    Merged {
+        kind: MergeKind,
+        tools: Vec<usize>,
+        label: String,
+    },
+    /// A subagent (`session.agents[agent_idx]`), the `Task` call that started it (if known) and
+    /// its calls, oldest first; `hidden` older calls were left out for [`MAX_ROWS`].
+    AgentGroup {
+        session: SessionKey,
+        agent_idx: usize,
+        parent_tool: Option<usize>,
+        children: Vec<usize>,
+        hidden: usize,
+    },
+    /// The first row of a card too long for [`MAX_ROWS`]: `count` older entries are not shown.
+    Trimmed { count: usize },
     /// `model.transcript()[i]`.
     Transcript(usize),
     /// `model.events()[i]` (MCP message or status line).
     Event(usize),
-    /// A subagent: session key and index into `session.agents`.
-    Agent(SessionKey, usize),
+    /// The card's closing line ("Worked 4m 12s · 24 tools · …").
+    TurnFooter { turn: TurnRef },
 }
 
-/// Cache key: rows are rebuilt only when the model, the filter or the failures-only mode changes.
+impl FeedItem {
+    /// Rows the item takes against [`MAX_ROWS`].
+    fn weight(&self) -> usize {
+        match self {
+            FeedItem::AgentGroup { children, .. } => 1 + children.len(),
+            _ => 1,
+        }
+    }
+}
+
+/// A built feed: cards newest first, each `TurnHeader … TurnFooter`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Feed {
+    pub items: Vec<FeedItem>,
+    /// Shown below the feed when older items were dropped for [`MAX_ROWS`].
+    pub note: Option<String>,
+}
+
+/// Cache key: the feed is rebuilt only when the model, the filter, the failures-only mode or the
+/// density (merges are a Comfortable-density feature) changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct RowsKey {
     last_seq: u64,
     events: usize,
     tools: usize,
     transcript: usize,
+    turns: usize,
     filter: Option<SessionKey>,
     replay: Option<u64>,
     /// Key of the loop whose failures alone are shown.
     failures_only: Option<u64>,
+    density: Density,
 }
 
-/// Builds the feed rows, newest first, capped at [`MAX_ROWS`].
-pub fn build_rows(model: &Model, filter: Option<&SessionKey>) -> Vec<Row> {
-    let keep = |s: &SessionKey| filter.is_none_or(|f| f == s);
-    // (timestamp, rank, insertion order, row): within one source, later entries are newer, so the
-    // insertion order breaks timestamp ties (bursts of hook events often share a millisecond).
-    let mut rows: Vec<(u64, u64, usize, Row)> = Vec::new();
-    let push = |rows: &mut Vec<(u64, u64, usize, Row)>, ts: u64, rank: u64, row: Row| {
-        let n = rows.len();
-        rows.push((ts, rank, n, row));
-    };
-    for (i, t) in model.tool_calls().iter().enumerate() {
-        if keep(&t.session) {
-            push(&mut rows, t.started_ms, 2, Row::Tool(i));
+/// The turns a feed for `filter` shows, oldest first.
+pub fn feed_turns<'m>(model: &'m Model, filter: Option<&SessionKey>) -> Vec<&'m Turn> {
+    model
+        .turns()
+        .iter()
+        .filter(|t| filter.is_none_or(|f| *f == t.session))
+        .collect()
+}
+
+/// Whether a tool starts a subagent.
+fn is_agent_tool(tool: &str) -> bool {
+    matches!(tool, "Task" | "Agent")
+}
+
+/// The merge family of a tool, if it has one.
+fn merge_kind(tool: &str) -> Option<MergeKind> {
+    match tool {
+        "Read" | "Grep" | "Glob" => Some(MergeKind::Explore),
+        _ if tool_look(tool).name == "Scene" => Some(MergeKind::Scene),
+        _ => None,
+    }
+}
+
+/// `n` and the noun, singular or plural.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The label of a merged run: `Scene ×8 · 23 ops`, `Explored 6 files · 2 searches`.
+fn merged_label(kind: MergeKind, calls: &[&ToolCall]) -> String {
+    match kind {
+        MergeKind::Scene => {
+            let scenes: Vec<&&ToolCall> = calls
+                .iter()
+                .filter(|t| merge_kind(&t.tool) == Some(MergeKind::Scene))
+                .collect();
+            let ops: usize = scenes
+                .iter()
+                .filter_map(|t| t.input.get("ops").and_then(Value::as_array))
+                .map(Vec::len)
+                .sum();
+            let mut s = format!("Scene \u{d7}{}", scenes.len());
+            if ops > 0 {
+                s.push_str(&format!(" · {}", plural(ops, "op", "ops")));
+            }
+            s
+        }
+        MergeKind::Explore => {
+            let files: HashSet<&str> = calls
+                .iter()
+                .filter(|t| t.tool == "Read")
+                .map(|t| {
+                    t.input
+                        .get("file_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(t.summary.as_str())
+                })
+                .collect();
+            let searches = calls.iter().filter(|t| t.tool != "Read").count();
+            let mut parts = Vec::new();
+            if !files.is_empty() {
+                parts.push(plural(files.len(), "file", "files"));
+            }
+            if searches > 0 {
+                parts.push(plural(searches, "search", "searches"));
+            }
+            format!("Explored {}", parts.join(" · "))
         }
     }
-    for (i, t) in model.transcript().iter().enumerate() {
+}
+
+/// Replaces runs of [`MIN_RUN`] or more consecutive successful same-family calls with one
+/// [`FeedItem::Merged`]; anything else (a failed or running call included) breaks a run, except
+/// GlassBox narration (`status_note`) between two scene calls, which joins the scene run (it shows
+/// when the run is expanded).
+fn merge_runs(items: Vec<FeedItem>, model: &Model) -> Vec<FeedItem> {
+    let calls = model.tool_calls();
+    let family_of = |i: usize| {
+        calls
+            .get(i)
+            .filter(|t| t.ok == Some(true))
+            .and_then(|t| merge_kind(&t.tool))
+    };
+    let narration = |i: usize| {
+        calls
+            .get(i)
+            .is_some_and(|t| t.ok == Some(true) && tool_look(&t.tool).narration)
+    };
+    let flush = |out: &mut Vec<FeedItem>, run: &mut Vec<usize>, kind: Option<MergeKind>| {
+        let run = std::mem::take(run);
+        let members = run.iter().filter(|i| family_of(**i) == kind).count();
+        match kind {
+            Some(kind) if members >= MIN_RUN => {
+                let ts: Vec<&ToolCall> = run.iter().filter_map(|i| calls.get(*i)).collect();
+                out.push(FeedItem::Merged {
+                    kind,
+                    label: merged_label(kind, &ts),
+                    tools: run,
+                });
+            }
+            _ => out.extend(run.into_iter().map(FeedItem::Tool)),
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let mut run = Vec::new();
+    // Narration after the run's last scene call: it joins the run only if another one follows.
+    let mut pending = Vec::new();
+    let mut kind = None;
+    for item in items {
+        let tool = match &item {
+            FeedItem::Tool(i) => Some(*i),
+            _ => None,
+        };
+        match (tool, tool.and_then(family_of)) {
+            (Some(i), Some(k)) if kind == Some(k) => {
+                run.append(&mut pending);
+                run.push(i);
+            }
+            (Some(i), None) if kind == Some(MergeKind::Scene) && narration(i) => pending.push(i),
+            (Some(i), Some(k)) => {
+                flush(&mut out, &mut run, kind);
+                out.extend(pending.drain(..).map(FeedItem::Tool));
+                run.push(i);
+                kind = Some(k);
+            }
+            _ => {
+                flush(&mut out, &mut run, kind);
+                out.extend(pending.drain(..).map(FeedItem::Tool));
+                kind = None;
+                out.push(item);
+            }
+        }
+    }
+    flush(&mut out, &mut run, kind);
+    out.extend(pending.into_iter().map(FeedItem::Tool));
+    out
+}
+
+/// Whether `turn` gets a receipt item: once it ended after at least [`RECEIPT_MIN_MS`], or while
+/// it runs (for the "needs you" line).
+fn receipt_due(turn: &Turn) -> bool {
+    turn.end_ms
+        .is_none_or(|e| e.saturating_sub(turn.prompt_ts) >= RECEIPT_MIN_MS)
+}
+
+/// Builds the feed from `model` (for `filter`) and its `turns` ([`feed_turns`]): one card per
+/// turn, newest first, chronological inside, capped at [`MAX_ROWS`] items by dropping the oldest
+/// cards. Items before a session's first turn form an "Earlier" card. `merge_runs` merges runs of
+/// same-family calls ([`MergeKind`]).
+#[allow(clippy::too_many_lines)]
+pub fn build_feed(
+    model: &Model,
+    filter: Option<&SessionKey>,
+    turns: &[&Turn],
+    merge: bool,
+) -> Feed {
+    let keep = |s: &SessionKey| filter.is_none_or(|f| f == s);
+    // Each session's turns by start: (prompt_ts, prompt_seq, index into `turns`).
+    let mut starts: HashMap<&SessionKey, Vec<(u64, u64, usize)>> = HashMap::new();
+    for (k, t) in turns.iter().enumerate() {
         if keep(&t.session) {
-            push(&mut rows, t.ts_ms, 2, Row::Transcript(i));
+            starts
+                .entry(&t.session)
+                .or_default()
+                .push((t.prompt_ts, t.prompt_seq, k));
+        }
+    }
+    for v in starts.values_mut() {
+        v.sort_unstable();
+    }
+    let card_of = |s: &SessionKey, ts: u64| -> TurnRef {
+        starts
+            .get(s)
+            .and_then(|v| {
+                let p = v.partition_point(|e| e.0 <= ts);
+                p.checked_sub(1).map(|i| TurnRef::Turn(v[i].2))
+            })
+            .unwrap_or_else(|| TurnRef::Earlier(s.clone()))
+    };
+    // Each card's entries: (timestamp, insertion order, item). Within one source later entries
+    // are newer, so the insertion order breaks timestamp ties.
+    let mut cards: HashMap<TurnRef, Vec<(u64, usize, FeedItem)>> = HashMap::new();
+    for v in starts.values() {
+        for (_, _, k) in v {
+            cards.insert(TurnRef::Turn(*k), Vec::new());
+        }
+    }
+    let mut order = 0usize;
+    let mut put = |cards: &mut HashMap<TurnRef, Vec<(u64, usize, FeedItem)>>,
+                   card: TurnRef,
+                   ts: u64,
+                   item: FeedItem| {
+        order += 1;
+        cards.entry(card).or_default().push((ts, order, item));
+    };
+
+    // Subagents: each `Task` call claims the earliest unclaimed subagent of its session that
+    // started while it ran; the others get a group of their own.
+    let calls = model.tool_calls();
+    let mut children_of: HashMap<(&SessionKey, &str), Vec<usize>> = HashMap::new();
+    for (i, t) in calls.iter().enumerate() {
+        if let Some(a) = &t.agent
+            && keep(&t.session)
+        {
+            children_of
+                .entry((&t.session, a.as_str()))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut tasks: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| keep(&t.session) && t.agent.is_none() && is_agent_tool(&t.tool))
+        .map(|(i, _)| i)
+        .collect();
+    tasks.sort_by_key(|i| (calls[*i].started_ms, *i));
+    let mut claimed: HashSet<(&SessionKey, usize)> = HashSet::new();
+    let mut group_of_task: HashMap<usize, usize> = HashMap::new();
+    for i in tasks {
+        let t = &calls[i];
+        let Some(s) = model.sessions().get(&t.session) else {
+            continue;
+        };
+        let until = t.ended_ms.unwrap_or(u64::MAX);
+        let node = s
+            .agents
+            .iter()
+            .enumerate()
+            .filter(|(k, a)| {
+                !claimed.contains(&(&t.session, *k))
+                    && a.started_ms >= t.started_ms
+                    && a.started_ms <= until
+            })
+            .min_by_key(|(k, a)| (a.started_ms, *k))
+            .map(|(k, _)| k);
+        if let Some(k) = node {
+            claimed.insert((&t.session, k));
+            group_of_task.insert(i, k);
+        }
+    }
+    let group = |session: &SessionKey, k: usize, parent: Option<usize>| {
+        let id = model
+            .sessions()
+            .get(session)
+            .and_then(|s| s.agents.get(k))
+            .map_or("", |a| a.id.as_str());
+        let mut children = children_of.get(&(session, id)).cloned().unwrap_or_default();
+        children.sort_by_key(|i| (calls[*i].started_ms, *i));
+        FeedItem::AgentGroup {
+            session: session.clone(),
+            agent_idx: k,
+            parent_tool: parent,
+            children,
+            hidden: 0,
+        }
+    };
+    // Calls of a known subagent live in its group.
+    let grouped = |t: &ToolCall| {
+        t.agent.as_ref().is_some_and(|a| {
+            model
+                .sessions()
+                .get(&t.session)
+                .is_some_and(|s| s.agents.iter().any(|n| n.id == *a))
+        })
+    };
+    for (i, t) in calls.iter().enumerate() {
+        if !keep(&t.session) || grouped(t) {
+            continue;
+        }
+        let card = card_of(&t.session, t.started_ms);
+        let item = match group_of_task.get(&i) {
+            Some(k) => group(&t.session, *k, Some(i)),
+            None => FeedItem::Tool(i),
+        };
+        put(&mut cards, card, t.started_ms, item);
+    }
+    for (key, s) in model.sessions() {
+        if !keep(key) {
+            continue;
+        }
+        for (k, a) in s.agents.iter().enumerate() {
+            if !claimed.contains(&(key, k)) {
+                put(
+                    &mut cards,
+                    card_of(key, a.started_ms),
+                    a.started_ms,
+                    group(key, k, None),
+                );
+            }
+        }
+    }
+    for (i, e) in model.transcript().iter().enumerate() {
+        if !keep(&e.session) {
+            continue;
+        }
+        let card = card_of(&e.session, e.ts_ms);
+        // A prompt shows in its card's header.
+        let prompt = e.speaker == Speaker::User
+            && matches!(&card, TurnRef::Turn(k) if turns[*k].prompt_ts == e.ts_ms && !turns[*k].implicit);
+        if !prompt {
+            put(&mut cards, card, e.ts_ms, FeedItem::Transcript(i));
         }
     }
     // GlassBox narration arrives both as a `status_note` tool call and as a status line: show
     // it once (as the tool row, which carries its state).
-    let narrated: HashSet<&str> = model
-        .tool_calls()
+    let narrated: HashSet<&str> = calls
         .iter()
         .filter(|t| tool_look(&t.tool).narration)
         .map(|t| t.summary.as_str())
@@ -125,22 +506,408 @@ pub fn build_rows(model: &Model, filter: Option<&SessionKey>) -> Vec<Row> {
             EventKind::McpMessage { .. } | EventKind::Status { .. }
         ) && keep(&e.session)
         {
-            push(&mut rows, e.ts_ms, 2, Row::Event(i));
+            put(
+                &mut cards,
+                card_of(&e.session, e.ts_ms),
+                e.ts_ms,
+                FeedItem::Event(i),
+            );
         }
     }
-    for (key, s) in model.sessions() {
-        if !keep(key) {
-            continue;
+
+    // Newest card first: turns by start, "Earlier" cards by their latest entry.
+    let mut order_keys: Vec<(u64, u64, TurnRef)> = cards
+        .iter()
+        .map(|(r, v)| match r {
+            TurnRef::Turn(k) => (turns[*k].prompt_ts, turns[*k].prompt_seq, r.clone()),
+            TurnRef::Earlier(_) => (v.iter().map(|e| e.0).max().unwrap_or(0), 0, r.clone()),
+        })
+        .collect();
+    order_keys.sort_by_key(|k| std::cmp::Reverse((k.0, k.1)));
+    let mut feed = Feed::default();
+    let mut used = 0usize;
+    for (shown, (_, _, card)) in order_keys.into_iter().enumerate() {
+        let mut entries = cards.remove(&card).unwrap_or_default();
+        entries.sort_by_key(|e| (e.0, e.1));
+        let mut body: Vec<FeedItem> = entries.into_iter().map(|e| e.2).collect();
+        if merge {
+            body = merge_runs(body, model);
         }
-        for (i, a) in s.agents.iter().enumerate() {
-            // Sorts before (below, in newest-first order) tools started at the same instant.
-            push(&mut rows, a.started_ms, 1, Row::Agent(key.clone(), i));
+        let mut head = vec![FeedItem::TurnHeader { turn: card.clone() }];
+        if let TurnRef::Turn(k) = card
+            && receipt_due(turns[k])
+        {
+            head.push(FeedItem::Receipt { turn: k });
+            // A finished turn's reply reads right under its receipt.
+            if turns[k].end_ms.is_some()
+                && let Some(p) = body.iter().rposition(|it| {
+                    matches!(it, FeedItem::Transcript(i)
+                        if model.transcript().get(*i).is_some_and(|e| e.speaker == Speaker::Assistant))
+                })
+            {
+                head.push(body.remove(p));
+            }
+        }
+        let weight = |items: &[FeedItem]| items.iter().map(FeedItem::weight).sum::<usize>();
+        let fixed = weight(&head) + 1;
+        let budget = MAX_ROWS.saturating_sub(used);
+        let full = fixed + weight(&body) > budget;
+        if full {
+            if shown > 0 {
+                feed.note = Some(format!(
+                    "Showing the newest {}",
+                    plural(shown, "turn", "turns")
+                ));
+                break;
+            }
+            // The newest card alone is too long: keep its newest rows, behind a row that says
+            // how many older ones are left out.
+            trim_oldest(&mut body, budget.saturating_sub(fixed));
+        }
+        used += fixed + weight(&body);
+        feed.items.extend(head);
+        feed.items.extend(body);
+        feed.items.push(FeedItem::TurnFooter { turn: card });
+        if full {
+            break;
         }
     }
-    // Newest first; for equal timestamps, later-inserted rows first.
-    rows.sort_by_key(|r| std::cmp::Reverse((r.0, r.1, r.2)));
-    rows.truncate(MAX_ROWS);
-    rows.into_iter().map(|(_, _, _, r)| r).collect()
+    feed
+}
+
+/// Cuts the oldest items of a card's `body` so that it weighs at most `room`, behind one
+/// [`FeedItem::Trimmed`] row. A subagent group cut in the middle keeps its header and its newest
+/// calls.
+fn trim_oldest(body: &mut Vec<FeedItem>, room: usize) {
+    let total: usize = body.iter().map(FeedItem::weight).sum();
+    if total <= room {
+        return;
+    }
+    // Room left for kept items, after the `Trimmed` row.
+    let mut left = room.saturating_sub(1);
+    let mut cut = body.len();
+    while let Some(w) = cut.checked_sub(1).map(|k| body[k].weight()) {
+        if w > left {
+            break;
+        }
+        left -= w;
+        cut -= 1;
+    }
+    let mut count: usize = body[..cut].iter().map(FeedItem::weight).sum();
+    // The item that straddles the cut: a group keeps its header and as many newest calls as fit.
+    if let Some(k) = cut.checked_sub(1)
+        && left >= 2
+        && let FeedItem::AgentGroup {
+            children, hidden, ..
+        } = &mut body[k]
+    {
+        let drop = children.len().saturating_sub(left - 1);
+        children.drain(..drop);
+        *hidden += drop;
+        count = count.saturating_sub(1 + children.len());
+        cut = k;
+    }
+    body.drain(..cut);
+    if count > 0 {
+        body.insert(0, FeedItem::Trimmed { count });
+    }
+}
+
+/// The key of a card: its prompt's sequence number, or (for an "Earlier" card) a hash of the
+/// session with the top bit set.
+fn card_key(turn: &TurnRef, turns: &[&Turn]) -> u64 {
+    match turn {
+        TurnRef::Turn(k) => turns.get(*k).map_or(0, |t| t.prompt_seq),
+        TurnRef::Earlier(s) => {
+            let mut h = DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish() | (1 << 63)
+        }
+    }
+}
+
+/// A turn's duration for receipts: `4:51`, `1:02:03`.
+fn receipt_clock(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// A turn's duration for footers: `42s`, `4m 12s`, `1h 05m`.
+fn worked_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s / 60) % 60)
+    }
+}
+
+/// `Worked 4m 12s`, or nothing for a turn under a second (no zeros in a footer).
+fn worked_part(took_ms: u64) -> Option<String> {
+    (took_ms >= 1_000).then(|| format!("Worked {}", worked_duration(took_ms)))
+}
+
+/// A token count, short: `850`, `18.2k`, `1.4M`.
+fn tokens_short(n: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let f = n as f64;
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", f / 1_000.0)
+    } else {
+        format!("{:.1}M", f / 1_000_000.0)
+    }
+}
+
+/// `3 files +86 −19`, or `None` without files.
+fn files_text(files: &[(String, u32, u32)], parens: bool) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let added: u32 = files.iter().map(|f| f.1).fold(0, u32::saturating_add);
+    let removed: u32 = files.iter().map(|f| f.2).fold(0, u32::saturating_add);
+    let n = plural(files.len(), "file", "files");
+    Some(if parens {
+        format!("{n} (+{added} \u{2212}{removed})")
+    } else {
+        format!("{n} +{added} \u{2212}{removed}")
+    })
+}
+
+/// The footer's figures after the duration: tools, files, agents, then tokens and cost when
+/// `usage` has points. Zeros are left out.
+fn footer_parts(
+    tools: u32,
+    files: &[(String, u32, u32)],
+    agents: u32,
+    usage: &UsageTotals,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if tools > 0 {
+        parts.push(plural(tools as usize, "tool", "tools"));
+    }
+    parts.extend(files_text(files, false));
+    if agents > 0 {
+        parts.push(plural(agents as usize, "agent", "agents"));
+    }
+    parts.extend(tokens_part(usage));
+    if usage.requests > 0 && usage.cost_usd >= 0.005 {
+        parts.push(format!("~${:.2}", usage.cost_usd));
+    }
+    parts
+}
+
+/// `~18.2k tok`, when `usage` has points with tokens.
+fn tokens_part(usage: &UsageTotals) -> Option<String> {
+    let tok = usage.input_tokens.saturating_add(usage.output_tokens);
+    (usage.requests > 0 && tok > 0).then(|| format!("~{} tok", tokens_short(tok)))
+}
+
+/// What clicking a receipt segment does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SegAction {
+    /// Show the first changed file (its path) in the code and files panels.
+    Files(String),
+    /// Jump to the first failed call (its id).
+    Failed(String),
+    /// Show the terminal at the test command (its call id).
+    Tests(String),
+}
+
+/// One `·`-separated segment of a receipt.
+#[derive(Clone, Debug, PartialEq)]
+struct Seg {
+    text: String,
+    color: Color32,
+    action: Option<SegAction>,
+}
+
+/// How a finished turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// Its last call failed loudly.
+    Failed,
+    /// Its last call was interrupted.
+    Stopped,
+}
+
+/// A finished turn's receipt.
+#[derive(Clone, Debug, PartialEq)]
+struct Receipt {
+    outcome: Outcome,
+    segments: Vec<Seg>,
+}
+
+impl Receipt {
+    /// The whole line, as text.
+    fn line(&self) -> String {
+        self.segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// What a receipt is made of besides the turn.
+struct ReceiptInput<'a> {
+    /// How the turn's last call ended ([`turn_outcome`]).
+    outcome: Outcome,
+    /// Loud failures and the first one's call id.
+    failed: u32,
+    first_failed: Option<&'a str>,
+    /// The newest test summary of the turn and its call id.
+    tests: Option<(TestSummary, String)>,
+    usage: &'a UsageTotals,
+}
+
+/// The receipt of a turn that ended after at least [`RECEIPT_MIN_MS`]: `Done in 4:51 · 7 files
+/// (+214 −38) · 24 tools (1 failed) · 3 agents · ~$0.31 · tests 3/3 pass`.
+fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
+    let end = turn.end_ms?;
+    let took = end.saturating_sub(turn.prompt_ts);
+    if took < RECEIPT_MIN_MS {
+        return None;
+    }
+    let seg = |text: String, color: Color32, action: Option<SegAction>| Seg {
+        text,
+        color,
+        action,
+    };
+    let (head, color) = match input.outcome {
+        Outcome::Done => (format!("Done in {}", receipt_clock(took)), theme::TEXT),
+        Outcome::Failed => (format!("Failed after {}", receipt_clock(took)), theme::ERR),
+        Outcome::Stopped => (format!("Stopped after {}", receipt_clock(took)), theme::DIM),
+    };
+    let mut segments = vec![seg(head, color, None)];
+    if let Some(text) = files_text(&turn.files, true) {
+        let first = turn.files.first().map(|f| SegAction::Files(f.0.clone()));
+        segments.push(seg(text, theme::DIM, first));
+    }
+    if turn.tools > 0 {
+        let mut text = plural(turn.tools as usize, "tool", "tools");
+        if input.failed > 0 {
+            text.push_str(&format!(" ({} failed)", input.failed));
+        }
+        let (color, action) = match input.first_failed.filter(|_| input.failed > 0) {
+            Some(id) => (theme::ERR, Some(SegAction::Failed(id.to_owned()))),
+            None => (theme::DIM, None),
+        };
+        segments.push(seg(text, color, action));
+    }
+    if turn.agents > 0 {
+        segments.push(seg(
+            plural(turn.agents as usize, "agent", "agents"),
+            theme::DIM,
+            None,
+        ));
+    }
+    if input.usage.requests > 0 && input.usage.cost_usd >= 0.005 {
+        segments.push(seg(
+            format!("~${:.2}", input.usage.cost_usd),
+            theme::DIM,
+            None,
+        ));
+    }
+    if let Some((t, id)) = &input.tests {
+        let (text, color) = if t.failed > 0 {
+            (
+                format!("tests {}/{} failed", t.failed, t.total()),
+                theme::ERR,
+            )
+        } else {
+            (format!("tests {}/{} pass", t.passed, t.total()), theme::OK)
+        };
+        segments.push(seg(text, color, Some(SegAction::Tests(id.clone()))));
+    }
+    Some(Receipt {
+        outcome: input.outcome,
+        segments,
+    })
+}
+
+/// How a finished turn ended: by its latest finished call (of `calls`, indices into the model's
+/// calls), when the turn's last call failed (`Turn::last_error`). A failure that is not loud
+/// ([`FailInfo`]) counts as done, an interrupted call as stopped.
+fn turn_outcome(
+    turn: &Turn,
+    model: &Model,
+    calls: &[usize],
+    fails: &HashMap<usize, FailInfo>,
+) -> Outcome {
+    if turn.last_error.is_none() {
+        return Outcome::Done;
+    }
+    let last = calls
+        .iter()
+        .filter_map(|i| model.tool_calls().get(*i).map(|t| (*i, t)))
+        .filter(|(_, t)| t.ok.is_some())
+        .max_by_key(|(i, t)| (t.ended_ms.unwrap_or(t.started_ms), *i));
+    match last {
+        Some((i, t)) if t.ok == Some(false) => match fails.get(&i) {
+            Some(f) if f.interrupted => Outcome::Stopped,
+            Some(f) if !f.loud => Outcome::Done,
+            _ => Outcome::Failed,
+        },
+        Some(_) => Outcome::Done,
+        // The last call was cut for MAX_ROWS: trust the model.
+        None => Outcome::Failed,
+    }
+}
+
+/// The Markdown summary a receipt's copy button puts on the clipboard: the prompt, the outcome
+/// line, the changed files and the failures with their first error line.
+fn receipt_markdown(
+    prompt: &str,
+    outcome: &str,
+    files: &[(String, u32, u32)],
+    failures: &[(String, String)],
+) -> String {
+    let mut s = String::new();
+    let prompt = prompt.trim();
+    if !prompt.is_empty() {
+        s.push_str(&format!("**Prompt:** {}\n\n", prompt.replace('\n', " ")));
+    }
+    s.push_str(outcome);
+    s.push('\n');
+    if !files.is_empty() {
+        s.push_str("\n**Files**\n");
+        for (path, a, r) in files {
+            s.push_str(&format!("- `{path}` +{a} \u{2212}{r}\n"));
+        }
+    }
+    if !failures.is_empty() {
+        s.push_str("\n**Failures**\n");
+        for (tool, line) in failures {
+            if line.is_empty() {
+                s.push_str(&format!("- {tool}\n"));
+            } else {
+                s.push_str(&format!("- {tool}: {line}\n"));
+            }
+        }
+    }
+    s
+}
+
+/// The newest test summary among the turn's shell commands, and its call id.
+fn turn_tests(model: &Model, turn: &Turn) -> Option<(TestSummary, String)> {
+    let end = turn.end_ms.unwrap_or(u64::MAX);
+    model
+        .terminal()
+        .iter()
+        .rev()
+        .filter(|e| {
+            e.session == turn.session && e.started_ms >= turn.prompt_ts && e.started_ms <= end
+        })
+        .find_map(|e| testparse::parse(&e.stdout, &e.stderr).map(|t| (t, e.id.clone())))
 }
 
 /// How a failed call shows in the feed.
@@ -149,6 +916,8 @@ struct FailInfo {
     /// A real failure (red rail and error line), not an interrupted command or the expected
     /// non-zero exit of `grep`-like commands.
     loud: bool,
+    /// The user interrupted the command.
+    interrupted: bool,
     /// The line that explains the failure.
     line: Option<String>,
     /// Nothing can change it any more (the shell output arrived, or the call has none).
@@ -170,10 +939,11 @@ fn failure_info(t: &ToolCall, term: Option<&TerminalEntry>) -> FailInfo {
         .filter(|c| !c.trim().is_empty())
         .or_else(|| t.input.get("command").and_then(Value::as_str));
     let exit = term.and_then(|e| e.exit_code);
-    let quiet = term.is_some_and(|e| e.interrupted)
-        || command.is_some_and(|c| loopwatch::expected_nonzero(c, exit));
+    let interrupted = term.is_some_and(|e| e.interrupted);
+    let quiet = interrupted || command.is_some_and(|c| loopwatch::expected_nonzero(c, exit));
     FailInfo {
         loud: !quiet,
+        interrupted,
         line,
         settled: term.is_some_and(|e| e.ended_ms.is_some()) || command.is_none(),
     }
@@ -475,38 +1245,204 @@ impl Dismissal {
     }
 }
 
-/// Per-row facts worked out when the rows are rebuilt.
-#[derive(Clone, Debug, Default)]
-struct RowMeta {
-    /// Set for failed tool calls.
-    fail: Option<FailInfo>,
-    /// Start of the turn the row belongs to.
-    turn_start: Option<u64>,
+/// A card's facts, worked out when the feed is rebuilt.
+#[derive(Clone, Debug)]
+struct Card {
+    turn: TurnRef,
+    /// [`card_key`]: keys the fold toggle, the height animation and the receipt's arrival.
+    key: u64,
+    session: SessionKey,
+    /// Indices of the card's header and footer in the items.
+    start: usize,
+    end: usize,
+    /// When the turn started and ended (`None` for an "Earlier" card, and while it runs).
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    /// When the session's next turn started.
+    newer_start: Option<u64>,
+    /// The full prompt (bounded); empty for implicit turns and "Earlier" cards.
+    prompt: String,
+    implicit: bool,
+    /// The session's newest turn.
+    current: bool,
+    /// Loud failures among the card's rows.
+    failed: u32,
+    /// The footer's figures after the duration ([`footer_parts`]).
+    footer: Vec<String>,
+    /// The token figure ([`tokens_part`]): all a footer shows under a receipt, which has the rest.
+    tokens: Option<String>,
+    receipt: Option<Receipt>,
+    /// The receipt's Markdown summary.
+    copy: String,
+    /// The session's monogram and colour (All-sessions view with several sessions).
+    monogram: Option<(String, Color32)>,
+}
+
+impl Card {
+    /// Whether the card folds on its own: it finished and a newer turn of its session started at
+    /// least [`AUTO_COLLAPSE_MS`] before `now_ms`.
+    fn auto_folded(&self, now_ms: u64) -> bool {
+        let finished = match self.turn {
+            TurnRef::Turn(_) => self.end_ms.is_some(),
+            TurnRef::Earlier(_) => true,
+        };
+        finished
+            && self
+                .newer_start
+                .is_some_and(|s| now_ms >= s.saturating_add(AUTO_COLLAPSE_MS))
+    }
+}
+
+/// Key of a laid-out reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MdKey {
+    /// Hash of the session (two sessions may reply in the same millisecond).
+    session: u64,
+    ts_ms: u64,
+    len: usize,
+    /// Layout width in 8px steps.
+    width8: u32,
+    /// The whole reply (expanded) or its head (collapsed).
+    full: bool,
+    /// Pixels per point (galleys are rasterised for one scale).
+    ppp: u32,
+    /// HUD mode (code chips are translucent).
+    hud: bool,
+}
+
+impl MdKey {
+    /// The key of `t` laid out `width` wide.
+    fn new(t: &TranscriptEntry, width: f32, full: bool, ppp: f32, hud: bool) -> MdKey {
+        let mut h = DefaultHasher::new();
+        t.session.hash(&mut h);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width8 = (width / 8.0).floor().max(1.0) as u32;
+        MdKey {
+            session: h.finish(),
+            ts_ms: t.ts_ms,
+            len: t.text.len(),
+            width8,
+            full,
+            ppp: ppp.to_bits(),
+            hud,
+        }
+    }
+}
+
+/// Laid-out replies, least recently used first, and the heights of drawn transcript rows (so a
+/// row outside the view is skipped without laying it out).
+#[derive(Default)]
+struct MdCache {
+    entries: VecDeque<(MdKey, Arc<Vec<md::MdBlock>>)>,
+    /// Height of each drawn transcript row, by its key at the row's outer width.
+    rows: HashMap<MdKey, f32>,
+}
+
+impl MdCache {
+    /// The laid-out Markdown of `t` at `width` (rounded down to 8px), cached.
+    fn get(
+        &mut self,
+        painter: &egui::Painter,
+        t: &TranscriptEntry,
+        width: f32,
+        full: bool,
+        hud: bool,
+    ) -> Arc<Vec<md::MdBlock>> {
+        let key = MdKey::new(t, width, full, painter.pixels_per_point(), hud);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key)
+            && let Some(hit) = self.entries.remove(pos)
+        {
+            let blocks = hit.1.clone();
+            self.entries.push_back(hit);
+            return blocks;
+        }
+        let limit = if full {
+            EXPANDED_CHARS
+        } else {
+            COLLAPSED_CHARS
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let w = key.width8 as f32 * 8.0;
+        let blocks = Arc::new(md::layout(
+            painter,
+            &md::parse(&truncate_chars(&t.text, limit)),
+            w,
+            theme::TEXT,
+            if hud {
+                theme::tint(theme::TEXT, theme::TINT_WASH)
+            } else {
+                theme::SURFACE_3
+            },
+        ));
+        self.entries.push_back((key, blocks.clone()));
+        while self.entries.len() > MD_CACHE_LEN {
+            self.entries.pop_front();
+        }
+        blocks
+    }
+}
+
+/// Measured heights of a card's body: everything, and the rows a folded card keeps.
+#[derive(Clone, Copy, Debug, Default)]
+struct BodyHeights {
+    full: Option<f32>,
+    pinned: Option<f32>,
 }
 
 /// State of the activity panel.
 #[derive(Default)]
 pub struct ActivityView {
     key: RowsKey,
-    rows: Vec<Row>,
-    /// Aligned with `rows`.
-    meta: Vec<RowMeta>,
+    items: Vec<FeedItem>,
+    cards: Vec<Card>,
+    /// Shown below the feed when older items were dropped.
+    note: Option<String>,
+    /// Failure facts of the feed's failed calls, by tool index.
+    fails: HashMap<usize, FailInfo>,
     /// Failure facts by (session, call id), kept across rebuilds once settled.
     fail_cache: HashMap<(SessionKey, String), FailInfo>,
-    /// Loud failed rows, top to bottom: (row index, call id).
+    /// Loud failed rows, top to bottom: (item index, call id).
     failed_rows: Vec<(usize, String)>,
+    /// Expanded replies, by (session, timestamp).
     expanded: HashSet<(String, u64)>,
+    /// Cards the user folded (`false`) or unfolded (`true`), by card key.
+    card_open: HashMap<u64, bool>,
+    /// Cards whose prompt shows in full.
+    prompt_open: HashSet<u64>,
+    /// Merged rows shown expanded, by their first call's id.
+    merged_open: HashSet<String>,
+    /// Subagent groups the user folded, by group id.
+    groups_closed: HashSet<String>,
+    /// Body heights measured in the last frames, by card key.
+    body_h: HashMap<u64, BodyHeights>,
+    /// When each card's receipt first showed (it slides in once).
+    receipt_seen: HashMap<u64, Instant>,
+    /// Test summaries of finished turns, by card key (parsing output is not free).
+    tests_cache: HashMap<u64, Option<(TestSummary, String)>>,
+    md: MdCache,
     stats: ToolStats,
     problems: ProblemIndex,
-    /// Each row's top, relative to the top of the scrolled content, in the last frame.
+    /// Each item's top, relative to the top of the scrolled content, in the last frame.
     row_y: Vec<f32>,
+    /// Each card header's top, likewise.
+    header_y: Vec<f32>,
     /// Scroll offset and content height in the last frame.
     scroll_y: f32,
     content_h: f32,
+    /// A scroll offset to apply next frame (`[` / `]`).
+    scroll_set: Option<f32>,
+    /// The user scrolled away from the live edge ([`live_edge`]); the view stays put.
+    unfollowed: bool,
+    /// Until when scrolling is a jump's animation, not the user (it never resumes following).
+    nav_until: Option<Instant>,
+    /// A scroll offset to apply next frame to keep the live edge in view.
+    follow_to: Option<f32>,
     /// The failed call `E` last moved to.
     cursor: Option<String>,
     /// Call to scroll into view while drawing.
     scroll_to: Option<String>,
+    /// Call to unfold (its card, group or merged row) before drawing.
+    reveal: Option<String>,
     /// Call to flash, and when the flash started (set on its first frame).
     flash: Option<(String, Option<Instant>)>,
     /// Loops the user dismissed, by key.
@@ -673,12 +1609,14 @@ impl ActivityView {
         *self = ActivityView::default();
     }
 
-    /// Scrolls the feed to the call `id` and flashes its row (from `JumpToTool`).
+    /// Scrolls the feed to the call `id` and flashes its row (from `JumpToTool`), unfolding
+    /// whatever hides it.
     pub fn jump_to(&mut self, id: &str) {
         if self.failures_only.is_some() && !self.failed_rows.iter().any(|(_, f)| f == id) {
             self.failures_only = None;
         }
         self.scroll_to = Some(id.to_owned());
+        self.reveal = Some(id.to_owned());
         self.flash = Some((id.to_owned(), None));
     }
 
@@ -691,8 +1629,15 @@ impl ActivityView {
         self.dismiss_pending.insert(key);
     }
 
-    /// Rebuilds the rows and their facts.
-    fn rebuild(&mut self, model: &Model, filter: Option<&SessionKey>, loop_of: Option<&LoopAlert>) {
+    /// Rebuilds the feed and its facts. With `loop_of`, only that loop's loud failures show,
+    /// newest first and without cards.
+    fn rebuild(
+        &mut self,
+        model: &Model,
+        filter: Option<&SessionKey>,
+        loop_of: Option<&LoopAlert>,
+        merge: bool,
+    ) {
         let terms: HashMap<(&SessionKey, &str), &TerminalEntry> = model
             .terminal()
             .iter()
@@ -700,59 +1645,126 @@ impl ActivityView {
             .collect();
         let term_of = |t: &ToolCall| terms.get(&(&t.session, t.id.as_str())).copied();
         let mut cache = HashMap::new();
-        let mut rows = Vec::new();
-        let mut meta = Vec::new();
-        for row in build_rows(model, filter) {
-            let mut m = RowMeta::default();
-            if let Row::Tool(i) = &row
-                && let Some(t) = model.tool_calls().get(*i)
-            {
-                let term = term_of(t);
-                if t.ok == Some(false) {
-                    let key = (t.session.clone(), t.id.clone());
-                    let info = match self.fail_cache.remove(&key) {
-                        Some(f) if f.settled => f,
-                        _ => failure_info(t, term),
-                    };
-                    m.fail = Some(info.clone());
-                    cache.insert(key, info);
-                }
-                if let Some(a) = loop_of
-                    && !(m.fail.as_ref().is_some_and(|f| f.loud) && in_loop(t, term, a))
-                {
-                    continue;
-                }
-                m.turn_start = model
-                    .turns()
-                    .iter()
-                    .rev()
-                    .find(|u| u.session == t.session && u.prompt_ts <= t.started_ms)
-                    .or_else(|| model.current_turn(&t.session))
-                    .map(|u| u.prompt_ts)
-                    .filter(|ts| *ts <= t.started_ms);
-            } else if loop_of.is_some() {
+        let mut fails = HashMap::new();
+        for (i, t) in model.tool_calls().iter().enumerate() {
+            if t.ok != Some(false) || !filter.is_none_or(|f| *f == t.session) {
                 continue;
             }
-            rows.push(row);
-            meta.push(m);
+            let key = (t.session.clone(), t.id.clone());
+            let info = match self.fail_cache.remove(&key) {
+                Some(f) if f.settled => f,
+                _ => failure_info(t, term_of(t)),
+            };
+            fails.insert(i, info.clone());
+            cache.insert(key, info);
         }
-        self.failed_rows = rows
-            .iter()
-            .zip(&meta)
-            .enumerate()
-            .filter(|(_, (_, m))| m.fail.as_ref().is_some_and(|f| f.loud))
-            .filter_map(|(k, (r, _))| match r {
-                Row::Tool(i) => model.tool_calls().get(*i).map(|t| (k, t.id.clone())),
-                _ => None,
-            })
-            .collect();
         self.fail_cache = cache;
-        self.rows = rows;
-        self.meta = meta;
+        if let Some(a) = loop_of {
+            self.items = model
+                .tool_calls()
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(i, t)| fails.get(i).is_some_and(|f| f.loud) && in_loop(t, term_of(t), a))
+                .map(|(i, _)| FeedItem::Tool(i))
+                .take(MAX_ROWS)
+                .collect();
+            self.cards.clear();
+            self.note = None;
+        } else {
+            let turns = feed_turns(model, filter);
+            let feed = build_feed(model, filter, &turns, merge);
+            if self.tests_cache.len() > MAX_TOGGLES {
+                self.tests_cache.clear();
+            }
+            self.cards = make_cards(
+                model,
+                filter,
+                &turns,
+                &feed.items,
+                &fails,
+                &mut self.tests_cache,
+            );
+            self.items = feed.items;
+            self.note = feed.note;
+        }
+        let loud = |i: usize| fails.get(&i).is_some_and(|f| f.loud);
+        let id_of = |i: usize| model.tool_calls().get(i).map(|t| t.id.clone());
+        let mut failed_rows = Vec::new();
+        for (k, item) in self.items.iter().enumerate() {
+            match item {
+                FeedItem::Tool(i) if loud(*i) => failed_rows.extend(id_of(*i).map(|id| (k, id))),
+                FeedItem::AgentGroup {
+                    parent_tool,
+                    children,
+                    ..
+                } => {
+                    for i in parent_tool.iter().chain(children) {
+                        if loud(*i) {
+                            failed_rows.extend(id_of(*i).map(|id| (k, id)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.failed_rows = failed_rows;
+        self.fails = fails;
     }
 
-    /// The failed row `E` (forward) or `Shift+E` moves to: after (before) the last one it moved
-    /// to, else the first below (last above) the top of the view; wraps around.
+    /// Unfolds the card, group or merged row that hides the call [`Self::reveal`] names.
+    fn apply_reveal(&mut self, model: &Model) {
+        let Some(id) = self.reveal.take() else {
+            return;
+        };
+        let is = |i: &usize| model.tool_calls().get(*i).is_some_and(|t| t.id == id);
+        for card in &self.cards {
+            for item in self.items.get(card.start..card.end).unwrap_or_default() {
+                let found = match item {
+                    FeedItem::Tool(i) => is(i),
+                    FeedItem::Merged { tools, .. } => {
+                        let hit = tools.iter().any(is);
+                        if hit
+                            && let Some(first) =
+                                tools.first().and_then(|i| model.tool_calls().get(*i))
+                        {
+                            self.merged_open.insert(first.id.clone());
+                        }
+                        hit
+                    }
+                    FeedItem::AgentGroup {
+                        parent_tool,
+                        children,
+                        session,
+                        agent_idx,
+                        ..
+                    } => {
+                        let hit = parent_tool.iter().chain(children).any(is);
+                        if hit {
+                            self.groups_closed.remove(&group_id(
+                                model,
+                                session,
+                                *agent_idx,
+                                *parent_tool,
+                            ));
+                        }
+                        hit
+                    }
+                    _ => false,
+                };
+                if found {
+                    if self.card_open.len() >= MAX_TOGGLES {
+                        self.card_open.clear();
+                    }
+                    self.card_open.insert(card.key, true);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The failed row `E` (forward) or `Shift+E` (back) moves to: after (before) the last one it
+    /// moved to, else the first below (last above) the top of the view; wraps around.
     fn next_failed(&self, forward: bool) -> Option<&(usize, String)> {
         let n = self.failed_rows.len();
         if n == 0 {
@@ -782,6 +1794,17 @@ impl ActivityView {
             }
         };
         self.failed_rows.get(k)
+    }
+
+    /// Where `]` (forward) or `[` (back) scrolls: the next card header below (above) the top of
+    /// the view.
+    fn next_header(&self, forward: bool) -> Option<f32> {
+        let top = self.scroll_y;
+        if forward {
+            self.header_y.iter().copied().find(|y| *y > top + 2.0)
+        } else {
+            self.header_y.iter().copied().rev().find(|y| *y < top - 2.0)
+        }
     }
 
     /// Draws the feed into `content` and its counts into the slot's title `bar`. A visible
@@ -823,13 +1846,15 @@ impl ActivityView {
             events: model.events().len(),
             tools: model.tool_calls().len(),
             transcript: model.transcript().len(),
+            turns: model.turns().len(),
             filter: filter.cloned(),
             replay,
             failures_only: self.failures_only,
+            density: fx.density,
         };
         if key != self.key {
             let loop_of = alert.as_ref().filter(|_| self.failures_only.is_some());
-            self.rebuild(model, filter, loop_of);
+            self.rebuild(model, filter, loop_of, !compact);
             self.key = key;
         }
 
@@ -870,7 +1895,7 @@ impl ActivityView {
         }
 
         let painter = ui.painter_at(content);
-        if self.rows.is_empty() && self.failures_only.is_none() {
+        if self.items.is_empty() && self.failures_only.is_none() {
             theme::empty_state(
                 &painter,
                 content,
@@ -925,6 +1950,12 @@ impl ActivityView {
                 top = r.max.y + 4.0;
             }
         }
+        // In replay, "now" is the replayed moment, and nothing moves.
+        let feed_now = if replay.is_some() {
+            model.events().back().map_or(now_ms, |e| e.ts_ms)
+        } else {
+            now_ms
+        };
         let plan = filter
             .and_then(|f| model.plan(f).map(|p| (f, p)))
             .or_else(|| {
@@ -937,13 +1968,8 @@ impl ActivityView {
                 pos2(content.min.x + side, top),
                 pos2(content.max.x - side, content.max.y),
             );
-            // In replay, "now" is the replayed moment, and nothing moves.
             let env = crate::plan::PlanEnv {
-                now_ms: if replay.is_some() {
-                    model.events().back().map_or(now_ms, |e| e.ts_ms)
-                } else {
-                    now_ms
-                },
+                now_ms: feed_now,
                 live: replay.is_none()
                     && matches!(
                         model.run_state(key, now_ms).kind,
@@ -965,13 +1991,19 @@ impl ActivityView {
             return;
         }
 
-        if let Some(forward) = nav_key(ui, content)
+        if let Some(forward) = nav_key(ui, content, egui::Key::E)
             && let Some((_, id)) = self.next_failed(forward)
         {
             let id = id.clone();
             self.cursor = Some(id.clone());
             self.jump_to(&id);
         }
+        if let Some(forward) = bracket_key(ui, content)
+            && let Some(y) = self.next_header(forward)
+        {
+            self.scroll_set = Some(y);
+        }
+        self.apply_reveal(model);
         // The flash wash, 1 → 0 over the afterglow.
         let flash_t = match &mut self.flash {
             Some((_, start)) => {
@@ -988,122 +2020,121 @@ impl ActivityView {
             fx.clock
                 .want_in(std::time::Duration::ZERO, Class::Afterglow);
         }
-        let flash_id = self.flash.as_ref().map(|(id, _)| id.as_str());
 
-        let time_s = if fx.reduce_motion { 0.0 } else { fx.time_s };
-        let (mut spinning, mut ticking) = (false, false);
-        let mut open_detail = None;
-        let mut toggle_expand = None;
-        let mut row_y = Vec::with_capacity(self.rows.len());
         let inner = feed.shrink2(vec2(side, 0.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         child.set_clip_rect(feed.shrink(1.0).intersect(ui.clip_rect()));
-        let rows = &self.rows;
-        let meta = &self.meta;
-        let stats = &self.stats;
-        let scroll_to = self.scroll_to.as_deref();
         let failures_only = self.failures_only.is_some();
         let gutter = !self.failed_rows.is_empty();
-        let out = egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("activity_scroll")
-            .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                ui.spacing_mut().item_spacing.y = if compact { 0.0 } else { 1.0 };
-                if gutter {
-                    // Room for the error ticks, so they never touch a row's status glyph.
-                    ui.set_max_width((ui.available_width() - TICK_GUTTER).max(1.0));
-                }
-                let origin = ui.min_rect().min.y;
-                if failures_only && rows.is_empty() {
-                    ui.label(
-                        egui::RichText::new("No failures of this loop in the feed")
-                            .small()
-                            .color(theme::FAINT),
-                    );
-                }
-                for (k, row) in rows.iter().enumerate() {
-                    row_y.push(ui.cursor().min.y - origin);
-                    match row {
-                        Row::Tool(i) => {
-                            let Some(t) = model.tool_calls().get(*i) else {
-                                continue;
-                            };
-                            let m = meta.get(k);
-                            let env = RowEnv {
-                                now_ms,
-                                time_s,
-                                compact,
-                                odd: k % 2 == 1,
-                                fail: m.and_then(|m| m.fail.as_ref()),
-                                median: stats.median(&t.tool),
-                                turn_start: m.and_then(|m| m.turn_start),
-                                flash: if flash_id == Some(t.id.as_str()) {
-                                    flash_t.unwrap_or(0.0)
-                                } else {
-                                    0.0
-                                },
-                            };
-                            let out = tool_row(ui, t, &env);
-                            if scroll_to == Some(t.id.as_str()) {
-                                ui.scroll_to_rect(out.rect, Some(egui::Align::Center));
-                            }
-                            spinning |= out.spins;
-                            ticking |= out.ticks;
-                            if out.clicked {
-                                open_detail = Some(*i);
-                            }
-                        }
-                        Row::Transcript(i) => {
-                            let Some(t) = model.transcript().get(*i) else {
-                                continue;
-                            };
-                            let id = (t.session.as_str().to_string(), t.ts_ms);
-                            let expanded = self.expanded.contains(&id);
-                            if transcript_row(ui, t, expanded) {
-                                toggle_expand = Some(id);
-                            }
-                        }
-                        Row::Event(i) => {
-                            let Some(e) = model.events().get(*i) else {
-                                continue;
-                            };
-                            event_row(ui, &e.kind, compact);
-                        }
-                        Row::Agent(key, i) => {
-                            let Some(a) = model.sessions().get(key).and_then(|s| s.agents.get(*i))
-                            else {
-                                continue;
-                            };
-                            let name = a.agent_type.clone().unwrap_or_else(|| "subagent".into());
-                            let state = if a.ended_ms.is_some() {
-                                "done"
-                            } else {
-                                "running"
-                            };
-                            let text = format!("{name}  ·  {} tools  ·  {state}", a.tool_count);
-                            icon_row(
-                                ui,
-                                compact,
-                                theme::icon::ROBOT,
-                                theme::AGENT,
-                                &text,
-                                theme::AGENT,
-                                theme::small(),
-                            );
-                        }
-                    }
-                }
-                if rows.len() >= MAX_ROWS {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!("Showing the newest {MAX_ROWS} entries"))
-                            .small()
-                            .color(theme::FAINT),
-                    );
-                }
+            .auto_shrink([false, false]);
+        // A move the user asked for (`[` / `]`, a jump) wins over following the live edge.
+        let navigated = self.scroll_set.is_some() || self.scroll_to.is_some();
+        let follow_to = self.follow_to.take().filter(|_| !navigated);
+        if let Some(y) = self.scroll_set.take().or(follow_to) {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
+        let last_offset = follow_to.unwrap_or(self.scroll_y);
+        // Only the user's wheel or drag over the feed counts as scrolling away (a resize or a
+        // relayout that moves the offset does not). Read before the scroll area consumes it.
+        let user_scroll = ui.rect_contains_pointer(feed)
+            && ui.input(|i| {
+                i.smooth_scroll_delta.y != 0.0 || i.is_scrolling() || i.pointer.primary_down()
             });
+        let mut draw = FeedDraw {
+            items: &self.items,
+            cards: &self.cards,
+            fails: &self.fails,
+            stats: &self.stats,
+            expanded: &self.expanded,
+            card_open: &self.card_open,
+            prompt_open: &self.prompt_open,
+            merged_open: &self.merged_open,
+            groups_closed: &self.groups_closed,
+            receipt_seen: &self.receipt_seen,
+            md: &mut self.md,
+            body_h: &mut self.body_h,
+            env: FeedEnv {
+                model,
+                now_ms,
+                feed_now,
+                live: replay.is_none(),
+                time_s: if fx.reduce_motion { 0.0 } else { fx.time_s },
+                compact,
+                reduce_motion: fx.reduce_motion,
+                clock_now: fx.clock.now(),
+                flash_id: self.flash.as_ref().map(|(id, _)| id.as_str()),
+                flash_t: flash_t.unwrap_or(0.0),
+                scroll_to: self.scroll_to.as_deref(),
+                hud: fx.opacity < 0.999,
+            },
+            out: FeedOut::default(),
+            row_y: Vec::new(),
+            header_y: Vec::new(),
+            origin: 0.0,
+            zebra: 0,
+            receipt_shown: false,
+            first_bottom: None,
+        };
+        let note = self.note.as_deref();
+        let out = scroll.show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.y = if compact { 0.0 } else { 1.0 };
+            if gutter {
+                // Room for the error ticks, so they never touch a row's status glyph.
+                ui.set_max_width((ui.available_width() - TICK_GUTTER).max(1.0));
+            }
+            if failures_only && draw.items.is_empty() {
+                ui.label(
+                    egui::RichText::new("No failures of this loop in the feed")
+                        .small()
+                        .color(theme::FAINT),
+                );
+            }
+            draw.draw(ui);
+            if let Some(note) = note {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(note).small().color(theme::FAINT));
+            }
+        });
+        let first_bottom = draw.first_bottom;
+        let first_running = self.cards.first().is_some_and(|c| {
+            replay.is_none()
+                && c.current
+                && c.end_ms.is_none()
+                && matches!(c.turn, TurnRef::Turn(_))
+        });
+        let FeedDraw {
+            out: drawn,
+            row_y,
+            header_y,
+            ..
+        } = draw;
         self.row_y = row_y;
-        self.scroll_y = out.state.clamped_offset().y;
+        self.header_y = header_y;
+        let offset = out.state.clamped_offset().y;
+        // Follow the live edge until the user scrolls away from it (or jumps elsewhere);
+        // scrolling back to it resumes.
+        let now = fx.clock.now();
+        if navigated {
+            self.unfollowed = true;
+            self.nav_until = Some(now + motion::SLOW * 2);
+        }
+        let settling = self.nav_until.is_some_and(|t| now < t);
+        if let Some(bottom) = first_bottom
+            && !settling
+        {
+            let edge = live_edge(bottom, out.inner_rect.height(), first_running);
+            if user_scroll && (offset - last_offset).abs() > 0.5 {
+                let closer = (offset - edge.target).abs() + 0.5 < (last_offset - edge.target).abs();
+                self.unfollowed = !(closer && edge.contains(offset));
+            }
+            if !self.unfollowed && (offset - edge.target).abs() > 0.5 {
+                self.follow_to = Some(edge.target);
+                fx.clock.want_in(std::time::Duration::ZERO, Class::Arrival);
+            }
+        }
+        self.scroll_y = offset;
         self.content_h = out.content_size.y;
         self.scroll_to = None;
 
@@ -1123,24 +2154,80 @@ impl ActivityView {
                 );
             }
         }
+        self.apply(drawn, model, fx);
+    }
 
-        if let Some(id) = toggle_expand
+    /// Applies what drawing the feed asked for.
+    fn apply(&mut self, out: FeedOut, model: &Model, fx: &mut FrameCtx) {
+        if let Some(id) = out.toggle_reply
             && !self.expanded.remove(&id)
         {
-            if self.expanded.len() > 256 {
+            if self.expanded.len() > MAX_TOGGLES {
                 self.expanded.clear();
             }
             self.expanded.insert(id);
         }
-        if let Some(i) = open_detail.and_then(|i| model.tool_calls().get(i)) {
+        if self.card_open.len() >= MAX_TOGGLES {
+            self.card_open.clear();
+        }
+        if out.expand_all {
+            for c in &self.cards {
+                self.card_open.insert(c.key, true);
+            }
+        } else if let Some((key, open)) = out.toggle_card {
+            self.card_open.insert(key, !open);
+        }
+        if let Some(key) = out.toggle_prompt
+            && !self.prompt_open.remove(&key)
+        {
+            if self.prompt_open.len() >= MAX_TOGGLES {
+                self.prompt_open.clear();
+            }
+            self.prompt_open.insert(key);
+        }
+        if let Some(id) = out.toggle_merged
+            && !self.merged_open.remove(&id)
+        {
+            if self.merged_open.len() >= MAX_TOGGLES {
+                self.merged_open.clear();
+            }
+            self.merged_open.insert(id);
+        }
+        if let Some(id) = out.toggle_group
+            && !self.groups_closed.remove(&id)
+        {
+            if self.groups_closed.len() >= MAX_TOGGLES {
+                self.groups_closed.clear();
+            }
+            self.groups_closed.insert(id);
+        }
+        if self.receipt_seen.len() + out.receipts_seen.len() > MAX_TOGGLES {
+            self.receipt_seen.clear();
+        }
+        self.receipt_seen.extend(out.receipts_seen);
+        // Heights of cards no longer shown are forgotten.
+        if self.body_h.len() > self.cards.len() + MAX_TOGGLES {
+            let live: HashSet<u64> = self.cards.iter().map(|c| c.key).collect();
+            self.body_h.retain(|k, _| live.contains(k));
+        }
+        if let Some(i) = out.open_detail.and_then(|i| model.tool_calls().get(i)) {
             self.detail = Some(ToolDetail::from_call(i));
         }
-        if spinning && !fx.reduce_motion {
+        fx.actions.extend(out.actions);
+        if out.spinning && !fx.reduce_motion {
             fx.clock
                 .want_in(std::time::Duration::ZERO, Class::Indicator);
         }
-        if ticking {
+        if out.ticking {
             fx.clock.want_in(std::time::Duration::ZERO, Class::Ticker);
+        }
+        if out.animating {
+            fx.clock.want_in(std::time::Duration::ZERO, Class::Arrival);
+        }
+        if let Some(at) = out.fold_at {
+            let wait = at.saturating_sub(fx.now_ms);
+            fx.clock
+                .want_in(std::time::Duration::from_millis(wait), Class::Ticker);
         }
     }
 
@@ -1254,6 +2341,1493 @@ impl ActivityView {
     }
 }
 
+/// The id a subagent group's fold state is kept under: its `Task` call's id, else the agent's.
+fn group_id(
+    model: &Model,
+    session: &SessionKey,
+    agent_idx: usize,
+    parent: Option<usize>,
+) -> String {
+    match parent.and_then(|i| model.tool_calls().get(i)) {
+        Some(t) => t.id.clone(),
+        None => format!(
+            "agent:{}",
+            model
+                .sessions()
+                .get(session)
+                .and_then(|s| s.agents.get(agent_idx))
+                .map_or("", |a| a.id.as_str())
+        ),
+    }
+}
+
+/// A session's monogram (the first letter of its folder, else of its label) and colour.
+fn monogram(model: &Model, key: &SessionKey) -> (String, Color32) {
+    const COLORS: [Color32; 5] = [
+        theme::INFO,
+        theme::AGENT,
+        theme::SCENE,
+        theme::FILE,
+        theme::DIM,
+    ];
+    let s = model.sessions().get(key);
+    let name = s
+        .and_then(|s| s.cwd.as_deref())
+        .and_then(|c| c.rsplit(['/', '\\']).find(|p| !p.is_empty()))
+        .or_else(|| s.map(|s| s.label.as_str()))
+        .unwrap_or(key.as_str());
+    let letter = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    #[allow(clippy::cast_possible_truncation)]
+    let color = COLORS[(h.finish() % COLORS.len() as u64) as usize];
+    (letter, color)
+}
+
+/// Works out each card's facts from the built `items`.
+#[allow(clippy::too_many_lines)]
+fn make_cards(
+    model: &Model,
+    filter: Option<&SessionKey>,
+    turns: &[&Turn],
+    items: &[FeedItem],
+    fails: &HashMap<usize, FailInfo>,
+    tests_cache: &mut HashMap<u64, Option<(TestSummary, String)>>,
+) -> Vec<Card> {
+    // Each session's turn starts, for "the next turn" and "the first turn".
+    let mut starts: HashMap<&SessionKey, Vec<u64>> = HashMap::new();
+    for t in turns {
+        starts.entry(&t.session).or_default().push(t.prompt_ts);
+    }
+    for v in starts.values_mut() {
+        v.sort_unstable();
+    }
+    let next_start = |s: &SessionKey, after: Option<u64>| {
+        starts.get(s).and_then(|v| match after {
+            Some(a) => v.iter().copied().find(|x| *x > a),
+            None => v.first().copied(),
+        })
+    };
+    // Full prompts, by (session, timestamp).
+    let prompts: HashMap<(&SessionKey, u64), &str> = model
+        .transcript()
+        .iter()
+        .filter(|e| e.speaker == Speaker::User)
+        .map(|e| ((&e.session, e.ts_ms), e.text.as_str()))
+        .collect();
+    let calls = model.tool_calls();
+    let mut sessions: HashSet<SessionKey> = HashSet::new();
+    let mut cards = Vec::new();
+    let mut k = 0;
+    while k < items.len() {
+        let FeedItem::TurnHeader { turn } = &items[k] else {
+            k += 1;
+            continue;
+        };
+        let end = items[k..]
+            .iter()
+            .position(|it| matches!(it, FeedItem::TurnFooter { .. }))
+            .map_or(items.len() - 1, |p| k + p);
+        let body = &items[k + 1..end];
+        // The card's calls and its loud failures, top to bottom (tool indices).
+        let mut card_calls: Vec<usize> = Vec::new();
+        let mut agents = 0u32;
+        for it in body {
+            match it {
+                FeedItem::Tool(i) => card_calls.push(*i),
+                FeedItem::Merged { tools: ts, .. } => card_calls.extend(ts),
+                FeedItem::AgentGroup {
+                    parent_tool,
+                    children,
+                    ..
+                } => {
+                    agents += 1;
+                    card_calls.extend(parent_tool.iter().chain(children));
+                }
+                _ => {}
+            }
+        }
+        let tools = u32::try_from(card_calls.len()).unwrap_or(u32::MAX);
+        let failed: Vec<usize> = card_calls
+            .iter()
+            .copied()
+            .filter(|i| fails.get(i).is_some_and(|f| f.loud))
+            .collect();
+        let failures: Vec<(String, String)> = failed
+            .iter()
+            .filter_map(|i| calls.get(*i).map(|t| (*i, t)))
+            .take(MAX_COPIED_FAILURES)
+            .map(|(i, t)| {
+                let line = fails
+                    .get(&i)
+                    .and_then(|f| f.line.clone())
+                    .unwrap_or_default();
+                (tool_look(&t.tool).name, line)
+            })
+            .collect();
+        let first_failed = failed
+            .first()
+            .and_then(|i| calls.get(*i))
+            .map(|t| t.id.as_str());
+        let key = card_key(turn, turns);
+        let mut card = Card {
+            turn: turn.clone(),
+            key,
+            session: SessionKey::new(""),
+            start: k,
+            end,
+            start_ms: None,
+            end_ms: None,
+            newer_start: None,
+            prompt: String::new(),
+            implicit: false,
+            current: false,
+            failed: u32::try_from(failed.len()).unwrap_or(u32::MAX),
+            footer: Vec::new(),
+            tokens: None,
+            receipt: None,
+            copy: String::new(),
+            monogram: None,
+        };
+        match turn {
+            TurnRef::Turn(ti) => {
+                let Some(t) = turns.get(*ti) else {
+                    k = end + 1;
+                    continue;
+                };
+                let newer = next_start(&t.session, Some(t.prompt_ts));
+                let to = t.end_ms.map_or(u64::MAX, |e| {
+                    let grace = e.saturating_add(USAGE_GRACE_MS);
+                    newer.map_or(grace, |n| grace.min(n.saturating_sub(1)).max(e))
+                });
+                let usage = model.usage_between(t.prompt_ts, to, Some(&t.session));
+                let prompt = if t.implicit {
+                    ""
+                } else {
+                    prompts
+                        .get(&(&t.session, t.prompt_ts))
+                        .copied()
+                        .unwrap_or(t.prompt.as_str())
+                };
+                let prompt = truncate_chars(prompt.trim(), MAX_PROMPT_CHARS);
+                let tests = if receipt_due(t) && t.end_ms.is_some() {
+                    tests_cache
+                        .entry(key)
+                        .or_insert_with(|| turn_tests(model, t))
+                        .clone()
+                } else {
+                    None
+                };
+                let receipt = receipt(
+                    t,
+                    &ReceiptInput {
+                        outcome: turn_outcome(t, model, &card_calls, fails),
+                        failed: card.failed,
+                        first_failed,
+                        tests,
+                        usage: &usage,
+                    },
+                );
+                if let Some(r) = &receipt {
+                    card.copy = receipt_markdown(&prompt, &r.line(), &t.files, &failures);
+                }
+                card.session = t.session.clone();
+                card.start_ms = Some(t.prompt_ts);
+                card.end_ms = t.end_ms;
+                card.newer_start = newer;
+                card.current = newer.is_none();
+                card.implicit = t.implicit;
+                card.prompt = prompt;
+                card.footer = footer_parts(t.tools, &t.files, t.agents, &usage);
+                card.tokens = tokens_part(&usage);
+                card.receipt = receipt;
+            }
+            TurnRef::Earlier(s) => {
+                card.session = s.clone();
+                card.newer_start = next_start(s, None);
+                card.footer = footer_parts(tools, &[], agents, &UsageTotals::default());
+            }
+        }
+        sessions.insert(card.session.clone());
+        cards.push(card);
+        k = end + 1;
+    }
+    if filter.is_none() && sessions.len() > 1 {
+        for c in &mut cards {
+            c.monogram = Some(monogram(model, &c.session));
+        }
+    }
+    cards
+}
+
+/// Per-frame values the feed is drawn with.
+struct FeedEnv<'a> {
+    model: &'a Model,
+    now_ms: u64,
+    /// "Now" for folding and timers: the replayed moment in replay.
+    feed_now: u64,
+    /// Live (not a replay).
+    live: bool,
+    /// Spinner time (0 with Reduce Motion).
+    time_s: f64,
+    compact: bool,
+    reduce_motion: bool,
+    clock_now: Instant,
+    flash_id: Option<&'a str>,
+    flash_t: f32,
+    scroll_to: Option<&'a str>,
+    /// See-through HUD mode: fills are translucent.
+    hud: bool,
+}
+
+/// What drawing the feed asked for (applied by [`ActivityView::apply`]).
+#[derive(Default)]
+struct FeedOut {
+    spinning: bool,
+    ticking: bool,
+    /// A card body or a receipt is mid-animation.
+    animating: bool,
+    /// When (wall clock) the next card folds on its own.
+    fold_at: Option<u64>,
+    open_detail: Option<usize>,
+    toggle_reply: Option<(String, u64)>,
+    /// A card header was clicked: (card key, whether it was open).
+    toggle_card: Option<(u64, bool)>,
+    expand_all: bool,
+    toggle_prompt: Option<u64>,
+    toggle_merged: Option<String>,
+    toggle_group: Option<String>,
+    /// Receipts shown for the first time, and when they count as shown from.
+    receipts_seen: Vec<(u64, Instant)>,
+    actions: Vec<UiAction>,
+}
+
+/// Which of a card's body rows to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Everything.
+    Full,
+    /// Only failed and running calls (a folded card).
+    Pinned,
+}
+
+/// Draws the feed for one frame.
+struct FeedDraw<'a> {
+    items: &'a [FeedItem],
+    cards: &'a [Card],
+    fails: &'a HashMap<usize, FailInfo>,
+    stats: &'a ToolStats,
+    expanded: &'a HashSet<(String, u64)>,
+    card_open: &'a HashMap<u64, bool>,
+    prompt_open: &'a HashSet<u64>,
+    merged_open: &'a HashSet<String>,
+    groups_closed: &'a HashSet<String>,
+    receipt_seen: &'a HashMap<u64, Instant>,
+    md: &'a mut MdCache,
+    body_h: &'a mut HashMap<u64, BodyHeights>,
+    env: FeedEnv<'a>,
+    out: FeedOut,
+    /// Each item's top (relative to `origin`); hidden items get their card header's.
+    row_y: Vec<f32>,
+    header_y: Vec<f32>,
+    origin: f32,
+    /// Tool rows drawn so far (compact rows are zebra-striped).
+    zebra: usize,
+    /// The card being drawn showed its receipt.
+    receipt_shown: bool,
+    /// The bottom of the first card (relative to `origin`).
+    first_bottom: Option<f32>,
+}
+
+impl FeedDraw<'_> {
+    /// The cursor's height in the scrolled content.
+    fn y(&self, ui: &egui::Ui) -> f32 {
+        ui.cursor().min.y - self.origin
+    }
+
+    /// Draws every card (or, in failures-only mode, the bare rows).
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        self.origin = ui.min_rect().min.y;
+        self.row_y = vec![0.0; self.items.len()];
+        let cards = self.cards;
+        if cards.is_empty() {
+            for k in 0..self.items.len() {
+                self.row_y[k] = self.y(ui);
+                self.item(ui, k, None, Mode::Full);
+            }
+            return;
+        }
+        for (n, card) in cards.iter().enumerate() {
+            if n > 0 {
+                ui.add_space(if self.env.compact { 6.0 } else { 10.0 });
+            }
+            let y = self.y(ui);
+            self.header_y.push(y);
+            for k in card.start..=card.end.min(self.items.len().saturating_sub(1)) {
+                self.row_y[k] = y;
+            }
+            let open = self
+                .card_open
+                .get(&card.key)
+                .copied()
+                .unwrap_or_else(|| !card.auto_folded(self.env.feed_now));
+            self.header(ui, card, open);
+            self.receipt_shown = false;
+            self.body(ui, card, open);
+            self.footer(ui, card);
+            if n == 0 {
+                self.first_bottom = Some(self.y(ui));
+            }
+        }
+    }
+
+    /// A card's body, folding to its failed and running rows over [`motion::SLOW`].
+    fn body(&mut self, ui: &mut egui::Ui, card: &Card, open: bool) {
+        if self.env.live
+            && !card.auto_folded(self.env.feed_now)
+            && let Some(s) = card.newer_start
+            && (card.end_ms.is_some() || matches!(card.turn, TurnRef::Earlier(_)))
+        {
+            let at = s.saturating_add(AUTO_COLLAPSE_MS);
+            self.out.fold_at = Some(self.out.fold_at.map_or(at, |f| f.min(at)));
+        }
+        let secs = if self.env.reduce_motion {
+            0.0
+        } else {
+            motion::SLOW.as_secs_f32()
+        };
+        let t = ui.ctx().animate_bool_with_time(
+            ui.scope_id().with(("activity_card", card.key)),
+            open,
+            secs,
+        );
+        let h = self.body_h.get(&card.key).copied().unwrap_or_default();
+        let top = ui.cursor().min;
+        let mode = if open { Mode::Full } else { Mode::Pinned };
+        match (h.full, h.pinned) {
+            (Some(full), Some(pinned)) if t > 0.0 && t < 1.0 => {
+                // Mid-fold: the whole body, clipped to a height between the two.
+                self.out.animating = true;
+                let w = ui.available_width();
+                let shown = pinned + (full - pinned) * t;
+                let clip = Rect::from_min_size(top, vec2(w, shown.max(0.0)));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("activity_card_body", card.key))
+                        .max_rect(Rect::from_min_size(top, vec2(w, full.max(1.0) + 1.0)))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(clip.intersect(ui.clip_rect()));
+                child.spacing_mut().item_spacing = ui.spacing().item_spacing;
+                self.rows(&mut child, card, Mode::Full);
+                ui.advance_cursor_after_rect(clip);
+            }
+            _ => {
+                self.rows(ui, card, mode);
+                let drawn = ui.cursor().min.y - top.y;
+                let e = self.body_h.entry(card.key).or_default();
+                match mode {
+                    Mode::Full => e.full = Some(drawn),
+                    Mode::Pinned => e.pinned = Some(drawn),
+                }
+            }
+        }
+    }
+
+    /// The rows between a card's header and footer.
+    fn rows(&mut self, ui: &mut egui::Ui, card: &Card, mode: Mode) {
+        for k in card.start + 1..card.end.min(self.items.len()) {
+            let y = self.y(ui);
+            if let Some(r) = self.row_y.get_mut(k) {
+                *r = y;
+            }
+            self.item(ui, k, Some(card), mode);
+        }
+    }
+
+    /// Whether a call stays visible in a folded card: it runs, or failed loudly.
+    fn pinned(&self, i: usize) -> bool {
+        self.env.model.tool_calls().get(i).is_some_and(|t| {
+            (t.ok.is_none() && self.env.now_ms.saturating_sub(t.started_ms) < SPIN_LIMIT_MS)
+                || self.fails.get(&i).is_some_and(|f| f.loud)
+        })
+    }
+
+    /// Draws one body item.
+    fn item(&mut self, ui: &mut egui::Ui, k: usize, card: Option<&Card>, mode: Mode) {
+        let items = self.items;
+        let model = self.env.model;
+        let turn_start = card.and_then(|c| c.start_ms);
+        match &items[k] {
+            FeedItem::Receipt { .. } if mode == Mode::Full => {
+                if let Some(card) = card {
+                    self.receipt(ui, card);
+                }
+            }
+            FeedItem::Tool(i) if mode == Mode::Full || self.pinned(*i) => {
+                let indent = if model
+                    .tool_calls()
+                    .get(*i)
+                    .is_some_and(|t| t.agent.is_some())
+                {
+                    CHILD_INDENT
+                } else {
+                    0.0
+                };
+                let rail = (indent > 0.0).then_some(theme::AGENT);
+                self.tool(ui, *i, indent, rail, turn_start);
+            }
+            FeedItem::Merged { kind, tools, label } if mode == Mode::Full => {
+                let first = tools
+                    .first()
+                    .and_then(|i| model.tool_calls().get(*i))
+                    .map_or("", |t| t.id.as_str());
+                let open = self.merged_open.contains(first);
+                let total: u64 = tools
+                    .iter()
+                    .filter_map(|i| model.tool_calls().get(*i))
+                    .filter_map(call_duration)
+                    .sum();
+                if merged_row(ui, *kind, label, tools.len(), total, open, self.env.compact) {
+                    self.out.toggle_merged = Some(first.to_owned());
+                }
+                if open {
+                    for i in tools {
+                        self.tool(ui, *i, CHILD_INDENT, Some(theme::FAINT_DECOR), turn_start);
+                    }
+                }
+            }
+            FeedItem::AgentGroup {
+                session,
+                agent_idx,
+                parent_tool,
+                children,
+                hidden,
+            } => self.group(
+                ui,
+                (session, *agent_idx, *parent_tool, children, *hidden),
+                turn_start,
+                mode,
+            ),
+            FeedItem::Trimmed { count } if mode == Mode::Full => {
+                footer_row(
+                    ui,
+                    &format!(
+                        "{} not shown",
+                        plural(*count, "earlier entry", "earlier entries")
+                    ),
+                    self.env.compact,
+                );
+            }
+            FeedItem::Transcript(i) if mode == Mode::Full => {
+                let Some(t) = model.transcript().get(*i) else {
+                    return;
+                };
+                let id = (t.session.as_str().to_string(), t.ts_ms);
+                let expanded = self.expanded.contains(&id);
+                // A row known not to be in view is skipped at its last height.
+                let key = MdKey::new(
+                    t,
+                    ui.available_width(),
+                    expanded,
+                    ui.ctx().pixels_per_point(),
+                    self.env.hud,
+                );
+                let top = ui.cursor().min;
+                if let Some(h) = self.md.rows.get(&key).copied()
+                    && !ui.is_rect_visible(Rect::from_min_size(top, vec2(ui.available_width(), h)))
+                {
+                    ui.add_space(h);
+                    return;
+                }
+                let out = transcript_row(ui, t, expanded, self.md, self.env.hud);
+                if self.md.rows.len() >= MAX_TOGGLES {
+                    self.md.rows.clear();
+                }
+                self.md.rows.insert(key, ui.cursor().min.y - top.y);
+                if out.toggled {
+                    self.out.toggle_reply = Some(id);
+                }
+                if let Some(url) = out.open_url {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            FeedItem::Event(i) if mode == Mode::Full => {
+                if let Some(e) = model.events().get(*i) {
+                    event_row(ui, &e.kind, self.env.compact);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Draws the tool row of call `i`.
+    fn tool(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        indent: f32,
+        rail: Option<Color32>,
+        turn_start: Option<u64>,
+    ) {
+        let Some(t) = self.env.model.tool_calls().get(i) else {
+            return;
+        };
+        self.zebra += 1;
+        let env = RowEnv {
+            now_ms: self.env.now_ms,
+            time_s: self.env.time_s,
+            compact: self.env.compact,
+            odd: self.zebra.is_multiple_of(2),
+            fail: self.fails.get(&i),
+            median: self.stats.median(&t.tool),
+            turn_start: turn_start.filter(|ts| *ts <= t.started_ms),
+            flash: if self.env.flash_id == Some(t.id.as_str()) {
+                self.env.flash_t
+            } else {
+                0.0
+            },
+            indent,
+            rail,
+        };
+        let out = tool_row(ui, t, &env);
+        if self.env.scroll_to == Some(t.id.as_str()) {
+            ui.scroll_to_rect(out.rect, Some(egui::Align::Center));
+        }
+        self.out.spinning |= out.spins;
+        self.out.ticking |= out.ticks;
+        if out.clicked {
+            self.out.open_detail = Some(i);
+        }
+    }
+
+    /// A subagent group: its header (the `Task` call), then its calls indented on an agent rail.
+    fn group(
+        &mut self,
+        ui: &mut egui::Ui,
+        (session, agent_idx, parent, children, hidden): (
+            &SessionKey,
+            usize,
+            Option<usize>,
+            &[usize],
+            usize,
+        ),
+        turn_start: Option<u64>,
+        mode: Mode,
+    ) {
+        let model = self.env.model;
+        let node = model
+            .sessions()
+            .get(session)
+            .and_then(|s| s.agents.get(agent_idx));
+        let task = parent.and_then(|i| model.tool_calls().get(i));
+        let gid = group_id(model, session, agent_idx, parent);
+        let open = !self.groups_closed.contains(&gid);
+        let started = task.map_or(node.map_or(0, |n| n.started_ms), |t| t.started_ms);
+        let ended = match task {
+            Some(t) => t.ended_ms.or_else(|| t.ok.and(Some(t.started_ms))),
+            None => node.and_then(|n| n.ended_ms),
+        };
+        let running = ended.is_none() && self.env.now_ms.saturating_sub(started) < SPIN_LIMIT_MS;
+        let loud = parent.is_some_and(|i| self.fails.get(&i).is_some_and(|f| f.loud));
+        // A folded card keeps the header above any call of the group it keeps.
+        if mode == Mode::Full || running || loud || children.iter().any(|c| self.pinned(*c)) {
+            let name = node
+                .and_then(|n| n.agent_type.clone())
+                .or_else(|| {
+                    task.and_then(|t| t.input.get("subagent_type").and_then(Value::as_str))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "Subagent".to_owned());
+            let mut meta = vec![plural(children.len() + hidden, "tool", "tools")];
+            if let Some(d) = ended
+                .map(|e| e.saturating_sub(started))
+                .filter(|d| *d >= 1000)
+            {
+                meta.push(compact_duration(d));
+            }
+            if hidden > 0 {
+                meta.push(format!("{hidden} earlier not shown"));
+            }
+            let g = GroupRow {
+                name: &name,
+                meta: &meta.join(" · "),
+                running,
+                failed: loud,
+                elapsed: running.then(|| self.env.now_ms.saturating_sub(started)),
+                open,
+                flash: if task.is_some_and(|t| self.env.flash_id == Some(t.id.as_str())) {
+                    self.env.flash_t
+                } else {
+                    0.0
+                },
+            };
+            let out = group_row(ui, &g, &self.env);
+            if task.is_some_and(|t| self.env.scroll_to == Some(t.id.as_str())) {
+                ui.scroll_to_rect(out.rect, Some(egui::Align::Center));
+            }
+            self.out.spinning |= out.spins;
+            self.out.ticking |= out.ticks;
+            if out.clicked {
+                self.out.toggle_group = Some(gid);
+            }
+        }
+        let all = mode == Mode::Full && open;
+        for c in children {
+            if all || self.pinned(*c) {
+                self.tool(ui, *c, CHILD_INDENT, Some(theme::AGENT), turn_start);
+            }
+        }
+    }
+
+    /// The card header.
+    fn header(&mut self, ui: &mut egui::Ui, card: &Card, open: bool) {
+        let model = self.env.model;
+        let view = (card.current && card.end_ms.is_none())
+            .then(|| model.run_state(&card.session, self.env.feed_now))
+            .filter(|_| matches!(card.turn, TurnRef::Turn(_)));
+        let state = match view.as_ref().map(|v| v.kind) {
+            Some(RunKind::Working | RunKind::Quiet) if self.env.live => HeaderState::Running,
+            Some(RunKind::NeedsYou) => HeaderState::NeedsYou,
+            _ if matches!(card.turn, TurnRef::Earlier(_)) => HeaderState::None,
+            _ if card.failed > 0 => HeaderState::Failed(card.failed),
+            _ if card.end_ms.is_some() => HeaderState::Done,
+            _ => HeaderState::None,
+        };
+        let out = header_row(
+            ui,
+            card,
+            &HeaderEnv {
+                open,
+                prompt_open: self.prompt_open.contains(&card.key),
+                state,
+                compact: self.env.compact,
+                time_s: self.env.time_s,
+                hud: self.env.hud,
+            },
+        );
+        self.out.spinning |= out.spins;
+        if out.expand_all {
+            self.out.expand_all = true;
+        } else if out.toggle_prompt {
+            self.out.toggle_prompt = Some(card.key);
+        } else if out.toggle_card {
+            self.out.toggle_card = Some((card.key, open));
+        }
+    }
+
+    /// The card footer: "Worked 4m 12s · 24 tools · …" (ticking while the turn runs).
+    fn footer(&mut self, ui: &mut egui::Ui, card: &Card) {
+        let running = card.current
+            && card.end_ms.is_none()
+            && self.env.live
+            && matches!(card.turn, TurnRef::Turn(_))
+            && matches!(
+                self.env
+                    .model
+                    .run_state(&card.session, self.env.now_ms)
+                    .kind,
+                RunKind::Working | RunKind::Quiet | RunKind::NeedsYou
+            );
+        let mut parts = Vec::new();
+        if self.receipt_shown {
+            // The receipt above has the duration and the figures; only the tokens are new.
+            parts.extend(card.tokens.iter().cloned());
+        } else {
+            if let Some(s) = card.start_ms {
+                if running {
+                    parts.push(format!(
+                        "Working {}",
+                        worked_duration(self.env.now_ms.saturating_sub(s))
+                    ));
+                    self.out.ticking = true;
+                } else if let Some(e) = card.end_ms {
+                    parts.extend(worked_part(e.saturating_sub(s)));
+                }
+            }
+            parts.extend(card.footer.iter().cloned());
+        }
+        footer_row(ui, &parts.join(" · "), self.env.compact);
+    }
+
+    /// The receipt line (or, while the turn waits on the user, the "needs you" line). Hidden in
+    /// narrow feeds.
+    fn receipt(&mut self, ui: &mut egui::Ui, card: &Card) {
+        if ui.available_width() < RECEIPT_MIN_W {
+            return;
+        }
+        let model = self.env.model;
+        if card.current && card.end_ms.is_none() {
+            let view = model.run_state(&card.session, self.env.feed_now);
+            if view.kind == RunKind::NeedsYou {
+                needs_row(ui, &view.text);
+            }
+            return;
+        }
+        let Some(r) = &card.receipt else {
+            return;
+        };
+        let now = self.env.clock_now;
+        let seen = match self.receipt_seen.get(&card.key) {
+            Some(at) => *at,
+            None => {
+                // Only a turn that just ended slides in; older receipts are simply there.
+                let fresh = !self.env.reduce_motion
+                    && self.env.live
+                    && card
+                        .end_ms
+                        .is_some_and(|e| self.env.now_ms.saturating_sub(e) < 5_000);
+                let at = if fresh {
+                    now
+                } else {
+                    now.checked_sub(motion::SLOW).unwrap_or(now)
+                };
+                self.out.receipts_seen.push((card.key, at));
+                at
+            }
+        };
+        let t = (now.saturating_duration_since(seen).as_secs_f32() / motion::BASE.as_secs_f32())
+            .clamp(0.0, 1.0);
+        if t < 1.0 {
+            self.out.animating = true;
+        }
+        self.receipt_shown = true;
+        let actions = receipt_row(ui, card.key, r, motion::ease_out_cubic(t));
+        if actions.copy {
+            self.out.actions.push(UiAction::CopyText(card.copy.clone()));
+        }
+        match actions.segment {
+            Some(SegAction::Files(path)) => {
+                self.out.actions.push(UiAction::FocusFile(path));
+                self.out.actions.push(UiAction::FocusPanel(PanelId::Files));
+            }
+            Some(SegAction::Failed(id)) => self.out.actions.push(UiAction::JumpToTool(id)),
+            Some(SegAction::Tests(id)) => {
+                self.out
+                    .actions
+                    .push(UiAction::FocusPanel(PanelId::Terminal));
+                self.out.actions.push(UiAction::SelectTool(id));
+            }
+            None => {}
+        }
+    }
+}
+
+/// What a card header shows at its right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderState {
+    None,
+    Running,
+    NeedsYou,
+    Done,
+    /// Loud failures.
+    Failed(u32),
+}
+
+/// How a card header draws.
+struct HeaderEnv {
+    open: bool,
+    prompt_open: bool,
+    state: HeaderState,
+    compact: bool,
+    time_s: f64,
+    hud: bool,
+}
+
+/// What clicking a card header did.
+#[derive(Default)]
+struct HeaderOut {
+    toggle_card: bool,
+    toggle_prompt: bool,
+    expand_all: bool,
+    spins: bool,
+}
+
+/// A card header: a neutral bubble with a fold chevron, who asked ("You"), the prompt on one
+/// line (all of it when expanded), the session monogram and the outcome. A click on an open
+/// card's cut prompt shows it in full; any other click folds or unfolds the card; Shift+click
+/// unfolds every card.
+#[allow(clippy::too_many_lines)]
+fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
+    let mut out = HeaderOut::default();
+    let line_h = if env.compact { 24.0 } else { 30.0 };
+    let w = ui.available_width();
+    let bw = w.min(MAX_ROW_W);
+    let text_x = 50.0;
+    let full = (env.open && env.prompt_open && !card.prompt.is_empty()).then(|| {
+        let mut job = LayoutJob::single_section(
+            card.prompt.clone(),
+            TextFormat::simple(theme::body(), theme::TEXT),
+        );
+        job.wrap = TextWrapping {
+            max_width: (bw - text_x - 12.0).max(8.0),
+            break_anywhere: true,
+            ..TextWrapping::default()
+        };
+        ui.painter().layout_job(job)
+    });
+    let h = line_h + full.as_ref().map_or(0.0, |g| g.size().y + 8.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return out;
+    }
+    let (glyph, who) = match (&card.turn, card.implicit) {
+        (TurnRef::Earlier(_), _) => (theme::icon::ARROW_COUNTER_CLOCKWISE, "Earlier"),
+        (_, true) => (theme::icon::SPARKLE, "Claude"),
+        _ => (theme::icon::USER, "You"),
+    };
+    let label = if card.prompt.is_empty() {
+        who.to_owned()
+    } else {
+        format!("{who}: {}", truncate_chars(&card.prompt, 200))
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    let bubble = Rect::from_min_size(rect.min, vec2(bw, h));
+    let p = ui.painter_at(rect);
+    let fill = if resp.hovered() {
+        theme::SURFACE_3
+    } else {
+        theme::SURFACE_2
+    };
+    p.rect_filled(
+        bubble,
+        CornerRadius::same(8),
+        // On HUD glass an opaque bubble reads as a dark slab.
+        if env.hud {
+            theme::with_opacity(fill, HUD_FILL)
+        } else {
+            fill
+        },
+    );
+    let cy = rect.min.y + line_h / 2.0;
+    p.text(
+        pos2(bubble.min.x + 11.0, cy),
+        egui::Align2::CENTER_CENTER,
+        if env.open {
+            theme::icon::CARET_DOWN
+        } else {
+            theme::icon::CARET_RIGHT
+        },
+        FontId::proportional(11.0),
+        theme::FAINT,
+    );
+    // Right: the outcome, then the monogram.
+    let mut right = bubble.max.x - 10.0;
+    let r_c = pos2(right - 6.0, cy);
+    match env.state {
+        HeaderState::Running => {
+            paint_spinner(&p, r_c, 5.0, env.time_s, theme::ACCENT);
+            out.spins = true;
+            right -= 18.0;
+        }
+        HeaderState::NeedsYou => {
+            theme::state_glyph(&p, r_c, 5.5, theme::StateGlyph::RoundSquare, theme::WARN);
+            right -= 18.0;
+        }
+        HeaderState::Done => {
+            let g = p.layout_no_wrap(
+                format!("{} done", theme::icon::CHECK),
+                theme::caption(),
+                theme::FAINT,
+            );
+            if right - g.size().x > bubble.min.x + text_x + 40.0 {
+                let gw = g.size().x;
+                p.galley(pos2(right - gw, cy - g.size().y / 2.0), g, theme::FAINT);
+                right -= gw + 8.0;
+            }
+        }
+        HeaderState::Failed(n) => {
+            let text = format!("\u{d7} {n} failed");
+            let cw = p
+                .layout_no_wrap(text.clone(), theme::caption(), theme::ERR)
+                .size()
+                .x
+                + 12.0;
+            if right - cw > bubble.min.x + text_x + 40.0 {
+                let r = theme::chip(
+                    &p,
+                    pos2(right - cw, cy),
+                    &text,
+                    theme::ERR,
+                    theme::tint(theme::ERR, theme::TINT_CHIP),
+                );
+                right = r.min.x - 8.0;
+            }
+        }
+        HeaderState::None => {}
+    }
+    if let Some((m, c)) = &card.monogram
+        && right - 24.0 > bubble.min.x + text_x + 40.0
+    {
+        let cw = p.layout_no_wrap(m.clone(), theme::caption(), *c).size().x + 12.0;
+        let r = theme::chip(
+            &p,
+            pos2(right - cw, cy),
+            m,
+            *c,
+            theme::tint(*c, theme::TINT_CHIP),
+        );
+        right = r.min.x - 8.0;
+    }
+    // Left: who asked, then the prompt.
+    let mut x = bubble.min.x + 22.0;
+    p.text(
+        pos2(x + 6.0, cy),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(13.0),
+        theme::DIM,
+    );
+    x += 16.0;
+    if right - x > 12.0 {
+        let g = one_line(&p, who.to_owned(), theme::small(), theme::DIM, right - x);
+        let gw = g.size().x;
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+        x += gw + 8.0;
+    }
+    let mut cut = false;
+    let prompt_hit = Rect::from_min_max(pos2(x, rect.min.y), pos2(right.max(x), rect.max.y));
+    if let Some(g) = &full {
+        p.galley(
+            pos2(bubble.min.x + text_x - 12.0, rect.min.y + line_h),
+            g.clone(),
+            theme::TEXT,
+        );
+    } else if !card.prompt.is_empty() && right - x > 16.0 {
+        let g = one_line(
+            &p,
+            card.prompt.replace('\n', " "),
+            theme::label(),
+            theme::TEXT,
+            right - x,
+        );
+        cut = g.elided;
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+    }
+    let tip = if !env.open {
+        "Click to unfold · Shift+click unfolds all"
+    } else if cut || full.is_some() {
+        "Click the prompt to show it in full · elsewhere to fold · Shift+click unfolds all"
+    } else {
+        "Click to fold · Shift+click unfolds all"
+    };
+    let resp = resp.on_hover_text(tip);
+    if resp.clicked() {
+        if ui.input(|i| i.modifiers.shift) {
+            out.expand_all = true;
+        } else if env.open
+            && (cut || full.is_some())
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|q| prompt_hit.contains(q) || q.y > rect.min.y + line_h)
+        {
+            out.toggle_prompt = true;
+        } else {
+            out.toggle_card = true;
+        }
+    }
+    out
+}
+
+/// Lays out a caption whose figures (`4m`, `+86`, `~$0.41`) are mono, cut with `…` to `max_w`.
+fn figure_job(text: &str, color: Color32, max_w: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    for (k, word) in text.split(' ').enumerate() {
+        if k > 0 {
+            job.append(" ", 0.0, TextFormat::simple(theme::caption(), color));
+        }
+        let figure = word.chars().any(|c| c.is_ascii_digit())
+            && !word.starts_with(|c: char| c.is_alphabetic());
+        let font = if figure {
+            theme::num(theme::FONT_CAPTION)
+        } else {
+            theme::caption()
+        };
+        job.append(word, 0.0, TextFormat::simple(font, color));
+    }
+    job.wrap = TextWrapping {
+        max_width: max_w.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
+    job
+}
+
+/// A card's closing caption line.
+fn footer_row(ui: &mut egui::Ui, text: &str, compact: bool) {
+    if text.is_empty() {
+        ui.add_space(2.0);
+        return;
+    }
+    let h = if compact { 18.0 } else { 22.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter_at(rect);
+    let x = rect.min.x + 10.0;
+    let w = rect.min.x + rect.width().min(MAX_ROW_W) - x - 4.0;
+    if w < 12.0 {
+        return;
+    }
+    let g = p.layout_job(figure_job(text, theme::FAINT, w));
+    p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::FAINT);
+}
+
+/// What a receipt's buttons did.
+#[derive(Default)]
+struct ReceiptOut {
+    copy: bool,
+    segment: Option<SegAction>,
+}
+
+/// The receipt line: a 1px state-coloured bar, the segments (the clickable ones underline on
+/// hover) and a copy button; slides in from the left as `appear` goes 0 → 1.
+fn receipt_row(ui: &mut egui::Ui, key: u64, r: &Receipt, appear: f32) -> ReceiptOut {
+    let mut out = ReceiptOut::default();
+    let h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return out;
+    }
+    let rect = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), h));
+    let dx = (1.0 - appear) * 16.0;
+    let fade = |c: Color32| c.gamma_multiply(appear);
+    let state = match r.outcome {
+        Outcome::Done => theme::OK,
+        Outcome::Failed => theme::ERR,
+        Outcome::Stopped => theme::FAINT,
+    };
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        rect.translate(vec2(dx, 0.0)),
+        CornerRadius::same(4),
+        fade(theme::tint(state, 0.06)),
+    );
+    p.rect_filled(
+        Rect::from_min_size(rect.min + vec2(dx, 0.0), vec2(1.0, h)),
+        CornerRadius::ZERO,
+        fade(state),
+    );
+    let cy = rect.center().y;
+    // The copy button.
+    let copy_r = Rect::from_center_size(pos2(rect.max.x - 14.0, cy), vec2(22.0, 20.0));
+    let copy = ui.interact(
+        copy_r,
+        ui.scope_id().with(("receipt_copy", key)),
+        Sense::click(),
+    );
+    copy.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Copy turn summary"));
+    if copy.hovered() {
+        p.rect_filled(
+            copy_r,
+            CornerRadius::same(theme::CHIP_ROUNDING),
+            theme::SURFACE_3,
+        );
+    }
+    p.text(
+        copy_r.center(),
+        egui::Align2::CENTER_CENTER,
+        theme::icon::CLIPBOARD_TEXT,
+        FontId::proportional(13.0),
+        fade(if copy.hovered() {
+            theme::TEXT
+        } else {
+            theme::FAINT
+        }),
+    );
+    out.copy = copy
+        .on_hover_text("Copy a Markdown summary of this turn")
+        .clicked();
+    // The segments. When they do not all fit, the plain ones (tools, agents, cost) go first,
+    // newest first, then the clickable ones from the end; the first ("Done in …") always stays
+    // and is elided last.
+    let right = copy_r.min.x - 6.0;
+    let mut x = rect.min.x + 10.0 + dx;
+    let sep = p.layout_no_wrap(" · ".to_owned(), theme::small(), theme::FAINT);
+    let galleys: Vec<Arc<Galley>> = r
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(k, seg)| {
+            let font = if k == 0 {
+                theme::label()
+            } else {
+                theme::small()
+            };
+            p.layout_no_wrap(seg.text.clone(), font, seg.color)
+        })
+        .collect();
+    let mut shown: Vec<usize> = (0..galleys.len()).collect();
+    let width = |shown: &[usize]| -> f32 {
+        shown.iter().map(|k| galleys[*k].size().x).sum::<f32>()
+            + shown.len().saturating_sub(1) as f32 * sep.size().x
+    };
+    while shown.len() > 1 && x + width(&shown) > right {
+        let drop = shown
+            .iter()
+            .rposition(|k| *k > 0 && r.segments[*k].action.is_none())
+            .unwrap_or(shown.len() - 1);
+        shown.remove(drop);
+    }
+    for (n, &k) in shown.iter().enumerate() {
+        let seg = &r.segments[k];
+        if n > 0 {
+            p.galley(
+                pos2(x, cy - sep.size().y / 2.0),
+                sep.clone(),
+                fade(theme::FAINT),
+            );
+            x += sep.size().x;
+        }
+        let g = if x + galleys[k].size().x <= right {
+            galleys[k].clone()
+        } else {
+            one_line(
+                &p,
+                seg.text.clone(),
+                theme::label(),
+                seg.color,
+                (right - x).max(1.0),
+            )
+        };
+        let seg_r = Rect::from_min_size(pos2(x, cy - g.size().y / 2.0), g.size());
+        let gw = g.size().x;
+        p.galley(seg_r.min, g, fade(seg.color));
+        if let Some(action) = &seg.action {
+            let resp = ui.interact(
+                seg_r.expand2(vec2(2.0, 3.0)),
+                ui.scope_id().with(("receipt_seg", key, k)),
+                Sense::click(),
+            );
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &seg.text));
+            if resp.hovered() {
+                p.line_segment(
+                    [
+                        pos2(seg_r.min.x, seg_r.max.y),
+                        pos2(seg_r.max.x, seg_r.max.y),
+                    ],
+                    Stroke::new(1.0, seg.color.gamma_multiply(0.7)),
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let tip = match action {
+                SegAction::Files(_) => "Show the changed files",
+                SegAction::Failed(_) => "Jump to the first failure",
+                SegAction::Tests(_) => "Show the test run in the terminal",
+            };
+            if resp.on_hover_text(tip).clicked() {
+                out.segment = Some(action.clone());
+            }
+        }
+        x += gw;
+    }
+    out
+}
+
+/// The amber "needs you" line of a turn that waits on the user, quoting the request.
+fn needs_row(ui: &mut egui::Ui, text: &str) {
+    let h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let rect = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), h));
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        rect,
+        CornerRadius::same(4),
+        theme::tint(theme::WARN, theme::TINT_WASH),
+    );
+    p.rect_filled(
+        Rect::from_min_size(rect.min, vec2(1.0, h)),
+        CornerRadius::ZERO,
+        theme::WARN,
+    );
+    let cy = rect.center().y;
+    theme::state_glyph(
+        &p,
+        pos2(rect.min.x + 14.0, cy),
+        4.5,
+        theme::StateGlyph::RoundSquare,
+        theme::WARN,
+    );
+    let quote = if text.is_empty() {
+        "Needs you".to_owned()
+    } else {
+        format!(
+            "Needs you · \u{201c}{}\u{201d}",
+            truncate_chars(&text.replace('\n', " "), 300)
+        )
+    };
+    let x = rect.min.x + 26.0;
+    if rect.max.x - 8.0 - x > 12.0 {
+        let g = one_line(&p, quote, theme::small(), theme::TEXT, rect.max.x - 8.0 - x);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+    }
+}
+
+/// A run-length merged row: the family's icon, `Explored 6 files · 2 searches`, a caret and the
+/// total duration. Returns whether it was clicked (it expands).
+fn merged_row(
+    ui: &mut egui::Ui,
+    kind: MergeKind,
+    label: &str,
+    n: usize,
+    total_ms: u64,
+    open: bool,
+    compact: bool,
+) -> bool {
+    let line_h = if compact {
+        theme::ROW_COMPACT
+    } else {
+        theme::ROW_COMFORT
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), line_h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp.clicked();
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let p = ui.painter_at(rect);
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_2);
+    }
+    let row = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), line_h));
+    let cy = row.center().y;
+    let (glyph, color) = match kind {
+        MergeKind::Scene => (theme::icon::CUBE, theme::SCENE),
+        MergeKind::Explore => (theme::icon::MAGNIFYING_GLASS, theme::DIM),
+    };
+    let status_c = pos2(row.max.x - 10.0, cy);
+    paint_check(&p, status_c, theme::FAINT_DECOR);
+    let mut right = status_c.x - 12.0;
+    if total_ms >= MIN_SHOWN_DURATION_MS && columns_for(row.width()).duration {
+        let g = p.text(
+            pos2(right, cy),
+            egui::Align2::RIGHT_CENTER,
+            format_duration(total_ms),
+            theme::num(11.0),
+            theme::FAINT,
+        );
+        right = g.min.x - 8.0;
+    }
+    let mut x = row.min.x + 4.0;
+    if compact {
+        p.text(
+            pos2(x + 7.0, cy),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(14.0),
+            color,
+        );
+        x += 20.0;
+    } else {
+        let tile = Rect::from_center_size(pos2(x + 10.0, cy), vec2(20.0, 20.0));
+        p.rect_filled(tile, CornerRadius::same(5), color.gamma_multiply(0.14));
+        p.text(
+            tile.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(13.0),
+            color,
+        );
+        x = tile.max.x + 8.0;
+    }
+    let (name, rest) = label.split_once(' ').unwrap_or((label, ""));
+    if right - x > 8.0 {
+        let font = if compact {
+            theme::small()
+        } else {
+            theme::label()
+        };
+        let g = one_line(&p, name.to_owned(), font, theme::TEXT, right - x);
+        let gw = g.size().x;
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+        x += gw + 6.0;
+    }
+    if !rest.is_empty() && right - x > 24.0 {
+        let g = one_line(
+            &p,
+            rest.to_owned(),
+            theme::small(),
+            theme::DIM,
+            right - x - 16.0,
+        );
+        let gw = g.size().x;
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+        x += gw + 6.0;
+    }
+    if right - x > 12.0 {
+        p.text(
+            pos2(x + 4.0, cy),
+            egui::Align2::CENTER_CENTER,
+            if open {
+                theme::icon::CARET_DOWN
+            } else {
+                theme::icon::CARET_RIGHT
+            },
+            FontId::proportional(10.0),
+            theme::FAINT,
+        );
+    }
+    let tip = if open {
+        "Click to merge these calls again".to_owned()
+    } else {
+        format!("Click to show the {n} calls")
+    };
+    resp.on_hover_text(tip).clicked()
+}
+
+/// What a subagent group header shows.
+struct GroupRow<'a> {
+    /// The subagent type (`Explore`).
+    name: &'a str,
+    /// `4 tools · 18s`.
+    meta: &'a str,
+    running: bool,
+    /// Its `Task` call failed loudly.
+    failed: bool,
+    /// Time since it started, while it runs.
+    elapsed: Option<u64>,
+    open: bool,
+    /// Strength of the jump flash (0 = none).
+    flash: f32,
+}
+
+/// A subagent group header: an agent tile, `Explore · 4 tools · 18s`, a caret and the state.
+fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
+    let line_h = if env.compact {
+        theme::ROW_COMPACT
+    } else {
+        theme::ROW_COMFORT
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), line_h), Sense::click());
+    let mut out = RowOut {
+        clicked: resp.clicked(),
+        spins: false,
+        ticks: false,
+        rect,
+    };
+    if !ui.is_rect_visible(rect) {
+        return out;
+    }
+    let label = format!("{} · {}", g.name, g.meta);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    let p = ui.painter_at(rect);
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_2);
+    }
+    if g.failed {
+        p.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            theme::tint(theme::ERR, theme::TINT_ROW_ERR),
+        );
+    }
+    if g.flash > 0.0 {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(4),
+            theme::tint(theme::DIM, 0.25 * g.flash),
+        );
+    }
+    let row = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), line_h));
+    let cy = row.center().y;
+    let status_c = pos2(row.max.x - 10.0, cy);
+    if g.running {
+        paint_spinner(&p, status_c, 5.0, env.time_s, theme::ACCENT);
+        out.spins = true;
+    } else if g.failed {
+        paint_cross(&p, status_c, theme::ERR);
+    } else {
+        paint_check(&p, status_c, theme::FAINT_DECOR);
+    }
+    let mut right = status_c.x - 12.0;
+    if let Some(e) = g.elapsed.filter(|_| columns_for(row.width()).duration) {
+        let r = p.text(
+            pos2(right, cy),
+            egui::Align2::RIGHT_CENTER,
+            clock_mmss(e),
+            theme::num(11.0),
+            theme::DIM,
+        );
+        right = r.min.x - 6.0;
+        out.ticks = true;
+    }
+    let mut x = row.min.x + 4.0;
+    if env.compact {
+        p.text(
+            pos2(x + 7.0, cy),
+            egui::Align2::CENTER_CENTER,
+            theme::icon::ROBOT,
+            FontId::proportional(14.0),
+            theme::AGENT,
+        );
+        x += 20.0;
+    } else {
+        let tile = Rect::from_center_size(pos2(x + 10.0, cy), vec2(20.0, 20.0));
+        p.rect_filled(
+            tile,
+            CornerRadius::same(5),
+            theme::AGENT.gamma_multiply(0.14),
+        );
+        p.text(
+            tile.center(),
+            egui::Align2::CENTER_CENTER,
+            theme::icon::ROBOT,
+            FontId::proportional(13.0),
+            theme::AGENT,
+        );
+        x = tile.max.x + 8.0;
+    }
+    if right - x > 8.0 {
+        let font = if env.compact {
+            theme::small()
+        } else {
+            theme::label()
+        };
+        let n = one_line(&p, g.name.to_owned(), font, theme::TEXT, right - x);
+        let nw = n.size().x;
+        p.galley(pos2(x, cy - n.size().y / 2.0), n, theme::TEXT);
+        x += nw + 6.0;
+    }
+    if right - x > 24.0 {
+        let m = one_line(
+            &p,
+            format!("· {}", g.meta),
+            theme::small(),
+            theme::DIM,
+            right - x - 16.0,
+        );
+        let mw = m.size().x;
+        p.galley(pos2(x, cy - m.size().y / 2.0), m, theme::DIM);
+        x += mw + 6.0;
+    }
+    if right - x > 12.0 {
+        p.text(
+            pos2(x + 4.0, cy),
+            egui::Align2::CENTER_CENTER,
+            if g.open {
+                theme::icon::CARET_DOWN
+            } else {
+                theme::icon::CARET_RIGHT
+            },
+            FontId::proportional(10.0),
+            theme::FAINT,
+        );
+    }
+    resp.on_hover_text(if g.open {
+        "Click to fold this subagent's calls"
+    } else {
+        "Click to show this subagent's calls"
+    });
+    out
+}
+
 /// Groups tick positions (ascending) that are less than `gap` apart: (first, last) of each group.
 fn merge_ticks(ys: impl Iterator<Item = f32>, gap: f32) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::new();
@@ -1266,23 +3840,82 @@ fn merge_ticks(ys: impl Iterator<Item = f32>, gap: f32) -> Vec<(f32, f32)> {
     out
 }
 
-/// `E` (forward) or `Shift+E` (back), when no text field has focus and the pointer is over the
-/// feed or the feed fills most of the window.
-fn nav_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
+/// Whether feed keys apply: no text field has focus and the pointer is over the feed or the feed
+/// fills most of the window.
+fn nav_allowed(ui: &egui::Ui, content: Rect) -> bool {
     let ctx = ui.ctx();
     if ctx.egui_wants_keyboard_input() {
-        return None;
+        return false;
     }
     let screen = ctx.content_rect();
     let sole = content.width() >= screen.width() * 0.8 && content.height() >= screen.height() * 0.5;
-    if !sole && !ui.rect_contains_pointer(content) {
+    sole || ui.rect_contains_pointer(content)
+}
+
+/// Where the feed follows what happens now: the offset that shows the newest card's newest rows
+/// (its bottom at the bottom of the view while it runs, its top once it ended), and the offsets
+/// that count as "at the edge".
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiveEdge {
+    target: f32,
+    /// The newest card's bottom, from the top of the content.
+    bottom: f32,
+    view_h: f32,
+}
+
+impl LiveEdge {
+    /// Whether the view at scroll `offset` is at the live edge: near the target, or (while the
+    /// card runs past the view) with the card's bottom in the lower half of the view.
+    fn contains(&self, offset: f32) -> bool {
+        (offset - self.target).abs() <= 8.0
+            || (self.target > 0.0
+                && self.bottom <= offset + self.view_h + 8.0
+                && self.bottom >= offset + self.view_h * 0.5)
+    }
+}
+
+/// The [`LiveEdge`] of a feed whose first card ends at `bottom`, in a view `view_h` high.
+fn live_edge(bottom: f32, view_h: f32, running: bool) -> LiveEdge {
+    LiveEdge {
+        target: if running {
+            (bottom - view_h).max(0.0)
+        } else {
+            0.0
+        },
+        bottom,
+        view_h,
+    }
+}
+
+/// `]` (forward) or `[` (back), Shift or not ([`nav_allowed`]).
+fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
+    if !nav_allowed(ui, content) {
         return None;
     }
-    ctx.input_mut(|i| {
+    ui.ctx().input_mut(|i| {
+        [
+            (egui::Key::CloseBracket, true),
+            (egui::Key::OpenBracket, false),
+        ]
+        .into_iter()
+        .find(|(key, _)| {
+            i.consume_key(egui::Modifiers::SHIFT, *key)
+                || i.consume_key(egui::Modifiers::NONE, *key)
+        })
+        .map(|(_, forward)| forward)
+    })
+}
+
+/// `key` (forward) or `Shift+key` (back) ([`nav_allowed`]).
+fn nav_key(ui: &egui::Ui, content: Rect, key: egui::Key) -> Option<bool> {
+    if !nav_allowed(ui, content) {
+        return None;
+    }
+    ui.ctx().input_mut(|i| {
         // Shift first: a plain pattern also matches with Shift held.
-        if i.consume_key(egui::Modifiers::SHIFT, egui::Key::E) {
+        if i.consume_key(egui::Modifiers::SHIFT, key) {
             Some(false)
-        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::E) {
+        } else if i.consume_key(egui::Modifiers::NONE, key) {
             Some(true)
         } else {
             None
@@ -1593,6 +4226,10 @@ struct RowEnv<'a> {
     turn_start: Option<u64>,
     /// Strength of the jump flash (0 = none).
     flash: f32,
+    /// Left indent (a subagent's call, a merged row's call).
+    indent: f32,
+    /// Colour of the rail drawn in the indent.
+    rail: Option<Color32>,
 }
 
 /// What drawing a tool row did.
@@ -1631,8 +4268,16 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
         return out;
     }
     let look = tool_look(&t.tool);
-    // Only on-screen rows are in the accessibility tree.
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &look.name));
+    // Only on-screen rows are in the accessibility tree, as the tool and what it worked on.
+    resp.widget_info(|| {
+        let what = truncate_chars(t.summary.trim(), 120);
+        let label = if what.is_empty() {
+            look.name.clone()
+        } else {
+            format!("{} {what}", look.name)
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+    });
     let p = ui.painter_at(rect);
     if env.compact && env.odd {
         p.rect_filled(
@@ -1666,14 +4311,11 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             theme::ERR,
         );
     }
-    let nested = t.agent.is_some();
-    if nested {
+    if let Some(c) = env.rail {
+        let x = rect.min.x + env.indent - 7.0;
         p.line_segment(
-            [
-                pos2(rect.min.x + 9.0, rect.min.y),
-                pos2(rect.min.x + 9.0, rect.max.y),
-            ],
-            Stroke::new(1.5, theme::AGENT.gamma_multiply(0.45)),
+            [pos2(x, rect.min.y), pos2(x, rect.max.y)],
+            Stroke::new(1.5, c.gamma_multiply(0.45)),
         );
     }
     let row = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), line_h));
@@ -1783,7 +4425,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     }
 
     // Left: relative time (compact), then the icon.
-    let mut x = row.min.x + 4.0 + if nested { 12.0 } else { 0.0 };
+    let mut x = row.min.x + 4.0 + env.indent;
     if env.compact && cols.time {
         if let Some(ts) = env.turn_start {
             p.text(
@@ -1992,44 +4634,132 @@ fn icon_row(
     }
 }
 
-/// A prompt or assistant message. Returns true if "show more/less" was clicked. The user's
-/// prompts sit in a neutral bubble; Claude's prose keeps its blue tint.
+/// What a reply row's controls did.
+#[derive(Default)]
+struct TranscriptOut {
+    /// "Show more/less" was clicked.
+    toggled: bool,
+    /// A link was clicked.
+    open_url: Option<String>,
+}
+
+/// Height of the first `n` rows of laid-out Markdown, and the height of the last of them.
+fn collapsed_height(blocks: &[md::MdBlock], n: usize) -> (f32, f32) {
+    let mut left = n;
+    for b in blocks {
+        for row in &b.galley.rows {
+            left = left.saturating_sub(1);
+            if left == 0 {
+                return (b.y + row.rect().max.y, row.rect().height());
+            }
+        }
+    }
+    (md::height(blocks), 0.0)
+}
+
+/// Paints laid-out Markdown with its top-left at `origin`, `width` wide. With `fade` (the height
+/// of a cut-off reply's last visible line), the lower part of that line fades from full to a
+/// quarter opacity, in one strip per physical pixel, which reads right on any background, HUD
+/// glass included.
+fn paint_md(
+    p: &egui::Painter,
+    origin: egui::Pos2,
+    width: f32,
+    blocks: &[md::MdBlock],
+    fade: Option<f32>,
+) {
+    /// The faded part of the line, and the opacity it ends at.
+    const SHARE: f32 = 0.6;
+    const LAST: f32 = 0.25;
+    let clip = p.clip_rect();
+    let Some(h) = fade
+        .map(|h| h * SHARE)
+        .filter(|h| *h > 0.0 && clip.height() > *h)
+    else {
+        paint_md_at(p, origin, width, blocks, 1.0);
+        return;
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let strips = (h * p.pixels_per_point()).ceil().clamp(2.0, 48.0) as u8;
+    let top = clip.max.y - h;
+    let above = Rect::from_min_max(clip.min, pos2(clip.max.x, top));
+    paint_md_at(&p.with_clip_rect(above), origin, width, blocks, 1.0);
+    let n = f32::from(strips);
+    for s in 0..strips {
+        let y0 = top + h * f32::from(s) / n;
+        let y1 = top + h * f32::from(s + 1) / n;
+        let strip = Rect::from_min_max(pos2(clip.min.x, y0), pos2(clip.max.x, y1));
+        let o = 1.0 - (1.0 - LAST) * (f32::from(s) + 0.5) / n;
+        paint_md_at(&p.with_clip_rect(strip), origin, width, blocks, o);
+    }
+}
+
+/// [`paint_md`] at one opacity.
+fn paint_md_at(
+    p: &egui::Painter,
+    origin: egui::Pos2,
+    width: f32,
+    blocks: &[md::MdBlock],
+    opacity: f32,
+) {
+    let clip = p.clip_rect();
+    for b in blocks {
+        let at = origin + vec2(0.0, b.y);
+        let rows = Rect::from_min_size(at - vec2(0.0, 4.0), vec2(width, b.galley.size().y + 8.0));
+        if !rows.intersects(clip) {
+            continue;
+        }
+        if b.code {
+            p.rect_filled(
+                rows,
+                CornerRadius::same(theme::CHIP_ROUNDING),
+                Color32::from_black_alpha(60).gamma_multiply(opacity),
+            );
+        }
+        if let Some(m) = &b.marker {
+            p.add(
+                egui::epaint::TextShape::new(at + vec2(b.x, 0.0), m.clone(), theme::DIM)
+                    .with_opacity_factor(opacity),
+            );
+        }
+        p.add(
+            egui::epaint::TextShape::new(at + vec2(b.text_x, 0.0), b.galley.clone(), theme::TEXT)
+                .with_opacity_factor(opacity),
+        );
+    }
+}
+
+/// Claude's reply (or a prompt outside any card), rendered as Markdown. Long text collapses to
+/// three lines whose last fades out, with "Show more/less". The user's prompts sit in a neutral
+/// bubble; Claude's prose keeps its blue tint.
 fn transcript_row(
     ui: &mut egui::Ui,
-    t: &glassbox_core::model::TranscriptEntry,
+    t: &TranscriptEntry,
     expanded: bool,
-) -> bool {
+    md_cache: &mut MdCache,
+    hud: bool,
+) -> TranscriptOut {
     let user = t.speaker == Speaker::User;
     let (who, glyph, color) = match t.speaker {
         Speaker::User => ("You", theme::icon::USER, theme::DIM),
         Speaker::Assistant => ("Claude", theme::icon::SPARKLE, theme::INFO),
     };
-    let lines: Vec<&str> = t.text.lines().collect();
-    let long = lines.len() > COLLAPSED_LINES || t.text.len() > 400;
-    let shown = if expanded || !long {
-        truncate_chars(&t.text, 20_000)
-    } else {
-        truncate_chars(
-            &lines
-                .iter()
-                .take(COLLAPSED_LINES)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n"),
-            400,
-        )
-    };
-    let mut toggled = false;
+    let mut out = TranscriptOut::default();
     ui.add_space(4.0);
     let frame = if user {
-        egui::Frame::new().fill(theme::SURFACE_2)
+        egui::Frame::new().fill(if hud {
+            theme::with_opacity(theme::SURFACE_2, HUD_FILL)
+        } else {
+            theme::SURFACE_2
+        })
     } else {
         egui::Frame::new()
             .fill(color.gamma_multiply(0.06))
             .stroke(Stroke::new(1.0, color.gamma_multiply(0.18)))
-    }
-    .corner_radius(egui::CornerRadius::same(8))
-    .inner_margin(egui::Margin::symmetric(10, 7));
+    };
+    let frame = frame
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 7));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -2048,7 +4778,54 @@ fn transcript_row(
                 );
             }
         });
-        ui.add(egui::Label::new(egui::RichText::new(shown).color(theme::TEXT)).wrap());
+        let width = ui.available_width().max(8.0);
+        let blocks = md_cache.get(ui.painter(), t, width, expanded, hud);
+        let rows: usize = blocks.iter().map(|b| b.galley.rows.len()).sum();
+        let long = rows > COLLAPSED_LINES || t.text.chars().nth(COLLAPSED_CHARS).is_some();
+        let (shown, last_row) = if expanded || !long {
+            (md::height(&blocks), 0.0)
+        } else {
+            collapsed_height(&blocks, COLLAPSED_LINES)
+        };
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, shown.max(1.0)), Sense::hover());
+        // Screen readers (and tests) get the rendered text, without Markdown syntax.
+        resp.widget_info(|| {
+            let text: Vec<&str> = blocks.iter().map(|b| b.galley.text()).collect();
+            egui::WidgetInfo::labeled(egui::Role::Label, true, text.join("\n"))
+        });
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter_at(rect);
+            paint_md(
+                &p,
+                rect.min,
+                width,
+                &blocks,
+                (!expanded && long && last_row > 0.0).then_some(last_row),
+            );
+            for (bi, b) in blocks.iter().enumerate() {
+                for (li, (r, url)) in b.links.iter().enumerate() {
+                    let r = r.translate(rect.min.to_vec2() + vec2(b.text_x, b.y));
+                    let r = r.intersect(rect);
+                    if !r.is_positive() {
+                        continue;
+                    }
+                    let resp = ui.interact(
+                        r,
+                        ui.scope_id().with(("md_link", t.ts_ms, bi, li)),
+                        Sense::click(),
+                    );
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.on_hover_text(url).clicked()
+                        && (url.starts_with("https://") || url.starts_with("http://"))
+                    {
+                        out.open_url = Some(url.clone());
+                    }
+                }
+            }
+        }
         if long {
             let label = if expanded { "Show less" } else { "Show more" };
             if ui
@@ -2062,12 +4839,12 @@ fn transcript_row(
                 )
                 .clicked()
             {
-                toggled = true;
+                out.toggled = true;
             }
         }
     });
     ui.add_space(4.0);
-    toggled
+    out
 }
 
 /// An MCP message or status line.
@@ -2240,28 +5017,6 @@ mod tests {
                 "{t} must not use the accent"
             );
         }
-    }
-
-    #[test]
-    fn rows_are_newest_first_and_filtered() {
-        let mut m = Model::new(100);
-        let s1 = SessionKey::new("a");
-        let s2 = SessionKey::new("b");
-        for (ts, s) in [(10, &s1), (20, &s2), (30, &s1)] {
-            m.push(Event::new(
-                ts,
-                Origin::ClaudeCode,
-                s.clone(),
-                EventKind::Status {
-                    text: format!("t{ts}"),
-                    level: Level::Info,
-                },
-            ));
-        }
-        let rows = build_rows(&m, None);
-        assert_eq!(rows, vec![Row::Event(2), Row::Event(1), Row::Event(0)]);
-        let rows = build_rows(&m, Some(&s1));
-        assert_eq!(rows, vec![Row::Event(2), Row::Event(0)]);
     }
 
     #[test]
@@ -2524,6 +5279,726 @@ mod tests {
         assert!(v.dismiss_pending.len() <= 64);
     }
 
+    fn prompt(ts: u64, text: &str) -> Event {
+        ev(ts, EventKind::UserPrompt { text: text.into() })
+    }
+
+    fn turn_end(ts: u64) -> Event {
+        ev(
+            ts,
+            EventKind::TurnEnd {
+                stop_hook_active: false,
+            },
+        )
+    }
+
+    fn reply(ts: u64, text: &str) -> Event {
+        ev(
+            ts,
+            EventKind::AssistantText {
+                message_id: Some(format!("m{ts}")),
+                text: text.into(),
+                final_: true,
+            },
+        )
+    }
+
+    /// A finished call `id` of `tool` from `ts` to `ts + 5`.
+    fn done(m: &mut Model, ts: u64, id: &str, tool: &str, ok: bool) {
+        m.push(ev(
+            ts,
+            call(id, tool, json!({"file_path": format!("{id}.rs")})),
+        ));
+        m.push(ev(ts + 5, end(id, tool, ok, "error: boom", 5)));
+    }
+
+    fn feed(m: &Model, filter: Option<&SessionKey>, merge: bool) -> Vec<FeedItem> {
+        build_feed(m, filter, &feed_turns(m, filter), merge).items
+    }
+
+    /// The tool ids of a feed's `Tool` items, top to bottom.
+    fn tool_ids(m: &Model, items: &[FeedItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|it| match it {
+                FeedItem::Tool(i) => Some(m.tool_calls()[*i].id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn feed_is_newest_turn_first_and_chronological_inside() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "first"));
+        done(&mut m, 1_100, "a1", "Bash", true);
+        done(&mut m, 1_200, "a2", "Edit", true);
+        m.push(reply(1_300, "Did **it**."));
+        m.push(turn_end(1_400));
+        m.push(prompt(2_000, "second"));
+        done(&mut m, 2_100, "b1", "Bash", true);
+        done(&mut m, 2_200, "b2", "Write", true);
+        let items = feed(&m, None, true);
+        let turns = feed_turns(&m, None);
+        // Card 2 (newest) first: its header, rows, footer; then card 1 with the reply last.
+        assert_eq!(
+            items[0],
+            FeedItem::TurnHeader {
+                turn: TurnRef::Turn(1)
+            }
+        );
+        assert_eq!(turns[1].prompt, "second");
+        assert_eq!(
+            tool_ids(&m, &items),
+            vec!["b1", "b2", "a1", "a2"],
+            "newest card first, chronological inside"
+        );
+        let second_header = items
+            .iter()
+            .position(|it| {
+                *it == FeedItem::TurnHeader {
+                    turn: TurnRef::Turn(0),
+                }
+            })
+            .expect("first card");
+        assert_eq!(
+            items[second_header - 1],
+            FeedItem::TurnFooter {
+                turn: TurnRef::Turn(1)
+            }
+        );
+        // The prompt shows in the header, not as a transcript row; the reply stays (last).
+        let transcripts: Vec<&FeedItem> = items
+            .iter()
+            .filter(|it| matches!(it, FeedItem::Transcript(_)))
+            .collect();
+        assert_eq!(transcripts.len(), 1);
+        assert!(matches!(items[items.len() - 2], FeedItem::Transcript(_)));
+        assert!(
+            !items.contains(&FeedItem::Receipt { turn: 0 }),
+            "a short finished turn has no receipt"
+        );
+        assert!(
+            items.contains(&FeedItem::Receipt { turn: 1 }),
+            "a running turn keeps a slot for its \"needs you\" line"
+        );
+    }
+
+    #[test]
+    fn feed_filters_sessions_and_keeps_earlier_items() {
+        let mut m = Model::new(100);
+        let s1 = SessionKey::new("a");
+        let s2 = SessionKey::new("b");
+        for (ts, s) in [(10, &s1), (20, &s2), (30, &s1)] {
+            m.push(Event::new(
+                ts,
+                Origin::ClaudeCode,
+                s.clone(),
+                EventKind::Status {
+                    text: format!("t{ts}"),
+                    level: Level::Info,
+                },
+            ));
+        }
+        // Sessions without turns: one "Earlier" card each, newest activity first.
+        let items = feed(&m, None, true);
+        assert_eq!(
+            items,
+            vec![
+                FeedItem::TurnHeader {
+                    turn: TurnRef::Earlier(s1.clone())
+                },
+                FeedItem::Event(0),
+                FeedItem::Event(2),
+                FeedItem::TurnFooter {
+                    turn: TurnRef::Earlier(s1.clone())
+                },
+                FeedItem::TurnHeader {
+                    turn: TurnRef::Earlier(s2.clone())
+                },
+                FeedItem::Event(1),
+                FeedItem::TurnFooter {
+                    turn: TurnRef::Earlier(s2.clone())
+                },
+            ]
+        );
+        let items = feed(&m, Some(&s2), true);
+        assert_eq!(items.len(), 3);
+        // Items before a session's first prompt go into its "Earlier" card, below the turn.
+        m.push(Event::new(
+            40,
+            Origin::ClaudeCode,
+            s1.clone(),
+            EventKind::UserPrompt { text: "go".into() },
+        ));
+        let items = feed(&m, Some(&s1), true);
+        assert_eq!(
+            items.last(),
+            Some(&FeedItem::TurnFooter {
+                turn: TurnRef::Earlier(s1.clone())
+            })
+        );
+        assert!(matches!(
+            items[0],
+            FeedItem::TurnHeader {
+                turn: TurnRef::Turn(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn sessions_without_prompts_use_implicit_turns() {
+        let mut m = Model::new(1_000);
+        done(&mut m, 1_000, "a", "Bash", true);
+        // A long pause opens a second implicit turn.
+        done(
+            &mut m,
+            1_000 + 2 * glassbox_core::model::IMPLICIT_TURN_GAP_MS,
+            "b",
+            "Bash",
+            true,
+        );
+        let turns = feed_turns(&m, None);
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|t| t.implicit));
+        let items = feed(&m, None, true);
+        let headers = items
+            .iter()
+            .filter(|it| matches!(it, FeedItem::TurnHeader { .. }))
+            .count();
+        assert_eq!(headers, 2);
+        assert_eq!(tool_ids(&m, &items), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn subagent_children_follow_their_task() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "explore"));
+        m.push(ev(
+            1_100,
+            call(
+                "task",
+                "Task",
+                json!({"subagent_type": "Explore", "description": "Survey"}),
+            ),
+        ));
+        m.push(ev(
+            1_150,
+            EventKind::SubagentStart {
+                agent_id: "ag1".into(),
+                agent_type: Some("Explore".into()),
+            },
+        ));
+        for (k, ts) in [(1, 1_200), (2, 1_300)] {
+            let mut e = ev(
+                ts,
+                call(&format!("c{k}"), "Read", json!({"file_path": "x"})),
+            );
+            e.agent = Some("ag1".into());
+            m.push(e);
+            let mut e = ev(ts + 10, end(&format!("c{k}"), "Read", true, "", 10));
+            e.agent = Some("ag1".into());
+            m.push(e);
+        }
+        // The main agent works meanwhile.
+        done(&mut m, 1_250, "main", "Bash", true);
+        m.push(ev(
+            1_400,
+            EventKind::SubagentStop {
+                agent_id: "ag1".into(),
+            },
+        ));
+        m.push(ev(1_450, end("task", "Task", true, "done", 350)));
+        let items = feed(&m, None, true);
+        let task = m.tool("task").map(|_| {
+            m.tool_calls()
+                .iter()
+                .position(|t| t.id == "task")
+                .expect("task index")
+        });
+        let group = items
+            .iter()
+            .find_map(|it| match it {
+                FeedItem::AgentGroup {
+                    parent_tool,
+                    children,
+                    ..
+                } => Some((parent_tool, children)),
+                _ => None,
+            })
+            .expect("a group");
+        assert_eq!(*group.0, task);
+        let kids: Vec<&str> = group
+            .1
+            .iter()
+            .map(|i| m.tool_calls()[*i].id.as_str())
+            .collect();
+        assert_eq!(kids, vec!["c1", "c2"], "children, oldest first");
+        // Children are not repeated as rows; the main agent's call is.
+        assert_eq!(tool_ids(&m, &items), vec!["main"]);
+        // The children's reads are never merged.
+        assert!(!items.iter().any(|it| matches!(it, FeedItem::Merged { .. })));
+    }
+
+    #[test]
+    fn unmatched_subagents_get_a_group_of_their_own() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "x"));
+        m.push(ev(
+            1_100,
+            EventKind::SubagentStart {
+                agent_id: "lone".into(),
+                agent_type: None,
+            },
+        ));
+        let mut e = ev(1_200, call("k", "Bash", json!({"command": "ls"})));
+        e.agent = Some("lone".into());
+        m.push(e);
+        let items = feed(&m, None, true);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            FeedItem::AgentGroup { parent_tool: None, children, .. } if children.len() == 1
+        )));
+    }
+
+    #[test]
+    fn runs_merge_from_three_and_a_failure_breaks_them() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "x"));
+        done(&mut m, 1_100, "r1", "Read", true);
+        done(&mut m, 1_200, "r2", "Grep", true);
+        // Two only: not merged.
+        done(&mut m, 1_300, "b1", "Bash", true);
+        done(&mut m, 1_400, "r3", "Read", true);
+        done(&mut m, 1_500, "r4", "Glob", true);
+        done(&mut m, 1_600, "r5", "Read", true);
+        done(&mut m, 1_650, "r5b", "Read", true);
+        // A failed read breaks the run.
+        done(&mut m, 1_700, "r6", "Read", false);
+        done(&mut m, 1_800, "r7", "Read", true);
+        done(&mut m, 1_900, "r8", "Read", true);
+        for k in 0..4 {
+            let id = format!("s{k}");
+            m.push(ev(
+                2_000 + k * 10,
+                call(&id, "mcp__glassbox__scene_apply", json!({"ops": [1, 2, 3]})),
+            ));
+            m.push(ev(
+                2_005 + k * 10,
+                end(&id, "mcp__glassbox__scene_apply", true, "", 5),
+            ));
+        }
+        let items = feed(&m, None, true);
+        let merged: Vec<(&MergeKind, usize, &str)> = items
+            .iter()
+            .filter_map(|it| match it {
+                FeedItem::Merged { kind, tools, label } => {
+                    Some((kind, tools.len(), label.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            merged,
+            vec![
+                (&MergeKind::Explore, 4, "Explored 3 files · 1 search"),
+                (&MergeKind::Scene, 4, "Scene \u{d7}4 · 12 ops"),
+            ]
+        );
+        assert_eq!(
+            tool_ids(&m, &items),
+            vec!["r1", "r2", "b1", "r6", "r7", "r8"]
+        );
+        // Compact density shows every call.
+        let items = feed(&m, None, false);
+        assert!(!items.iter().any(|it| matches!(it, FeedItem::Merged { .. })));
+    }
+
+    #[test]
+    fn feed_is_capped_by_dropping_the_oldest_turns() {
+        let mut m = Model::new(5_000);
+        for t in 0..4u64 {
+            let base = 1_000 + t * 100_000;
+            m.push(prompt(base, &format!("turn {t}")));
+            for k in 0..120u64 {
+                done(
+                    &mut m,
+                    base + 10 + k * 10,
+                    &format!("t{t}_{k}"),
+                    "Bash",
+                    true,
+                );
+            }
+            m.push(turn_end(base + 5_000));
+        }
+        let built = build_feed(&m, None, &feed_turns(&m, None), true);
+        assert!(built.items.len() <= MAX_ROWS);
+        assert_eq!(built.note.as_deref(), Some("Showing the newest 2 turns"));
+        assert!(tool_ids(&m, &built.items)[0].starts_with("t3_"));
+        // One huge turn keeps its newest rows.
+        let mut m = Model::new(5_000);
+        m.push(prompt(1_000, "big"));
+        for k in 0..400u64 {
+            done(&mut m, 1_010 + k * 10, &format!("k{k}"), "Bash", true);
+        }
+        let built = build_feed(&m, None, &feed_turns(&m, None), true);
+        assert!(built.items.len() <= MAX_ROWS);
+        assert_eq!(
+            tool_ids(&m, &built.items).last().map(String::as_str),
+            Some("k399")
+        );
+        // The card says so at its top, right under its header (and its "needs you" line).
+        assert!(
+            built.items[..3]
+                .iter()
+                .any(|it| matches!(it, FeedItem::Trimmed { count } if *count > 100)),
+            "{:?}",
+            &built.items[..3]
+        );
+        assert!(built.note.is_none());
+    }
+
+    #[test]
+    fn a_huge_subagent_keeps_its_group_and_newest_calls() {
+        let mut m = Model::new(5_000);
+        m.push(prompt(1_000, "survey"));
+        m.push(ev(
+            1_100,
+            call("task", "Task", json!({"subagent_type": "Explore"})),
+        ));
+        m.push(ev(
+            1_150,
+            EventKind::SubagentStart {
+                agent_id: "ag".into(),
+                agent_type: Some("Explore".into()),
+            },
+        ));
+        for k in 0..400u64 {
+            let id = format!("c{k}");
+            let mut e = ev(1_200 + k * 10, call(&id, "Bash", json!({"command": "ls"})));
+            e.agent = Some("ag".into());
+            m.push(e);
+            let mut e = ev(1_205 + k * 10, end(&id, "Bash", true, "", 5));
+            e.agent = Some("ag".into());
+            m.push(e);
+        }
+        let built = build_feed(&m, None, &feed_turns(&m, None), true);
+        let weight: usize = built.items.iter().map(FeedItem::weight).sum();
+        assert!(weight <= MAX_ROWS, "{weight}");
+        let (children, hidden) = built
+            .items
+            .iter()
+            .find_map(|it| match it {
+                FeedItem::AgentGroup {
+                    children, hidden, ..
+                } => Some((children, *hidden)),
+                _ => None,
+            })
+            .expect("the group stays");
+        assert!(children.len() >= 290, "{}", children.len());
+        assert_eq!(children.len() + hidden, 400);
+        assert_eq!(
+            children.last().map(|i| m.tool_calls()[*i].id.as_str()),
+            Some("c399"),
+            "the newest calls stay"
+        );
+        assert!(
+            built.items[..3]
+                .iter()
+                .any(|it| matches!(it, FeedItem::Trimmed { count } if *count == hidden))
+        );
+    }
+
+    #[test]
+    fn receipt_outcome_follows_the_last_calls_failure() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "find"));
+        m.push(ev(
+            1_100,
+            call("g", "Bash", json!({"command": "grep -q foo x"})),
+        ));
+        m.push(ev(41_000, end("g", "Bash", false, "exit 1", 10)));
+        m.push(turn_end(41_100));
+        let turns = feed_turns(&m, None);
+        assert!(turns[0].last_error.is_some());
+        let built = build_feed(&m, None, &turns, true);
+        let info = |loud: bool, interrupted: bool| {
+            HashMap::from([(
+                0usize,
+                FailInfo {
+                    loud,
+                    interrupted,
+                    line: None,
+                    settled: true,
+                },
+            )])
+        };
+        let card = |fails: &HashMap<usize, FailInfo>| {
+            make_cards(&m, None, &turns, &built.items, fails, &mut HashMap::new())
+                .into_iter()
+                .next()
+                .expect("card")
+        };
+        // A quiet failure (`grep` finding nothing): the header and the receipt agree it is done.
+        let c = card(&info(false, false));
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!(c.failed, 0);
+        assert_eq!(r.outcome, Outcome::Done);
+        assert!(r.line().starts_with("Done in 0:40"), "{}", r.line());
+        let c = card(&info(false, true));
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!(r.outcome, Outcome::Stopped);
+        assert!(r.line().starts_with("Stopped after"), "{}", r.line());
+        let c = card(&info(true, false));
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!((c.failed, r.outcome), (1, Outcome::Failed));
+        assert!(r.line().starts_with("Failed after"), "{}", r.line());
+    }
+
+    #[test]
+    fn narration_between_scene_calls_joins_the_run() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "city"));
+        let mut ts = 1_100;
+        let mut step = |m: &mut Model, id: &str, tool: &str| {
+            m.push(ev(ts, call(id, tool, json!({"ops": [1, 2]}))));
+            m.push(ev(ts + 5, end(id, tool, true, "", 5)));
+            ts += 10;
+        };
+        step(&mut m, "n0", "mcp__glassbox__status_note");
+        for k in 0..3 {
+            step(&mut m, &format!("s{k}"), "mcp__glassbox__scene_apply");
+            step(&mut m, &format!("n{}", k + 1), "mcp__glassbox__status_note");
+        }
+        let items = feed(&m, None, true);
+        let merged: Vec<(usize, &str)> = items
+            .iter()
+            .filter_map(|it| match it {
+                FeedItem::Merged { tools, label, .. } => Some((tools.len(), label.as_str())),
+                _ => None,
+            })
+            .collect();
+        // s0 n1 s1 n2 s2: the narration before the first and after the last scene call stays.
+        assert_eq!(merged, vec![(5, "Scene \u{d7}3 · 6 ops")]);
+        assert_eq!(tool_ids(&m, &items), vec!["n0", "n3"]);
+    }
+
+    #[test]
+    fn the_live_edge_follows_a_running_card() {
+        // A running card taller than the view: its bottom sits at the bottom of the view.
+        let e = live_edge(2_000.0, 800.0, true);
+        assert!((e.target - 1_200.0).abs() < 1e-3);
+        assert!(e.contains(1_200.0));
+        assert!(
+            e.contains(1_400.0),
+            "the newest rows are still in the lower half"
+        );
+        assert!(!e.contains(1_100.0), "scrolled up to older rows");
+        assert!(!e.contains(1_700.0), "scrolled down to older cards");
+        // A short or finished card: the top.
+        assert_eq!(live_edge(300.0, 800.0, true).target, 0.0);
+        let e = live_edge(2_000.0, 800.0, false);
+        assert_eq!(e.target, 0.0);
+        assert!(e.contains(4.0) && !e.contains(100.0));
+    }
+
+    #[test]
+    fn folding_never_hides_failed_or_running_rows() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "old"));
+        done(&mut m, 1_100, "ok", "Bash", true);
+        done(&mut m, 1_200, "bad", "Bash", false);
+        m.push(ev(
+            1_300,
+            call("hung", "Bash", json!({"command": "sleep 9"})),
+        ));
+        m.push(turn_end(1_400));
+        m.push(prompt(2_000, "new"));
+        let mut v = ActivityView::default();
+        v.rebuild(&m, None, None, true);
+        let old = v
+            .cards
+            .iter()
+            .find(|c| c.prompt == "old")
+            .expect("old card");
+        assert!(!old.auto_folded(2_000 + AUTO_COLLAPSE_MS - 1), "not yet");
+        assert!(old.auto_folded(2_000 + AUTO_COLLAPSE_MS));
+        let new = v.cards.iter().find(|c| c.prompt == "new").expect("new");
+        assert!(
+            !new.auto_folded(u64::MAX),
+            "the newest card never folds on its own"
+        );
+        // A folded card draws only its pinned rows: the failure and the running call.
+        let fx_now = 1_500;
+        let draw = FeedDraw {
+            items: &v.items,
+            cards: &v.cards,
+            fails: &v.fails,
+            stats: &v.stats,
+            expanded: &v.expanded,
+            card_open: &v.card_open,
+            prompt_open: &v.prompt_open,
+            merged_open: &v.merged_open,
+            groups_closed: &v.groups_closed,
+            receipt_seen: &v.receipt_seen,
+            md: &mut v.md,
+            body_h: &mut v.body_h,
+            env: FeedEnv {
+                model: &m,
+                now_ms: fx_now,
+                feed_now: fx_now,
+                live: true,
+                time_s: 0.0,
+                compact: false,
+                reduce_motion: true,
+                clock_now: Instant::now(),
+                flash_id: None,
+                flash_t: 0.0,
+                scroll_to: None,
+                hud: false,
+            },
+            out: FeedOut::default(),
+            row_y: Vec::new(),
+            header_y: Vec::new(),
+            origin: 0.0,
+            zebra: 0,
+            receipt_shown: false,
+            first_bottom: None,
+        };
+        let pinned: Vec<&str> = m
+            .tool_calls()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| draw.pinned(*i))
+            .map(|(_, t)| t.id.as_str())
+            .collect();
+        assert_eq!(pinned, vec!["bad", "hung"]);
+    }
+
+    #[test]
+    fn footer_omits_usage_without_points_and_zeros() {
+        let files = vec![
+            ("src/a.rs".to_owned(), 80, 19),
+            ("src/b.rs".to_owned(), 6, 0),
+        ];
+        let none = UsageTotals::default();
+        assert_eq!(
+            footer_parts(24, &files, 2, &none),
+            vec!["24 tools", "2 files +86 \u{2212}19", "2 agents"]
+        );
+        assert_eq!(footer_parts(1, &[], 0, &none), vec!["1 tool"]);
+        assert!(footer_parts(0, &[], 0, &none).is_empty(), "never zeros");
+        let usage = UsageTotals {
+            requests: 3,
+            input_tokens: 15_000,
+            output_tokens: 3_200,
+            cost_usd: 0.414,
+            ..UsageTotals::default()
+        };
+        assert_eq!(
+            footer_parts(24, &[], 0, &usage),
+            vec!["24 tools", "~18.2k tok", "~$0.41"]
+        );
+        assert_eq!(worked_duration(252_000), "4m 12s");
+        assert_eq!(worked_part(252_000).as_deref(), Some("Worked 4m 12s"));
+        assert_eq!(worked_part(999), None, "never 'Worked 0s'");
+        assert_eq!(worked_duration(42_000), "42s");
+        assert_eq!(worked_duration(3_900_000), "1h 05m");
+        assert_eq!(tokens_short(850), "850");
+        assert_eq!(tokens_short(1_400_000), "1.4M");
+    }
+
+    #[test]
+    fn receipts_need_thirty_seconds_and_tests_are_optional() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "short"));
+        done(&mut m, 1_100, "a", "Bash", true);
+        m.push(turn_end(20_000));
+        m.push(prompt(40_000, "long"));
+        done(&mut m, 40_100, "b", "Bash", true);
+        m.push(reply(80_000, "All done."));
+        m.push(turn_end(80_000 + 251_000 - 40_000));
+        let items = feed(&m, None, true);
+        let receipts: Vec<&FeedItem> = items
+            .iter()
+            .filter(|it| matches!(it, FeedItem::Receipt { .. }))
+            .collect();
+        assert_eq!(
+            receipts,
+            vec![&FeedItem::Receipt { turn: 1 }],
+            "the long turn only"
+        );
+        // The reply reads right under the receipt.
+        assert!(matches!(items[2], FeedItem::Transcript(_)));
+
+        let turns = feed_turns(&m, None);
+        let usage = UsageTotals::default();
+        let input = ReceiptInput {
+            outcome: Outcome::Done,
+            failed: 0,
+            first_failed: None,
+            tests: None,
+            usage: &usage,
+        };
+        assert!(receipt(turns[0], &input).is_none(), "under 30 s");
+        let r = receipt(turns[1], &input).expect("receipt");
+        assert_eq!(r.line(), "Done in 4:11 · 1 tool");
+        assert!(!r.segments.iter().any(|s| s.text.starts_with("tests")));
+        let tests = TestSummary {
+            framework: "tap",
+            passed: 3,
+            failed: 0,
+            skipped: 0,
+        };
+        let usage = UsageTotals {
+            requests: 1,
+            cost_usd: 0.31,
+            ..UsageTotals::default()
+        };
+        let r = receipt(
+            turns[1],
+            &ReceiptInput {
+                outcome: Outcome::Done,
+                failed: 1,
+                first_failed: Some("b"),
+                tests: Some((tests, "b".into())),
+                usage: &usage,
+            },
+        )
+        .expect("receipt");
+        assert_eq!(
+            r.line(),
+            "Done in 4:11 · 1 tool (1 failed) · ~$0.31 · tests 3/3 pass"
+        );
+        assert_eq!(r.segments[1].action, Some(SegAction::Failed("b".into())));
+        assert_eq!(r.segments[3].action, Some(SegAction::Tests("b".into())));
+        assert_eq!(receipt_clock(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn copied_summary_is_markdown() {
+        let md = receipt_markdown(
+            "Build the\nlanding page",
+            "Done in 4:51 · 2 files (+10 \u{2212}2)",
+            &[("src/a.rs".into(), 8, 2), ("src/b.rs".into(), 2, 0)],
+            &[("Bash".into(), "error[E0425]: cannot find value `y`".into())],
+        );
+        assert_eq!(
+            md,
+            "**Prompt:** Build the landing page\n\n\
+             Done in 4:51 · 2 files (+10 \u{2212}2)\n\n\
+             **Files**\n\
+             - `src/a.rs` +8 \u{2212}2\n\
+             - `src/b.rs` +2 \u{2212}0\n\n\
+             **Failures**\n\
+             - Bash: error[E0425]: cannot find value `y`\n"
+        );
+        assert_eq!(
+            receipt_markdown("", "Done in 0:31", &[], &[]),
+            "Done in 0:31\n"
+        );
+    }
+
     #[test]
     fn rebuild_lists_loud_failures_and_filters_a_loop() {
         let mut m = Model::new(100);
@@ -2534,9 +6009,13 @@ mod tests {
         m.push(ev(5, call("f2", "Read", json!({"file_path": "x"}))));
         m.push(ev(6, end("f2", "Read", false, "missing", 5)));
         let mut v = ActivityView::default();
-        v.rebuild(&m, None, None);
+        v.rebuild(&m, None, None, true);
         let ids: Vec<&str> = v.failed_rows.iter().map(|(_, id)| id.as_str()).collect();
-        assert_eq!(ids, vec!["f2", "f1"], "newest first");
+        assert_eq!(
+            ids,
+            vec!["f1", "f2"],
+            "top to bottom: chronological in their card"
+        );
         let alert = LoopAlert {
             key: 1,
             label: "npm test".into(),
@@ -2545,19 +6024,28 @@ mod tests {
             last_ms: 10,
             kind: LoopKind::Repeat,
         };
-        v.rebuild(&m, None, Some(&alert));
-        assert_eq!(v.rows.len(), 1, "only the loop's failures");
+        v.rebuild(&m, None, Some(&alert), true);
+        assert_eq!(v.items.len(), 1, "only the loop's failures");
+        assert!(v.cards.is_empty());
         assert_eq!(v.failed_rows.len(), 1);
         // E walks forward and wraps; Shift+E walks back.
-        v.rebuild(&m, None, None);
-        v.row_y = vec![0.0, 25.0, 50.0];
-        assert_eq!(v.next_failed(true).map(|(_, id)| id.as_str()), Some("f2"));
-        v.cursor = Some("f2".into());
+        v.rebuild(&m, None, None, true);
+        v.row_y = vec![0.0, 25.0, 50.0, 75.0, 100.0];
         assert_eq!(v.next_failed(true).map(|(_, id)| id.as_str()), Some("f1"));
         v.cursor = Some("f1".into());
         assert_eq!(v.next_failed(true).map(|(_, id)| id.as_str()), Some("f2"));
-        assert_eq!(v.next_failed(false).map(|(_, id)| id.as_str()), Some("f2"));
+        v.cursor = Some("f2".into());
+        assert_eq!(v.next_failed(true).map(|(_, id)| id.as_str()), Some("f1"));
+        assert_eq!(v.next_failed(false).map(|(_, id)| id.as_str()), Some("f1"));
+        // Jumping unfolds the card that holds the call.
         v.jump_to("ok");
         assert_eq!(v.scroll_to.as_deref(), Some("ok"));
+        v.apply_reveal(&m);
+        assert_eq!(v.card_open.get(&v.cards[0].key), Some(&true));
+        // `]` and `[` walk the card headers.
+        v.header_y = vec![0.0, 300.0, 600.0];
+        v.scroll_y = 300.0;
+        assert_eq!(v.next_header(true), Some(600.0));
+        assert_eq!(v.next_header(false), Some(0.0));
     }
 }
