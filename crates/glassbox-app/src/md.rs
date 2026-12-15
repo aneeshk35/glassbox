@@ -26,6 +26,8 @@ const INDENT_W: f32 = 14.0;
 const MARKER_W: f32 = 16.0;
 /// Horizontal padding inside a code block.
 const CODE_PAD: f32 = 8.0;
+/// Horizontal padding inside an inline code chip.
+const CODE_CHIP_PAD: i8 = 3;
 
 /// One block of a Markdown document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,13 +497,14 @@ fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
 
-/// Lays out `blocks` in a column `width` points wide, in `base` colour. Every block (marker and
-/// text) fits in `width`.
+/// Lays out `blocks` in a column `width` points wide, in `base` colour, with inline code on
+/// `code_bg` chips. Every block (marker and text) fits in `width`.
 pub fn layout(
     painter: &egui::Painter,
     blocks: &[Block],
     width: f32,
     base: Color32,
+    code_bg: Color32,
 ) -> Vec<MdBlock> {
     let width = width.max(8.0);
     let mut out = Vec::with_capacity(blocks.len());
@@ -517,7 +520,8 @@ pub fn layout(
         y += gap;
         let block = match b {
             Block::Para(text) => {
-                let (galley, links) = inline_galley(painter, text, theme::body(), base, width);
+                let (galley, links) =
+                    inline_galley(painter, text, theme::body(), (base, code_bg), width);
                 MdBlock {
                     galley,
                     marker: None,
@@ -534,7 +538,8 @@ pub fn layout(
                 } else {
                     medium(theme::FONT_LABEL)
                 };
-                let (galley, links) = inline_galley(painter, text, font, theme::TEXT, width);
+                let (galley, links) =
+                    inline_galley(painter, text, font, (theme::TEXT, code_bg), width);
                 MdBlock {
                     galley,
                     marker: None,
@@ -562,7 +567,8 @@ pub fn layout(
                 let marker = painter.layout_no_wrap(marker_text, theme::body(), theme::DIM);
                 let text_x = x + marker.size().x.max(MARKER_W - 6.0) + 6.0;
                 let w = (width - text_x).max(1.0);
-                let (galley, links) = inline_galley(painter, text, theme::body(), base, w);
+                let (galley, links) =
+                    inline_galley(painter, text, theme::body(), (base, code_bg), w);
                 // A marker wider than the column (a huge number) is cut.
                 let marker = (text_x <= width).then_some(marker);
                 MdBlock {
@@ -609,22 +615,30 @@ fn wrap(width: f32) -> TextWrapping {
     }
 }
 
-/// Lays out one block's inline text; returns the galley and its link regions.
+/// Lays out one block's inline text in the `(text, code chip)` colours; returns the galley and
+/// its link regions.
 fn inline_galley(
     painter: &egui::Painter,
     text: &str,
     font: FontId,
-    base: Color32,
+    (base, code_bg): (Color32, Color32),
     width: f32,
 ) -> (Arc<Galley>, Vec<(Rect, String)>) {
+    let spans = spans(text);
+    // Wrapping does not count a chip's padding: leave room for it at the end of a row.
+    let pad = if spans.iter().any(|s| s.style.code) {
+        2.0 * f32::from(CODE_CHIP_PAD)
+    } else {
+        0.0
+    };
     let mut job = LayoutJob {
-        wrap: wrap(width),
+        wrap: wrap(width - pad),
         ..LayoutJob::default()
     };
     // (first char, end char, url) of each link.
     let mut link_ranges: Vec<(usize, usize, String)> = Vec::new();
     let mut chars = 0usize;
-    for s in spans(text) {
+    for s in spans {
         let mut f = TextFormat::simple(font.clone(), base);
         if s.style.bold {
             f.font_id = medium(font.size);
@@ -633,7 +647,10 @@ fn inline_galley(
         f.italics = s.style.italic;
         if s.style.code {
             f.font_id = theme::num(font.size - 1.0);
-            f.background = theme::SURFACE_3;
+            f.background = code_bg;
+            // A little room inside the chip (it takes layout space, so neighbours never touch).
+            f.background_margin = egui::Margin::symmetric(CODE_CHIP_PAD, 0);
+            f.background_corner_radius = egui::CornerRadius::same(3);
             f.color = theme::TEXT;
         }
         if let Some(url) = &s.style.link {
@@ -905,7 +922,7 @@ mod tests {
             let blocks = parse(
                 "## Done\n\n- **Landing page**: see [the docs](https://example.com) for more words here\n\n```js\nconst a = 1;\n```",
             );
-            let out = layout(p, &blocks, 220.0, theme::TEXT);
+            let out = layout(p, &blocks, 220.0, theme::TEXT, theme::SURFACE_3);
             assert_eq!(out.len(), 3);
             assert!(out[1].marker.is_some());
             assert_eq!(out[1].links.len(), 1, "one row of link");
@@ -975,10 +992,11 @@ mod tests {
             for (k, s) in inputs.iter().step_by(50).chain(&extreme).enumerate() {
                 #[allow(clippy::cast_precision_loss)]
                 let width = 40.0 + (k % 13) as f32 * 37.0;
-                for b in layout(p, &parse(s), width, theme::TEXT) {
+                for b in layout(p, &parse(s), width, theme::TEXT, theme::SURFACE_3) {
                     assert!(
                         b.text_x + b.galley.size().x <= width + 0.5,
-                        "{width}: {:?}",
+                        "{width} {}: {:?}",
+                        b.galley.size().x,
                         b.galley.text().chars().take(40).collect::<String>()
                     );
                 }

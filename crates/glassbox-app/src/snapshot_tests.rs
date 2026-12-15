@@ -1759,6 +1759,22 @@ fn turn_cards_receipt_and_markdown_render() {
     let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
     // The demo, stretched to a turn of about four minutes that ended a minute ago.
     let mut steps = demo_steps(Scenario::Code);
+    // The demo's reply has a bold "Landing page" list item.
+    let reply = steps
+        .iter()
+        .find_map(|s| {
+            s.envelope
+                .payload
+                .get("delta")
+                .and_then(serde_json::Value::as_str)
+                .filter(|d| d.contains("**Landing page**"))
+        })
+        .expect("the demo's final reply");
+    let bold = crate::md::parse(reply).iter().any(|b| {
+        matches!(b, crate::md::Block::ListItem { text, .. }
+            if crate::md::spans(text).iter().any(|s| s.text == "Landing page" && s.style.bold))
+    });
+    assert!(bold, "bold Landing page in {reply:?}");
     let total: u64 = steps.iter().map(|s| s.delay_ms).sum::<u64>().max(1);
     let span = 250_000u64;
     let t0 = glassbox_core::now_ms().saturating_sub(span + 60_000);
@@ -1783,8 +1799,38 @@ fn turn_cards_receipt_and_markdown_render() {
         h.query_by_label_contains("tests 3/3 pass").is_some(),
         "the receipt reads the test run"
     );
+    // The reply renders as Markdown: the label is the text, without its `**` markers.
+    let labels: Vec<String> = h
+        .query_all_by_label_contains("Landing page")
+        .filter_map(|n| {
+            let node = n.accesskit_node();
+            node.label().or_else(|| node.value())
+        })
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Landing page: index.html") && !l.contains("**")),
+        "{labels:?}"
+    );
     h.get_by_label("Copy turn summary").click();
     h.step();
+    let copied: Vec<&str> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        copied
+            .iter()
+            .any(|t| t.starts_with("**Prompt:** Build a landing page") && t.contains("**Files**")),
+        "{copied:?}"
+    );
     h.step();
     for s in SHAPES.iter().filter(|s| {
         [
@@ -1832,4 +1878,122 @@ fn turn_cards_receipt_and_markdown_render() {
     h.state_mut().test_set_hud(true);
     resize(&mut h, &SHAPES[4]);
     save(&mut h, "turn_cards_hud_desktop_1440x900");
+}
+
+/// A long live turn: the feed follows its newest rows, so the running call and the failure just
+/// before it are in view (at the desktop and side-strip shapes), until the user scrolls away.
+#[test]
+fn live_turn_keeps_its_newest_rows_in_view() {
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let session = "live-edge";
+    let t0 = glassbox_core::now_ms().saturating_sub(120_000);
+    send_hook(
+        &h,
+        session,
+        "UserPromptSubmit",
+        json!({"prompt": "Refactor the parser"}),
+        t0,
+    );
+    for i in 0..400u64 {
+        let call = match i % 3 {
+            0 => (
+                "Read",
+                json!({"file_path": format!("C:\\work\\parser\\src\\m{i}.rs")}),
+            ),
+            1 => ("Grep", json!({"pattern": format!("fn parse_{i}")})),
+            _ => ("Bash", json!({"command": format!("cargo check -p m{i}")})),
+        };
+        send_call(
+            &h,
+            session,
+            &format!("c{i}"),
+            call,
+            t0 + 10 + i * 100,
+            Some((50, None)),
+        );
+    }
+    send_call(
+        &h,
+        session,
+        "bad",
+        ("Bash", json!({"command": "cargo build"})),
+        t0 + 50_000,
+        Some((900, Some("error[E0425]: cannot find value `y`"))),
+    );
+    send_call(
+        &h,
+        session,
+        "never",
+        ("Bash", json!({"command": "sleep 99999"})),
+        t0 + 52_000,
+        None,
+    );
+    wait_ingest(&mut h);
+    for _ in 0..30 {
+        h.step();
+    }
+    let in_view = |h: &Harness<'static, GlassBoxApp>, label: &str| {
+        h.query_by_label_contains(label)
+            .is_some_and(|n| h.ctx.content_rect().contains_rect(n.rect()))
+    };
+    save(&mut h, "live_edge_desktop_1440x900");
+    assert!(
+        in_view(&h, "Bash sleep 99999"),
+        "the running call is in view"
+    );
+    assert!(
+        in_view(&h, "Bash cargo build"),
+        "so is the failure before it"
+    );
+    for s in SHAPES.iter().filter(|s| s.name == "side_strip_360x900") {
+        resize(&mut h, s);
+        if let Some(tab) = h.query_by_role_and_label(egui::Role::Tab, "Activity") {
+            tab.click();
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+        save(&mut h, &format!("live_edge_{}", s.name));
+        assert!(in_view(&h, "Bash sleep 99999"), "{}", s.name);
+    }
+    resize(&mut h, &SHAPES[4]);
+    for _ in 0..10 {
+        h.step();
+    }
+    // Scrolled up to older rows, the view stays put while new calls arrive.
+    let row = h.get_by_label_contains("Bash sleep 99999").rect();
+    h.hover_at(row.center());
+    for _ in 0..6 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(!in_view(&h, "Bash sleep 99999"), "scrolled away");
+    send_call(
+        &h,
+        session,
+        "later",
+        ("Bash", json!({"command": "cargo fmt"})),
+        t0 + 53_000,
+        Some((100, None)),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(!in_view(&h, "Bash cargo fmt"), "the view did not jump back");
+    save(&mut h, "live_edge_scrolled_desktop_1440x900");
 }

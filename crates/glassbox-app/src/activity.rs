@@ -93,6 +93,8 @@ const COLLAPSED_CHARS: usize = 4_000;
 const EXPANDED_CHARS: usize = 20_000;
 /// Longest prompt shown when its header is expanded.
 const MAX_PROMPT_CHARS: usize = 4_000;
+/// Opacity of the card's fills (header bubbles, prompt bubbles, code chips) in HUD mode.
+const HUD_FILL: f32 = 0.55;
 /// Failures listed in a copied turn summary.
 const MAX_COPIED_FAILURES: usize = 10;
 
@@ -130,13 +132,16 @@ pub enum FeedItem {
         label: String,
     },
     /// A subagent (`session.agents[agent_idx]`), the `Task` call that started it (if known) and
-    /// its calls, oldest first.
+    /// its calls, oldest first; `hidden` older calls were left out for [`MAX_ROWS`].
     AgentGroup {
         session: SessionKey,
         agent_idx: usize,
         parent_tool: Option<usize>,
         children: Vec<usize>,
+        hidden: usize,
     },
+    /// The first row of a card too long for [`MAX_ROWS`]: `count` older entries are not shown.
+    Trimmed { count: usize },
     /// `model.transcript()[i]`.
     Transcript(usize),
     /// `model.events()[i]` (MCP message or status line).
@@ -211,12 +216,16 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 fn merged_label(kind: MergeKind, calls: &[&ToolCall]) -> String {
     match kind {
         MergeKind::Scene => {
-            let ops: usize = calls
+            let scenes: Vec<&&ToolCall> = calls
+                .iter()
+                .filter(|t| merge_kind(&t.tool) == Some(MergeKind::Scene))
+                .collect();
+            let ops: usize = scenes
                 .iter()
                 .filter_map(|t| t.input.get("ops").and_then(Value::as_array))
                 .map(Vec::len)
                 .sum();
-            let mut s = format!("Scene \u{d7}{}", calls.len());
+            let mut s = format!("Scene \u{d7}{}", scenes.len());
             if ops > 0 {
                 s.push_str(&format!(" · {}", plural(ops, "op", "ops")));
             }
@@ -247,20 +256,27 @@ fn merged_label(kind: MergeKind, calls: &[&ToolCall]) -> String {
 }
 
 /// Replaces runs of [`MIN_RUN`] or more consecutive successful same-family calls with one
-/// [`FeedItem::Merged`]; anything else (a failed or running call included) breaks a run.
+/// [`FeedItem::Merged`]; anything else (a failed or running call included) breaks a run, except
+/// GlassBox narration (`status_note`) between two scene calls, which joins the scene run (it shows
+/// when the run is expanded).
 fn merge_runs(items: Vec<FeedItem>, model: &Model) -> Vec<FeedItem> {
     let calls = model.tool_calls();
-    let family = |item: &FeedItem| match item {
-        FeedItem::Tool(i) => calls
-            .get(*i)
+    let family_of = |i: usize| {
+        calls
+            .get(i)
             .filter(|t| t.ok == Some(true))
-            .and_then(|t| merge_kind(&t.tool)),
-        _ => None,
+            .and_then(|t| merge_kind(&t.tool))
+    };
+    let narration = |i: usize| {
+        calls
+            .get(i)
+            .is_some_and(|t| t.ok == Some(true) && tool_look(&t.tool).narration)
     };
     let flush = |out: &mut Vec<FeedItem>, run: &mut Vec<usize>, kind: Option<MergeKind>| {
         let run = std::mem::take(run);
+        let members = run.iter().filter(|i| family_of(**i) == kind).count();
         match kind {
-            Some(kind) if run.len() >= MIN_RUN => {
+            Some(kind) if members >= MIN_RUN => {
                 let ts: Vec<&ToolCall> = run.iter().filter_map(|i| calls.get(*i)).collect();
                 out.push(FeedItem::Merged {
                     kind,
@@ -273,23 +289,36 @@ fn merge_runs(items: Vec<FeedItem>, model: &Model) -> Vec<FeedItem> {
     };
     let mut out = Vec::with_capacity(items.len());
     let mut run = Vec::new();
+    // Narration after the run's last scene call: it joins the run only if another one follows.
+    let mut pending = Vec::new();
     let mut kind = None;
     for item in items {
-        match (family(&item), &item) {
-            (Some(k), FeedItem::Tool(i)) if kind == Some(k) => run.push(*i),
-            (Some(k), FeedItem::Tool(i)) => {
+        let tool = match &item {
+            FeedItem::Tool(i) => Some(*i),
+            _ => None,
+        };
+        match (tool, tool.and_then(family_of)) {
+            (Some(i), Some(k)) if kind == Some(k) => {
+                run.append(&mut pending);
+                run.push(i);
+            }
+            (Some(i), None) if kind == Some(MergeKind::Scene) && narration(i) => pending.push(i),
+            (Some(i), Some(k)) => {
                 flush(&mut out, &mut run, kind);
-                run.push(*i);
+                out.extend(pending.drain(..).map(FeedItem::Tool));
+                run.push(i);
                 kind = Some(k);
             }
             _ => {
                 flush(&mut out, &mut run, kind);
+                out.extend(pending.drain(..).map(FeedItem::Tool));
                 kind = None;
                 out.push(item);
             }
         }
     }
     flush(&mut out, &mut run, kind);
+    out.extend(pending.into_iter().map(FeedItem::Tool));
     out
 }
 
@@ -409,6 +438,7 @@ pub fn build_feed(
             agent_idx: k,
             parent_tool: parent,
             children,
+            hidden: 0,
         }
     };
     // Calls of a known subagent live in its group.
@@ -521,7 +551,8 @@ pub fn build_feed(
         let weight = |items: &[FeedItem]| items.iter().map(FeedItem::weight).sum::<usize>();
         let fixed = weight(&head) + 1;
         let budget = MAX_ROWS.saturating_sub(used);
-        if fixed + weight(&body) > budget {
+        let full = fixed + weight(&body) > budget;
+        if full {
             if shown > 0 {
                 feed.note = Some(format!(
                     "Showing the newest {}",
@@ -529,21 +560,57 @@ pub fn build_feed(
                 ));
                 break;
             }
-            // The newest card alone is too long: keep its newest rows.
-            while !body.is_empty() && fixed + weight(&body) > budget {
-                body.remove(0);
-            }
-            feed.note = Some(format!("Showing the newest {MAX_ROWS} entries"));
+            // The newest card alone is too long: keep its newest rows, behind a row that says
+            // how many older ones are left out.
+            trim_oldest(&mut body, budget.saturating_sub(fixed));
         }
         used += fixed + weight(&body);
         feed.items.extend(head);
         feed.items.extend(body);
         feed.items.push(FeedItem::TurnFooter { turn: card });
-        if feed.note.is_some() {
+        if full {
             break;
         }
     }
     feed
+}
+
+/// Cuts the oldest items of a card's `body` so that it weighs at most `room`, behind one
+/// [`FeedItem::Trimmed`] row. A subagent group cut in the middle keeps its header and its newest
+/// calls.
+fn trim_oldest(body: &mut Vec<FeedItem>, room: usize) {
+    let total: usize = body.iter().map(FeedItem::weight).sum();
+    if total <= room {
+        return;
+    }
+    // Room left for kept items, after the `Trimmed` row.
+    let mut left = room.saturating_sub(1);
+    let mut cut = body.len();
+    while let Some(w) = cut.checked_sub(1).map(|k| body[k].weight()) {
+        if w > left {
+            break;
+        }
+        left -= w;
+        cut -= 1;
+    }
+    let mut count: usize = body[..cut].iter().map(FeedItem::weight).sum();
+    // The item that straddles the cut: a group keeps its header and as many newest calls as fit.
+    if let Some(k) = cut.checked_sub(1)
+        && left >= 2
+        && let FeedItem::AgentGroup {
+            children, hidden, ..
+        } = &mut body[k]
+    {
+        let drop = children.len().saturating_sub(left - 1);
+        children.drain(..drop);
+        *hidden += drop;
+        count = count.saturating_sub(1 + children.len());
+        cut = k;
+    }
+    body.drain(..cut);
+    if count > 0 {
+        body.insert(0, FeedItem::Trimmed { count });
+    }
 }
 
 /// The key of a card: its prompt's sequence number, or (for an "Earlier" card) a hash of the
@@ -579,6 +646,11 @@ fn worked_duration(ms: u64) -> String {
     } else {
         format!("{}h {:02}m", s / 3600, (s / 60) % 60)
     }
+}
+
+/// `Worked 4m 12s`, or nothing for a turn under a second (no zeros in a footer).
+fn worked_part(took_ms: u64) -> Option<String> {
+    (took_ms >= 1_000).then(|| format!("Worked {}", worked_duration(took_ms)))
 }
 
 /// A token count, short: `850`, `18.2k`, `1.4M`.
@@ -625,16 +697,17 @@ fn footer_parts(
     if agents > 0 {
         parts.push(plural(agents as usize, "agent", "agents"));
     }
-    if usage.requests > 0 {
-        let tok = usage.input_tokens.saturating_add(usage.output_tokens);
-        if tok > 0 {
-            parts.push(format!("~{} tok", tokens_short(tok)));
-        }
-        if usage.cost_usd >= 0.005 {
-            parts.push(format!("~${:.2}", usage.cost_usd));
-        }
+    parts.extend(tokens_part(usage));
+    if usage.requests > 0 && usage.cost_usd >= 0.005 {
+        parts.push(format!("~${:.2}", usage.cost_usd));
     }
     parts
+}
+
+/// `~18.2k tok`, when `usage` has points with tokens.
+fn tokens_part(usage: &UsageTotals) -> Option<String> {
+    let tok = usage.input_tokens.saturating_add(usage.output_tokens);
+    (usage.requests > 0 && tok > 0).then(|| format!("~{} tok", tokens_short(tok)))
 }
 
 /// What clicking a receipt segment does.
@@ -656,11 +729,20 @@ struct Seg {
     action: Option<SegAction>,
 }
 
+/// How a finished turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// Its last call failed loudly.
+    Failed,
+    /// Its last call was interrupted.
+    Stopped,
+}
+
 /// A finished turn's receipt.
 #[derive(Clone, Debug, PartialEq)]
 struct Receipt {
-    /// The turn ended in an error.
-    failed: bool,
+    outcome: Outcome,
     segments: Vec<Seg>,
 }
 
@@ -677,6 +759,8 @@ impl Receipt {
 
 /// What a receipt is made of besides the turn.
 struct ReceiptInput<'a> {
+    /// How the turn's last call ended ([`turn_outcome`]).
+    outcome: Outcome,
     /// Loud failures and the first one's call id.
     failed: u32,
     first_failed: Option<&'a str>,
@@ -693,22 +777,17 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
     if took < RECEIPT_MIN_MS {
         return None;
     }
-    let failed = turn.last_error.is_some();
     let seg = |text: String, color: Color32, action: Option<SegAction>| Seg {
         text,
         color,
         action,
     };
-    let head = if failed {
-        format!("Failed after {}", receipt_clock(took))
-    } else {
-        format!("Done in {}", receipt_clock(took))
+    let (head, color) = match input.outcome {
+        Outcome::Done => (format!("Done in {}", receipt_clock(took)), theme::TEXT),
+        Outcome::Failed => (format!("Failed after {}", receipt_clock(took)), theme::ERR),
+        Outcome::Stopped => (format!("Stopped after {}", receipt_clock(took)), theme::DIM),
     };
-    let mut segments = vec![seg(
-        head,
-        if failed { theme::ERR } else { theme::TEXT },
-        None,
-    )];
+    let mut segments = vec![seg(head, color, None)];
     if let Some(text) = files_text(&turn.files, true) {
         let first = turn.files.first().map(|f| SegAction::Files(f.0.clone()));
         segments.push(seg(text, theme::DIM, first));
@@ -749,7 +828,39 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
         };
         segments.push(seg(text, color, Some(SegAction::Tests(id.clone()))));
     }
-    Some(Receipt { failed, segments })
+    Some(Receipt {
+        outcome: input.outcome,
+        segments,
+    })
+}
+
+/// How a finished turn ended: by its latest finished call (of `calls`, indices into the model's
+/// calls), when the turn's last call failed (`Turn::last_error`). A failure that is not loud
+/// ([`FailInfo`]) counts as done, an interrupted call as stopped.
+fn turn_outcome(
+    turn: &Turn,
+    model: &Model,
+    calls: &[usize],
+    fails: &HashMap<usize, FailInfo>,
+) -> Outcome {
+    if turn.last_error.is_none() {
+        return Outcome::Done;
+    }
+    let last = calls
+        .iter()
+        .filter_map(|i| model.tool_calls().get(*i).map(|t| (*i, t)))
+        .filter(|(_, t)| t.ok.is_some())
+        .max_by_key(|(i, t)| (t.ended_ms.unwrap_or(t.started_ms), *i));
+    match last {
+        Some((i, t)) if t.ok == Some(false) => match fails.get(&i) {
+            Some(f) if f.interrupted => Outcome::Stopped,
+            Some(f) if !f.loud => Outcome::Done,
+            _ => Outcome::Failed,
+        },
+        Some(_) => Outcome::Done,
+        // The last call was cut for MAX_ROWS: trust the model.
+        None => Outcome::Failed,
+    }
 }
 
 /// The Markdown summary a receipt's copy button puts on the clipboard: the prompt, the outcome
@@ -805,6 +916,8 @@ struct FailInfo {
     /// A real failure (red rail and error line), not an interrupted command or the expected
     /// non-zero exit of `grep`-like commands.
     loud: bool,
+    /// The user interrupted the command.
+    interrupted: bool,
     /// The line that explains the failure.
     line: Option<String>,
     /// Nothing can change it any more (the shell output arrived, or the call has none).
@@ -826,10 +939,11 @@ fn failure_info(t: &ToolCall, term: Option<&TerminalEntry>) -> FailInfo {
         .filter(|c| !c.trim().is_empty())
         .or_else(|| t.input.get("command").and_then(Value::as_str));
     let exit = term.and_then(|e| e.exit_code);
-    let quiet = term.is_some_and(|e| e.interrupted)
-        || command.is_some_and(|c| loopwatch::expected_nonzero(c, exit));
+    let interrupted = term.is_some_and(|e| e.interrupted);
+    let quiet = interrupted || command.is_some_and(|c| loopwatch::expected_nonzero(c, exit));
     FailInfo {
         loud: !quiet,
+        interrupted,
         line,
         settled: term.is_some_and(|e| e.ended_ms.is_some()) || command.is_none(),
     }
@@ -1155,6 +1269,8 @@ struct Card {
     failed: u32,
     /// The footer's figures after the duration ([`footer_parts`]).
     footer: Vec<String>,
+    /// The token figure ([`tokens_part`]): all a footer shows under a receipt, which has the rest.
+    tokens: Option<String>,
     receipt: Option<Receipt>,
     /// The receipt's Markdown summary.
     copy: String,
@@ -1178,8 +1294,10 @@ impl Card {
 }
 
 /// Key of a laid-out reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MdKey {
+    /// Hash of the session (two sessions may reply in the same millisecond).
+    session: u64,
     ts_ms: u64,
     len: usize,
     /// Layout width in 8px steps.
@@ -1188,12 +1306,36 @@ struct MdKey {
     full: bool,
     /// Pixels per point (galleys are rasterised for one scale).
     ppp: u32,
+    /// HUD mode (code chips are translucent).
+    hud: bool,
 }
 
-/// Laid-out replies, least recently used first.
+impl MdKey {
+    /// The key of `t` laid out `width` wide.
+    fn new(t: &TranscriptEntry, width: f32, full: bool, ppp: f32, hud: bool) -> MdKey {
+        let mut h = DefaultHasher::new();
+        t.session.hash(&mut h);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width8 = (width / 8.0).floor().max(1.0) as u32;
+        MdKey {
+            session: h.finish(),
+            ts_ms: t.ts_ms,
+            len: t.text.len(),
+            width8,
+            full,
+            ppp: ppp.to_bits(),
+            hud,
+        }
+    }
+}
+
+/// Laid-out replies, least recently used first, and the heights of drawn transcript rows (so a
+/// row outside the view is skipped without laying it out).
 #[derive(Default)]
 struct MdCache {
     entries: VecDeque<(MdKey, Arc<Vec<md::MdBlock>>)>,
+    /// Height of each drawn transcript row, by its key at the row's outer width.
+    rows: HashMap<MdKey, f32>,
 }
 
 impl MdCache {
@@ -1204,16 +1346,9 @@ impl MdCache {
         t: &TranscriptEntry,
         width: f32,
         full: bool,
+        hud: bool,
     ) -> Arc<Vec<md::MdBlock>> {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let width8 = (width / 8.0).floor().max(1.0) as u32;
-        let key = MdKey {
-            ts_ms: t.ts_ms,
-            len: t.text.len(),
-            width8,
-            full,
-            ppp: painter.pixels_per_point().to_bits(),
-        };
+        let key = MdKey::new(t, width, full, painter.pixels_per_point(), hud);
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key)
             && let Some(hit) = self.entries.remove(pos)
         {
@@ -1227,12 +1362,17 @@ impl MdCache {
             COLLAPSED_CHARS
         };
         #[allow(clippy::cast_precision_loss)]
-        let w = width8 as f32 * 8.0;
+        let w = key.width8 as f32 * 8.0;
         let blocks = Arc::new(md::layout(
             painter,
             &md::parse(&truncate_chars(&t.text, limit)),
             w,
             theme::TEXT,
+            if hud {
+                theme::tint(theme::TEXT, theme::TINT_WASH)
+            } else {
+                theme::SURFACE_3
+            },
         ));
         self.entries.push_back((key, blocks.clone()));
         while self.entries.len() > MD_CACHE_LEN {
@@ -1291,6 +1431,12 @@ pub struct ActivityView {
     content_h: f32,
     /// A scroll offset to apply next frame (`[` / `]`).
     scroll_set: Option<f32>,
+    /// The user scrolled away from the live edge ([`live_edge`]); the view stays put.
+    unfollowed: bool,
+    /// Until when scrolling is a jump's animation, not the user (it never resumes following).
+    nav_until: Option<Instant>,
+    /// A scroll offset to apply next frame to keep the live edge in view.
+    follow_to: Option<f32>,
     /// The failed call `E` last moved to.
     cursor: Option<String>,
     /// Call to scroll into view while drawing.
@@ -1591,6 +1737,7 @@ impl ActivityView {
                         children,
                         session,
                         agent_idx,
+                        ..
                     } => {
                         let hit = parent_tool.iter().chain(children).any(is);
                         if hit {
@@ -1851,8 +1998,7 @@ impl ActivityView {
             self.cursor = Some(id.clone());
             self.jump_to(&id);
         }
-        if let Some(forward) = nav_key(ui, content, egui::Key::CloseBracket)
-            .or_else(|| nav_key(ui, content, egui::Key::OpenBracket).map(|_| false))
+        if let Some(forward) = bracket_key(ui, content)
             && let Some(y) = self.next_header(forward)
         {
             self.scroll_set = Some(y);
@@ -1883,9 +2029,19 @@ impl ActivityView {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("activity_scroll")
             .auto_shrink([false, false]);
-        if let Some(y) = self.scroll_set.take() {
+        // A move the user asked for (`[` / `]`, a jump) wins over following the live edge.
+        let navigated = self.scroll_set.is_some() || self.scroll_to.is_some();
+        let follow_to = self.follow_to.take().filter(|_| !navigated);
+        if let Some(y) = self.scroll_set.take().or(follow_to) {
             scroll = scroll.vertical_scroll_offset(y);
         }
+        let last_offset = follow_to.unwrap_or(self.scroll_y);
+        // Only the user's wheel or drag over the feed counts as scrolling away (a resize or a
+        // relayout that moves the offset does not). Read before the scroll area consumes it.
+        let user_scroll = ui.rect_contains_pointer(feed)
+            && ui.input(|i| {
+                i.smooth_scroll_delta.y != 0.0 || i.is_scrolling() || i.pointer.primary_down()
+            });
         let mut draw = FeedDraw {
             items: &self.items,
             cards: &self.cards,
@@ -1911,12 +2067,15 @@ impl ActivityView {
                 flash_id: self.flash.as_ref().map(|(id, _)| id.as_str()),
                 flash_t: flash_t.unwrap_or(0.0),
                 scroll_to: self.scroll_to.as_deref(),
+                hud: fx.opacity < 0.999,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
             header_y: Vec::new(),
             origin: 0.0,
             zebra: 0,
+            receipt_shown: false,
+            first_bottom: None,
         };
         let note = self.note.as_deref();
         let out = scroll.show(&mut child, |ui| {
@@ -1938,6 +2097,13 @@ impl ActivityView {
                 ui.label(egui::RichText::new(note).small().color(theme::FAINT));
             }
         });
+        let first_bottom = draw.first_bottom;
+        let first_running = self.cards.first().is_some_and(|c| {
+            replay.is_none()
+                && c.current
+                && c.end_ms.is_none()
+                && matches!(c.turn, TurnRef::Turn(_))
+        });
         let FeedDraw {
             out: drawn,
             row_y,
@@ -1946,7 +2112,29 @@ impl ActivityView {
         } = draw;
         self.row_y = row_y;
         self.header_y = header_y;
-        self.scroll_y = out.state.clamped_offset().y;
+        let offset = out.state.clamped_offset().y;
+        // Follow the live edge until the user scrolls away from it (or jumps elsewhere);
+        // scrolling back to it resumes.
+        let now = fx.clock.now();
+        if navigated {
+            self.unfollowed = true;
+            self.nav_until = Some(now + motion::SLOW * 2);
+        }
+        let settling = self.nav_until.is_some_and(|t| now < t);
+        if let Some(bottom) = first_bottom
+            && !settling
+        {
+            let edge = live_edge(bottom, out.inner_rect.height(), first_running);
+            if user_scroll && (offset - last_offset).abs() > 0.5 {
+                let closer = (offset - edge.target).abs() + 0.5 < (last_offset - edge.target).abs();
+                self.unfollowed = !(closer && edge.contains(offset));
+            }
+            if !self.unfollowed && (offset - edge.target).abs() > 0.5 {
+                self.follow_to = Some(edge.target);
+                fx.clock.want_in(std::time::Duration::ZERO, Class::Arrival);
+            }
+        }
+        self.scroll_y = offset;
         self.content_h = out.content_size.y;
         self.scroll_to = None;
 
@@ -2244,32 +2432,30 @@ fn make_cards(
             .position(|it| matches!(it, FeedItem::TurnFooter { .. }))
             .map_or(items.len() - 1, |p| k + p);
         let body = &items[k + 1..end];
-        // The card's loud failures, top to bottom: (tool index).
-        let mut failed: Vec<usize> = Vec::new();
-        let (mut tools, mut agents) = (0u32, 0u32);
+        // The card's calls and its loud failures, top to bottom (tool indices).
+        let mut card_calls: Vec<usize> = Vec::new();
+        let mut agents = 0u32;
         for it in body {
             match it {
-                FeedItem::Tool(i) => {
-                    tools += 1;
-                    failed.extend(Some(*i).filter(|i| fails.get(i).is_some_and(|f| f.loud)));
-                }
-                FeedItem::Merged { tools: ts, .. } => {
-                    tools = tools.saturating_add(u32::try_from(ts.len()).unwrap_or(u32::MAX));
-                }
+                FeedItem::Tool(i) => card_calls.push(*i),
+                FeedItem::Merged { tools: ts, .. } => card_calls.extend(ts),
                 FeedItem::AgentGroup {
                     parent_tool,
                     children,
                     ..
                 } => {
                     agents += 1;
-                    for i in parent_tool.iter().chain(children) {
-                        tools += 1;
-                        failed.extend(Some(*i).filter(|i| fails.get(i).is_some_and(|f| f.loud)));
-                    }
+                    card_calls.extend(parent_tool.iter().chain(children));
                 }
                 _ => {}
             }
         }
+        let tools = u32::try_from(card_calls.len()).unwrap_or(u32::MAX);
+        let failed: Vec<usize> = card_calls
+            .iter()
+            .copied()
+            .filter(|i| fails.get(i).is_some_and(|f| f.loud))
+            .collect();
         let failures: Vec<(String, String)> = failed
             .iter()
             .filter_map(|i| calls.get(*i).map(|t| (*i, t)))
@@ -2301,6 +2487,7 @@ fn make_cards(
             current: false,
             failed: u32::try_from(failed.len()).unwrap_or(u32::MAX),
             footer: Vec::new(),
+            tokens: None,
             receipt: None,
             copy: String::new(),
             monogram: None,
@@ -2337,6 +2524,7 @@ fn make_cards(
                 let receipt = receipt(
                     t,
                     &ReceiptInput {
+                        outcome: turn_outcome(t, model, &card_calls, fails),
                         failed: card.failed,
                         first_failed,
                         tests,
@@ -2354,6 +2542,7 @@ fn make_cards(
                 card.implicit = t.implicit;
                 card.prompt = prompt;
                 card.footer = footer_parts(t.tools, &t.files, t.agents, &usage);
+                card.tokens = tokens_part(&usage);
                 card.receipt = receipt;
             }
             TurnRef::Earlier(s) => {
@@ -2390,6 +2579,8 @@ struct FeedEnv<'a> {
     flash_id: Option<&'a str>,
     flash_t: f32,
     scroll_to: Option<&'a str>,
+    /// See-through HUD mode: fills are translucent.
+    hud: bool,
 }
 
 /// What drawing the feed asked for (applied by [`ActivityView::apply`]).
@@ -2445,6 +2636,10 @@ struct FeedDraw<'a> {
     origin: f32,
     /// Tool rows drawn so far (compact rows are zebra-striped).
     zebra: usize,
+    /// The card being drawn showed its receipt.
+    receipt_shown: bool,
+    /// The bottom of the first card (relative to `origin`).
+    first_bottom: Option<f32>,
 }
 
 impl FeedDraw<'_> {
@@ -2480,8 +2675,12 @@ impl FeedDraw<'_> {
                 .copied()
                 .unwrap_or_else(|| !card.auto_folded(self.env.feed_now));
             self.header(ui, card, open);
+            self.receipt_shown = false;
             self.body(ui, card, open);
             self.footer(ui, card);
+            if n == 0 {
+                self.first_bottom = Some(self.y(ui));
+            }
         }
     }
 
@@ -2606,19 +2805,49 @@ impl FeedDraw<'_> {
                 agent_idx,
                 parent_tool,
                 children,
+                hidden,
             } => self.group(
                 ui,
-                (session, *agent_idx, *parent_tool, children),
+                (session, *agent_idx, *parent_tool, children, *hidden),
                 turn_start,
                 mode,
             ),
+            FeedItem::Trimmed { count } if mode == Mode::Full => {
+                footer_row(
+                    ui,
+                    &format!(
+                        "{} not shown",
+                        plural(*count, "earlier entry", "earlier entries")
+                    ),
+                    self.env.compact,
+                );
+            }
             FeedItem::Transcript(i) if mode == Mode::Full => {
                 let Some(t) = model.transcript().get(*i) else {
                     return;
                 };
                 let id = (t.session.as_str().to_string(), t.ts_ms);
                 let expanded = self.expanded.contains(&id);
-                let out = transcript_row(ui, t, expanded, self.md);
+                // A row known not to be in view is skipped at its last height.
+                let key = MdKey::new(
+                    t,
+                    ui.available_width(),
+                    expanded,
+                    ui.ctx().pixels_per_point(),
+                    self.env.hud,
+                );
+                let top = ui.cursor().min;
+                if let Some(h) = self.md.rows.get(&key).copied()
+                    && !ui.is_rect_visible(Rect::from_min_size(top, vec2(ui.available_width(), h)))
+                {
+                    ui.add_space(h);
+                    return;
+                }
+                let out = transcript_row(ui, t, expanded, self.md, self.env.hud);
+                if self.md.rows.len() >= MAX_TOGGLES {
+                    self.md.rows.clear();
+                }
+                self.md.rows.insert(key, ui.cursor().min.y - top.y);
                 if out.toggled {
                     self.out.toggle_reply = Some(id);
                 }
@@ -2679,7 +2908,13 @@ impl FeedDraw<'_> {
     fn group(
         &mut self,
         ui: &mut egui::Ui,
-        (session, agent_idx, parent, children): (&SessionKey, usize, Option<usize>, &[usize]),
+        (session, agent_idx, parent, children, hidden): (
+            &SessionKey,
+            usize,
+            Option<usize>,
+            &[usize],
+            usize,
+        ),
         turn_start: Option<u64>,
         mode: Mode,
     ) {
@@ -2698,7 +2933,8 @@ impl FeedDraw<'_> {
         };
         let running = ended.is_none() && self.env.now_ms.saturating_sub(started) < SPIN_LIMIT_MS;
         let loud = parent.is_some_and(|i| self.fails.get(&i).is_some_and(|f| f.loud));
-        if mode == Mode::Full || running || loud {
+        // A folded card keeps the header above any call of the group it keeps.
+        if mode == Mode::Full || running || loud || children.iter().any(|c| self.pinned(*c)) {
             let name = node
                 .and_then(|n| n.agent_type.clone())
                 .or_else(|| {
@@ -2706,12 +2942,15 @@ impl FeedDraw<'_> {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| "Subagent".to_owned());
-            let mut meta = vec![plural(children.len(), "tool", "tools")];
+            let mut meta = vec![plural(children.len() + hidden, "tool", "tools")];
             if let Some(d) = ended
                 .map(|e| e.saturating_sub(started))
                 .filter(|d| *d >= 1000)
             {
                 meta.push(compact_duration(d));
+            }
+            if hidden > 0 {
+                meta.push(format!("{hidden} earlier not shown"));
             }
             let g = GroupRow {
                 name: &name,
@@ -2767,6 +3006,7 @@ impl FeedDraw<'_> {
                 state,
                 compact: self.env.compact,
                 time_s: self.env.time_s,
+                hud: self.env.hud,
             },
         );
         self.out.spinning |= out.spins;
@@ -2793,18 +3033,23 @@ impl FeedDraw<'_> {
                 RunKind::Working | RunKind::Quiet | RunKind::NeedsYou
             );
         let mut parts = Vec::new();
-        if let Some(s) = card.start_ms {
-            if running {
-                parts.push(format!(
-                    "Working {}",
-                    worked_duration(self.env.now_ms.saturating_sub(s))
-                ));
-                self.out.ticking = true;
-            } else if let Some(e) = card.end_ms {
-                parts.push(format!("Worked {}", worked_duration(e.saturating_sub(s))));
+        if self.receipt_shown {
+            // The receipt above has the duration and the figures; only the tokens are new.
+            parts.extend(card.tokens.iter().cloned());
+        } else {
+            if let Some(s) = card.start_ms {
+                if running {
+                    parts.push(format!(
+                        "Working {}",
+                        worked_duration(self.env.now_ms.saturating_sub(s))
+                    ));
+                    self.out.ticking = true;
+                } else if let Some(e) = card.end_ms {
+                    parts.extend(worked_part(e.saturating_sub(s)));
+                }
             }
+            parts.extend(card.footer.iter().cloned());
         }
-        parts.extend(card.footer.iter().cloned());
         footer_row(ui, &parts.join(" · "), self.env.compact);
     }
 
@@ -2849,6 +3094,7 @@ impl FeedDraw<'_> {
         if t < 1.0 {
             self.out.animating = true;
         }
+        self.receipt_shown = true;
         let actions = receipt_row(ui, card.key, r, motion::ease_out_cubic(t));
         if actions.copy {
             self.out.actions.push(UiAction::CopyText(card.copy.clone()));
@@ -2888,6 +3134,7 @@ struct HeaderEnv {
     state: HeaderState,
     compact: bool,
     time_s: f64,
+    hud: bool,
 }
 
 /// What clicking a card header did.
@@ -2929,7 +3176,7 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
     }
     let (glyph, who) = match (&card.turn, card.implicit) {
         (TurnRef::Earlier(_), _) => (theme::icon::ARROW_COUNTER_CLOCKWISE, "Earlier"),
-        (_, true) => (theme::icon::PULSE, "Activity"),
+        (_, true) => (theme::icon::SPARKLE, "Claude"),
         _ => (theme::icon::USER, "You"),
     };
     let label = if card.prompt.is_empty() {
@@ -2940,13 +3187,19 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     let bubble = Rect::from_min_size(rect.min, vec2(bw, h));
     let p = ui.painter_at(rect);
+    let fill = if resp.hovered() {
+        theme::SURFACE_3
+    } else {
+        theme::SURFACE_2
+    };
     p.rect_filled(
         bubble,
         CornerRadius::same(8),
-        if resp.hovered() {
-            theme::SURFACE_3
+        // On HUD glass an opaque bubble reads as a dark slab.
+        if env.hud {
+            theme::with_opacity(fill, HUD_FILL)
         } else {
-            theme::SURFACE_2
+            fill
         },
     );
     let cy = rect.min.y + line_h / 2.0;
@@ -3144,7 +3397,11 @@ fn receipt_row(ui: &mut egui::Ui, key: u64, r: &Receipt, appear: f32) -> Receipt
     let rect = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), h));
     let dx = (1.0 - appear) * 16.0;
     let fade = |c: Color32| c.gamma_multiply(appear);
-    let state = if r.failed { theme::ERR } else { theme::OK };
+    let state = match r.outcome {
+        Outcome::Done => theme::OK,
+        Outcome::Failed => theme::ERR,
+        Outcome::Stopped => theme::FAINT,
+    };
     let p = ui.painter_at(rect);
     p.rect_filled(
         rect.translate(vec2(dx, 0.0)),
@@ -3583,19 +3840,78 @@ fn merge_ticks(ys: impl Iterator<Item = f32>, gap: f32) -> Vec<(f32, f32)> {
     out
 }
 
-/// `key` (forward) or `Shift+key` (back), when no text field has focus and the pointer is over
-/// the feed or the feed fills most of the window.
-fn nav_key(ui: &egui::Ui, content: Rect, key: egui::Key) -> Option<bool> {
+/// Whether feed keys apply: no text field has focus and the pointer is over the feed or the feed
+/// fills most of the window.
+fn nav_allowed(ui: &egui::Ui, content: Rect) -> bool {
     let ctx = ui.ctx();
     if ctx.egui_wants_keyboard_input() {
-        return None;
+        return false;
     }
     let screen = ctx.content_rect();
     let sole = content.width() >= screen.width() * 0.8 && content.height() >= screen.height() * 0.5;
-    if !sole && !ui.rect_contains_pointer(content) {
+    sole || ui.rect_contains_pointer(content)
+}
+
+/// Where the feed follows what happens now: the offset that shows the newest card's newest rows
+/// (its bottom at the bottom of the view while it runs, its top once it ended), and the offsets
+/// that count as "at the edge".
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiveEdge {
+    target: f32,
+    /// The newest card's bottom, from the top of the content.
+    bottom: f32,
+    view_h: f32,
+}
+
+impl LiveEdge {
+    /// Whether the view at scroll `offset` is at the live edge: near the target, or (while the
+    /// card runs past the view) with the card's bottom in the lower half of the view.
+    fn contains(&self, offset: f32) -> bool {
+        (offset - self.target).abs() <= 8.0
+            || (self.target > 0.0
+                && self.bottom <= offset + self.view_h + 8.0
+                && self.bottom >= offset + self.view_h * 0.5)
+    }
+}
+
+/// The [`LiveEdge`] of a feed whose first card ends at `bottom`, in a view `view_h` high.
+fn live_edge(bottom: f32, view_h: f32, running: bool) -> LiveEdge {
+    LiveEdge {
+        target: if running {
+            (bottom - view_h).max(0.0)
+        } else {
+            0.0
+        },
+        bottom,
+        view_h,
+    }
+}
+
+/// `]` (forward) or `[` (back), Shift or not ([`nav_allowed`]).
+fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
+    if !nav_allowed(ui, content) {
         return None;
     }
-    ctx.input_mut(|i| {
+    ui.ctx().input_mut(|i| {
+        [
+            (egui::Key::CloseBracket, true),
+            (egui::Key::OpenBracket, false),
+        ]
+        .into_iter()
+        .find(|(key, _)| {
+            i.consume_key(egui::Modifiers::SHIFT, *key)
+                || i.consume_key(egui::Modifiers::NONE, *key)
+        })
+        .map(|(_, forward)| forward)
+    })
+}
+
+/// `key` (forward) or `Shift+key` (back) ([`nav_allowed`]).
+fn nav_key(ui: &egui::Ui, content: Rect, key: egui::Key) -> Option<bool> {
+    if !nav_allowed(ui, content) {
+        return None;
+    }
+    ui.ctx().input_mut(|i| {
         // Shift first: a plain pattern also matches with Shift held.
         if i.consume_key(egui::Modifiers::SHIFT, key) {
             Some(false)
@@ -3952,8 +4268,16 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
         return out;
     }
     let look = tool_look(&t.tool);
-    // Only on-screen rows are in the accessibility tree.
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &look.name));
+    // Only on-screen rows are in the accessibility tree, as the tool and what it worked on.
+    resp.widget_info(|| {
+        let what = truncate_chars(t.summary.trim(), 120);
+        let label = if what.is_empty() {
+            look.name.clone()
+        } else {
+            format!("{} {what}", look.name)
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+    });
     let p = ui.painter_at(rect);
     if env.compact && env.odd {
         p.rect_filled(
@@ -4319,23 +4643,24 @@ struct TranscriptOut {
     open_url: Option<String>,
 }
 
-/// Height of the first `n` rows of laid-out Markdown.
-fn collapsed_height(blocks: &[md::MdBlock], n: usize) -> f32 {
+/// Height of the first `n` rows of laid-out Markdown, and the height of the last of them.
+fn collapsed_height(blocks: &[md::MdBlock], n: usize) -> (f32, f32) {
     let mut left = n;
     for b in blocks {
         for row in &b.galley.rows {
             left = left.saturating_sub(1);
             if left == 0 {
-                return b.y + row.rect().max.y;
+                return (b.y + row.rect().max.y, row.rect().height());
             }
         }
     }
-    md::height(blocks)
+    (md::height(blocks), 0.0)
 }
 
-/// Paints laid-out Markdown with its top-left at `origin`, `width` wide. With `fade`, the bottom
-/// `fade` points of the painter's clip (a cut-off reply's last visible line) fade out in thin
-/// strips of falling opacity, which reads right on any background, HUD glass included.
+/// Paints laid-out Markdown with its top-left at `origin`, `width` wide. With `fade` (the height
+/// of a cut-off reply's last visible line), the lower part of that line fades from full to a
+/// quarter opacity, in one strip per physical pixel, which reads right on any background, HUD
+/// glass included.
 fn paint_md(
     p: &egui::Painter,
     origin: egui::Pos2,
@@ -4343,20 +4668,28 @@ fn paint_md(
     blocks: &[md::MdBlock],
     fade: Option<f32>,
 ) {
-    const STRIPS: u8 = 7;
+    /// The faded part of the line, and the opacity it ends at.
+    const SHARE: f32 = 0.6;
+    const LAST: f32 = 0.25;
     let clip = p.clip_rect();
-    let Some(h) = fade.filter(|h| *h > 0.0 && clip.height() > *h) else {
+    let Some(h) = fade
+        .map(|h| h * SHARE)
+        .filter(|h| *h > 0.0 && clip.height() > *h)
+    else {
         paint_md_at(p, origin, width, blocks, 1.0);
         return;
     };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let strips = (h * p.pixels_per_point()).ceil().clamp(2.0, 48.0) as u8;
     let top = clip.max.y - h;
     let above = Rect::from_min_max(clip.min, pos2(clip.max.x, top));
     paint_md_at(&p.with_clip_rect(above), origin, width, blocks, 1.0);
-    for s in 0..STRIPS {
-        let y0 = top + h * f32::from(s) / f32::from(STRIPS);
-        let y1 = top + h * f32::from(s + 1) / f32::from(STRIPS);
+    let n = f32::from(strips);
+    for s in 0..strips {
+        let y0 = top + h * f32::from(s) / n;
+        let y1 = top + h * f32::from(s + 1) / n;
         let strip = Rect::from_min_max(pos2(clip.min.x, y0), pos2(clip.max.x, y1));
-        let o = 1.0 - (f32::from(s) + 0.5) / f32::from(STRIPS);
+        let o = 1.0 - (1.0 - LAST) * (f32::from(s) + 0.5) / n;
         paint_md_at(&p.with_clip_rect(strip), origin, width, blocks, o);
     }
 }
@@ -4404,6 +4737,7 @@ fn transcript_row(
     t: &TranscriptEntry,
     expanded: bool,
     md_cache: &mut MdCache,
+    hud: bool,
 ) -> TranscriptOut {
     let user = t.speaker == Speaker::User;
     let (who, glyph, color) = match t.speaker {
@@ -4413,7 +4747,11 @@ fn transcript_row(
     let mut out = TranscriptOut::default();
     ui.add_space(4.0);
     let frame = if user {
-        egui::Frame::new().fill(theme::SURFACE_2)
+        egui::Frame::new().fill(if hud {
+            theme::with_opacity(theme::SURFACE_2, HUD_FILL)
+        } else {
+            theme::SURFACE_2
+        })
     } else {
         egui::Frame::new()
             .fill(color.gamma_multiply(0.06))
@@ -4441,15 +4779,20 @@ fn transcript_row(
             }
         });
         let width = ui.available_width().max(8.0);
-        let blocks = md_cache.get(ui.painter(), t, width, expanded);
+        let blocks = md_cache.get(ui.painter(), t, width, expanded, hud);
         let rows: usize = blocks.iter().map(|b| b.galley.rows.len()).sum();
         let long = rows > COLLAPSED_LINES || t.text.chars().nth(COLLAPSED_CHARS).is_some();
-        let shown = if expanded || !long {
-            md::height(&blocks)
+        let (shown, last_row) = if expanded || !long {
+            (md::height(&blocks), 0.0)
         } else {
             collapsed_height(&blocks, COLLAPSED_LINES)
         };
-        let (rect, _) = ui.allocate_exact_size(vec2(width, shown.max(1.0)), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, shown.max(1.0)), Sense::hover());
+        // Screen readers (and tests) get the rendered text, without Markdown syntax.
+        resp.widget_info(|| {
+            let text: Vec<&str> = blocks.iter().map(|b| b.galley.text()).collect();
+            egui::WidgetInfo::labeled(egui::Role::Label, true, text.join("\n"))
+        });
         if ui.is_rect_visible(rect) {
             let p = ui.painter_at(rect);
             paint_md(
@@ -4457,7 +4800,7 @@ fn transcript_row(
                 rect.min,
                 width,
                 &blocks,
-                (!expanded && long).then_some(14.0),
+                (!expanded && long && last_row > 0.0).then_some(last_row),
             );
             for (bi, b) in blocks.iter().enumerate() {
                 for (li, (r, url)) in b.links.iter().enumerate() {
@@ -5304,7 +5647,159 @@ mod tests {
             tool_ids(&m, &built.items).last().map(String::as_str),
             Some("k399")
         );
-        assert!(built.note.is_some());
+        // The card says so at its top, right under its header (and its "needs you" line).
+        assert!(
+            built.items[..3]
+                .iter()
+                .any(|it| matches!(it, FeedItem::Trimmed { count } if *count > 100)),
+            "{:?}",
+            &built.items[..3]
+        );
+        assert!(built.note.is_none());
+    }
+
+    #[test]
+    fn a_huge_subagent_keeps_its_group_and_newest_calls() {
+        let mut m = Model::new(5_000);
+        m.push(prompt(1_000, "survey"));
+        m.push(ev(
+            1_100,
+            call("task", "Task", json!({"subagent_type": "Explore"})),
+        ));
+        m.push(ev(
+            1_150,
+            EventKind::SubagentStart {
+                agent_id: "ag".into(),
+                agent_type: Some("Explore".into()),
+            },
+        ));
+        for k in 0..400u64 {
+            let id = format!("c{k}");
+            let mut e = ev(1_200 + k * 10, call(&id, "Bash", json!({"command": "ls"})));
+            e.agent = Some("ag".into());
+            m.push(e);
+            let mut e = ev(1_205 + k * 10, end(&id, "Bash", true, "", 5));
+            e.agent = Some("ag".into());
+            m.push(e);
+        }
+        let built = build_feed(&m, None, &feed_turns(&m, None), true);
+        let weight: usize = built.items.iter().map(FeedItem::weight).sum();
+        assert!(weight <= MAX_ROWS, "{weight}");
+        let (children, hidden) = built
+            .items
+            .iter()
+            .find_map(|it| match it {
+                FeedItem::AgentGroup {
+                    children, hidden, ..
+                } => Some((children, *hidden)),
+                _ => None,
+            })
+            .expect("the group stays");
+        assert!(children.len() >= 290, "{}", children.len());
+        assert_eq!(children.len() + hidden, 400);
+        assert_eq!(
+            children.last().map(|i| m.tool_calls()[*i].id.as_str()),
+            Some("c399"),
+            "the newest calls stay"
+        );
+        assert!(
+            built.items[..3]
+                .iter()
+                .any(|it| matches!(it, FeedItem::Trimmed { count } if *count == hidden))
+        );
+    }
+
+    #[test]
+    fn receipt_outcome_follows_the_last_calls_failure() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "find"));
+        m.push(ev(
+            1_100,
+            call("g", "Bash", json!({"command": "grep -q foo x"})),
+        ));
+        m.push(ev(41_000, end("g", "Bash", false, "exit 1", 10)));
+        m.push(turn_end(41_100));
+        let turns = feed_turns(&m, None);
+        assert!(turns[0].last_error.is_some());
+        let built = build_feed(&m, None, &turns, true);
+        let info = |loud: bool, interrupted: bool| {
+            HashMap::from([(
+                0usize,
+                FailInfo {
+                    loud,
+                    interrupted,
+                    line: None,
+                    settled: true,
+                },
+            )])
+        };
+        let card = |fails: &HashMap<usize, FailInfo>| {
+            make_cards(&m, None, &turns, &built.items, fails, &mut HashMap::new())
+                .into_iter()
+                .next()
+                .expect("card")
+        };
+        // A quiet failure (`grep` finding nothing): the header and the receipt agree it is done.
+        let c = card(&info(false, false));
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!(c.failed, 0);
+        assert_eq!(r.outcome, Outcome::Done);
+        assert!(r.line().starts_with("Done in 0:40"), "{}", r.line());
+        let c = card(&info(false, true));
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!(r.outcome, Outcome::Stopped);
+        assert!(r.line().starts_with("Stopped after"), "{}", r.line());
+        let c = card(&info(true, false));
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!((c.failed, r.outcome), (1, Outcome::Failed));
+        assert!(r.line().starts_with("Failed after"), "{}", r.line());
+    }
+
+    #[test]
+    fn narration_between_scene_calls_joins_the_run() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "city"));
+        let mut ts = 1_100;
+        let mut step = |m: &mut Model, id: &str, tool: &str| {
+            m.push(ev(ts, call(id, tool, json!({"ops": [1, 2]}))));
+            m.push(ev(ts + 5, end(id, tool, true, "", 5)));
+            ts += 10;
+        };
+        step(&mut m, "n0", "mcp__glassbox__status_note");
+        for k in 0..3 {
+            step(&mut m, &format!("s{k}"), "mcp__glassbox__scene_apply");
+            step(&mut m, &format!("n{}", k + 1), "mcp__glassbox__status_note");
+        }
+        let items = feed(&m, None, true);
+        let merged: Vec<(usize, &str)> = items
+            .iter()
+            .filter_map(|it| match it {
+                FeedItem::Merged { tools, label, .. } => Some((tools.len(), label.as_str())),
+                _ => None,
+            })
+            .collect();
+        // s0 n1 s1 n2 s2: the narration before the first and after the last scene call stays.
+        assert_eq!(merged, vec![(5, "Scene \u{d7}3 · 6 ops")]);
+        assert_eq!(tool_ids(&m, &items), vec!["n0", "n3"]);
+    }
+
+    #[test]
+    fn the_live_edge_follows_a_running_card() {
+        // A running card taller than the view: its bottom sits at the bottom of the view.
+        let e = live_edge(2_000.0, 800.0, true);
+        assert!((e.target - 1_200.0).abs() < 1e-3);
+        assert!(e.contains(1_200.0));
+        assert!(
+            e.contains(1_400.0),
+            "the newest rows are still in the lower half"
+        );
+        assert!(!e.contains(1_100.0), "scrolled up to older rows");
+        assert!(!e.contains(1_700.0), "scrolled down to older cards");
+        // A short or finished card: the top.
+        assert_eq!(live_edge(300.0, 800.0, true).target, 0.0);
+        let e = live_edge(2_000.0, 800.0, false);
+        assert_eq!(e.target, 0.0);
+        assert!(e.contains(4.0) && !e.contains(100.0));
     }
 
     #[test]
@@ -5360,12 +5855,15 @@ mod tests {
                 flash_id: None,
                 flash_t: 0.0,
                 scroll_to: None,
+                hud: false,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
             header_y: Vec::new(),
             origin: 0.0,
             zebra: 0,
+            receipt_shown: false,
+            first_bottom: None,
         };
         let pinned: Vec<&str> = m
             .tool_calls()
@@ -5402,6 +5900,8 @@ mod tests {
             vec!["24 tools", "~18.2k tok", "~$0.41"]
         );
         assert_eq!(worked_duration(252_000), "4m 12s");
+        assert_eq!(worked_part(252_000).as_deref(), Some("Worked 4m 12s"));
+        assert_eq!(worked_part(999), None, "never 'Worked 0s'");
         assert_eq!(worked_duration(42_000), "42s");
         assert_eq!(worked_duration(3_900_000), "1h 05m");
         assert_eq!(tokens_short(850), "850");
@@ -5434,6 +5934,7 @@ mod tests {
         let turns = feed_turns(&m, None);
         let usage = UsageTotals::default();
         let input = ReceiptInput {
+            outcome: Outcome::Done,
             failed: 0,
             first_failed: None,
             tests: None,
@@ -5457,6 +5958,7 @@ mod tests {
         let r = receipt(
             turns[1],
             &ReceiptInput {
+                outcome: Outcome::Done,
                 failed: 1,
                 first_failed: Some("b"),
                 tests: Some((tests, "b".into())),
