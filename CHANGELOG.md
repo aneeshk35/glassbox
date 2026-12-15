@@ -43,14 +43,21 @@ First public release.
 - **CLI** (`glassbox`): `install`, `uninstall`, `wrap`, `unwrap`, `list`, `doctor`, `demo` and
   `launch`. Every config edit is backed up, written atomically, keeps key order and supports
   `--dry-run`.
+- **Redesigned interface**: bundled Inter and JetBrains Mono; a status pill that says what
+  Claude is doing (working, needs you, done, error) and drives the window title and taskbar
+  badge; an activity feed of turn cards that fold finished turns and group tool calls; an
+  inspector for any tool call; loop and problem alerts; alerts with Do Not Disturb, an optional
+  sound and a long-turn threshold; feed density; Clear with Undo; HUD dock corner, resting
+  opacity and an expand-on-hover card; a first-run guide that fades out when the first event
+  arrives. Idle memory and CPU are unchanged (about 44 MB, 0% CPU).
 - Installers for Windows (`install.ps1`), macOS and Linux (`install.sh`), a universal macOS
   `.dmg`, a Windows `.zip`, a Linux `.tar.gz`, Claude Desktop extensions (`.mcpb`) and a Claude
   Code plugin + marketplace.
 
 ### Known limitations
 
-- macOS and Linux builds have not yet been compiled or run on real machines; only Windows 11 has
-  been tested end to end.
+- macOS and Linux builds are compiled and tested in CI but have not been run on real machines;
+  only Windows 11 has been tested end to end.
 - The MCP server starts the app only on its first tool call; if the app is quit later in the same
   Claude Desktop session, start it again with `glassbox launch`.
 - GlassBox MCP sessions (`mcp:<pid>`) have no end event.

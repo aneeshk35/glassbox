@@ -412,11 +412,11 @@ with the methodology.
 
 | Scenario (default OpenGL backend) | RAM (private working set) | CPU (one core) |
 |---|---|---|
-| Idle (60 s after start) | 44.3 MB | ~0 (the render loop sleeps) |
-| While the full demo plays (`glassbox demo`) | 51.6 MB (peak 51.8 MB) | ~13% |
-| After the full demo | 51.6 MB | ~0 |
-| After 20 full demo sessions back to back (`--speed 50`) | 55.8 MB | ~0 |
-| HUD mode, after the city demo | 49.0 MB | ~0 |
+| Idle (60 s after start) | 44.5 MB | ~0 (the render loop sleeps) |
+| While the full demo plays (`glassbox demo`) | 56.8 MB (peak 57.1 MB) | ~3% |
+| After the full demo | 56.8 MB | ~0 |
+| After 20 full demo sessions back to back (`--speed 50`) | 64.6 MB | ~0 |
+| HUD mode, after the city demo | 44.0 MB | ~0 |
 | Direct3D 12 backend (`--graphics native`), idle | 314.8 MB | ~0 |
 
 | Other measurements | |

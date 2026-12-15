@@ -106,26 +106,29 @@ samples in that phase; "peak" is the highest. CPU is % of one core over the phas
 
 | Scenario (OpenGL, the default) | Private working set | Working set | Private bytes | CPU |
 |---|---|---|---|---|
-| Idle, 60 s after start | **44.3 MB** | 89.9 MB | 109.7 MB | 0.1% (the render loop sleeps) |
-| While the code demo streams (`--scenario code`) | **50.5 MB** (peak 51.3) | 96.8 MB | 119.1 MB | 7.0% |
-| After the code demo | **50.6 MB** | 96.8 MB | 111.3 MB | 0% |
-| While the 3D city streams (`--scenario city`, after the code demo) | **50.9 MB** (peak 51.0) | 97.4 MB | 115.6 MB | 6.5% |
-| After the city demo | **50.9 MB** | 97.4 MB | 115.6 MB | 0% |
-| While the full demo plays (`--scenario all`, fresh start) | **51.6 MB** (peak 51.8) | 98.0 MB | 110.8 MB | 12.7% |
-| After the full demo | **51.6 MB** | 98.0 MB | 110.8 MB | 0% |
-| After 20 full demo sessions back to back (`--speed 50`) | **55.8 MB** | 102.2 MB | 121.8 MB | 0% |
-| HUD mode (`--hud`), idle | **43.1 MB** | 88.6 MB | 96.0 MB | 0% |
-| HUD mode, while the city streams | **49.1 MB** | 95.2 MB | 126.2 MB | 5.9% |
-| HUD mode, after the city demo | **49.0 MB** | 95.1 MB | 126.2 MB | 0% |
+| Idle, 60 s after start | **44.5 MB** | 91.1 MB | 93.7 MB | 0.1% (the render loop sleeps) |
+| While the code demo streams (`--scenario code`) | **53.3 MB** (peak 53.8) | 108.6 MB | 110.0 MB | 5.3% |
+| After the code demo | **53.3 MB** | 108.6 MB | 110.2 MB | ~0% |
+| While the 3D city streams (`--scenario city`, after the code demo) | **56.4 MB** (peak 56.5) | 111.8 MB | 126.6 MB | 3.1% |
+| After the city demo | **56.5 MB** | 111.9 MB | 118.9 MB | 0% |
+| While the full demo plays (`--scenario all`, fresh start) | **56.8 MB** (peak 57.1) | 104.7 MB | 120.4 MB | 2.6% |
+| After the full demo | **56.8 MB** | 104.7 MB | 120.4 MB | 0% |
+| After 20 full demo sessions back to back (`--speed 50`) | **64.6 MB** | 112.6 MB | 137.0 MB | 0% |
+| HUD mode (`--hud`), idle | **43.5 MB** | 89.6 MB | 78.6 MB | 0% |
+| HUD mode, while the city streams | **43.9 MB** (peak 44.4) | 90.5 MB | 75.1 MB | 0.1% |
+| HUD mode, after the city demo | **44.0 MB** | 90.5 MB | 75.3 MB | 0% |
 
-Earlier measurements, before the current UI and taken with a visible window, were 47.9 MB idle,
-51.0 MB after the full demo and 44.6 MB in HUD mode after the city demo.
+These are with the redesigned UI (turn cards, inspector, glance pill, alerts, onboarding). Idle is
+unchanged from before the redesign (44.3 MB); with activity the app holds 5 to 9 MB more, mostly
+turn cards, the inspector and markdown layout caches. The HUD no longer draws the 3D view, so it
+stays near its idle footprint while a scene builds. Before the redesign: 51.6 MB after the full
+demo, 55.8 MB after 20 demos and 49.0 MB in HUD mode after the city demo.
 
 ### Graphics backend and memory
 
 | Backend (Windows) | Private working set, idle | Working set, idle |
 |---|---|---|
-| OpenGL (default: `Auto` / `--graphics gl`) | **44.3 MB** | 89.9 MB |
+| OpenGL (default: `Auto` / `--graphics gl`) | **44.5 MB** | 91.1 MB |
 | Direct3D 12, all adapters (`--graphics native`) | 314.8 MB | 390.5 MB |
 | Direct3D 12, rendering on the NVIDIA adapter | 156.5 MB | not measured |
 | Vulkan (`WGPU_BACKEND=vulkan`), low-power preference | 256.5 MB | not measured |
