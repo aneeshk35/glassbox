@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Color32, CornerRadius, Rect, Stroke, StrokeKind, ViewportCommand, WindowLevel, pos2, vec2,
+    Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2, ViewportCommand, WindowLevel,
+    pos2, vec2,
 };
 use glassbox_core::event::{Level, Origin, SessionKey};
 use glassbox_core::ipc::{IpcServer, ServerStats};
@@ -28,6 +29,7 @@ use crate::code_panel::CodeView;
 use crate::glance::{self, Glance, TitleTracker};
 use crate::header::{HeaderInfo, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
+use crate::hud::{self, HudOut, Tier};
 use crate::ingest::{Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
 use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
 use crate::onboarding::{self, OnboardingInputs};
@@ -60,6 +62,21 @@ const UNDO_CLEAR_MAX_BYTES: usize = 24 * 1024 * 1024;
 const GLOW_STROKE: f32 = 2.5;
 /// The attention glow's soft inner falloff, in 2px rings.
 const GLOW_RINGS: u8 = 6;
+/// The window's size when it first opens (and when it leaves a HUD it started in).
+pub const DEFAULT_INNER_SIZE: Vec2 = vec2(1280.0, 760.0);
+/// The smallest window the user can make (outside HUD mode).
+pub const MIN_INNER_SIZE: Vec2 = vec2(360.0, 260.0);
+/// The smallest window in HUD mode (below the capsule, so the capsule's size always applies).
+const HUD_MIN_INNER_SIZE: Vec2 = vec2(120.0, 40.0);
+
+/// Where the window was before it became the HUD, to go back there when it leaves.
+#[derive(Clone, Copy, Debug)]
+struct RestoreGeom {
+    /// Outer position (unknown on some platforms).
+    pos: Option<Pos2>,
+    /// Inner size.
+    size: Vec2,
+}
 
 /// Startup options resolved by `main`.
 pub struct StartOptions {
@@ -225,6 +242,28 @@ pub struct GlassBoxApp {
     glow: Option<(Color32, f32)>,
     /// Mouse passthrough (HUD click-through) as last sent to the window.
     passthrough: bool,
+    /// The tier shown last frame, and the crossfade's direction (flipped on every tier change).
+    tier: Option<Tier>,
+    tier_flip: bool,
+    /// HUD mode as last applied to the window (decorations, level, size).
+    hud_applied: bool,
+    /// Where the window was before HUD mode.
+    restore_geom: Option<RestoreGeom>,
+    /// The HUD window's size and position as last sent.
+    hud_geom_sent: Option<(Vec2, Option<Pos2>)>,
+    /// The HUD card is expanded (the pointer rested on the capsule).
+    hud_expanded: bool,
+    /// Since when the pointer is over the HUD, and when it left the expanded card.
+    hud_hover_since: Option<Instant>,
+    hud_left_at: Option<Instant>,
+    /// The HUD is being dragged by its grip (the OS moves the window).
+    hud_dragging: bool,
+    /// The HUD's opacity as a window alpha (255 outside HUD mode), from its state.
+    hud_alpha: u8,
+    /// The window alpha as last applied, and whether it must be applied again (the window's
+    /// layered style may have changed).
+    alpha_applied: Option<Option<u8>>,
+    alpha_stale: bool,
     /// The last clear, undoable for a few seconds.
     undo: Option<ClearUndo>,
     /// Largest model whose clear can be undone (see [`UNDO_CLEAR_MAX_BYTES`]).
@@ -234,6 +273,12 @@ pub struct GlassBoxApp {
     /// Test hook: how far the app's clock runs ahead of the real one.
     #[cfg(test)]
     test_skew: Duration,
+    /// Test hook: the window commands sent for the HUD (there is no real window in tests).
+    #[cfg(test)]
+    test_commands: Vec<ViewportCommand>,
+    /// Test hook: the monitor size to report (tests have no monitor).
+    #[cfg(test)]
+    test_monitor: Option<Vec2>,
 }
 
 impl GlassBoxApp {
@@ -359,11 +404,27 @@ impl GlassBoxApp {
             ladder: Ladder::default(),
             glow: None,
             passthrough: false,
+            tier: None,
+            tier_flip: false,
+            hud_applied: false,
+            restore_geom: None,
+            hud_geom_sent: None,
+            hud_expanded: false,
+            hud_hover_since: None,
+            hud_left_at: None,
+            hud_dragging: false,
+            hud_alpha: u8::MAX,
+            alpha_applied: None,
+            alpha_stale: false,
             undo: None,
             undo_limit: UNDO_CLEAR_MAX_BYTES,
             clear_confirm: false,
             #[cfg(test)]
             test_skew: Duration::ZERO,
+            #[cfg(test)]
+            test_commands: Vec::new(),
+            #[cfg(test)]
+            test_monitor: None,
         };
         if app.settings.usage_receiver_enabled {
             app.set_usage_receiver(true);
@@ -419,23 +480,179 @@ impl GlassBoxApp {
         }
     }
 
+    /// Sends a window command (recorded in tests, which have no window).
+    fn send(&mut self, ctx: &egui::Context, cmd: ViewportCommand) {
+        #[cfg(test)]
+        self.test_commands.push(cmd.clone());
+        ctx.send_viewport_cmd(cmd);
+    }
+
+    /// Enters or leaves the HUD capsule; the window follows at once (see [`Self::sync_hud`]).
     fn set_hud(&mut self, ctx: &egui::Context, on: bool) {
         self.hud = on;
-        self.sync_passthrough(ctx);
-        let passthrough = on && self.hotkeys.hud_escape_available();
-        ctx.send_viewport_cmd(ViewportCommand::Decorations(!on));
-        let level = if on || self.pinned {
-            WindowLevel::AlwaysOnTop
-        } else {
-            WindowLevel::Normal
-        };
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
-        if on && !passthrough {
+        if on && self.settings.hud_click_through && !self.hotkeys.hud_escape_available() {
             self.notice(
                 "HUD without click-through: the Ctrl+Alt+H hotkey is unavailable, so the window stays clickable",
                 Level::Warning,
                 Some(NoticeAction::ChangeShortcut),
             );
+        }
+        self.sync_hud(ctx);
+        self.sync_passthrough(ctx);
+    }
+
+    /// The monitor's size in points, when the platform reports it.
+    fn monitor_size(&self, ctx: &egui::Context) -> Option<Vec2> {
+        #[cfg(test)]
+        if let Some(m) = self.test_monitor {
+            return Some(m);
+        }
+        ctx.input(|i| i.viewport().monitor_size)
+            .filter(|m| m.x >= 1.0 && m.y >= 1.0)
+    }
+
+    /// Makes the window match HUD mode. Entering saves where the window was, drops its
+    /// decorations and keeps it on top; while in HUD mode the window is the capsule (or the
+    /// expanded card), docked at the settings' corner, resized only when its size or place
+    /// changes. Leaving restores the window as it was.
+    fn sync_hud(&mut self, ctx: &egui::Context) {
+        if self.hud != self.hud_applied {
+            self.hud_applied = self.hud;
+            self.hud_geom_sent = None;
+            self.hud_expanded = false;
+            self.hud_hover_since = None;
+            self.hud_left_at = None;
+            self.hud_dragging = false;
+            self.alpha_stale = true;
+            if self.hud {
+                let (outer, inner, fullscreen, maximized) = ctx.input(|i| {
+                    let v = i.viewport();
+                    (
+                        v.outer_rect,
+                        v.inner_rect,
+                        v.fullscreen.unwrap_or(false),
+                        v.maximized.unwrap_or(false),
+                    )
+                });
+                self.restore_geom = inner.or(outer).map(|r| RestoreGeom {
+                    pos: outer.map(|o| o.min),
+                    size: r.size(),
+                });
+                if fullscreen {
+                    self.send(ctx, ViewportCommand::Fullscreen(false));
+                }
+                if maximized {
+                    self.send(ctx, ViewportCommand::Maximized(false));
+                }
+                self.send(ctx, ViewportCommand::Decorations(false));
+                self.send(ctx, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+                self.send(ctx, ViewportCommand::MinInnerSize(HUD_MIN_INNER_SIZE));
+            } else {
+                self.send(ctx, ViewportCommand::Decorations(true));
+                let level = if self.pinned {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                };
+                self.send(ctx, ViewportCommand::WindowLevel(level));
+                self.send(ctx, ViewportCommand::MinInnerSize(MIN_INNER_SIZE));
+                let geom = self.restore_geom.take();
+                let size = geom.map_or(DEFAULT_INNER_SIZE, |g| g.size.max(MIN_INNER_SIZE));
+                self.send(ctx, ViewportCommand::InnerSize(size));
+                if let Some(p) = geom.and_then(|g| g.pos) {
+                    self.send(ctx, ViewportCommand::OuterPosition(p));
+                }
+            }
+        }
+        if !self.hud || self.hud_dragging {
+            return;
+        }
+        let size = hud::hud_size(self.glance.shown_kind(), self.hud_expanded);
+        let pos = self
+            .monitor_size(ctx)
+            .map(|m| hud::hud_position(self.settings.hud_corner, m, size));
+        let sent = self.hud_geom_sent;
+        if sent == Some((size, pos)) {
+            return;
+        }
+        if sent.is_none_or(|(s, _)| s != size) {
+            self.send(ctx, ViewportCommand::InnerSize(size));
+        }
+        if let Some(p) = pos
+            && sent.is_none_or(|(_, q)| q != Some(p))
+        {
+            self.send(ctx, ViewportCommand::OuterPosition(p));
+        }
+        self.hud_geom_sent = Some((size, pos));
+    }
+
+    /// HUD hover and drag: the pointer resting on the capsule for [`hud::EXPAND_AFTER`] expands
+    /// it (when the settings allow), leaving the card collapses it [`hud::COLLAPSE_AFTER`]
+    /// later; a finished grip drag snaps the HUD to the nearest corner. Reads egui's input only.
+    fn update_hud_pointer(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        if !self.hud {
+            return false;
+        }
+        let (inside, down, outer) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos().is_some(),
+                i.pointer.any_down(),
+                i.viewport().outer_rect,
+            )
+        });
+        if self.hud_dragging && !down {
+            // Let go: snap to the nearest corner (the window is re-placed below).
+            self.hud_dragging = false;
+            self.hud_geom_sent = None;
+            if let (Some(r), Some(m)) = (outer, self.monitor_size(ctx)) {
+                let corner = hud::nearest_corner(r, Rect::from_min_size(Pos2::ZERO, m));
+                if corner != self.settings.hud_corner {
+                    self.settings.hud_corner = corner;
+                    self.mark_settings_dirty();
+                }
+            }
+        }
+        let hovered = inside || self.hud_dragging;
+        if hovered {
+            self.hud_left_at = None;
+            let since = *self.hud_hover_since.get_or_insert(now);
+            if !self.hud_expanded && self.settings.hud_expanded_on_hover {
+                let at = since + hud::EXPAND_AFTER;
+                if now >= at {
+                    self.hud_expanded = true;
+                } else {
+                    self.clock.want(at, Class::Indicator);
+                }
+            }
+        } else {
+            self.hud_hover_since = None;
+            if self.hud_expanded {
+                let left = *self.hud_left_at.get_or_insert(now);
+                let at = left + hud::COLLAPSE_AFTER;
+                if now >= at {
+                    self.hud_expanded = false;
+                    self.hud_left_at = None;
+                } else {
+                    self.clock.want(at, Class::Indicator);
+                }
+            }
+        }
+        hovered
+    }
+
+    /// The HUD's opacity from the live state (see [`hud::hud_opacity`]), as a window alpha in 5%
+    /// steps; asks for the frames a finished turn's fade needs.
+    fn update_hud_alpha(&mut self, hovered: bool, now_ms: u64) {
+        if !self.hud {
+            self.hud_alpha = u8::MAX;
+            return;
+        }
+        let kind = self.glance.shown_kind();
+        let since_done = now_ms.saturating_sub(self.glance.view.since_ms);
+        let o = hud::hud_opacity(kind, since_done, hovered, self.settings.hud_opacity);
+        self.hud_alpha = crate::window_alpha::quantize(o);
+        if !hovered && let Some(d) = hud::opacity_wake(kind, since_done) {
+            self.clock.want_in(d, Class::Afterglow);
         }
     }
 
@@ -443,12 +660,15 @@ impl GlassBoxApp {
     fn sync_passthrough(&mut self, ctx: &egui::Context) {
         let want = wants_passthrough(
             self.hud,
+            self.settings.hud_click_through,
             self.hotkeys.hud_escape_available(),
             self.clear_confirm,
         );
         if want != self.passthrough {
             self.passthrough = want;
-            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(want));
+            // winit toggles the window's layered style with passthrough: re-apply the alpha.
+            self.alpha_stale = true;
+            self.send(ctx, ViewportCommand::MousePassthrough(want));
         }
     }
 
@@ -1000,6 +1220,10 @@ impl GlassBoxApp {
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.pump(ctx);
         self.update_live_state(ctx, frame);
+        let (now, now_ms) = self.now();
+        let hovered = self.update_hud_pointer(ctx, now);
+        self.sync_hud(ctx);
+        self.update_hud_alpha(hovered, now_ms);
         self.sync_passthrough(ctx);
         // A window that is hidden gets no `ui` pass: hand the wants to egui now.
         self.clock.flush(ctx);
@@ -1144,11 +1368,11 @@ impl GlassBoxApp {
         self.hud && self.transparent_surface
     }
 
+    /// Opacity of the panels: the HUD's state-driven opacity when see-through (the same value
+    /// whole-window alpha uses), else opaque.
     fn panel_opacity(&self) -> f32 {
         if self.see_through_panels() {
-            self.settings
-                .hud_opacity
-                .clamp(Settings::MIN_HUD_OPACITY, 1.0)
+            f32::from(self.hud_alpha) / 255.0
         } else {
             1.0
         }
@@ -1214,10 +1438,11 @@ fn paint_glow(ctx: &egui::Context, rect: Rect, color: Color32, alpha: f32) {
     );
 }
 
-/// HUD click-through is on in HUD mode when its hotkey (`escape`) can turn it off again, except
-/// while a dialog asks something: its buttons must take clicks.
-fn wants_passthrough(hud: bool, escape: bool, dialog: bool) -> bool {
-    hud && escape && !dialog
+/// HUD click-through is on in HUD mode when the settings ask for it (`click_through`) and its
+/// hotkey (`escape`) can turn it off again, except while a dialog asks something: its buttons
+/// must take clicks.
+fn wants_passthrough(hud: bool, click_through: bool, escape: bool, dialog: bool) -> bool {
+    hud && click_through && escape && !dialog
 }
 
 /// True when a screen `logical_width` points wide at `ui_scale` deserves the zoom hint.
@@ -1288,20 +1513,51 @@ impl eframe::App for GlassBoxApp {
 
         let full = ui.max_rect();
         self.maybe_hint_zoom(full.width());
-        let window_alpha = (self.hud && !self.transparent_surface)
-            .then(|| crate::window_alpha::alpha_for(self.settings.hud_opacity));
-        self.window_alpha.apply(frame, window_alpha);
+        // The tier for this window shape; a change crossfades in over BASE (no relayout motion).
+        let screen = ctx.content_rect().size();
+        let tier = hud::choose_tier(
+            screen.x,
+            screen.y,
+            self.tier,
+            self.hud,
+            self.hud_expanded,
+            self.settings.lock_layout,
+        );
+        if self.tier.is_some_and(|t| t != tier) {
+            self.tier_flip = !self.tier_flip;
+        }
+        self.tier = Some(tier);
+        let fade_s = if reduce_motion {
+            0.0
+        } else {
+            motion::BASE.as_secs_f32()
+        };
+        let v =
+            ctx.animate_bool_with_time(egui::Id::unique("glassbox_tier"), self.tier_flip, fade_s);
+        let fade = if self.tier_flip { v } else { 1.0 - v };
+        if fade < 1.0 {
+            ui.multiply_opacity(fade);
+        }
+
+        let window_alpha = (self.hud && !self.transparent_surface).then_some(self.hud_alpha);
+        if self.alpha_stale || self.alpha_applied != Some(window_alpha) {
+            self.window_alpha.apply(frame, window_alpha);
+            self.alpha_applied = Some(window_alpha);
+            self.alpha_stale = false;
+        }
         if !self.see_through_panels() {
             ui.painter()
                 .rect_filled(full, CornerRadius::ZERO, theme::BG);
         }
-        // Bars collapse on very small windows so the panels keep the space.
-        let header_h = if full.height() >= 90.0 {
+        // Bars collapse on very small windows so the panels keep the space; the strip shows a
+        // state card in place of the header, and the smaller tiers no chrome at all.
+        let chrome = matches!(tier, Tier::Full | Tier::Strip);
+        let header_h = if tier == Tier::Full && full.height() >= 90.0 {
             theme::HEADER_H
         } else {
             0.0
         };
-        let status_h = if full.height() >= 240.0 && full.width() >= 240.0 {
+        let status_h = if chrome && full.height() >= 240.0 && full.width() >= 240.0 {
             theme::STATUS_H
         } else {
             0.0
@@ -1313,7 +1569,7 @@ impl eframe::App for GlassBoxApp {
         } else {
             2.0
         };
-        let central = Rect::from_min_max(
+        let mut central = Rect::from_min_max(
             pos2(full.min.x + margin, header_rect.max.y + margin),
             pos2(full.max.x - margin, status_rect.min.y - margin),
         );
@@ -1322,6 +1578,7 @@ impl eframe::App for GlassBoxApp {
         let replay = self.replay_cache.take();
         let replay_seq = replay.as_ref().map(|(s, _)| *s);
         let mut actions: Vec<UiAction> = Vec::new();
+        let mut hud_out = HudOut::default();
         // The live dot on the logo turns idle LIVE_WINDOW after the last event.
         if let Some(t) = self.last_event_at
             && now.duration_since(t) < LIVE_WINDOW
@@ -1351,6 +1608,7 @@ impl eframe::App for GlassBoxApp {
                 g.ticking = false;
                 g
             });
+            let shown = replay_glance.as_ref().unwrap_or(&self.glance);
             let opacity = self.panel_opacity();
             let see_through = self.see_through_panels();
             let info = HeaderInfo {
@@ -1367,7 +1625,7 @@ impl eframe::App for GlassBoxApp {
                 opacity,
                 fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
                 dnd: self.settings.dnd,
-                glance: replay_glance.as_ref().unwrap_or(&self.glance),
+                glance: shown,
                 problems: &self.problems,
             };
             let mut fx = FrameCtx {
@@ -1381,146 +1639,182 @@ impl eframe::App for GlassBoxApp {
                 selected: self.selected.as_deref(),
                 actions: &mut actions,
             };
-            if header_h > 0.0 {
-                header_ui(
-                    ui,
-                    header_rect,
-                    view,
-                    &info,
-                    &mut self.session_filter,
-                    &mut fx,
-                );
-            }
+            match tier {
+                Tier::Micro => hud::micro_ui(ui, full, shown, &mut fx),
+                Tier::Ticker => hud::ticker_ui(ui, full, shown, &mut fx),
+                Tier::HudCapsule | Tier::HudExpanded => {
+                    // The window is the capsule; a larger one (just resized) shows it at its
+                    // top-left until the new size applies.
+                    let expanded = tier == Tier::HudExpanded;
+                    let size = hud::hud_size(self.glance.shown_kind(), expanded).min(full.size());
+                    let rect = Rect::from_min_size(full.min, size);
+                    hud_out = if expanded {
+                        hud::expanded_ui(ui, rect, view, shown, &mut fx)
+                    } else {
+                        hud::capsule_ui(ui, rect, shown, &mut fx)
+                    };
+                }
+                Tier::Strip | Tier::Full => {
+                    if header_h > 0.0 {
+                        header_ui(
+                            ui,
+                            header_rect,
+                            view,
+                            &info,
+                            &mut self.session_filter,
+                            &mut fx,
+                        );
+                    }
+                    if tier == Tier::Strip {
+                        let used = hud::state_card(ui, central, shown, &mut fx);
+                        central.min.y = (central.min.y + used + margin).min(central.max.y);
+                    }
 
-            let onboarding = !self.settings.seen_first_event
-                && self.model.sessions().is_empty()
-                && replay_seq.is_none()
-                && onboarding::show(
-                    ui,
-                    central,
-                    &OnboardingInputs {
-                        ipc_ok: self.ipc.error.is_none(),
-                        events_seen: self.last_event_at.is_some(),
-                        hooks_hint: (),
-                        mcp_seen: self
-                            .model
-                            .events()
-                            .iter()
-                            .any(|e| e.origin == Origin::McpClient),
-                        usage_seen: self.model.usage().requests > 0,
-                        otel_enabled: self.otel.is_some(),
-                    },
-                    &mut fx,
-                );
-            if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
-                let input = LayoutInput {
-                    width: central.width(),
-                    height: central.height(),
-                    scene_active: !view.scene().is_empty(),
-                    code_active: !view.files().is_empty(),
-                    terminal_active: !view.terminal().is_empty(),
-                    hud_mode: self.hud,
-                };
-                let lay = layout::compute(&input, self.prev_orientation);
-                self.prev_orientation = Some(lay.orientation);
-                let filter = self.session_filter.clone();
-                self.tabs.observe(view, now_ms);
-                let to_rect = |r: layout::Rect| {
-                    Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h))
-                        .intersect(central)
-                };
-                for slot in &lay.slots {
-                    if let Some(p) = self.focus_panel
-                        && slot.panels.contains(&p)
-                    {
-                        self.tabs.pick(slot, p);
+                    let onboarding = !self.settings.seen_first_event
+                        && self.model.sessions().is_empty()
+                        && replay_seq.is_none()
+                        && onboarding::show(
+                            ui,
+                            central,
+                            &OnboardingInputs {
+                                ipc_ok: self.ipc.error.is_none(),
+                                events_seen: self.last_event_at.is_some(),
+                                hooks_hint: (),
+                                mcp_seen: self
+                                    .model
+                                    .events()
+                                    .iter()
+                                    .any(|e| e.origin == Origin::McpClient),
+                                usage_seen: self.model.usage().requests > 0,
+                                otel_enabled: self.otel.is_some(),
+                            },
+                            &mut fx,
+                        );
+                    if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
+                        let input = LayoutInput {
+                            width: central.width(),
+                            height: central.height(),
+                            scene_active: !view.scene().is_empty(),
+                            code_active: !view.files().is_empty(),
+                            terminal_active: !view.terminal().is_empty(),
+                            hud_mode: self.hud,
+                        };
+                        let lay = layout::compute(&input, self.prev_orientation);
+                        self.prev_orientation = Some(lay.orientation);
+                        let filter = self.session_filter.clone();
+                        self.tabs.observe(view, now_ms);
+                        let to_rect = |r: layout::Rect| {
+                            Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h))
+                                .intersect(central)
+                        };
+                        for slot in &lay.slots {
+                            if let Some(p) = self.focus_panel
+                                && slot.panels.contains(&p)
+                            {
+                                self.tabs.pick(slot, p);
+                                self.focus_panel = None;
+                            }
+                            let rect = to_rect(slot.rect);
+                            if !rect.is_positive() || rect.width() < 8.0 || rect.height() < 8.0 {
+                                continue;
+                            }
+                            let active = self.tabs.active(slot, now_ms);
+                            let chrome = crate::chrome::slot_frame(
+                                ui, rect, slot, active, &self.tabs, opacity,
+                            );
+                            if let Some(p) = chrome.clicked {
+                                self.tabs.pick(slot, p);
+                            }
+                            self.tabs.mark_seen(active);
+                            let content = chrome.content;
+                            let bar = chrome.bar;
+                            if content.height() < 4.0 {
+                                continue;
+                            }
+                            match active {
+                                PanelId::Code => {
+                                    self.code.ui(
+                                        ui,
+                                        content,
+                                        bar,
+                                        view,
+                                        replay_seq.is_some(),
+                                        &mut fx,
+                                    );
+                                }
+                                PanelId::Activity => {
+                                    self.activity.ui(
+                                        ui,
+                                        content,
+                                        bar,
+                                        view,
+                                        filter.as_ref(),
+                                        replay_seq,
+                                        &mut fx,
+                                    );
+                                }
+                                PanelId::Terminal => {
+                                    panels::terminal_ui(
+                                        ui,
+                                        content,
+                                        bar,
+                                        view,
+                                        filter.as_ref(),
+                                        replay_seq.is_some(),
+                                        &mut fx,
+                                    );
+                                }
+                                PanelId::Files => {
+                                    panels::files_ui(
+                                        ui,
+                                        content,
+                                        bar,
+                                        view,
+                                        self.files_selected.as_deref(),
+                                        &mut fx,
+                                    );
+                                }
+                                PanelId::Viewport => {
+                                    scene_panel::ui(
+                                        &mut self.viewport,
+                                        self.quality,
+                                        see_through,
+                                        ui,
+                                        content,
+                                        bar,
+                                        view,
+                                        replay_seq.is_none(),
+                                        &mut fx,
+                                    );
+                                }
+                                PanelId::Timeline => {}
+                            }
+                        }
+                        if let Some(r) = lay.timeline {
+                            let rect = to_rect(r);
+                            if rect.is_positive() {
+                                self.timeline.ui(ui, rect, &self.model, &mut fx);
+                            }
+                        }
+                        // A panel to focus that is not on screen at this size: forget it.
                         self.focus_panel = None;
                     }
-                    let rect = to_rect(slot.rect);
-                    if !rect.is_positive() || rect.width() < 8.0 || rect.height() < 8.0 {
-                        continue;
-                    }
-                    let active = self.tabs.active(slot, now_ms);
-                    let chrome =
-                        crate::chrome::slot_frame(ui, rect, slot, active, &self.tabs, opacity);
-                    if let Some(p) = chrome.clicked {
-                        self.tabs.pick(slot, p);
-                    }
-                    self.tabs.mark_seen(active);
-                    let content = chrome.content;
-                    let bar = chrome.bar;
-                    if content.height() < 4.0 {
-                        continue;
-                    }
-                    match active {
-                        PanelId::Code => {
-                            self.code
-                                .ui(ui, content, bar, view, replay_seq.is_some(), &mut fx);
-                        }
-                        PanelId::Activity => {
-                            self.activity.ui(
-                                ui,
-                                content,
-                                bar,
-                                view,
-                                filter.as_ref(),
-                                replay_seq,
-                                &mut fx,
-                            );
-                        }
-                        PanelId::Terminal => {
-                            panels::terminal_ui(
-                                ui,
-                                content,
-                                bar,
-                                view,
-                                filter.as_ref(),
-                                replay_seq.is_some(),
-                                &mut fx,
-                            );
-                        }
-                        PanelId::Files => {
-                            panels::files_ui(
-                                ui,
-                                content,
-                                bar,
-                                view,
-                                self.files_selected.as_deref(),
-                                &mut fx,
-                            );
-                        }
-                        PanelId::Viewport => {
-                            scene_panel::ui(
-                                &mut self.viewport,
-                                self.quality,
-                                see_through,
-                                ui,
-                                content,
-                                bar,
-                                view,
-                                replay_seq.is_none(),
-                                &mut fx,
-                            );
-                        }
-                        PanelId::Timeline => {}
-                    }
+                    self.activity.detail_window(&ctx, view);
+                    let clicked = self.toasts.ui(ui, central, &mut fx);
+                    fx.actions.extend(clicked);
                 }
-                if let Some(r) = lay.timeline {
-                    let rect = to_rect(r);
-                    if rect.is_positive() {
-                        self.timeline.ui(ui, rect, &self.model, &mut fx);
-                    }
-                }
-                // A panel to focus that is not on screen at this size: forget it.
-                self.focus_panel = None;
             }
-            self.activity.detail_window(&ctx, view);
-            let clicked = self.toasts.ui(ui, central, &mut fx);
-            fx.actions.extend(clicked);
             self.status.overlay(ui, full, self.stats.fps(), &fx);
         }
         self.replay_cache = replay;
-        if let Some((color, alpha)) = self.glow {
+        if hud_out.drag_started {
+            self.hud_dragging = true;
+            self.send(&ctx, ViewportCommand::StartDrag);
+        }
+        // The HUD's own ring and opacity carry its state; elsewhere the glow frames the window.
+        if let Some((color, alpha)) = self.glow
+            && !tier.is_hud()
+        {
             paint_glow(&ctx, full, color, alpha);
         }
         if !actions.is_empty() {
@@ -1560,9 +1854,40 @@ impl GlassBoxApp {
         self.ingest.envelopes.is_empty() && self.ingest.messages.is_empty()
     }
 
-    /// Test hook: switches HUD mode without touching a real window.
+    /// Test hook: switches HUD mode as the hotkey would; the next frame sends the window
+    /// commands (recorded, see [`Self::test_viewport_commands`]).
     pub(crate) fn test_set_hud(&mut self, on: bool) {
         self.hud = on;
+    }
+
+    /// Test hook: the HUD window commands sent so far.
+    pub(crate) fn test_viewport_commands(&self) -> &[ViewportCommand] {
+        &self.test_commands
+    }
+
+    /// Test hook: forgets the recorded window commands.
+    pub(crate) fn test_clear_commands(&mut self) {
+        self.test_commands.clear();
+    }
+
+    /// Test hook: the monitor size the HUD docks on.
+    pub(crate) fn test_set_monitor(&mut self, size: Vec2) {
+        self.test_monitor = Some(size);
+    }
+
+    /// Test hook: the tier shown last frame.
+    pub(crate) fn test_tier(&self) -> Option<Tier> {
+        self.tier
+    }
+
+    /// Test hook: the HUD is expanded.
+    pub(crate) fn test_hud_expanded(&self) -> bool {
+        self.hud_expanded
+    }
+
+    /// Test hook: the HUD's opacity as a window alpha.
+    pub(crate) fn test_hud_alpha(&self) -> u8 {
+        self.hud_alpha
     }
 
     /// Test hook: opens the settings window.
@@ -1659,16 +1984,20 @@ mod tests {
 
     #[test]
     fn hud_click_through_pauses_while_the_clear_dialog_asks() {
-        assert!(wants_passthrough(true, true, false));
+        assert!(wants_passthrough(true, true, true, false));
         assert!(
-            !wants_passthrough(true, true, true),
+            !wants_passthrough(true, true, true, true),
             "the dialog takes clicks"
         );
         assert!(
-            !wants_passthrough(true, false, false),
+            !wants_passthrough(true, true, false, false),
             "no hotkey to leave HUD"
         );
-        assert!(!wants_passthrough(false, true, false));
+        assert!(
+            !wants_passthrough(true, false, true, false),
+            "click-through is off in the settings"
+        );
+        assert!(!wants_passthrough(false, true, true, false));
     }
 
     #[test]

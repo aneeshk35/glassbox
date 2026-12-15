@@ -141,8 +141,8 @@ fn native_options(
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("GlassBox")
         .with_app_id("glassbox")
-        .with_inner_size([1280.0, 760.0])
-        .with_min_inner_size([360.0, 260.0])
+        .with_inner_size(app::DEFAULT_INNER_SIZE)
+        .with_min_inner_size(app::MIN_INNER_SIZE)
         .with_transparent(!use_gl)
         .with_decorations(!hud);
     if pinned || hud {

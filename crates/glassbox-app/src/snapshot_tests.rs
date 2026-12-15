@@ -119,6 +119,30 @@ const SHAPES: &[Shape] = &[
         h: 80.0,
         ppp: 1.0,
     },
+    Shape {
+        name: "micro_180x120",
+        w: 180.0,
+        h: 120.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "ticker_900x90",
+        w: 900.0,
+        h: 90.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "hud_capsule_380x64",
+        w: 380.0,
+        h: 64.0,
+        ppp: 1.0,
+    },
+    Shape {
+        name: "hud_expanded_380x260",
+        w: 380.0,
+        h: 260.0,
+        ppp: 1.0,
+    },
 ];
 
 fn out_dir() -> Option<PathBuf> {
@@ -1745,4 +1769,210 @@ fn compact_density_shows_more_rows() {
         compact > comfortable,
         "compact shows more rows: {compact} vs {comfortable}"
     );
+}
+
+/// The shape named `name` from [`SHAPES`].
+fn shape(name: &str) -> &'static Shape {
+    SHAPES
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no shape {name}"))
+}
+
+/// The "Claude state" label is on screen once, and says `words`.
+fn assert_state_label(h: &Harness<'static, GlassBoxApp>, name: &str, words: &str) {
+    let node = h.get_by_label_contains("Claude state");
+    let label = node.accesskit_node().label().unwrap_or_default();
+    assert!(label.contains(words), "{name}: state label {label}");
+    let r = node.rect();
+    assert!(
+        h.ctx.content_rect().expand(0.5).contains_rect(r) && r.width() >= 14.0,
+        "{name}: state at {r:?}"
+    );
+}
+
+/// The window's size in points.
+fn window_size(h: &Harness<'static, GlassBoxApp>) -> egui::Vec2 {
+    h.ctx.content_rect().size()
+}
+
+/// Glance tiers: the agents demo, mid-permission, shows its state at every window shape (micro,
+/// ticker, strip, full; the label is checked everywhere but the 120×80 micro). Then the HUD: it
+/// docks as a 460×64 capsule while Claude asks, shrinks to 380×64 when done, expands to 380×260
+/// after the pointer rests on it and collapses after it leaves; its grip starts an OS drag;
+/// leaving HUD mode gives the window back. Window commands are checked through the test hook
+/// (there is no real window); the harness follows the requested inner size like a window would.
+#[test]
+fn glance_tiers_and_hud_render() {
+    use crate::hud::{self, Tier};
+    use egui::{ViewportCommand, WindowLevel, pos2};
+    use glassbox_core::model::RunKind;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let mut steps = demo_steps(Scenario::Agents);
+    let ask = steps
+        .iter()
+        .position(|s| s.envelope.payload["hook_event_name"] == "PermissionRequest")
+        .expect("the agents scenario asks for permission");
+    let rest = steps.split_off(ask + 1);
+    play_steps(&mut h, steps, 2);
+    std::thread::sleep(crate::motion::PULSE_TOTAL + Duration::from_millis(100));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().test_glance().view.kind, RunKind::NeedsYou);
+    for (name, tier) in [
+        ("micro_180x120", Tier::Micro),
+        ("ticker_900x90", Tier::Ticker),
+        ("side_strip_360x900", Tier::Strip),
+        ("tiny_320x240", Tier::Full),
+        ("desktop_1440x900", Tier::Full),
+        ("4k_hidpi_3840x2160_x2", Tier::Full),
+        ("minimal_120x80", Tier::Micro),
+    ] {
+        resize(&mut h, shape(name));
+        save(&mut h, &format!("tiers_needs_you_{name}"));
+        assert_eq!(h.state().test_tier(), Some(tier), "{name}");
+        if name != "minimal_120x80" {
+            assert_state_label(&h, name, "needs you");
+        }
+    }
+
+    // HUD mode while Claude asks: the wide capsule, docked top-right, clickable.
+    resize(&mut h, shape("desktop_1440x900"));
+    h.state_mut().test_set_monitor(vec2(1920.0, 1080.0));
+    h.state_mut().test_set_hud(true);
+    for _ in 0..8 {
+        h.step();
+    }
+    let cmds = h.state().test_viewport_commands().to_vec();
+    let needs = vec2(hud::CAPSULE_NEEDS_W, hud::CAPSULE_SIZE.y);
+    for want in [
+        ViewportCommand::Decorations(false),
+        ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
+        ViewportCommand::InnerSize(needs),
+        ViewportCommand::OuterPosition(pos2(1920.0 - 16.0 - needs.x, 16.0)),
+    ] {
+        assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
+    }
+    assert!(
+        !cmds.contains(&ViewportCommand::MousePassthrough(true)),
+        "click-through is off by default"
+    );
+    assert_eq!(window_size(&h), needs);
+    assert_eq!(h.state().test_tier(), Some(Tier::HudCapsule));
+    assert_eq!(h.state().test_hud_alpha(), 255, "needs you: fully opaque");
+    save(&mut h, "hud_mode_capsule_needs_you_460x64");
+    assert_state_label(&h, "hud capsule (needs you)", "needs you");
+
+    // Done: back to the 380-wide capsule.
+    h.state_mut().test_clear_commands();
+    play_steps(&mut h, rest, 2);
+    assert_eq!(h.state().test_glance().view.kind, RunKind::Done);
+    let cmds = h.state().test_viewport_commands().to_vec();
+    assert!(
+        cmds.contains(&ViewportCommand::InnerSize(hud::CAPSULE_SIZE))
+            && cmds.contains(&ViewportCommand::OuterPosition(pos2(
+                1920.0 - 16.0 - 380.0,
+                16.0
+            ))),
+        "{cmds:?}"
+    );
+    assert_eq!(window_size(&h), hud::CAPSULE_SIZE);
+    save(&mut h, "hud_mode_capsule_380x64");
+    assert_state_label(&h, "hud_capsule_380x64", "done");
+    assert!(h.query_by_label("Move HUD").is_some(), "the drag grip");
+
+    // Hover: after 400 ms the capsule expands into the card.
+    h.state_mut().test_clear_commands();
+    h.hover_at(pos2(200.0, 32.0));
+    h.step();
+    assert!(!h.state().test_hud_expanded(), "not at once");
+    h.state_mut().test_skip_time(Duration::from_millis(450));
+    for _ in 0..8 {
+        h.step();
+    }
+    assert!(h.state().test_hud_expanded());
+    assert!(
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::InnerSize(hud::EXPANDED_SIZE))
+    );
+    assert_eq!(window_size(&h), hud::EXPANDED_SIZE);
+    assert_eq!(h.state().test_tier(), Some(Tier::HudExpanded));
+    assert_eq!(h.state().test_hud_alpha(), 255, "hovered: fully opaque");
+    save(&mut h, "hud_mode_expanded_380x260");
+    assert_state_label(&h, "hud_expanded_380x260", "done");
+
+    // The pointer leaves: the card collapses 1.2 s later, not before.
+    h.event(egui::Event::PointerGone);
+    h.step();
+    assert!(h.state().test_hud_expanded(), "the card waits");
+    h.state_mut().test_skip_time(Duration::from_millis(1300));
+    for _ in 0..8 {
+        h.step();
+    }
+    assert!(!h.state().test_hud_expanded());
+    assert_eq!(window_size(&h), hud::CAPSULE_SIZE);
+    // A finished turn fades to the resting opacity after 10 s.
+    h.state_mut().test_skip_time(Duration::from_secs(13));
+    h.step();
+    assert_eq!(
+        h.state().test_hud_alpha(),
+        crate::window_alpha::quantize(Settings::default().hud_opacity)
+    );
+    save(&mut h, "hud_mode_capsule_resting_380x64");
+
+    // The grip starts an OS drag.
+    h.state_mut().test_clear_commands();
+    let grip = h.get_by_label("Move HUD").rect().center();
+    h.hover_at(grip);
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: grip,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.hover_at(grip + vec2(0.0, 12.0));
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: grip + vec2(0.0, 12.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.event(egui::Event::PointerGone);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::StartDrag),
+        "{:?}",
+        h.state().test_viewport_commands()
+    );
+
+    // Leaving HUD mode gives the window its decorations and size back.
+    h.state_mut().test_clear_commands();
+    h.state_mut().test_set_hud(false);
+    for _ in 0..8 {
+        h.step();
+    }
+    let cmds = h.state().test_viewport_commands().to_vec();
+    assert!(
+        cmds.contains(&ViewportCommand::Decorations(true)),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.contains(&ViewportCommand::InnerSize(crate::app::DEFAULT_INNER_SIZE)),
+        "{cmds:?}"
+    );
+    assert_eq!(h.state().test_tier(), Some(Tier::Full));
+    save(&mut h, "hud_left_1280x760");
 }

@@ -5,6 +5,9 @@
 //! layered window with a constant alpha (`SetLayeredWindowAttributes(LWA_ALPHA)`), which DWM
 //! composites for any window, including OpenGL ones. On other platforms this is a no-op: macOS
 //! (Metal) and Linux compositors support per-pixel transparent surfaces.
+//!
+//! [`quantize`] turns the HUD's state-driven opacity into 5% steps; the app hands the window a new
+//! alpha only when the step changes.
 
 /// Tracks what was last applied so the Win32 calls run only on changes.
 #[derive(Debug, Default)]
@@ -21,13 +24,21 @@ impl WindowAlpha {
     }
 }
 
-/// Maps the HUD opacity setting (0..1) to a window alpha. Text must stay readable, so whole-window
-/// alpha is floored higher than per-pixel panel opacity.
-pub fn alpha_for(opacity: f32) -> u8 {
+/// Lowest HUD opacity: text must stay readable, so the HUD never fades further than this.
+pub const MIN_OPACITY: f32 = 0.35;
+
+/// Opacity steps: the HUD's opacity moves in 5% steps, so an easing fade changes the window
+/// alpha (a Win32 call) at most 13 times.
+const STEPS: f32 = 20.0;
+
+/// Maps a HUD opacity (0..1) to a window alpha in 5% steps, floored at [`MIN_OPACITY`]. The
+/// per-pixel (see-through) surfaces use the same value, divided by 255.
+pub fn quantize(opacity: f32) -> u8 {
     let o = if opacity.is_finite() { opacity } else { 1.0 };
+    let stepped = (o.clamp(MIN_OPACITY, 1.0) * STEPS).round() / STEPS;
     // 0.35..=1.0 → 89..=255
-    let v = (o.clamp(0.35, 1.0) * 255.0).round();
-    // The clamp above keeps `v` inside 89.0..=255.0.
+    let v = (stepped * 255.0).round();
+    // The clamps above keep `v` inside 89.0..=255.0.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let a = v as u8;
     a
@@ -113,10 +124,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alpha_mapping() {
-        assert_eq!(alpha_for(1.0), 255);
-        assert_eq!(alpha_for(0.0), 89);
-        assert_eq!(alpha_for(f32::NAN), 255);
-        assert_eq!(alpha_for(0.72), 184);
+    fn quantize_steps() {
+        assert_eq!(quantize(1.0), 255);
+        assert_eq!(quantize(0.0), 89, "floored at 0.35");
+        assert_eq!(quantize(-3.0), 89);
+        assert_eq!(quantize(f32::NAN), 255);
+        assert_eq!(quantize(f32::INFINITY), 255);
+        assert_eq!(quantize(0.55), 140);
+        assert_eq!(quantize(0.80), 204);
+        // 5% steps: nearby values share a step, the next step is 5% (~13) away.
+        assert_eq!(quantize(0.72), quantize(0.70));
+        assert_eq!(quantize(0.73), quantize(0.75));
+        assert_eq!(quantize(0.36), quantize(0.35));
+        let steps: std::collections::BTreeSet<u8> = (0..=100u8)
+            .map(|i| quantize(f32::from(i) / 100.0))
+            .collect();
+        assert_eq!(steps.len(), 14, "0.35, 0.40, ... 1.00: {steps:?}");
     }
 }
