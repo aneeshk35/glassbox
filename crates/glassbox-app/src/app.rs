@@ -231,6 +231,9 @@ pub struct GlassBoxApp {
     undo_limit: usize,
     /// The "clear everything?" dialog is open.
     clear_confirm: bool,
+    /// Test hook: how far the app's clock runs ahead of the real one.
+    #[cfg(test)]
+    test_skew: Duration,
 }
 
 impl GlassBoxApp {
@@ -359,6 +362,8 @@ impl GlassBoxApp {
             undo: None,
             undo_limit: UNDO_CLEAR_MAX_BYTES,
             clear_confirm: false,
+            #[cfg(test)]
+            test_skew: Duration::ZERO,
         };
         if app.settings.usage_receiver_enabled {
             app.set_usage_receiver(true);
@@ -369,6 +374,24 @@ impl GlassBoxApp {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
         app
+    }
+
+    /// The time now: monotonic, and the wall clock in Unix ms (tests can run it ahead).
+    fn now(&self) -> (Instant, u64) {
+        let (now, now_ms) = (Instant::now(), glassbox_core::now_ms());
+        #[cfg(test)]
+        let (now, now_ms) = (
+            now + self.test_skew,
+            now_ms.saturating_add(u64::try_from(self.test_skew.as_millis()).unwrap_or(u64::MAX)),
+        );
+        (now, now_ms)
+    }
+
+    /// Answers a click with a short info toast (and logs it).
+    fn reply(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        log::info!("{text}");
+        self.toasts.reply(text);
     }
 
     /// Logs a notice and shows it (as a toast, or in the status bar for plain info).
@@ -451,11 +474,7 @@ impl GlassBoxApp {
             ) {
                 Ok(r) => {
                     self.otel = Some(r);
-                    self.notice(
-                        "usage receiver listening on 127.0.0.1:4318",
-                        Level::Info,
-                        None,
-                    );
+                    self.reply("usage receiver listening on 127.0.0.1:4318");
                 }
                 Err(e) => self.notice(
                     format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
@@ -766,16 +785,12 @@ impl GlassBoxApp {
         }
         let cwd = self.selected_or_active_cwd();
         let Some(cwd) = cwd else {
-            self.notice("nothing to preview yet", Level::Info, None);
+            self.reply("nothing to preview yet");
             return;
         };
         let dir = PathBuf::from(&cwd);
         let Some(entry) = guess_entry(&dir) else {
-            self.notice(
-                format!("no index.html in {}", truncate_chars(&cwd, 120)),
-                Level::Info,
-                None,
-            );
+            self.reply(format!("no index.html in {}", truncate_chars(&cwd, 120)));
             return;
         };
         let Some(server) = self.ensure_preview() else {
@@ -895,8 +910,8 @@ impl GlassBoxApp {
     /// frame's animation clock.
     fn pump(&mut self, ctx: &egui::Context) {
         self.wake_pending.store(false, Ordering::Release);
-        let now = Instant::now();
-        self.clock.begin_frame(now, glassbox_core::now_ms());
+        let (now, now_ms) = self.now();
+        self.clock.begin_frame(now, now_ms);
         let mut n = 0usize;
         let mut focus = false;
         while n < MAX_DRAIN_PER_FRAME {
@@ -1144,6 +1159,7 @@ impl GlassBoxApp {
             gpu_name: &self.gpu_name,
             fps: self.stats.fps(),
             settings_path: &self.settings_path,
+            notices: &self.toasts,
         };
         let actions = crate::settings_ui::settings_window(
             ctx,
@@ -1245,8 +1261,7 @@ impl eframe::App for GlassBoxApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.wake_pending.store(false, Ordering::Release);
         let ctx = ui.ctx().clone();
-        let now = Instant::now();
-        let now_ms = glassbox_core::now_ms();
+        let (now, now_ms) = self.now();
         let dt = self
             .last_frame_at
             .map_or(0.0, |t| now.duration_since(t).as_secs_f64())
@@ -1310,8 +1325,17 @@ impl eframe::App for GlassBoxApp {
         {
             self.clock.want(t + LIVE_WINDOW, Class::Indicator);
         }
-        if status_h > 0.0 {
-            self.status.ui(ui, status_rect, &self.status_cx(now));
+        self.status.observe(
+            &self.model,
+            self.session_filter.as_ref(),
+            self.stats.fps(),
+            now_ms,
+            &mut self.clock,
+        );
+        if status_h > 0.0
+            && let Some(a) = self.status.ui(ui, status_rect, &self.status_cx(now))
+        {
+            actions.push(a);
         }
         // The live state (glance, title, icon, attention ladder) was updated in `logic`; the
         // replay never alerts.
@@ -1576,6 +1600,11 @@ impl GlassBoxApp {
     /// Test hook: applies a UI action as if a panel had asked for it.
     pub(crate) fn test_apply(&mut self, ctx: &egui::Context, action: UiAction) {
         self.apply_ui_action(ctx, action);
+    }
+
+    /// Test hook: runs the app's clock `d` further ahead of the real one.
+    pub(crate) fn test_skip_time(&mut self, d: Duration) {
+        self.test_skew += d;
     }
 
     /// Test hook: the animation frame wanted so far (`None`: the app is idle).

@@ -360,8 +360,7 @@ impl ActivityView {
     }
 
     /// Shows the tool details window, if open. Refreshes it from `model` when the call finished.
-    /// Test hook: opens the detail window for the tool call at `index`.
-    #[cfg(test)]
+    /// Opens the detail window for the tool call at `index`.
     pub(crate) fn open_detail_at(&mut self, model: &Model, index: usize) {
         self.detail = model.tool_calls().get(index).map(ToolDetail::from_call);
     }
