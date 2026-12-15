@@ -1746,3 +1746,90 @@ fn compact_density_shows_more_rows() {
         "compact shows more rows: {compact} vs {comfortable}"
     );
 }
+
+/// Turn cards: a four-minute demo turn gets its receipt ("Done in 4:10 · 3 files … · tests 3/3
+/// pass") with Claude's Markdown reply right under it, then an older turn folds once a newer one
+/// is under way. Rendered at several shapes and in HUD mode; the receipt's copy button and the
+/// header's fold toggle work.
+#[test]
+fn turn_cards_receipt_and_markdown_render() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    // The demo, stretched to a turn of about four minutes that ended a minute ago.
+    let mut steps = demo_steps(Scenario::Code);
+    let total: u64 = steps.iter().map(|s| s.delay_ms).sum::<u64>().max(1);
+    let span = 250_000u64;
+    let t0 = glassbox_core::now_ms().saturating_sub(span + 60_000);
+    let mut at = 0u64;
+    for s in &mut steps {
+        at += s.delay_ms;
+        s.envelope.ts_ms = t0 + at * span / total;
+        s.delay_ms = 0;
+    }
+    play_steps(&mut h, steps, 1);
+    save(&mut h, "turn_cards_desktop_1440x900");
+    assert!(
+        h.query_by_label_contains("You: Build a landing page")
+            .is_some(),
+        "the prompt heads its card"
+    );
+    assert!(
+        h.query_by_label("Copy turn summary").is_some(),
+        "a long turn has a receipt"
+    );
+    assert!(
+        h.query_by_label_contains("tests 3/3 pass").is_some(),
+        "the receipt reads the test run"
+    );
+    h.get_by_label("Copy turn summary").click();
+    h.step();
+    h.step();
+    for s in SHAPES.iter().filter(|s| {
+        [
+            "side_strip_360x900",
+            "tiny_320x240",
+            "4k_hidpi_3840x2160_x2",
+            "minimal_120x80",
+        ]
+        .contains(&s.name)
+    }) {
+        resize(&mut h, s);
+        if let Some(tab) = h.query_by_role_and_label(egui::Role::Tab, "Activity") {
+            tab.click();
+            for _ in 0..4 {
+                h.step();
+            }
+        }
+        save(&mut h, &format!("turn_cards_{}", s.name));
+    }
+    resize(&mut h, &SHAPES[4]);
+    // A new prompt: the finished card folds to its header and footer once the new turn is
+    // under way (its prompt was 15 s ago).
+    send_hook(
+        &h,
+        "demo-snapshot",
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "Now add a **pricing** section"}),
+        glassbox_core::now_ms().saturating_sub(15_000),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    save(&mut h, "turn_cards_folded_desktop_1440x900");
+    assert!(
+        h.query_by_label("Copy turn summary").is_none(),
+        "the folded card hides its receipt"
+    );
+    // Clicking the folded header unfolds it.
+    h.get_by_label_contains("You: Build a landing page").click();
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(h.query_by_label("Copy turn summary").is_some(), "unfolded");
+    h.state_mut().test_set_hud(true);
+    resize(&mut h, &SHAPES[4]);
+    save(&mut h, "turn_cards_hud_desktop_1440x900");
+}
