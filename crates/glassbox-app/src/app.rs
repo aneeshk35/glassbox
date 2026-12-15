@@ -1442,7 +1442,15 @@ impl eframe::App for GlassBoxApp {
                             );
                         }
                         PanelId::Terminal => {
-                            panels::terminal_ui(ui, content, bar, view, filter.as_ref(), &mut fx);
+                            panels::terminal_ui(
+                                ui,
+                                content,
+                                bar,
+                                view,
+                                filter.as_ref(),
+                                replay_seq.is_some(),
+                                &mut fx,
+                            );
                         }
                         PanelId::Files => {
                             panels::files_ui(

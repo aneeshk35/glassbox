@@ -817,6 +817,164 @@ fn survives_extreme_content() {
     save(&mut h, "stress_detail");
 }
 
+/// Terminal blocks: successes collapse behind the newest three, a failed `cargo test` keeps a
+/// rail and an error test chip, a background command gets its chip, a long command is
+/// middle-ellipsised and a running one spins. Rendered with a block selected, at several shapes.
+#[test]
+fn terminal_blocks_render() {
+    use glassbox_core::protocol::{Envelope, Source};
+    use serde_json::json;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let base = |event: &str| {
+        json!({
+            "session_id": "terminal-blocks",
+            "transcript_path": "",
+            "cwd": "C:\\work\\shop",
+            "hook_event_name": event,
+        })
+    };
+    let send = |h: &Harness<'static, GlassBoxApp>, event: &str, extra: serde_json::Value| {
+        let mut p = base(event);
+        if let (Some(o), serde_json::Value::Object(e)) = (p.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        h.state().test_send(Envelope::new(Source::Demo, p));
+    };
+    let long = format!(
+        "node --test --test-reporter=tap {} test/cart.test.js",
+        "test/fixtures/very/deep/folder/".repeat(4)
+    );
+    let ok_runs = [
+        (
+            "b1",
+            "git status --short",
+            " M src/cart.js\n?? test/cart.test.js\n",
+            false,
+        ),
+        ("b2", "npm ci", "added 212 packages in 3s\n", false),
+        (
+            "b3",
+            "npm run dev",
+            "Command running in background with ID: dev1\n",
+            true,
+        ),
+        (
+            "b4",
+            long.as_str(),
+            "TAP version 13\nok 1 - adds\nok 2 - removes\nok 3 - totals\n1..3\n# tests 3\n# pass 3\n# fail 0\n",
+            false,
+        ),
+        (
+            "b5",
+            "ls src &&\n  wc -l src/*.js",
+            "cart.js\nindex.js\n",
+            false,
+        ),
+    ];
+    for (id, command, stdout, bg) in ok_runs {
+        let input =
+            json!({"command": command, "description": "Check the shop", "run_in_background": bg});
+        send(
+            &h,
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": id}),
+        );
+        send(
+            &h,
+            "PostToolUse",
+            json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": id,
+                   "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false, "isImage": false}}),
+        );
+        if id == "b2" {
+            let input = json!({"command": "cargo test --workspace"});
+            send(
+                &h,
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": "fail"}),
+            );
+            send(
+                &h,
+                "PostToolUseFailure",
+                json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": "fail",
+                       "error": "Exit code 101\nrunning 3 tests\ntest cart::adds ... ok\ntest cart::totals ... FAILED\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"}),
+            );
+        }
+    }
+    send(
+        &h,
+        "PreToolUse",
+        json!({"tool_name": "Bash", "tool_input": {"command": "sleep 30"}, "tool_use_id": "run"}),
+    );
+    wait_ingest(&mut h);
+    let ctx = h.ctx.clone();
+    let focus_terminal =
+        crate::actions::UiAction::FocusPanel(glassbox_core::layout::PanelId::Terminal);
+    h.state_mut().test_apply(&ctx, focus_terminal.clone());
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::SelectTool("fail".into()));
+    for _ in 0..20 {
+        h.step();
+    }
+    // Headers carry what their chips paint, for screen readers and for these checks.
+    let header = |h: &Harness<'static, GlassBoxApp>, label: &str| {
+        use egui_kittest::kittest::NodeT;
+        h.query_all_by_label_contains(label)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+            .map(|n| n.accesskit_node().toggled())
+    };
+    assert_eq!(
+        header(
+            &h,
+            "cargo test --workspace, exit 101, 1 failed \u{b7} 2 passed"
+        ),
+        Some(Some(egui::accesskit::Toggled::True)),
+        "the failed command stays open with its exit code and test chip"
+    );
+    assert_eq!(
+        header(&h, "test/cart.test.js, exit 0, 3 passed"),
+        Some(Some(egui::accesskit::Toggled::True)),
+        "the TAP run reads 3 passed"
+    );
+    assert_eq!(
+        header(&h, "npm run dev, in background"),
+        Some(Some(egui::accesskit::Toggled::False)),
+        "an older successful command is collapsed; a background one shows no exit code"
+    );
+    assert!(
+        header(&h, "sleep 30, running").is_some(),
+        "the running command says so"
+    );
+    save(&mut h, "terminal_blocks_desktop_1440x900");
+    for s in SHAPES.iter().filter(|s| {
+        [
+            "side_strip_360x900",
+            "tiny_320x240",
+            "4k_hidpi_3840x2160_x2",
+            "minimal_120x80",
+        ]
+        .contains(&s.name)
+    }) {
+        resize(&mut h, s);
+        // Small shapes share one slot between panels: bring the terminal forward again.
+        h.state_mut().test_apply(&ctx, focus_terminal.clone());
+        for _ in 0..4 {
+            h.step();
+        }
+        save(&mut h, &format!("terminal_blocks_{}", s.name));
+    }
+    h.state_mut().test_set_hud(true);
+    resize(&mut h, &SHAPES[4]);
+    h.state_mut().test_apply(&ctx, focus_terminal);
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "terminal_blocks_hud_desktop_1440x900");
+}
+
 /// With no events nothing animates: the frame clock wants no frame and egui gets no repaint
 /// request, so an idle window costs ~0 CPU. Checked without a graphics device (so GPU-less CI
 /// runs it too) and, when there is one, with the 3D view.
