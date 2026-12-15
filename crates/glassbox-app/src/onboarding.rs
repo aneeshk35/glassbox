@@ -1,12 +1,14 @@
 //! First-run onboarding: a welcome card with a setup checklist that ticks itself, shown instead
 //! of the panel layout until the first real event arrives.
 //!
-//! The checklist is derived each frame from [`OnboardingInputs`] plus one read-only look at
-//! Claude Code's `settings.json`, taken on a background thread once per process. Nothing moves
-//! unless a row just ticked or the card is fading out, so a static card costs no frames.
+//! The checklist is derived each frame from [`OnboardingInputs`] plus a read-only look at
+//! Claude Code's `settings.json`, taken on a background thread: once at start, again when the
+//! window regains focus and shortly after the install command is copied. The thread wakes the UI
+//! once when it has an answer. Nothing else moves unless a row just ticked or the card is fading
+//! out, so a static card costs no frames.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextWrapping};
@@ -14,6 +16,7 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Painter, Pos2, Rect, Sense, Shape,
     Stroke, Vec2, pos2, vec2,
 };
+use glassbox_core::layout::{self, LayoutInput};
 use serde_json::Value;
 
 use crate::actions::UiAction;
@@ -22,9 +25,12 @@ use crate::settings_ui::SettingsSection;
 use crate::theme::{self, icon};
 
 /// What onboarding knows about the setup so far.
+#[derive(Clone, Debug, Default)]
 pub struct OnboardingInputs {
     /// The IPC endpoint is listening.
     pub ipc_ok: bool,
+    /// Why the IPC endpoint is not listening (shown on the failed row; `None`: no detail).
+    pub ipc_error: Option<String>,
     /// Any event (demo included) has arrived this run.
     pub events_seen: bool,
     /// Placeholder the app still passes; the hooks are detected here (see [`hooks_in_settings`]).
@@ -72,9 +78,17 @@ const HOOK_MARKER: &str = "glassbox-hook";
 const INSTALL_CMD: &str = "glassbox install";
 /// The command that plays the scripted demo.
 const DEMO_CMD: &str = "glassbox demo";
+/// How long after the install command is copied the settings are read again.
+const RECHECK_AFTER_COPY: Duration = Duration::from_secs(2);
 
 /// Width of the welcome card; narrower windows get their full width minus [`SIDE_MARGIN`].
 const CARD_W: f32 = 520.0;
+/// Width of the two-column card on wide, short windows.
+const WIDE_CARD_W: f32 = 880.0;
+/// Narrowest window that may get the two-column card.
+const WIDE_MIN_W: f32 = 760.0;
+/// Space between the two columns of the wide card.
+const WIDE_GUTTER: f32 = 28.0;
 /// Space left beside the card on narrow windows (both sides together).
 const SIDE_MARGIN: f32 = 24.0;
 /// Inside padding of the card.
@@ -89,10 +103,12 @@ const MIN_CARD: Vec2 = vec2(320.0, 240.0);
 const ROW_PAD_X: f32 = 12.0;
 /// Vertical padding inside a checklist row.
 const ROW_PAD_Y: f32 = 9.0;
+/// Vertical padding inside a checklist row of the wide card.
+const ROW_PAD_Y_TIGHT: f32 = 6.0;
 /// Width of the glyph column of a checklist row.
 const GLYPH_COL: f32 = 26.0;
-/// Narrowest the text of a row may get before its action moves below it.
-const MIN_ROW_TEXT: f32 = 150.0;
+/// Space between a row's text and a fix beside it.
+const FIX_GAP: f32 = 12.0;
 /// Height of a row in the text-only fallback.
 const TEXT_ROW_H: f32 = 18.0;
 /// Height of the primary button.
@@ -101,10 +117,6 @@ const BUTTON_H: f32 = 30.0;
 const COPY_SIDE: f32 = 22.0;
 /// How long a row's check takes to stroke in.
 const TICK: Duration = Duration::from_millis(220);
-/// How long the card polls for the hooks check before calling it unknown.
-const HOOK_POLL_FOR: Duration = Duration::from_secs(3);
-/// How often the card polls for the hooks check.
-const HOOK_POLL_EVERY: Duration = Duration::from_millis(100);
 
 /// The checklist, in order.
 const LISTENING: &str = "GlassBox is listening";
@@ -119,6 +131,7 @@ const PLAY_COPIED: &str = "Copied \u{b7} run it in a terminal";
 const PLAY_TIP: &str = "Copies `glassbox demo` to the clipboard. Run it in a terminal to stream \
                         a scripted session into GlassBox.";
 const LATER: &str = "I'll do it later";
+const LATER_TIP: &str = "Hide this until GlassBox restarts.";
 const TIP: &str = "Tip: hover any icon to see its shortcut";
 
 // ---------------------------------------------------------------------------------------------
@@ -164,29 +177,75 @@ fn claude_settings_file() -> Option<std::path::PathBuf> {
     }
 }
 
-/// The hooks check's result (`None` until the background read finishes).
-static HOOK_CHECK: OnceLock<Mutex<Option<HookCheck>>> = OnceLock::new();
-/// Starts the background read once per process.
-static HOOK_CHECK_STARTED: Once = Once::new();
+/// The hooks check between reads.
+struct HookProbe {
+    /// The latest answer (`None` until the first read finishes).
+    result: Option<HookCheck>,
+    /// A read is under way (at most one at a time).
+    running: bool,
+}
 
-/// The hooks check, starting its background read on first use. `None` while it runs.
-fn hook_check() -> Option<HookCheck> {
-    let cell = HOOK_CHECK.get_or_init(|| Mutex::new(None));
-    HOOK_CHECK_STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new()
-            .name("glassbox-hooks-check".into())
-            .spawn(|| {
-                let found = hooks_in_file(claude_settings_file().as_deref());
-                if let Some(cell) = HOOK_CHECK.get() {
-                    *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
-                }
-            });
-        if let Err(e) = spawned {
-            log::warn!("could not start the hooks check: {e}");
-            *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(HookCheck::Unknown);
+/// The hooks check, shared by every frame (and every window) of the process.
+static HOOK_PROBE: Mutex<HookProbe> = Mutex::new(HookProbe {
+    result: None,
+    running: false,
+});
+
+/// Locks [`HOOK_PROBE`] (a panicked reader leaves usable data behind).
+fn probe() -> MutexGuard<'static, HookProbe> {
+    HOOK_PROBE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stores a read's answer and lets the next read start.
+fn finish_check(found: HookCheck) {
+    let mut p = probe();
+    p.result = Some(found);
+    p.running = false;
+}
+
+/// Reads the settings again on a background thread after `delay`, then wakes the UI once.
+/// Does nothing while a read is under way. Tests answer at once, without a thread or a delay,
+/// so their frames never wait on one.
+fn recheck_hooks(ctx: &egui::Context, delay: Duration) {
+    if cfg!(test) {
+        // Never marked running, so parallel tests never see a read under way.
+        finish_check(hooks_in_file(claude_settings_file().as_deref()));
+        return;
+    }
+    {
+        let mut p = probe();
+        if p.running {
+            return;
         }
-    });
-    *cell.lock().unwrap_or_else(PoisonError::into_inner)
+        p.running = true;
+    }
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("glassbox-hooks-check".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            finish_check(hooks_in_file(claude_settings_file().as_deref()));
+            // One frame to show the answer (not an animation).
+            ctx.request_repaint();
+        });
+    if let Err(e) = spawned {
+        log::warn!("could not start the hooks check: {e}");
+        finish_check(HookCheck::Unknown);
+    }
+}
+
+/// The hooks check, starting the first read when there is no answer yet. `None` while the
+/// first read runs; later reads keep showing the previous answer until theirs arrives.
+fn hook_check(ctx: &egui::Context) -> Option<HookCheck> {
+    let (result, running) = {
+        let p = probe();
+        (p.result, p.running)
+    };
+    if result.is_none() && !running {
+        recheck_hooks(ctx, Duration::ZERO);
+        return probe().result;
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,9 +279,13 @@ enum Fix {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Item {
     label: &'static str,
+    /// The label in a word or two (the text-only fallback).
+    short: &'static str,
     status: Status,
     /// What the status means, in a few words.
     caption: String,
+    /// The caption in a word or two (the text-only fallback).
+    brief: &'static str,
     fix: Fix,
 }
 
@@ -245,23 +308,34 @@ fn checklist(
     let listening = if inputs.ipc_ok {
         Item {
             label: LISTENING,
+            short: "Listening",
             status: Status::Done,
             caption: "Ready for events".to_owned(),
+            brief: "ready",
             fix: Fix::None,
         }
     } else {
+        // The bind error on one line (the row wraps it to two and cuts the rest).
+        let error = inputs
+            .ipc_error
+            .as_deref()
+            .map(|e| e.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|e| !e.is_empty());
         Item {
             label: LISTENING,
+            short: "Listening",
             status: Status::Failed,
-            caption: "Could not open the event pipe".to_owned(),
+            caption: error.unwrap_or_else(|| "Could not open the event pipe".to_owned()),
+            brief: "failed",
             fix: Fix::OpenDiagnostics,
         }
     };
-    let (status, caption, fix) = if inputs.events_seen {
+    let (status, caption, brief, fix) = if inputs.events_seen {
         let when = first_event_ago.map_or_else(|| "just now".to_owned(), ago);
         (
             Status::Done,
             format!("Connected \u{b7} first event {when}"),
+            "connected",
             Fix::None,
         )
     } else {
@@ -269,33 +343,40 @@ fn checklist(
             Some(HookCheck::Installed) => (
                 Status::Done,
                 "Installed \u{b7} waiting for the first event".to_owned(),
+                "installed",
                 Fix::None,
             ),
             Some(HookCheck::NotFound) => (
                 Status::Pending,
                 "Not set up yet \u{b7} run this in a terminal".to_owned(),
+                "not set up",
                 Fix::CopyInstall,
             ),
             Some(HookCheck::Unknown) => (
                 Status::Pending,
                 "Not detected \u{b7} run this in a terminal".to_owned(),
+                "not detected",
                 Fix::CopyInstall,
             ),
             None => (
                 Status::Pending,
                 "Checking Claude Code settings\u{2026}".to_owned(),
+                "checking\u{2026}",
                 Fix::None,
             ),
         }
     };
     let hooks = Item {
         label: HOOKS,
+        short: "Hooks",
         status,
         caption,
+        brief,
         fix,
     };
     let mcp = Item {
         label: MCP,
+        short: "MCP (optional)",
         status: if inputs.mcp_seen {
             Status::Done
         } else {
@@ -304,25 +385,39 @@ fn checklist(
         caption: if inputs.mcp_seen {
             "Claude Desktop connected".to_owned()
         } else {
-            "Waiting for Claude Desktop \u{b7} glassbox install adds it".to_owned()
+            // No break inside the command.
+            "Waiting for Claude Desktop \u{b7} glassbox\u{a0}install adds it".to_owned()
+        },
+        brief: if inputs.mcp_seen {
+            "connected"
+        } else {
+            "waiting"
         },
         fix: Fix::None,
     };
     let usage = if inputs.usage_seen {
         Item {
             label: USAGE,
+            short: "Usage (optional)",
             status: Status::Done,
             caption: "Receiving usage".to_owned(),
+            brief: "receiving",
             fix: Fix::None,
         }
     } else {
         Item {
             label: USAGE,
+            short: "Usage (optional)",
             status: Status::Pending,
             caption: if inputs.otel_enabled {
                 "Receiver on \u{b7} waiting for Claude Code telemetry".to_owned()
             } else {
                 "Off \u{b7} shows tokens and cost per turn".to_owned()
+            },
+            brief: if inputs.otel_enabled {
+                "receiver on"
+            } else {
+                "off"
             },
             fix: Fix::SetUpUsage,
         }
@@ -346,8 +441,8 @@ struct Memory {
     drawn_pass: Option<u64>,
     /// When the first event arrived (while the card was up).
     first_event_at: Option<Instant>,
-    /// When the card started waiting for the hooks check.
-    hooks_since: Option<Instant>,
+    /// Whether the window had focus last frame (`None` before the first frame).
+    focused: Option<bool>,
     /// "Play the demo" copied its command.
     demo_copied: bool,
     /// The install command was copied.
@@ -390,7 +485,8 @@ impl Memory {
     }
 
     /// The card's opacity this frame, or `None` when it is gone. Once an event arrives, a card
-    /// that was on screen last pass fades out over `fade`; one that was not stays away.
+    /// that was on screen last pass fades out over `fade` (`fade_at` is set from that pass on);
+    /// one that was not stays away.
     fn visibility(
         &mut self,
         events_seen: bool,
@@ -459,19 +555,22 @@ pub fn run(
             dismissed,
         };
     };
-    if alpha < 1.0 {
+    // Fading out (from the pass the first event arrived on, when alpha is still 1).
+    let fading = mem.fade_at.is_some();
+    if fading {
         fx.clock.want_in(Duration::ZERO, Class::Arrival);
     }
 
-    let mut hooks = hook_check();
-    if hooks.is_none() {
-        let since = *mem.hooks_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < HOOK_POLL_FOR {
-            fx.clock.want_in(HOOK_POLL_EVERY, Class::Indicator);
-        } else {
-            hooks = Some(HookCheck::Unknown);
-        }
+    // Coming back to the window (say from the terminal that ran `glassbox install`) reads the
+    // settings again; the answer wakes the UI by itself, so waiting costs no frames.
+    let ctx = ui.ctx().clone();
+    let focused = ctx.input(|i| i.focused);
+    if mem.focused == Some(false) && focused {
+        recheck_hooks(&ctx, Duration::ZERO);
     }
+    mem.focused = Some(focused);
+    let hooks = hook_check(&ctx);
+
     if inputs.events_seen {
         mem.first_event_at
             .get_or_insert(fx.last_event_at.unwrap_or(now));
@@ -491,7 +590,7 @@ pub fn run(
         ui,
         painter,
         id,
-        interactive: alpha >= 1.0,
+        interactive: !fading,
         opacity: fx.opacity,
         mem: &mut mem,
         actions: fx.actions,
@@ -569,6 +668,14 @@ fn line(painter: &Painter, text: &str, font: FontId, color: Color32, width: f32)
     painter.layout_job(job)
 }
 
+/// Width of `text` on one line.
+fn one_line_w(painter: &Painter, text: &str, font: FontId) -> f32 {
+    painter
+        .layout_no_wrap(text.to_owned(), font, theme::TEXT)
+        .size()
+        .x
+}
+
 /// The accessible name of a row: its label and where it stands.
 fn row_name(item: &Item) -> String {
     let state = match item.status {
@@ -629,8 +736,8 @@ fn row_colors(status: Status) -> (Color32, Color32) {
     }
 }
 
-/// The only-text fallback: one line per row ("glyph label · status") that fits, as a block
-/// centred in `rect`. A row whose fix is the install command names it instead of its caption.
+/// The only-text fallback: one short line per row ("glyph Hooks · status") that fits, as a
+/// block centred in `rect`. A row whose fix is the install command names it instead.
 fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let fit = ((rect.height() / TEXT_ROW_H).floor() as usize).min(items.len());
@@ -642,7 +749,7 @@ fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) {
             let (ink, sub) = row_colors(item.status);
             let mut job = LayoutJob::default();
             job.append(
-                item.label,
+                item.short,
                 0.0,
                 egui::TextFormat::simple(theme::small(), ink),
             );
@@ -652,8 +759,9 @@ fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) {
                     0.0,
                     egui::TextFormat::simple(theme::small(), sub),
                 );
+                // Spaces inside the highlight pad it on both sides.
                 job.append(
-                    INSTALL_CMD,
+                    &format!(" {INSTALL_CMD} "),
                     0.0,
                     egui::TextFormat {
                         font_id: FontId::monospace(theme::FONT_SMALL - 1.0),
@@ -665,7 +773,7 @@ fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) {
                 );
             } else {
                 job.append(
-                    &format!(" \u{b7} {}", item.caption),
+                    &format!(" \u{b7} {}", item.brief),
                     0.0,
                     egui::TextFormat::simple(theme::small(), sub),
                 );
@@ -702,6 +810,9 @@ enum Level {
     Full,
     /// Headline, subtitle, checklist and buttons.
     NoMark,
+    /// Two columns for wide, short windows: headline, subtitle, buttons and tip on the left,
+    /// the checklist on the right.
+    Wide,
     /// Headline, checklist and buttons, tighter.
     Bare,
 }
@@ -714,6 +825,8 @@ struct RowLayout {
     fix_w: f32,
     /// The fix sits right of the text (else on a line below it).
     fix_inline: bool,
+    /// Vertical padding.
+    pad_y: f32,
     h: f32,
 }
 
@@ -721,43 +834,31 @@ struct RowLayout {
 fn fix_width(painter: &Painter, fix: Fix) -> f32 {
     match fix {
         Fix::None => 0.0,
-        Fix::OpenDiagnostics => link_width(painter, "Open Diagnostics"),
-        Fix::SetUpUsage => link_width(painter, "Set up"),
+        Fix::OpenDiagnostics => one_line_w(painter, "Open Diagnostics", theme::small()),
+        Fix::SetUpUsage => one_line_w(painter, "Set up", theme::small()),
         Fix::CopyInstall => command_chip_width(painter) + 4.0 + COPY_SIDE,
     }
 }
 
-/// Width of a link's text.
-fn link_width(painter: &Painter, text: &str) -> f32 {
-    painter
-        .layout_no_wrap(text.to_owned(), theme::small(), theme::INFO)
-        .size()
-        .x
-}
-
 /// Width of the mono chip showing the install command.
 fn command_chip_width(painter: &Painter) -> f32 {
-    painter
-        .layout_no_wrap(INSTALL_CMD.to_owned(), theme::mono(), theme::TEXT)
-        .size()
-        .x
-        + 12.0
+    one_line_w(painter, INSTALL_CMD, theme::mono()) + 12.0
 }
 
-/// Lays out a row for a checklist `width` wide.
-fn layout_row(painter: &Painter, item: &Item, width: f32) -> RowLayout {
-    let text_w = width - 2.0 * ROW_PAD_X - GLYPH_COL;
+/// Lays out a row for a checklist `width` wide. A fix sits beside the text only when the label
+/// and the caption each still fit on one line; otherwise it goes below them.
+fn layout_row(painter: &Painter, item: &Item, width: f32, pad_y: f32) -> RowLayout {
+    let full_w = width - 2.0 * ROW_PAD_X - GLYPH_COL;
     let fix_w = fix_width(painter, item.fix);
-    let fix_inline = fix_w > 0.0 && text_w - fix_w - 12.0 >= MIN_ROW_TEXT;
-    let text_w = if fix_inline {
-        text_w - fix_w - 12.0
-    } else {
-        text_w
-    };
+    let beside = full_w - fix_w - FIX_GAP;
+    let fix_inline = fix_w > 0.0
+        && one_line_w(painter, item.label, theme::label()) <= beside
+        && one_line_w(painter, &item.caption, theme::small()) <= beside;
+    let text_w = if fix_inline { beside } else { full_w };
     let (ink, sub) = row_colors(item.status);
     let label = wrapped(painter, item.label, theme::label(), ink, text_w, 2);
     let caption = wrapped(painter, &item.caption, theme::small(), sub, text_w, 2);
-    let mut h = 2.0 * ROW_PAD_Y + label.size().y + 2.0 + caption.size().y;
+    let mut h = 2.0 * pad_y + label.size().y + 2.0 + caption.size().y;
     if fix_w > 0.0 && !fix_inline {
         h += 6.0 + theme::CHIP_H.max(COPY_SIDE);
     }
@@ -766,89 +867,187 @@ fn layout_row(painter: &Painter, item: &Item, width: f32) -> RowLayout {
         caption,
         fix_w,
         fix_inline,
+        pad_y,
         h,
+    }
+}
+
+/// The primary button and the "later" link, measured.
+struct Buttons {
+    /// The primary button's label as it reads now.
+    play: Arc<Galley>,
+    /// The primary button's width: room for either of its labels, so a click moves nothing.
+    play_w: f32,
+    later: Arc<Galley>,
+}
+
+impl Buttons {
+    fn new(painter: &Painter, demo_copied: bool) -> Buttons {
+        let measure = |glyph: &str, text: &str| {
+            painter.layout_no_wrap(format!("{glyph}  {text}"), theme::label(), theme::BG)
+        };
+        let before = measure(icon::PLAY, PLAY);
+        let after = measure(icon::CHECK, PLAY_COPIED);
+        let play_w = before.size().x.max(after.size().x) + 28.0;
+        Buttons {
+            play: if demo_copied { after } else { before },
+            play_w,
+            later: painter.layout_no_wrap(LATER.to_owned(), theme::body(), theme::DIM),
+        }
+    }
+
+    /// "I'll do it later" goes below the primary button in a column `width` wide.
+    fn stacked(&self, width: f32) -> bool {
+        self.play_w + 16.0 + self.later.size().x > width
+    }
+
+    /// Height of the buttons in a column `width` wide.
+    fn height(&self, width: f32) -> f32 {
+        if self.stacked(width) {
+            BUTTON_H + 8.0 + self.later.size().y
+        } else {
+            BUTTON_H
+        }
+    }
+}
+
+/// The card laid out at one [`Level`].
+struct Plan {
+    level: Level,
+    size: Vec2,
+    pad: f32,
+    /// Space between the headline, the checklist and the buttons.
+    gap: f32,
+    /// Width of the headline column: the inner width, or the left column of [`Level::Wide`].
+    text_w: f32,
+    /// Width of the checklist.
+    list_w: f32,
+    title: Arc<Galley>,
+    subtitle: Option<Arc<Galley>>,
+    tip: Option<Arc<Galley>>,
+    rows: Vec<RowLayout>,
+    /// Height of the mark, headline and subtitle.
+    head_h: f32,
+    /// Height of the buttons and tip.
+    foot_h: f32,
+}
+
+impl Plan {
+    /// Lays the card out at `level` for `rect`.
+    fn new(
+        painter: &Painter,
+        level: Level,
+        rect: Rect,
+        items: &[Item; 4],
+        buttons: &Buttons,
+    ) -> Plan {
+        let wide = level == Level::Wide;
+        let card_w = if wide { WIDE_CARD_W } else { CARD_W }.min(rect.width() - SIDE_MARGIN);
+        let pad = match level {
+            Level::Full | Level::NoMark => CARD_PAD,
+            Level::Wide | Level::Bare => CARD_PAD_TIGHT,
+        };
+        let inner = card_w - 2.0 * pad;
+        let (text_w, list_w) = if wide {
+            let left = (inner * 0.38).floor().clamp(220.0, 320.0);
+            (left, inner - left - WIDE_GUTTER)
+        } else {
+            (inner, inner)
+        };
+        let title = line(painter, TITLE, theme::display(), theme::TEXT, text_w);
+        let subtitle = (level != Level::Bare).then(|| {
+            let rows = if wide { 3 } else { 2 };
+            wrapped(painter, SUBTITLE, theme::body(), theme::DIM, text_w, rows)
+        });
+        let tip = matches!(level, Level::Full | Level::Wide)
+            .then(|| line(painter, TIP, theme::caption(), theme::FAINT, text_w));
+        let pad_y = if wide { ROW_PAD_Y_TIGHT } else { ROW_PAD_Y };
+        let rows: Vec<RowLayout> = items
+            .iter()
+            .map(|it| layout_row(painter, it, list_w, pad_y))
+            .collect();
+        let gap = if level == Level::Bare { 12.0 } else { 18.0 };
+        let head_h = if level == Level::Full {
+            MARK + 14.0
+        } else {
+            0.0
+        } + title.size().y
+            + subtitle.as_ref().map_or(0.0, |g| 4.0 + g.size().y);
+        let foot_h = buttons.height(text_w) + tip.as_ref().map_or(0.0, |g| 12.0 + g.size().y);
+        let list_h = rows.iter().map(|r| r.h).sum::<f32>();
+        let body_h = if wide {
+            (head_h + gap + foot_h).max(list_h)
+        } else {
+            head_h + gap + list_h + gap + foot_h
+        };
+        Plan {
+            level,
+            size: vec2(card_w, body_h + 2.0 * pad),
+            pad,
+            gap,
+            text_w,
+            list_w,
+            title,
+            subtitle,
+            tip,
+            rows,
+            head_h,
+            foot_h,
+        }
     }
 }
 
 /// Paints the card centred in `rect` over skeleton panels; false (painting nothing) when even
 /// its barest form does not fit.
 fn card(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) -> bool {
-    let card_w = CARD_W.min(rect.width() - SIDE_MARGIN);
     let painter = cx.painter.clone();
-    let list_w = |pad: f32| card_w - 2.0 * pad;
-    let rows_for = |pad: f32| -> Vec<RowLayout> {
-        items
-            .iter()
-            .map(|it| layout_row(&painter, it, list_w(pad)))
-            .collect()
-    };
-    let play_text = if cx.mem.demo_copied {
-        PLAY_COPIED
+    let buttons = Buttons::new(&painter, cx.mem.demo_copied);
+    let levels: &[Level] = if rect.width() >= WIDE_MIN_W {
+        &[Level::Full, Level::NoMark, Level::Wide, Level::Bare]
     } else {
-        PLAY
+        &[Level::Full, Level::NoMark, Level::Bare]
     };
-    let play_label = format!(
-        "{}  {play_text}",
-        if cx.mem.demo_copied {
-            icon::CHECK
-        } else {
-            icon::PLAY
-        }
-    );
-    let play_g = painter.layout_no_wrap(play_label, theme::label(), theme::BG);
-    let later_g = painter.layout_no_wrap(LATER.to_owned(), theme::body(), theme::DIM);
-
-    let mut chosen = None;
-    for level in [Level::Full, Level::NoMark, Level::Bare] {
-        let pad = if level == Level::Bare {
-            CARD_PAD_TIGHT
-        } else {
-            CARD_PAD
-        };
-        let inner = list_w(pad);
-        let title = line(&painter, TITLE, theme::display(), theme::TEXT, inner);
-        let subtitle = (level != Level::Bare)
-            .then(|| wrapped(&painter, SUBTITLE, theme::body(), theme::DIM, inner, 2));
-        let tip = (level == Level::Full)
-            .then(|| line(&painter, TIP, theme::caption(), theme::FAINT, inner));
-        let rows = rows_for(pad);
-        let stacked = play_g.size().x + 28.0 + 16.0 + later_g.size().x > inner;
-        let buttons_h = if stacked {
-            BUTTON_H + 8.0 + later_g.size().y
-        } else {
-            BUTTON_H
-        };
-        let gap = if level == Level::Bare { 12.0 } else { 18.0 };
-        let h = 2.0 * pad
-            + if level == Level::Full {
-                MARK + 14.0
-            } else {
-                0.0
-            }
-            + title.size().y
-            + subtitle.as_ref().map_or(0.0, |g| 4.0 + g.size().y)
-            + gap
-            + rows.iter().map(|r| r.h).sum::<f32>()
-            + gap
-            + buttons_h
-            + tip.as_ref().map_or(0.0, |g| 12.0 + g.size().y);
-        if h <= rect.height() - 16.0 {
-            chosen = Some((level, pad, h, title, subtitle, tip, rows, stacked, gap));
-            break;
-        }
-    }
-    let Some((level, pad, h, title, subtitle, tip, rows, stacked, gap)) = chosen else {
+    let Some(plan) = levels
+        .iter()
+        .map(|&level| Plan::new(&painter, level, rect, items, &buttons))
+        .find(|p| p.size.y <= rect.height() - 16.0)
+    else {
         return false;
     };
 
-    skeleton(&painter, rect, cx.opacity);
-    let card = Rect::from_center_size(rect.center(), vec2(card_w, h));
+    let card = Rect::from_center_size(rect.center(), plan.size);
+    skeleton(&painter, rect, card, cx.opacity);
     painter.add(theme::ELEV_OVERLAY.as_shape(card, CornerRadius::same(theme::ROUNDING)));
     theme::card(&painter, card, cx.opacity.max(0.9));
 
+    let Plan {
+        level,
+        size,
+        pad,
+        gap,
+        text_w,
+        list_w,
+        title,
+        subtitle,
+        tip,
+        rows,
+        head_h,
+        foot_h,
+    } = plan;
     let x = card.min.x + pad;
-    let inner = card_w - 2.0 * pad;
-    let mut y = card.min.y + pad;
+    let top = card.min.y + pad;
+    let body_h = size.y - 2.0 * pad;
+    let list_h = rows.iter().map(|r| r.h).sum::<f32>();
+    let (mut y, list_at) = if level == Level::Wide {
+        // Both columns centred vertically in the card.
+        (
+            top + (body_h - (head_h + gap + foot_h)) / 2.0,
+            pos2(x + text_w + WIDE_GUTTER, top + (body_h - list_h) / 2.0),
+        )
+    } else {
+        (top, pos2(x, top + head_h + gap))
+    };
+
     if level == Level::Full {
         let tile = Rect::from_min_size(pos2(x, y), Vec2::splat(MARK));
         painter.rect_filled(tile, CornerRadius::same(theme::ROUNDING), theme::SURFACE_3);
@@ -874,16 +1073,37 @@ fn card(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) -> bool
     }
     y += gap;
 
-    // The checklist: one SURFACE_2 block, hairlines between rows.
+    checklist_block(cx, list_at, list_w, items, rows, progress);
+    if level != Level::Wide {
+        y = list_at.y + list_h + gap;
+    }
+
+    y = draw_buttons(cx, pos2(x, y), text_w, &buttons);
+    if let Some(g) = tip {
+        painter.galley(pos2(x, y + 12.0), g, theme::FAINT);
+    }
+    true
+}
+
+/// The checklist at `at`, `width` wide: one SURFACE_2 block, hairlines between rows.
+fn checklist_block(
+    cx: &mut Cx,
+    at: Pos2,
+    width: f32,
+    items: &[Item; 4],
+    rows: Vec<RowLayout>,
+    progress: &[f32; 4],
+) {
+    let painter = cx.painter.clone();
     let list_h = rows.iter().map(|r| r.h).sum::<f32>();
-    let list = Rect::from_min_size(pos2(x, y), vec2(inner, list_h));
     painter.rect_filled(
-        list,
+        Rect::from_min_size(at, vec2(width, list_h)),
         CornerRadius::same(theme::CONTROL_ROUNDING + 2),
         theme::with_opacity(theme::SURFACE_2, cx.opacity.max(0.9)),
     );
+    let mut y = at.y;
     for (i, ((item, row), p)) in items.iter().zip(rows).zip(progress).enumerate() {
-        let r = Rect::from_min_size(pos2(x, y), vec2(inner, row.h));
+        let r = Rect::from_min_size(pos2(at.x, y), vec2(width, row.h));
         if i > 0 {
             painter.line_segment(
                 [
@@ -896,10 +1116,18 @@ fn card(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) -> bool
         draw_row(cx, r, item, row, *p);
         y += r.height();
     }
-    y += gap;
+}
 
-    // Buttons.
-    let play = Rect::from_min_size(pos2(x, y), vec2(play_g.size().x + 28.0, BUTTON_H));
+/// The primary button and the "later" link at `at` in a column `width` wide. Returns their
+/// bottom edge.
+fn draw_buttons(cx: &mut Cx, at: Pos2, width: f32, buttons: &Buttons) -> f32 {
+    let painter = cx.painter.clone();
+    let play_text = if cx.mem.demo_copied {
+        PLAY_COPIED
+    } else {
+        PLAY
+    };
+    let play = Rect::from_min_size(at, vec2(buttons.play_w, BUTTON_H));
     let resp = cx.button(play, "play", egui::Role::Button, play_text);
     let fill = if resp.hovered() && cx.interactive {
         theme::lerp_color(theme::ACCENT, theme::TEXT, 0.15)
@@ -907,39 +1135,38 @@ fn card(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) -> bool
         theme::ACCENT
     };
     painter.rect_filled(play, CornerRadius::same(theme::CONTROL_ROUNDING), fill);
-    painter.galley(play.center() - play_g.size() / 2.0, play_g, theme::BG);
+    painter.galley(
+        play.center() - buttons.play.size() / 2.0,
+        buttons.play.clone(),
+        theme::BG,
+    );
     if resp.on_hover_text(PLAY_TIP).clicked() {
         cx.actions.push(UiAction::CopyText(DEMO_CMD.to_owned()));
         cx.mem.demo_copied = true;
     }
+
+    let stacked = buttons.stacked(width);
+    let later_size = buttons.later.size();
     let later_pos = if stacked {
-        pos2(x, play.max.y + 8.0)
+        pos2(at.x, play.max.y + 8.0)
     } else {
-        pos2(play.max.x + 16.0, play.center().y - later_g.size().y / 2.0)
+        pos2(play.max.x + 16.0, play.center().y - later_size.y / 2.0)
     };
-    let later = Rect::from_min_size(later_pos, later_g.size());
+    let later = Rect::from_min_size(later_pos, later_size);
     let resp = cx.button(later.expand(2.0), "later", egui::Role::Link, LATER);
     let hovered = resp.hovered() && cx.interactive;
     let ink = if hovered { theme::TEXT } else { theme::DIM };
-    painter.galley(later.min, later_g, ink);
+    painter.galley(later.min, buttons.later.clone(), ink);
     if hovered {
         painter.line_segment(
             [pos2(later.min.x, later.max.y), later.max],
             Stroke::new(1.0, ink),
         );
     }
-    if resp
-        .on_hover_text("Hide this for now; it comes back until the first event arrives")
-        .clicked()
-    {
+    if resp.on_hover_text(LATER_TIP).clicked() {
         cx.mem.dismissed = true;
     }
-    y = if stacked { later.max.y } else { play.max.y };
-
-    if let Some(g) = tip {
-        painter.galley(pos2(x, y + 12.0), g, theme::FAINT);
-    }
-    true
+    if stacked { later.max.y } else { play.max.y }
 }
 
 /// One checklist row in `r`: glyph, label, caption and its fix.
@@ -947,7 +1174,7 @@ fn draw_row(cx: &mut Cx, r: Rect, item: &Item, row: RowLayout, progress: f32) {
     let painter = cx.painter.clone();
     cx.label(r, item.label, &row_name(item));
     let text_x = r.min.x + ROW_PAD_X + GLYPH_COL;
-    let top = r.min.y + ROW_PAD_Y;
+    let top = r.min.y + row.pad_y;
     let label_h = row.label.size().y;
     let first_h = row
         .label
@@ -1032,69 +1259,99 @@ fn draw_fix(cx: &mut Cx, rect: Rect, fix: Fix) {
             );
             let name = format!("Copy {INSTALL_CMD}");
             let resp = cx.button(copy, "copy_install", egui::Role::Button, &name);
-            if resp.hovered() && cx.interactive {
-                painter.rect_filled(
-                    copy,
-                    CornerRadius::same(theme::CHIP_ROUNDING),
-                    theme::SURFACE_3,
-                );
-            }
+            let hovered = resp.hovered() && cx.interactive;
+            // A filled button, so it reads as one next to the chip.
+            painter.rect_filled(
+                copy,
+                CornerRadius::same(theme::CHIP_ROUNDING),
+                if hovered {
+                    theme::BORDER_STRONG
+                } else {
+                    theme::SURFACE_3
+                },
+            );
             let (glyph, ink, tip) = if cx.mem.install_copied {
                 (icon::CHECK, theme::OK, "Copied")
             } else {
-                (icon::COPY, theme::DIM, "Copy to the clipboard")
+                (icon::COPY, theme::TEXT, "Copy to the clipboard")
             };
             painter.text(
                 copy.center(),
                 Align2::CENTER_CENTER,
                 glyph,
-                FontId::proportional(14.0),
+                FontId::proportional(15.0),
                 ink,
             );
             if resp.on_hover_text(tip).clicked() {
                 cx.actions.push(UiAction::CopyText(INSTALL_CMD.to_owned()));
                 cx.mem.install_copied = true;
+                // The user is about to run it: look again shortly (focus coming back to the
+                // window looks again too).
+                recheck_hooks(cx.ui.ctx(), RECHECK_AFTER_COPY);
             }
         }
     }
 }
 
-/// Static skeleton outlines of three panels filling `rect` (no shimmer).
-fn skeleton(painter: &Painter, rect: Rect, opacity: f32) {
+/// Static outlines of the panels the empty layout shows in `rect` (no shimmer), so nothing
+/// jumps when the card leaves. Their content lines stay clear of `card`.
+fn skeleton(painter: &Painter, rect: Rect, card: Rect, opacity: f32) {
     let fill = theme::with_opacity(theme::SURFACE_2, 0.45 * opacity.max(0.6));
     let bar = theme::with_opacity(theme::SURFACE_3, 0.45 * opacity.max(0.6));
-    let gap = theme::GAP;
-    let left_w = ((rect.width() - gap) * 0.4).floor();
-    let right_x = rect.min.x + left_w + gap;
-    let top_h = ((rect.height() - gap) * 0.58).floor();
-    let panels = [
-        Rect::from_min_size(rect.min, vec2(left_w, rect.height())),
-        Rect::from_min_max(
-            pos2(right_x, rect.min.y),
-            pos2(rect.max.x, rect.min.y + top_h),
-        ),
-        Rect::from_min_max(pos2(right_x, rect.min.y + top_h + gap), rect.max),
-    ];
-    for p in panels {
+    let line_ink = theme::with_opacity(theme::BORDER, opacity.max(0.6));
+    // As the app lays out an empty model.
+    let lay = layout::compute(
+        &LayoutInput {
+            width: rect.width(),
+            height: rect.height(),
+            scene_active: false,
+            code_active: false,
+            terminal_active: false,
+            hud_mode: false,
+        },
+        None,
+    );
+    let to_rect = |r: layout::Rect| {
+        Rect::from_min_size(rect.min + vec2(r.x, r.y), vec2(r.w, r.h)).intersect(rect)
+    };
+    let clear = card.expand(theme::GAP * 2.0);
+    let stub = |r: Rect| {
+        if !r.intersects(clear) {
+            painter.rect_filled(r, CornerRadius::same(3), bar);
+        }
+    };
+    for p in lay.slots.iter().map(|s| to_rect(s.rect)) {
         if p.width() < 24.0 || p.height() < 24.0 {
             continue;
         }
         painter.rect_filled(p, CornerRadius::same(theme::ROUNDING), fill);
-        // A title bar and a few content lines.
-        let mut y = p.min.y + 14.0;
-        for (i, frac) in [0.28, 0.7, 0.55, 0.62].into_iter().enumerate() {
-            if y + 8.0 > p.max.y - 10.0 {
+        // A title bar, then a few content lines.
+        let title_h = theme::TITLE_H.min(p.height());
+        stub(Rect::from_min_size(
+            pos2(p.min.x + 14.0, p.min.y + title_h / 2.0 - 4.0),
+            vec2(((p.width() - 28.0) * 0.28).clamp(0.0, 90.0), 8.0),
+        ));
+        if p.height() > title_h + 1.0 {
+            painter.hline(
+                p.x_range().shrink(1.0),
+                p.min.y + title_h,
+                Stroke::new(1.0, line_ink),
+            );
+        }
+        let mut y = p.min.y + title_h + 14.0;
+        for frac in [0.7, 0.55, 0.62] {
+            if y + 6.0 > p.max.y - 10.0 {
                 break;
             }
-            let h = if i == 0 { 8.0 } else { 6.0 };
             let w = ((p.width() - 28.0) * frac).max(0.0);
-            painter.rect_filled(
-                Rect::from_min_size(pos2(p.min.x + 14.0, y), vec2(w, h)),
-                CornerRadius::same(3),
-                bar,
-            );
-            y += if i == 0 { 26.0 } else { 16.0 };
+            stub(Rect::from_min_size(pos2(p.min.x + 14.0, y), vec2(w, 6.0)));
+            y += 16.0;
         }
+    }
+    if let Some(t) = lay.timeline.map(to_rect)
+        && t.height() >= 8.0
+    {
+        painter.rect_filled(t, CornerRadius::same(theme::ROUNDING), fill);
     }
 }
 
@@ -1105,11 +1362,7 @@ mod tests {
     fn inputs() -> OnboardingInputs {
         OnboardingInputs {
             ipc_ok: true,
-            events_seen: false,
-            hooks_hint: (),
-            mcp_seen: false,
-            usage_seen: false,
-            otel_enabled: false,
+            ..OnboardingInputs::default()
         }
     }
 
@@ -1155,6 +1408,19 @@ mod tests {
     }
 
     #[test]
+    fn hooks_check_answers_at_once_in_tests() {
+        // No thread to wait for (and so no frames to poll with); tests never read the real file.
+        let ctx = egui::Context::default();
+        assert_eq!(hook_check(&ctx), Some(HookCheck::Unknown));
+        recheck_hooks(&ctx, RECHECK_AFTER_COPY);
+        assert_eq!(hook_check(&ctx), Some(HookCheck::Unknown));
+        assert!(
+            !probe().running,
+            "one read at a time, and none left running"
+        );
+    }
+
+    #[test]
     fn checklist_follows_the_inputs() {
         let statuses = |items: &[Item; 4]| items.clone().map(|i| i.status);
         let fixes = |items: &[Item; 4]| items.clone().map(|i| i.fix);
@@ -1174,6 +1440,10 @@ mod tests {
             [Fix::None, Fix::CopyInstall, Fix::None, Fix::SetUpUsage]
         );
         assert_eq!(first_run[0].label, LISTENING);
+        assert_eq!(
+            first_run.clone().map(|i| i.short),
+            ["Listening", "Hooks", "MCP (optional)", "Usage (optional)"]
+        );
 
         let broken = OnboardingInputs {
             ipc_ok: false,
@@ -1182,8 +1452,18 @@ mod tests {
         let items = checklist(&broken, None, None);
         assert_eq!(items[0].status, Status::Failed);
         assert_eq!(items[0].fix, Fix::OpenDiagnostics);
+        assert_eq!(items[0].caption, "Could not open the event pipe");
         assert_eq!(items[1].fix, Fix::None, "no install hint while checking");
         assert!(items[1].caption.starts_with("Checking"));
+        let bind_error = OnboardingInputs {
+            ipc_error: Some("pipe \\\\.\\pipe\\glassbox\n  is in use".to_owned()),
+            ..broken
+        };
+        let items = checklist(&bind_error, None, None);
+        assert_eq!(
+            items[0].caption, "pipe \\\\.\\pipe\\glassbox is in use",
+            "the bind error, on one line"
+        );
 
         let installed = checklist(&inputs(), Some(HookCheck::Installed), None);
         assert_eq!(installed[1].status, Status::Done);
@@ -1211,6 +1491,7 @@ mod tests {
         };
         let items = checklist(&receiver, None, None);
         assert!(items[3].caption.starts_with("Receiver on"));
+        assert_eq!(items[3].brief, "receiver on");
         assert_eq!(items[3].fix, Fix::SetUpUsage);
 
         assert_eq!(ago(Duration::from_millis(300)), "just now");
@@ -1235,6 +1516,7 @@ mod tests {
         assert!(!moving, "no clock wants when nothing changes");
         assert_eq!(mem.visibility(false, 1, now, motion::SLOW), Some(1.0));
         assert_eq!(mem.visibility(false, 2, now, motion::SLOW), Some(1.0));
+        assert!(mem.fade_at.is_none(), "not fading");
 
         // A row that ticks strokes its check in, then settles.
         let t0 = now + Duration::from_secs(6);
@@ -1261,8 +1543,10 @@ mod tests {
         let fade = motion::SLOW;
         let mut mem = Memory::default();
         assert_eq!(mem.visibility(false, 10, now, fade), Some(1.0));
-        // Drawn last pass: fades out over SLOW, then stays gone.
+        // Drawn last pass: fades out over SLOW, then stays gone. The fade starts (and so asks
+        // for frames) on the very pass the event arrives, while the card is still opaque.
         assert_eq!(mem.visibility(true, 11, now, fade), Some(1.0));
+        assert_eq!(mem.fade_at, Some(now));
         let mid = mem
             .visibility(true, 12, now + fade / 2, fade)
             .expect("fading");
