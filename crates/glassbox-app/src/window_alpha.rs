@@ -9,11 +9,11 @@
 //! [`quantize`] turns the HUD's state-driven opacity into 5% steps; the app hands the window a new
 //! alpha only when the step changes.
 //!
-//! Two more window facts the HUD needs and egui does not report, on Windows only: the work area
-//! of the monitor the window is on ([`work_area`], in global physical pixels, so the HUD docks on
-//! that monitor and clear of the taskbar), and whether the primary mouse button is down
-//! ([`primary_button_down`], read only while the HUD is dragged: the OS move loop swallows the
-//! button's release). Elsewhere both are unknown (`None`).
+//! Two more window facts the HUD needs and egui does not report: the work area of the monitor the
+//! window is on ([`work_area`], in global physical pixels, so the HUD docks on that monitor and
+//! clear of the taskbar, or of the menu bar and the Dock; Windows and macOS), and whether the
+//! primary mouse button is down ([`primary_button_down`], read only while the HUD is dragged: the
+//! OS move loop swallows the button's release; Windows only). Elsewhere both are unknown (`None`).
 
 /// Tracks what was last applied so the Win32 calls run only on changes.
 #[derive(Debug, Default)]
@@ -189,13 +189,79 @@ mod imp {
         *applied = alpha;
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn work_area(_frame: &eframe::Frame) -> Option<egui::Rect> {
         None
     }
 
+    #[cfg(target_os = "macos")]
+    pub use super::macos::work_area;
+
     #[cfg_attr(test, allow(dead_code, reason = "tests never read the real mouse"))]
     pub fn primary_button_down() -> Option<bool> {
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos {
+    use objc2_app_kit::{NSScreen, NSView};
+    use objc2_foundation::{CGFloat, MainThreadMarker, NSRect};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    /// The visible frame (the screen less the menu bar and the Dock) of the screen the window is
+    /// on, in global physical pixels from the top-left of the primary screen, as winit reports
+    /// window positions.
+    pub fn work_area(frame: &eframe::Frame) -> Option<egui::Rect> {
+        // AppKit may only be used on the main thread, where eframe runs `logic`.
+        let mtm = MainThreadMarker::new()?;
+        let handle = frame.window_handle().ok()?;
+        let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: winit's handle points at the live content view of this process's window, and
+        // the reference does not outlive this call on the main thread.
+        let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        let window = view.window()?;
+        let screen = window.screen()?;
+        let primary = NSScreen::screens(mtm).first()?.frame();
+        flip_to_pixels(screen.visibleFrame(), primary, window.backingScaleFactor())
+    }
+
+    /// `visible` (AppKit points, origin at the primary screen's bottom-left, y up) as physical
+    /// pixels from the primary screen's top-left, y down.
+    fn flip_to_pixels(visible: NSRect, primary: NSRect, scale: CGFloat) -> Option<egui::Rect> {
+        let top = primary.size.height - (visible.origin.y + visible.size.height);
+        #[allow(clippy::cast_possible_truncation)]
+        let px = |v: CGFloat| (v * scale) as f32;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(px(visible.origin.x), px(top)),
+            egui::vec2(px(visible.size.width), px(visible.size.height)),
+        );
+        (rect.is_positive() && rect.is_finite()).then_some(rect)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use objc2_foundation::{NSPoint, NSSize};
+
+        #[test]
+        fn visible_frame_flips_to_pixels_from_the_top_left() {
+            let primary = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
+            // Less a 25 pt menu bar at the top and a 70 pt Dock at the bottom, on a 2x screen.
+            let visible = NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1440.0, 805.0));
+            let r = flip_to_pixels(visible, primary, 2.0).expect("a rect");
+            assert_eq!(r.min, egui::pos2(0.0, 50.0));
+            assert_eq!(r.size(), egui::vec2(2880.0, 1610.0));
+            // A screen above the primary one sits at negative y.
+            let above = NSRect::new(NSPoint::new(0.0, 900.0), NSSize::new(1440.0, 875.0));
+            let r = flip_to_pixels(above, primary, 1.0).expect("a rect");
+            assert_eq!(r.min, egui::pos2(0.0, -875.0));
+            let empty = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+            assert_eq!(flip_to_pixels(empty, primary, 2.0), None);
+        }
     }
 }
 

@@ -69,6 +69,8 @@ pub enum HookCheck {
 
 /// What GlassBox's hook commands contain (`glassbox install` points them at `glassbox-hook`).
 const HOOK_MARKER: &str = "glassbox-hook";
+/// Largest Claude Code settings file the hooks check reads (it rereads on every focus).
+const MAX_CLAUDE_SETTINGS_BYTES: u64 = 1024 * 1024;
 /// The command that installs the hooks (and the MCP server).
 const INSTALL_CMD: &str = "glassbox install";
 /// The command that plays the scripted demo.
@@ -157,9 +159,11 @@ fn mentions_hook(v: &Value) -> bool {
     }
 }
 
-/// Reads a settings file (read-only); a missing or unreadable file is [`HookCheck::Unknown`].
+/// Reads a settings file (read-only); a missing or unreadable file, one that is not a regular
+/// file (a FIFO would block the read) or one over [`MAX_CLAUDE_SETTINGS_BYTES`] is
+/// [`HookCheck::Unknown`].
 fn hooks_in_file(path: Option<&Path>) -> HookCheck {
-    path.and_then(|p| std::fs::read_to_string(p).ok())
+    path.and_then(|p| crate::ingest::read_text_file_limited(p, MAX_CLAUDE_SETTINGS_BYTES))
         .map_or(HookCheck::Unknown, |text| hooks_in_settings(&text))
 }
 
@@ -1356,6 +1360,23 @@ mod tests {
             ipc_ok: true,
             ..OnboardingInputs::default()
         }
+    }
+
+    #[test]
+    fn hooks_file_read_is_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = r#"{"hooks": {"Stop": [{"hooks": [{"command": "glassbox-hook"}]}]}}"#;
+        let small = dir.path().join("settings.json");
+        std::fs::write(&small, settings).expect("write");
+        assert_eq!(hooks_in_file(Some(&small)), HookCheck::Installed);
+        // Padded past the cap: not read at all.
+        let big = dir.path().join("big.json");
+        let padding = " ".repeat(usize::try_from(MAX_CLAUDE_SETTINGS_BYTES).unwrap_or(0));
+        std::fs::write(&big, format!("{settings}{padding}")).expect("write");
+        assert_eq!(hooks_in_file(Some(&big)), HookCheck::Unknown);
+        // Not a regular file.
+        assert_eq!(hooks_in_file(Some(dir.path())), HookCheck::Unknown);
+        assert_eq!(hooks_in_file(None), HookCheck::Unknown);
     }
 
     #[test]

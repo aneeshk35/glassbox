@@ -654,6 +654,11 @@ fn settings_and_toasts_render() {
         h.step();
     }
     save(&mut h, "settings_desktop");
+    assert_eq!(
+        h.query_all_by_label("Dismiss").count(),
+        0,
+        "toasts wait behind the settings instead of covering them"
+    );
     for s in [
         Shape {
             name: "settings_small_360x260",
@@ -1036,6 +1041,38 @@ fn terminal_blocks_render() {
     save(&mut h, "terminal_blocks_hud_expanded");
 }
 
+/// Whether the app is idle: it wants no frame, or only the one wake for when the glance changes
+/// on its own (a finished turn fading to idle wakes the UI once then), give or take the real
+/// time since the frame.
+fn is_idle(h: &Harness<'static, GlassBoxApp>) -> bool {
+    let app = h.state();
+    match app.test_next_frame_in() {
+        None => true,
+        Some((after, crate::motion::Class::Afterglow)) => app
+            .test_glance_changes_at()
+            .and_then(|at| at.checked_sub(app.test_now_ms()))
+            .is_some_and(|due| after.abs_diff(Duration::from_millis(due)) < Duration::from_secs(1)),
+        Some(_) => false,
+    }
+}
+
+/// Runs the app's clock past the status bar's minute-long sparkline, then steps until the app is
+/// idle ([`is_idle`]), failing with `what` if it still wants frames once the live window has
+/// passed in real time too.
+fn settle_idle(h: &mut Harness<'static, GlassBoxApp>, what: &str) {
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
+    loop {
+        h.step();
+        if is_idle(h) {
+            break;
+        }
+        let pending = h.state().test_next_frame_in();
+        assert!(Instant::now() < deadline, "{what}: {pending:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// With no events nothing animates: the frame clock wants no frame and egui gets no repaint
 /// request, so an idle window costs ~0 CPU. Checked without a graphics device (so GPU-less CI
 /// runs it too) and, when there is one, with the 3D view.
@@ -1085,20 +1122,7 @@ fn assert_demo_goes_idle(mut h: Harness<'static, GlassBoxApp>) {
         h.state().test_pending_frame().is_some(),
         "the sparkline ticks while it holds events"
     );
-    h.state_mut().test_skip_time(Duration::from_secs(61));
-    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(1);
-    loop {
-        h.step();
-        let pending = h.state().test_pending_frame();
-        if pending.is_none() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "still wants frames after the live window: {pending:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    settle_idle(&mut h, "still wants frames after the live window");
 }
 
 /// An expanded plan whose step started an hour ago (Claude exited mid-step) neither spins nor
@@ -1134,20 +1158,7 @@ fn stale_expanded_plan_requests_no_frames() {
     wait_ingest(&mut h);
     h.get_by_role_and_label(egui::Role::Button, "Plan").click();
     // The status bar's events-per-second sparkline ticks for a minute after events arrive.
-    h.state_mut().test_skip_time(Duration::from_secs(61));
-    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
-    loop {
-        h.step();
-        let pending = h.state().test_pending_frame();
-        if pending.is_none() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "a stale plan keeps asking for frames: {pending:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    settle_idle(&mut h, "a stale plan keeps asking for frames");
     assert!(
         h.query_by_role_and_label(egui::Role::Button, "Write the parser")
             .is_some(),
@@ -1157,6 +1168,285 @@ fn stale_expanded_plan_requests_no_frames() {
         h.step();
         assert_eq!(h.state().test_pending_frame(), None);
     }
+}
+
+/// A turn whose tool call never ended (the terminal closed mid-command) stops spinning and
+/// ticking once the spin limit has passed: the pill, the HUD and the turn card go still, and the
+/// app asks for no frames, in the window and in HUD mode. Runs without a graphics device.
+#[test]
+fn lost_tool_end_stops_asking_for_frames() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let t0 = glassbox_core::now_ms().saturating_sub(3_600_000);
+    send_hook(
+        &h,
+        "lost-end",
+        "UserPromptSubmit",
+        json!({"prompt": "Build it"}),
+        t0,
+    );
+    send_call(
+        &h,
+        "lost-end",
+        "build",
+        ("Bash", json!({"command": "cargo build"})),
+        t0 + 10,
+        None,
+    );
+    wait_ingest(&mut h);
+    settle_idle(&mut h, "a lost tool end keeps asking for frames");
+    assert_eq!(
+        h.state().test_glance().shown_kind(),
+        glassbox_core::model::RunKind::Idle
+    );
+    enter_hud(&mut h);
+    for _ in 0..3 {
+        h.step();
+        assert!(is_idle(&h), "the HUD: {:?}", h.state().test_next_frame_in());
+    }
+}
+
+/// A finished turn fades to idle ten minutes after it ended, with nothing ticking until then:
+/// the app asks for that one frame, so the title, badge and pill do not keep saying "Done".
+/// Runs without a graphics device.
+#[test]
+fn done_turn_wakes_the_ui_when_it_fades() {
+    use glassbox_core::model::{DONE_FADES_AFTER_MS, RunKind};
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    // Ended five minutes ago: five minutes until it fades.
+    let end = glassbox_core::now_ms().saturating_sub(DONE_FADES_AFTER_MS / 2);
+    send_hook(
+        &h,
+        "fading",
+        "UserPromptSubmit",
+        json!({"prompt": "Read it"}),
+        end - 5_000,
+    );
+    send_call(
+        &h,
+        "fading",
+        "read",
+        ("Read", json!({"file_path": "src/lib.rs"})),
+        end - 4_000,
+        Some((100, None)),
+    );
+    send_hook(&h, "fading", "Stop", json!({}), end);
+    wait_ingest(&mut h);
+    settle_idle(&mut h, "a finished turn keeps asking for frames");
+    assert_eq!(h.state().test_glance().shown_kind(), RunKind::Done);
+    // The one wake left is when the turn fades (`is_idle` checked it against the app's clock).
+    assert_eq!(
+        h.state().test_glance_changes_at(),
+        Some(end + DONE_FADES_AFTER_MS)
+    );
+    let (after, class) = h
+        .state()
+        .test_next_frame_in()
+        .expect("a wake when the turn fades");
+    assert_eq!(class, crate::motion::Class::Afterglow);
+    h.state_mut()
+        .test_skip_time(after + Duration::from_millis(500));
+    h.step();
+    assert_eq!(h.state().test_glance().shown_kind(), RunKind::Idle);
+    // The pill crossfades to "Listening" (simulated time), then nothing moves.
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(h.state().test_pending_frame(), None);
+}
+
+/// A session that never sends a turn end (here, events without a prompt) with a call left open
+/// past the spin limit (a request never answered) and a later finished call settles as done:
+/// the glance does not wait on a settle time already past, which asked for a frame every few
+/// dozen milliseconds until the spin limit. Runs without a graphics device.
+#[test]
+fn hung_call_does_not_keep_an_implicit_turn_finishing() {
+    use glassbox_core::model::{RunKind, SPIN_LIMIT_MS};
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let hung = glassbox_core::now_ms().saturating_sub(SPIN_LIMIT_MS + 60_000);
+    let query = || ("Read", json!({"file_path": "db/schema.sql"}));
+    send_call(&h, "hung-call", "hung", query(), hung, None);
+    send_call(
+        &h,
+        "hung-call",
+        "late",
+        query(),
+        hung + 9 * 60_000,
+        Some((100, None)),
+    );
+    wait_ingest(&mut h);
+    settle_idle(&mut h, "a hung call keeps asking for frames");
+    let g = h.state().test_glance();
+    assert_eq!((g.view.kind, g.settling), (RunKind::Done, false), "{g:?}");
+}
+
+/// Enter on the "Clear session…" menu item opens the "Clear the session?" dialog without also
+/// confirming it (egui leaves the Enter that activated the item unconsumed); the next Enter
+/// clears. Runs without a graphics device.
+#[test]
+fn enter_on_the_clear_item_only_opens_the_dialog() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    let before = h.state().test_event_count();
+    // Too big to keep a copy of: the clear asks first.
+    h.state_mut().test_set_undo_limit(0);
+    h.get_by_label("More").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label_contains("Clear session").focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(
+        h.state().test_clear_dialog_open(),
+        "Enter opened the dialog"
+    );
+    assert_eq!(h.state().test_event_count(), before, "and cleared nothing");
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_clear_dialog_open());
+    assert_eq!(h.state().test_event_count(), 0, "the next Enter clears");
+}
+
+/// A second clear while the first can be undone adds to it, and the one Undo left brings back
+/// both. The undo of a clear lives as long as its toast offers Undo: resting the pointer on the
+/// toast pauses both. Runs without a graphics device.
+#[test]
+fn undo_lasts_as_long_as_its_toast() {
+    use crate::actions::UiAction;
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    let before = h.state().test_event_count();
+    let ctx = h.ctx.clone();
+
+    // Clear, an event arrives, clear again: one toast, and its Undo brings back everything.
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    send_hook(
+        &h,
+        "late",
+        "UserPromptSubmit",
+        json!({"prompt": "One more thing"}),
+        glassbox_core::now_ms(),
+    );
+    wait_ingest(&mut h);
+    let late = h.state().test_event_count();
+    assert!(late > 0);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    // Toasts slide in on the wall clock.
+    std::thread::sleep(crate::motion::BASE + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(
+        h.query_all_by_label("Undo").count(),
+        1,
+        "the older toast went"
+    );
+    h.get_by_label("Undo").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    let all = before + late;
+    assert_eq!(h.state().test_event_count(), all, "both clears undone");
+
+    // Resting on the toast holds its Undo past the toast's own timer.
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    std::thread::sleep(crate::motion::BASE + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Undo").hover();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut()
+        .test_skip_time(crate::motion::NOTICE_TTL + Duration::from_secs(5));
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Undo").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_event_count(), all, "undo restores it all");
+
+    // A clear confirmed in the dialog (too big to keep beside the copy) is final: the older
+    // toast's Undo goes with that copy rather than answering "nothing to undo".
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    h.state_mut().test_set_undo_limit(1);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    assert!(h.state().test_clear_dialog_open());
+    h.state_mut().test_apply(&ctx, UiAction::ConfirmClear);
+    std::thread::sleep(crate::motion::FAST + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.query_by_label("Undo").is_none(), "no Undo left to offer");
+
+    // A toast paused while the window shows no toasts (resting on it, then HUD mode) keeps the
+    // copy for at most a minute: then both go.
+    h.state_mut().test_set_undo_limit(usize::MAX);
+    send_hook(
+        &h,
+        "late",
+        "UserPromptSubmit",
+        json!({"prompt": "And another"}),
+        glassbox_core::now_ms(),
+    );
+    wait_ingest(&mut h);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    std::thread::sleep(crate::motion::BASE + Duration::from_millis(60));
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Undo").hover();
+    for _ in 0..3 {
+        h.step();
+    }
+    enter_hud(&mut h);
+    h.state_mut().test_skip_time(Duration::from_secs(61));
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut().test_apply(&ctx, UiAction::UndoClear);
+    assert_eq!(h.state().test_event_count(), 0, "the copy went");
+}
+
+/// A HUD entered before the work area of the window's monitor was known (at start-up) was left in
+/// place for want of it; it docks again once the work area is known. One dropped later stays.
+/// Runs without a graphics device.
+#[test]
+fn hud_docks_once_the_work_area_is_known() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    h.state_mut().test_set_hud(true);
+    for _ in 0..4 {
+        h.step();
+    }
+    h.state_mut().test_set_hud_free(true);
+    let area = egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), vec2(1920.0, 1040.0));
+    h.state_mut().test_note_work_area(Some(area));
+    assert!(!h.state().test_hud_free(), "docks on the known monitor");
+    h.state_mut().test_set_hud_free(true);
+    h.state_mut().test_note_work_area(Some(area));
+    assert!(h.state().test_hud_free(), "a HUD dropped later stays");
 }
 
 /// The UI zoom setting is applied and a zoomed desktop window renders.
@@ -2621,20 +2911,7 @@ fn cost_meter_without_recent_spend_requests_no_frames() {
         "the meter shows the total"
     );
     // The status bar's events-per-second sparkline ticks for a minute after events arrive.
-    h.state_mut().test_skip_time(Duration::from_secs(61));
-    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
-    loop {
-        h.step();
-        let pending = h.state().test_pending_frame();
-        if pending.is_none() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "old spend keeps asking for frames: {pending:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    settle_idle(&mut h, "old spend keeps asking for frames");
     for _ in 0..3 {
         h.step();
         assert_eq!(h.state().test_pending_frame(), None);
@@ -3003,20 +3280,7 @@ fn live_code_renders() {
 
     // Then nothing asks for frames: once the live window (the status bar's sparkline) has
     // passed, the app, the code panel's pinned ghost rows included, is idle.
-    h.state_mut().test_skip_time(Duration::from_secs(61));
-    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(1);
-    loop {
-        h.step();
-        let pending = h.state().test_pending_frame();
-        if pending.is_none() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "still wants frames after the demo: {pending:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    settle_idle(&mut h, "still wants frames after the demo");
 }
 
 /// The timeline tells a scripted session's story: tool starts coloured by family, a diamond per
@@ -3194,6 +3458,12 @@ fn timeline_tells_the_story() {
         "paused"
     );
     save(&mut h, "timeline_replay_desktop_1440x900");
+
+    // The HUD has no timeline to show the replay or leave it: it shows (and stays) live.
+    enter_hud(&mut h);
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, &SHAPES[4]);
+    assert!(live(&h), "the HUD left the replay");
 }
 
 /// A three-minute build and a test run still going after two and a half quiet minutes keep their
@@ -3877,20 +4147,7 @@ fn scene_stage_captions_the_city_build() {
     let wakes = crate::scene_panel::test_stage_wakes(&h.ctx);
     assert!(wakes.is_empty(), "the stage still wants frames: {wakes:?}");
     save(&mut h, "scene_caption_expired_desktop_1440x900");
-    h.state_mut().test_skip_time(Duration::from_secs(61));
-    let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
-    loop {
-        h.step();
-        let pending = h.state().test_pending_frame();
-        if pending.is_none() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "still wants frames after the build: {pending:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    settle_idle(&mut h, "still wants frames after the build");
 
     // HUD tiers draw no 3D view and no stage.
     enter_hud(&mut h);

@@ -14,7 +14,7 @@ use std::time::Duration;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, CornerRadius, CursorIcon, FontId, Galley, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::event::{Level, SessionKey};
-use glassbox_core::model::Model;
+use glassbox_core::model::{FileState, Model, Session};
 use glassbox_core::normalize::truncate_chars;
 
 use crate::actions::UiAction;
@@ -150,11 +150,7 @@ impl Vitals {
     /// the ones that session's tool calls changed.
     fn of(model: &Model, filter: Option<&SessionKey>) -> Vitals {
         let mut v = Vitals::default();
-        let session = match filter {
-            Some(k) => model.sessions().get(k),
-            None => model.active_session(),
-        };
-        let Some(s) = session else {
+        let Some(s) = shown_session(model, filter) else {
             return v;
         };
         v.started_ms = Some(s.started_ms);
@@ -171,21 +167,40 @@ impl Vitals {
             .rev()
             .find(|t| t.session == s.key && t.ok == Some(false))
             .map(|t| t.id.clone());
-        let keys: HashSet<&str> = model
-            .tool_calls()
-            .iter()
-            .filter(|t| t.session == s.key && t.diffstat.is_some())
-            .filter_map(|t| t.target_key.as_deref())
-            .collect();
-        for f in keys.into_iter().filter_map(|key| model.files().get(key)) {
-            if f.total_added > 0 || f.total_removed > 0 {
-                v.files += 1;
-                v.added = v.added.saturating_add(f.total_added);
-                v.removed = v.removed.saturating_add(f.total_removed);
-            }
+        for f in changed_files(model, &s.key) {
+            v.files += 1;
+            v.added = v.added.saturating_add(f.total_added);
+            v.removed = v.removed.saturating_add(f.total_removed);
         }
         v
     }
+}
+
+/// The session the vitals describe: the filtered one, else the most recently active one. The
+/// header's files stat counts the same one.
+pub fn shown_session<'m>(model: &'m Model, filter: Option<&SessionKey>) -> Option<&'m Session> {
+    match filter {
+        Some(k) => model.sessions().get(k),
+        None => model.active_session(),
+    }
+}
+
+/// The files whose lines the tool calls of `session` changed (a file only shown or read, or
+/// changed and changed back, does not count). The status bar and the header count files this
+/// way.
+pub fn changed_files<'m>(
+    model: &'m Model,
+    session: &SessionKey,
+) -> impl Iterator<Item = &'m FileState> {
+    let keys: HashSet<&str> = model
+        .tool_calls()
+        .iter()
+        .filter(|t| t.diffstat.is_some() && t.session == *session)
+        .filter_map(|t| t.target_key.as_deref())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| model.files().get(key))
+        .filter(|f| f.total_added > 0 || f.total_removed > 0)
 }
 
 /// One item on the right of the bar, in priority order.

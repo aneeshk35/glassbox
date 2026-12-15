@@ -1512,6 +1512,8 @@ dependencies = [
  "global-hotkey",
  "log",
  "memory-stats",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "raw-window-handle",
  "serde",
  "serde_json",

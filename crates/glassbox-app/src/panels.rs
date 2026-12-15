@@ -925,7 +925,7 @@ pub fn terminal_ui(
     crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
     let clock = TermClock {
         now_ms: if replaying {
-            model.events().back().map_or(fx.now_ms, |e| e.ts_ms)
+            model.ts_span().map_or(fx.now_ms, |(_, last)| last)
         } else {
             fx.now_ms
         },
@@ -1328,6 +1328,9 @@ const GAP_COMPRESS_MS: u64 = 20_000;
 const BREAK_W: f32 = 6.0;
 /// Clear track either side of a break, so the chapter that usually follows a pause stays legible.
 const BREAK_PAD: f32 = 3.0;
+/// Idle gaps closer than this (a lone event between two pauses) collapse into one break, with the
+/// event drawn on it: two breaks would sit flush, the event lost between them.
+const GAP_JOIN_MS: u64 = 1_000;
 /// Density bars are scaled against at least this many tool starts per bucket, so a lone call is
 /// about half height and bursts stand out.
 const PEAK_FLOOR: u32 = 4;
@@ -1412,7 +1415,8 @@ fn uncovered(a: u64, b: u64, busy: &[(u64, u64)]) -> Vec<(u64, u64)> {
 impl TimeMap {
     /// The map of a `width` track over the events at `timestamps` (any order). Gaps overlapping
     /// an `active` (start, end) interval, a tool call that was running, stay linear where the
-    /// call ran. When gaps are too many to all fit as breaks, only the longest collapse.
+    /// call ran. Gaps under [`GAP_JOIN_MS`] apart join. When gaps are too many to all fit as
+    /// breaks, only the longest collapse.
     pub fn new(mut timestamps: Vec<u64>, active: &[(u64, u64)], width: f32) -> TimeMap {
         timestamps.sort_unstable();
         timestamps.dedup();
@@ -1438,12 +1442,18 @@ impl TimeMap {
                 _ => merged.push((a, b)),
             }
         }
-        let mut gaps: Vec<(u64, u64)> = timestamps
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in timestamps
             .windows(2)
             .filter(|w| w[1] - w[0] > GAP_COMPRESS_MS)
             .flat_map(|w| uncovered(w[0], w[1], &merged))
             .filter(|(a, b)| b - a > GAP_COMPRESS_MS)
-            .collect();
+        {
+            match gaps.last_mut() {
+                Some(last) if a.saturating_sub(last.1) < GAP_JOIN_MS => last.1 = b,
+                _ => gaps.push((a, b)),
+            }
+        }
         let slot = BREAK_W + 2.0 * BREAK_PAD;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let max_breaks = (width * 0.4 / slot) as usize;
@@ -2266,6 +2276,9 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
     action
 }
 
+/// The earliest and latest event time, `None` without events.
+type TimeSpan = Option<(u64, u64)>;
+
 /// Timeline state: live, or replaying up to a sequence number.
 #[derive(Default)]
 pub struct Timeline {
@@ -2283,9 +2296,25 @@ pub struct Timeline {
     /// only grows while the strip keeps its width, so the track never rescales under the
     /// pointer as the label changes.
     label_slot: Option<(u32, f32)>,
+    /// The model's [`Model::ts_span`], and the (first, last) seq it was taken at.
+    span: Option<((u64, u64), TimeSpan)>,
 }
 
 impl Timeline {
+    /// The earliest and latest event time of `model` (as the track spans them), rescanned only
+    /// when events arrive or leave.
+    fn span(&mut self, model: &Model) -> TimeSpan {
+        let key = (model.first_seq(), model.last_seq());
+        match self.span {
+            Some((k, span)) if k == key => span,
+            _ => {
+                let span = model.ts_span();
+                self.span = Some((key, span));
+                span
+            }
+        }
+    }
+
     /// Leaves replay mode.
     pub fn go_live(&mut self) {
         self.replay_seq = None;
@@ -2491,11 +2520,11 @@ impl Timeline {
 
         // Right label: the session's span, events and cost live; the playhead's distance from
         // the newest event in a replay.
-        let events = model.events();
-        let (t0, t1) = match (events.front(), events.back()) {
-            (Some(a), Some(b)) => (a.ts_ms, b.ts_ms.max(live_end.unwrap_or(0)).max(a.ts_ms + 1)),
-            _ => (0, 1),
+        let (t0, t1) = match self.span(model) {
+            Some((a, b)) => (a, b.max(live_end.unwrap_or(0)).max(a + 1)),
+            None => (0, 1),
         };
+        let events = model.events();
         let head_ts = match self.replay_seq {
             Some(seq) => events
                 .iter()
@@ -2970,10 +2999,19 @@ mod tests {
         assert!(lin.breaks().is_empty() && (lin.x_of(5_000) - 50.0).abs() < 1e-3);
         assert_eq!(TimeMap::new(Vec::new(), &[], 100.0).span(), (0, 1));
         // More gaps than fit as breaks: only the longest collapse.
-        let many: Vec<u64> = (0..100u64).map(|i| i * 30_000 + i * i).collect();
+        let many: Vec<u64> = (0..100u64)
+            .flat_map(|i| [i * 32_000 + i * i, i * 32_000 + i * i + 2_000])
+            .collect();
         let narrow = TimeMap::new(many, &[], 120.0);
         assert_eq!(narrow.breaks().len(), 4);
         assert!((narrow.width() - 120.0).abs() < 1e-3);
+        // A lone event between two pauses: one break, the event on it.
+        let lone = TimeMap::new(vec![0, 5_000, 60_000, 120_000, 125_000], &[], 512.0);
+        assert_eq!(lone.breaks().len(), 1);
+        assert_eq!(lone.gap_at(lone.breaks()[0].0), Some((5_000, 120_000)));
+        let (a, b) = lone.breaks()[0];
+        let x = lone.x_of(60_000);
+        assert!(a - BREAK_PAD <= x && x <= b + BREAK_PAD, "{x} on {a}..{b}");
 
         // A call running through the pause keeps it linear; one covering only part of it leaves
         // the rest to collapse when that is still over 20 s.
@@ -3061,6 +3099,20 @@ mod tests {
         let lost = 1_000 + crate::activity::SPIN_LIMIT_MS;
         assert_eq!(draw_timeline(&mut t, &m, lost).0, None);
         assert_eq!(draw_timeline(&mut t, &m, lost + 3_600_000).0, None);
+    }
+
+    #[test]
+    fn label_spans_events_that_arrived_late() {
+        let mut m = Model::new(100);
+        m.push(tool_start(60_000, "a", "Bash"));
+        m.push(tool_start(61_000, "b", "Bash"));
+        // Stamped a minute earlier, it arrives last (as usage reports do).
+        m.push(tool_start(1_000, "c", "Read"));
+        let mut t = Timeline::default();
+        assert_eq!(t.span(&m), Some((1_000, 61_000)));
+        m.push(tool_start(90_000, "d", "Read"));
+        assert_eq!(t.span(&m), Some((1_000, 90_000)), "new events rescan");
+        assert_eq!(t.span(&Model::new(100)), None);
     }
 
     #[test]

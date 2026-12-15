@@ -18,7 +18,9 @@ use glassbox_core::event::{Level, Origin, SessionKey};
 use glassbox_core::ipc::{IpcServer, ServerStats};
 use glassbox_core::layout::{self, LayoutInput, Orientation, PanelId};
 use glassbox_core::loopwatch::{LoopKind, ProblemIndex, Thresholds};
-use glassbox_core::model::{DEFAULT_CAPACITY, Model, RunKind};
+use glassbox_core::model::{
+    DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind,
+};
 use glassbox_core::normalize::truncate_chars;
 use glassbox_viewport::Viewport;
 
@@ -55,9 +57,13 @@ const ZOOM_HINT_WIDTH: f32 = 2800.0;
 const ZOOM_HINT_SCALE: f32 = 1.25;
 /// One keyboard zoom step.
 const ZOOM_STEP: f32 = 0.1;
-/// How long a clear can be undone: as long as its toast (and the toast's Undo button) shows,
-/// plus a moment so the button never outlives the copy.
+/// How long a clear can be undone at least: as long as its toast's own timer, plus a moment so
+/// the button never outlives the copy. A toast held on screen (hovered, or waiting behind "+N
+/// more" or a dialog) keeps the copy until it goes, for up to [`UNDO_CLEAR_MAX_FOR`].
 const UNDO_CLEAR_FOR: Duration = motion::NOTICE_TTL.saturating_add(Duration::from_millis(250));
+/// How long a clear can be undone at most: a toast whose timer stays paused (waiting while the
+/// window shows no toasts, as in HUD mode) then goes with the copy, which can be large.
+const UNDO_CLEAR_MAX_FOR: Duration = Duration::from_secs(60);
 /// Largest model (event log plus file contents) a clear keeps a copy of for undo; clearing a
 /// bigger one asks first instead.
 const UNDO_CLEAR_MAX_BYTES: usize = 24 * 1024 * 1024;
@@ -201,7 +207,8 @@ impl FrameStats {
     }
 }
 
-/// What a clear removed, kept for [`UNDO_CLEAR_FOR`]: the events and the view onto them.
+/// What a clear removed, kept for [`UNDO_CLEAR_FOR`] and while its toast offers Undo (up to
+/// [`UNDO_CLEAR_MAX_FOR`]): the events and the view onto them.
 struct ClearUndo {
     model: Box<Model>,
     session_filter: Option<SessionKey>,
@@ -320,6 +327,9 @@ pub struct GlassBoxApp {
     undo_limit: usize,
     /// The "clear everything?" dialog is open.
     clear_confirm: bool,
+    /// egui pass in which the dialog opened: an Enter of that pass (one that activated the
+    /// menu item or button that opened it) does not confirm it.
+    clear_opened_pass: u64,
     /// Onboarding drew last frame (it keeps drawing while it fades out).
     onboarding_live: bool,
     /// Test hook: how far the app's clock runs ahead of the real one.
@@ -482,6 +492,7 @@ impl GlassBoxApp {
             undo: None,
             undo_limit: UNDO_CLEAR_MAX_BYTES,
             clear_confirm: false,
+            clear_opened_pass: 0,
             onboarding_live: false,
             #[cfg(test)]
             test_skew: Duration::ZERO,
@@ -538,7 +549,9 @@ impl GlassBoxApp {
             self.hud_notice = Some((text.clone(), level));
             self.hud_notice_seen = false;
         }
-        self.toasts.push(text, level, action);
+        // On the app's clock, which the toasts' timers and the undo of a clear are checked on.
+        let (now, _) = self.now();
+        self.toasts.push_at(now, text, level, action);
     }
 
     fn mark_settings_dirty(&mut self) {
@@ -913,23 +926,43 @@ impl GlassBoxApp {
         }
     }
 
+    /// Opens the "clear everything?" dialog.
+    fn ask_clear(&mut self, ctx: &egui::Context) {
+        self.clear_confirm = true;
+        self.clear_opened_pass = ctx.cumulative_pass_nr();
+    }
+
     /// Clear button: clears at once with a few seconds to undo, or (for a model too big to
-    /// keep a copy of) asks first.
-    fn request_clear(&mut self) {
-        let file_bytes: usize = self.model.files().values().map(|f| f.content.len()).sum();
-        if self.model.retained_bytes().saturating_add(file_bytes) > self.undo_limit {
-            self.clear_confirm = true;
+    /// keep a copy of) asks first. A clear while the previous one can still be undone adds to it:
+    /// the new toast's Undo brings back both, and the older toast goes.
+    fn request_clear(&mut self, ctx: &egui::Context) {
+        let kept = self.undo.as_ref().map_or(0, |u| clear_bytes(&u.model));
+        if clear_bytes(&self.model).saturating_add(kept) > self.undo_limit {
+            self.ask_clear(ctx);
             return;
         }
-        let n = self.model.events().len();
-        self.undo = Some(ClearUndo {
-            model: Box::new(self.model.clone()),
-            session_filter: self.session_filter.clone(),
-            selected: self.selected.clone(),
-            files_selected: self.files_selected.clone(),
-            at: Instant::now(),
-        });
+        let (now, _) = self.now();
+        let undo = match self.undo.take() {
+            Some(mut u) => {
+                replay_onto(&mut u.model, self.model.events());
+                u.session_filter = self.session_filter.take().or(u.session_filter);
+                u.selected = self.selected.take().or(u.selected);
+                u.files_selected = self.files_selected.take().or(u.files_selected);
+                u.at = now;
+                u
+            }
+            None => ClearUndo {
+                model: Box::new(self.model.clone()),
+                session_filter: self.session_filter.clone(),
+                selected: self.selected.clone(),
+                files_selected: self.files_selected.clone(),
+                at: now,
+            },
+        };
+        let n = undo.model.events().len();
+        self.undo = Some(undo);
         self.reset();
+        self.toasts.dismiss_offering(&NoticeAction::UndoClear, now);
         let text = match n {
             1 => "Cleared 1 event".to_string(),
             n => format!("Cleared {n} events"),
@@ -937,24 +970,37 @@ impl GlassBoxApp {
         self.notice(text, Level::Info, Some(NoticeAction::UndoClear));
     }
 
+    /// A confirmed clear (of a model too big to keep a copy of): it cannot be undone, and neither
+    /// can an earlier clear any more, so a toast still offering that Undo goes too.
+    fn confirm_clear(&mut self) {
+        self.clear_confirm = false;
+        self.undo = None;
+        self.reset();
+        let (now, _) = self.now();
+        self.toasts.dismiss_offering(&NoticeAction::UndoClear, now);
+    }
+
     /// Brings back what the last clear removed, with the session filter and selections; events
-    /// that arrived since are kept, and so is anything picked since.
+    /// that arrived since are kept, and so is anything picked since. Loops dismissed before stay
+    /// dismissed, and files already shown do not type out again.
     fn undo_clear(&mut self) {
         let Some(undo) = self.undo.take() else {
             self.notice("nothing to undo", Level::Info, None);
             return;
         };
-        let newer: Vec<_> = self.model.events().iter().cloned().collect();
-        self.model = *undo.model;
-        for e in newer {
-            self.model.push(e);
-        }
+        let mut model = undo.model;
+        replay_onto(&mut model, self.model.events());
+        self.model = *model;
         self.replay_cache = None;
         self.session_filter = self.session_filter.take().or(undo.session_filter);
         self.selected = self.selected.take().or(undo.selected);
         self.files_selected = self.files_selected.take().or(undo.files_selected);
         if let Some(p) = &self.files_selected {
             self.code.focus(p);
+        }
+        self.code.mark_seen(self.model.last_seq());
+        for key in &self.dismissed_loops {
+            self.activity.dismiss_loop(*key);
         }
     }
 
@@ -988,7 +1034,10 @@ impl GlassBoxApp {
                     .font(theme::caption())
                     .color(theme::FAINT),
             );
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Not the Enter that activated what opened the dialog (egui leaves it unconsumed).
+            if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && ui.ctx().cumulative_pass_nr() > self.clear_opened_pass
+            {
                 confirm = true;
             }
             ui.add_space(10.0);
@@ -1009,9 +1058,7 @@ impl GlassBoxApp {
             });
         });
         if confirm {
-            self.clear_confirm = false;
-            self.undo = None;
-            self.reset();
+            self.confirm_clear();
         } else if cancel || modal.should_close() {
             self.clear_confirm = false;
         }
@@ -1050,7 +1097,7 @@ impl GlassBoxApp {
     /// matters most. `frame` is `None` in tests.
     fn update_live_state(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         let now = self.clock.now();
-        let now_ms = glassbox_core::now_ms();
+        let (_, now_ms) = self.now();
         self.problems.update(
             &self.model,
             self.session_filter.as_ref(),
@@ -1058,6 +1105,13 @@ impl GlassBoxApp {
         );
         self.alert_loops();
         self.glance = glance::build(&self.model, self.session_filter.as_ref(), now_ms);
+        // A time already past changes nothing (asking for it would wake every frame).
+        if let Some(at) = self.glance_changes_at().filter(|&at| at > now_ms) {
+            // Nothing ticks until then: wake once, so the title, badge and pill follow.
+            let left = at.saturating_sub(now_ms).saturating_add(1);
+            self.clock
+                .want(now + Duration::from_millis(left), Class::Afterglow);
+        }
         if let Some(title) = self.title.update(&self.glance) {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
@@ -1069,6 +1123,21 @@ impl GlassBoxApp {
             .step(&self.glance, now_ms, focused, &self.settings);
         self.apply_ladder(ctx, &out, now, now_ms);
         self.glow = out.glow;
+    }
+
+    /// When (Unix ms) the glance changes on its own with no event and no timer: a done or error
+    /// state fades to idle, and a settling implicit turn reads as done.
+    fn glance_changes_at(&self) -> Option<u64> {
+        let v = &self.glance.view;
+        match v.kind {
+            RunKind::Done | RunKind::Error => Some(v.since_ms.saturating_add(DONE_FADES_AFTER_MS)),
+            RunKind::Working if self.glance.settling => self
+                .model
+                .sessions()
+                .get(&v.session)
+                .map(|s| s.last_ms.saturating_add(IMPLICIT_SETTLE_MS)),
+            _ => None,
+        }
     }
 
     /// Requests what the attention ladder asks for: a taskbar flash, the sound, its next step.
@@ -1244,7 +1313,7 @@ impl GlassBoxApp {
             HotkeyAction::Reset => {
                 // Clearing from anywhere always asks first, in front.
                 Self::focus_window(ctx);
-                self.clear_confirm = true;
+                self.ask_clear(ctx);
             }
         }
     }
@@ -1273,12 +1342,8 @@ impl GlassBoxApp {
                 self.code.focus(&p);
                 self.files_selected = Some(p);
             }
-            UiAction::RequestClear => self.request_clear(),
-            UiAction::ConfirmClear => {
-                self.clear_confirm = false;
-                self.undo = None;
-                self.reset();
-            }
+            UiAction::RequestClear => self.request_clear(ctx),
+            UiAction::ConfirmClear => self.confirm_clear(),
             UiAction::UndoClear => self.undo_clear(),
             UiAction::ToggleDnd => {
                 self.settings.dnd = !self.settings.dnd;
@@ -1401,26 +1466,45 @@ impl GlassBoxApp {
         }
         self.toasts.expire(now);
         if let Some(u) = &self.undo {
-            let until = u.at + UNDO_CLEAR_FOR;
-            if now >= until {
-                // The copy is dropped as soon as the undo window closes.
-                self.undo = None;
-            } else {
+            let (until, last) = (u.at + UNDO_CLEAR_FOR, u.at + UNDO_CLEAR_MAX_FOR);
+            if now < until {
                 self.clock.want(until, Class::Indicator);
+            } else if now >= last {
+                // A toast paused for long (no toasts drawn meanwhile) goes with the copy.
+                self.undo = None;
+                self.toasts.dismiss_offering(&NoticeAction::UndoClear, now);
+            } else if self.toasts.offers(&NoticeAction::UndoClear) {
+                self.clock.want(last, Class::Indicator);
+            } else {
+                // The copy is dropped once the undo window closed and no toast offers Undo any
+                // more (hovering the toast, or its wait behind "+N more", pauses its timer).
+                self.undo = None;
             }
+        }
+    }
+
+    /// Takes the work area of the window's monitor, in physical pixels (see
+    /// [`crate::window_alpha::work_area`]). The first one known re-docks a HUD entered before it
+    /// (at start-up), which was left in place for want of it.
+    fn note_work_area(&mut self, area: Option<Rect>) {
+        let first = self.work_area_px.is_none() && area.is_some();
+        self.work_area_px = area;
+        if first && self.hud && self.hud_drag.is_none() {
+            self.hud_free = false;
+            self.hud_geom_sent = None;
         }
     }
 
     /// Everything that runs whether or not the window is drawn (see [`eframe::App::logic`]).
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        // First: the hotkeys handled in `pump`, and the shortcuts and toolbar of this frame's
+        // `ui`, may enter HUD mode, which docks on this monitor.
+        if let Some(frame) = frame {
+            self.note_work_area(crate::window_alpha::work_area(frame));
+        }
         self.pump(ctx);
         self.update_live_state(ctx, frame);
         let (now, now_ms) = self.now();
-        if self.hud
-            && let Some(frame) = frame
-        {
-            self.work_area_px = crate::window_alpha::work_area(frame);
-        }
         let hovered = self.update_hud_pointer(ctx, now);
         self.sync_hud(ctx);
         self.update_hud_alpha(hovered, now_ms);
@@ -1676,6 +1760,21 @@ fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
     logical_width > ZOOM_HINT_WIDTH && ui_scale < ZOOM_HINT_SCALE
 }
 
+/// What keeping a copy of `model` for an undo costs: its events and its files' content.
+fn clear_bytes(model: &Model) -> usize {
+    let files: usize = model.files().values().map(|f| f.content.len()).sum();
+    model.retained_bytes().saturating_add(files)
+}
+
+/// Pushes `events` (already shown live) onto `model`. A preview they asked to open was opened
+/// then, so it is not opened again.
+fn replay_onto(model: &mut Model, events: &VecDeque<glassbox_core::event::Event>) {
+    for e in events {
+        model.push(e.clone());
+    }
+    let _ = model.take_open_request();
+}
+
 /// Working directory of the selected session (or the most recently active one).
 fn session_cwd(model: &Model, filter: Option<&SessionKey>) -> Option<String> {
     let session = match filter {
@@ -1810,6 +1909,11 @@ impl eframe::App for GlassBoxApp {
             pos2(full.max.x - margin, status_rect.min.y - margin),
         );
 
+        // The glanceable tiers have no timeline to show a replay or to leave it: they go live.
+        if !chrome {
+            self.timeline.go_live();
+            self.replay_cache = None;
+        }
         // Take the replay model out so panels can borrow it alongside `&mut self` views.
         let replay = self.replay_cache.take();
         let replay_seq = replay.as_ref().map(|(s, _)| *s);
@@ -1839,7 +1943,7 @@ impl eframe::App for GlassBoxApp {
             let view: &Model = replay.as_ref().map_or(&self.model, |(_, m)| m);
             let replay_glance = replay.as_ref().map(|(_, m)| {
                 // The replay's clock stands at its cursor: timers read as they did then.
-                let at = m.events().back().map_or(now_ms, |e| e.ts_ms);
+                let at = m.ts_span().map_or(now_ms, |(_, last)| last);
                 let mut g = glance::build(m, self.session_filter.as_ref(), at);
                 g.ticking = false;
                 g
@@ -2200,8 +2304,14 @@ impl eframe::App for GlassBoxApp {
                         let out = onboarding::run(ui, central, inputs, &mut fx);
                         self.onboarding_live = out.shown;
                     }
-                    let clicked = self.toasts.ui(ui, central, &mut fx);
-                    fx.actions.extend(clicked);
+                    if dialog {
+                        // Toasts would cover the dialog and take its clicks: they wait behind
+                        // it, timers paused, and slide in again once it closes.
+                        self.toasts.hold(fx.clock.now());
+                    } else {
+                        let clicked = self.toasts.ui(ui, central, &mut fx);
+                        fx.actions.extend(clicked);
+                    }
                 }
             }
             self.status.overlay(ui, full, self.stats.fps(), &fx);
@@ -2357,6 +2467,12 @@ impl GlassBoxApp {
         &self.settings
     }
 
+    /// Test hook: the work area of the window's monitor, as the platform would report it at the
+    /// start of a frame.
+    pub(crate) fn test_note_work_area(&mut self, area: Option<Rect>) {
+        self.note_work_area(area);
+    }
+
     /// Test hook: the HUD was dragged off its corner (it no longer docks).
     pub(crate) fn test_set_hud_free(&mut self, free: bool) {
         self.hud_free = free;
@@ -2395,6 +2511,25 @@ impl GlassBoxApp {
     /// Test hook: the animation frame wanted so far (`None`: the app is idle).
     pub(crate) fn test_pending_frame(&self) -> Option<(Instant, Class)> {
         self.clock.pending()
+    }
+
+    /// Test hook: how long after the start of the last frame the next wanted frame is, and what
+    /// wants it.
+    pub(crate) fn test_next_frame_in(&self) -> Option<(Duration, Class)> {
+        self.clock
+            .pending()
+            .map(|(at, class)| (at.saturating_duration_since(self.clock.now()), class))
+    }
+
+    /// Test hook: the app's wall clock now (Unix ms, skipped ahead as tests ask).
+    pub(crate) fn test_now_ms(&self) -> u64 {
+        self.now().1
+    }
+
+    /// Test hook: when (Unix ms) the glance changes on its own, the one wake an otherwise idle
+    /// app keeps (see [`Self::glance_changes_at`]).
+    pub(crate) fn test_glance_changes_at(&self) -> Option<u64> {
+        self.glance_changes_at()
     }
 
     /// Test hook: the UI zoom as handed to egui.

@@ -181,7 +181,7 @@ pub fn header_ui(
 
     // A replay's clock stands at its cursor, so the meter reads as it did then.
     let cost_now = if info.replaying {
-        view.events().back().map_or(info.now_ms, |e| e.ts_ms)
+        view.ts_span().map_or(info.now_ms, |(_, last)| last)
     } else {
         info.now_ms
     };
@@ -1442,10 +1442,19 @@ fn header_stats(
         theme::DIM,
         "Tool calls".into(),
     ));
+    // Counted as the status bar counts them, for the same session (with none selected, the
+    // most recently active one), so the two never disagree.
+    let files = crate::status::shown_session(view, f)
+        .map_or(0, |s| crate::status::changed_files(view, &s.key).count());
+    let tip = if f.is_some() {
+        "Files changed"
+    } else {
+        "Files changed in the latest session"
+    };
     stats.push((
-        format!("{} {}", icon::FILE_CODE, view.files().len()),
+        format!("{} {files}", icon::FILE_CODE),
         theme::DIM,
-        "Files changed".into(),
+        tip.into(),
     ));
     if agents > 0 {
         stats.push((
@@ -1919,6 +1928,52 @@ mod tests {
     }
 
     use glassbox_core::event::{Event, EventKind, Origin};
+
+    #[test]
+    fn files_stat_counts_what_the_shown_sessions_changed() {
+        let mut m = crate::status::tests::busy_model(1_000);
+        // Another session's file, written without a tool call (only shown).
+        m.push(Event::new(
+            9_000,
+            Origin::ClaudeCode,
+            SessionKey::new("other"),
+            EventKind::FileWrite {
+                path: "/w/shown.rs".into(),
+                content: "x\n".into(),
+                language: "rust".into(),
+                preview_root: None,
+            },
+        ));
+        assert_eq!(m.files().len(), 2);
+        let files = |m: &Model, f: Option<&SessionKey>| {
+            header_stats(m, f, 10_000)
+                .into_iter()
+                .find(|(_, _, tip)| tip.starts_with("Files changed"))
+                .map(|(text, _, _)| text)
+        };
+        let (one, none) = (
+            Some(format!("{} 1", icon::FILE_CODE)),
+            Some(format!("{} 0", icon::FILE_CODE)),
+        );
+        assert_eq!(files(&m, Some(&SessionKey::new("s"))), one);
+        assert_eq!(
+            files(&m, None),
+            one,
+            "the latest session, as on the status bar"
+        );
+        assert_eq!(files(&m, Some(&SessionKey::new("other"))), none);
+        // With nothing selected, the status bar describes the most recent session: so does the
+        // header, rather than adding up every session.
+        m.push(Event::new(
+            90_000,
+            Origin::ClaudeCode,
+            SessionKey::new("other"),
+            EventKind::UserPrompt {
+                text: "look".into(),
+            },
+        ));
+        assert_eq!(files(&m, None), none);
+    }
 
     fn usage_ev(ts_ms: u64, session: &str, cost_usd: f64, model: &str) -> Event {
         Event::new(
