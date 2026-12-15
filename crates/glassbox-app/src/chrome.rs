@@ -6,6 +6,7 @@
 //! Background tabs that changed since they were last shown carry a dot.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::layout::{PanelId, Slot};
@@ -15,6 +16,14 @@ use crate::theme;
 
 /// Shortest time an automatically chosen tab stays before following newer activity.
 pub const MIN_DWELL_MS: u64 = 1500;
+
+/// How long the active-tab underline takes to slide to a newly chosen tab (the BASE motion
+/// duration of the design system).
+const TAB_SLIDE_S: f64 = 0.18;
+
+/// How long a single-panel title's icon keeps its panel colour after the panel's data changed
+/// (the AFTERGLOW motion duration of the design system).
+pub const AFTERGLOW_MS: u64 = 1200;
 
 /// A cheap fingerprint of each panel's data, so changes can be noticed without diffing.
 pub fn signature(model: &Model, id: PanelId) -> u64 {
@@ -49,6 +58,8 @@ pub struct Tabs {
     user: HashMap<Vec<PanelId>, PanelId>,
     /// Automatic choice per slot and when it was made.
     auto: HashMap<Vec<PanelId>, (PanelId, u64)>,
+    /// Event clock at the latest [`Tabs::observe`].
+    now_ms: u64,
 }
 
 impl Tabs {
@@ -59,6 +70,7 @@ impl Tabs {
 
     /// Records the current signatures. Call once per frame before choosing tabs.
     pub fn observe(&mut self, model: &Model, now_ms: u64) {
+        self.now_ms = now_ms;
         for id in PanelId::ALL {
             let s = signature(model, id);
             match self.sig.get_mut(&id) {
@@ -78,6 +90,17 @@ impl Tabs {
 
     fn changed_at(&self, id: PanelId) -> u64 {
         self.sig.get(&id).map_or(0, |(_, t)| *t)
+    }
+
+    /// If `id` changed less than `window_ms` before the latest [`Tabs::observe`], the time left
+    /// in that window (ms). A panel's first sight is not a change.
+    pub fn changed_recently(&self, id: PanelId, window_ms: u64) -> Option<u64> {
+        let at = self.changed_at(id);
+        if at == 0 {
+            return None;
+        }
+        let age = self.now_ms.saturating_sub(at);
+        (age < window_ms).then(|| window_ms - age)
     }
 
     /// True if `id` changed since it was last shown.
@@ -153,7 +176,11 @@ pub fn slot_frame(
     opacity: f32,
 ) -> SlotChrome {
     let painter = ui.painter_at(rect);
-    theme::card(&painter, rect, opacity);
+    if ui.rect_contains_pointer(rect) || focus_inside(ui.ctx(), rect) {
+        theme::card_focused(&painter, rect, opacity);
+    } else {
+        theme::card(&painter, rect, opacity);
+    }
     let title_h = theme::TITLE_H.min(rect.height());
     let title = Rect::from_min_size(rect.min, vec2(rect.width(), title_h));
     let content = Rect::from_min_max(pos2(rect.min.x, title.max.y), rect.max);
@@ -171,19 +198,24 @@ pub fn slot_frame(
 
     let mut x = inner.min.x;
     if slot.panels.len() <= 1 {
+        let (icon_c, glow_left) = title_icon_color(tabs, active);
+        if let Some(ms) = glow_left {
+            // Repaint once when the glow ends so the icon settles without further input.
+            ui.ctx().request_repaint_after(Duration::from_millis(ms));
+        }
         let g = clip.text(
             pos2(x + 2.0, title.center().y),
             egui::Align2::LEFT_CENTER,
             theme::panel_icon(active),
             theme::icon_font(),
-            theme::panel_color(active),
+            icon_c,
         );
         let t = clip.text(
             g.right_center() + vec2(7.0, 0.0),
             egui::Align2::LEFT_CENTER,
             active.title(),
-            theme::title(),
-            theme::TEXT,
+            theme::label(),
+            theme::DIM,
         );
         x = t.max.x;
     } else {
@@ -194,6 +226,8 @@ pub fn slot_frame(
             .map(|p| tab_width(&clip, *p, true))
             .sum::<f32>();
         let labels = full_w <= inner.width() * 0.72;
+        // Horizontal extent of the active tab's underline, if the tab fits.
+        let mut underline = None;
         for p in &slot.panels {
             let w = tab_width(&clip, *p, labels);
             let r = Rect::from_min_size(pos2(x, title.min.y + 4.0), vec2(w, title_h - 8.0));
@@ -222,9 +256,9 @@ pub fn slot_frame(
             }
             let color = theme::panel_color(*p);
             let (icon_c, text_c) = if is_active {
-                (color, theme::TEXT)
+                (theme::DIM, theme::TEXT)
             } else {
-                (theme::FAINT, theme::DIM)
+                (theme::FAINT_DECOR, theme::FAINT)
             };
             let ig = clip.text(
                 pos2(r.min.x + 8.0, r.center().y),
@@ -238,18 +272,12 @@ pub fn slot_frame(
                     ig.right_center() + vec2(6.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     p.title(),
-                    theme::body(),
+                    theme::label(),
                     text_c,
                 );
             }
             if is_active {
-                clip.line_segment(
-                    [
-                        pos2(r.min.x + 6.0, title.max.y - 1.5),
-                        pos2(r.max.x - 6.0, title.max.y - 1.5),
-                    ],
-                    Stroke::new(2.0, color),
-                );
+                underline = Some((r.min.x + 6.0, r.max.x - 6.0));
             } else if tabs.unseen(*p) {
                 clip.circle_filled(ig.right_top() + vec2(1.0, 2.0), 3.0, color);
                 clip.circle_stroke(
@@ -263,6 +291,20 @@ pub fn slot_frame(
             }
             x = r.max.x + 2.0;
         }
+        // Slides between tabs; keyed per slot so each slot animates on its own. Positions are
+        // relative to the slot so moving or resizing the window never starts a slide.
+        let id = ui.scope_id().with(("slot_tab_underline", &slot.panels));
+        let target = underline.map(|(x0, x1)| [x0 - title.min.x, x1 - title.min.x]);
+        if let Some([x0, x1]) = underline_at(ui, id, active, target) {
+            let (x0, x1) = (title.min.x + x0, title.min.x + x1);
+            clip.line_segment(
+                [
+                    pos2(x0, title.max.y - 1.5),
+                    pos2(x1.max(x0), title.max.y - 1.5),
+                ],
+                Stroke::new(2.0, theme::ACCENT),
+            );
+        }
     }
     let bar = Rect::from_min_max(
         pos2((x + 10.0).min(inner.max.x), title.min.y),
@@ -275,10 +317,95 @@ pub fn slot_frame(
     }
 }
 
+/// True if the widget with keyboard focus lies in `rect`.
+fn focus_inside(ctx: &egui::Context, rect: Rect) -> bool {
+    ctx.memory(|m| m.focused())
+        .and_then(|id| ctx.read_response(id))
+        .is_some_and(|r| rect.contains(r.rect.center()))
+}
+
+/// Colour of a single-panel slot's title icon: the panel colour for [`AFTERGLOW_MS`] after its
+/// data changed, else decoration grey. Also returns how long the glow has left (ms).
+fn title_icon_color(tabs: &Tabs, id: PanelId) -> (Color32, Option<u64>) {
+    match tabs.changed_recently(id, AFTERGLOW_MS) {
+        Some(left) => (theme::panel_color(id), Some(left)),
+        None => (theme::FAINT_DECOR, None),
+    }
+}
+
+/// Slide state of a slot's active-tab underline (x extents relative to the slot).
+#[derive(Clone, Copy)]
+struct Underline {
+    active: PanelId,
+    from: [f32; 2],
+    to: [f32; 2],
+    /// `ctx` time the slide started (s).
+    start: f64,
+}
+
+impl Underline {
+    /// Position at `now` with ease-out-cubic over `dur` seconds.
+    fn at(&self, now: f64, dur: f64) -> [f32; 2] {
+        let t = if dur > 0.0 {
+            ((now - self.start) / dur).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // Display precision: f32 is plenty for a 0..=1 fraction.
+        #[allow(clippy::cast_possible_truncation)]
+        let e = (1.0 - (1.0 - t).powi(3)) as f32;
+        [0, 1].map(|i| self.from[i] + (self.to[i] - self.from[i]) * e)
+    }
+}
+
+/// Where the underline of slot `id` is drawn this frame, for the active tab at `target` (`None`
+/// when the tab is cut off). Slides only when the active tab changes; follows layout changes
+/// instantly, and snaps when Reduce Motion sets the animation time to zero.
+fn underline_at(
+    ui: &egui::Ui,
+    id: egui::Id,
+    active: PanelId,
+    target: Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    let ctx = ui.ctx();
+    let Some(target) = target else {
+        // Forget the position so the tab reappears in place rather than sliding in.
+        ctx.data_mut(|d| d.remove::<Underline>(id));
+        return None;
+    };
+    let dur = if ui.style().animation_time > 0.0 {
+        TAB_SLIDE_S
+    } else {
+        0.0
+    };
+    let now = ctx.input(|i| i.time);
+    let prev = ctx.data(|d| d.get_temp::<Underline>(id));
+    let state = match prev {
+        Some(p) if p.active == active => Underline { to: target, ..p },
+        Some(p) if dur > 0.0 => Underline {
+            active,
+            from: p.at(now, dur),
+            to: target,
+            start: now,
+        },
+        _ => Underline {
+            active,
+            from: target,
+            to: target,
+            start: now,
+        },
+    };
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    if now - state.start < dur {
+        ctx.request_repaint();
+    }
+    Some(state.at(now, dur))
+}
+
 fn tab_width(painter: &egui::Painter, p: PanelId, label: bool) -> f32 {
     if label {
         painter
-            .layout_no_wrap(p.title().to_owned(), theme::body(), Color32::WHITE)
+            .layout_no_wrap(p.title().to_owned(), theme::label(), Color32::WHITE)
             .size()
             .x
             + 16.0
@@ -306,4 +433,65 @@ pub fn bar_meta(ui: &egui::Ui, bar: Rect, right_x: f32, text: &str, color: Color
         color,
     );
     right_x - w - 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use glassbox_core::event::{Event, EventKind, Origin, SessionKey};
+
+    use super::*;
+
+    fn prompt(ts: u64) -> Event {
+        Event::new(
+            ts,
+            Origin::Demo,
+            SessionKey::new("s"),
+            EventKind::UserPrompt { text: "hi".into() },
+        )
+    }
+
+    /// The single-panel title icon depends on how long ago the panel changed, not on whether a
+    /// frame happened to land between the change and `mark_seen`.
+    #[test]
+    fn title_icon_glows_for_afterglow_then_settles() {
+        let mut model = Model::new(100);
+        let mut tabs = Tabs::default();
+        tabs.observe(&model, 10_000);
+        assert_eq!(
+            title_icon_color(&tabs, PanelId::Activity),
+            (theme::FAINT_DECOR, None)
+        );
+
+        model.push(prompt(10_000));
+        tabs.observe(&model, 10_100);
+        let first = title_icon_color(&tabs, PanelId::Activity);
+        tabs.mark_seen(PanelId::Activity);
+        tabs.observe(&model, 10_116);
+        let second = title_icon_color(&tabs, PanelId::Activity);
+        assert_eq!(first.0, theme::panel_color(PanelId::Activity));
+        assert_eq!(second.0, first.0, "same colour on the next frame");
+        assert_eq!(first.1, Some(AFTERGLOW_MS));
+        assert_eq!(second.1, Some(AFTERGLOW_MS - 16));
+
+        tabs.observe(&model, 10_100 + AFTERGLOW_MS);
+        assert_eq!(
+            title_icon_color(&tabs, PanelId::Activity),
+            (theme::FAINT_DECOR, None)
+        );
+    }
+
+    #[test]
+    fn underline_eases_out_and_snaps_without_motion() {
+        let u = Underline {
+            active: PanelId::Code,
+            from: [0.0, 10.0],
+            to: [100.0, 110.0],
+            start: 1.0,
+        };
+        assert_eq!(u.at(1.0, TAB_SLIDE_S), [0.0, 10.0]);
+        assert_eq!(u.at(1.0 + TAB_SLIDE_S, TAB_SLIDE_S), [100.0, 110.0]);
+        // Ease-out: past the halfway point in the first half of the time.
+        assert!(u.at(1.0 + TAB_SLIDE_S / 2.0, TAB_SLIDE_S)[0] > 80.0);
+        assert_eq!(u.at(1.0, 0.0), [100.0, 110.0]);
+    }
 }

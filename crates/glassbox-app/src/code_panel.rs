@@ -406,7 +406,7 @@ impl CodeView {
                     if marker.is_some() {
                         theme::DIM
                     } else {
-                        theme::FAINT.gamma_multiply(0.8)
+                        theme::FAINT_DECOR.gamma_multiply(0.8)
                     },
                 );
                 match marker {

@@ -456,9 +456,9 @@ impl Timeline {
             let (fg, bg, dot) = if live {
                 (theme::OK, theme::OK.gamma_multiply(0.14), theme::OK)
             } else if resp.hovered() {
-                (theme::TEXT, theme::SURFACE_3, theme::FAINT)
+                (theme::TEXT, theme::SURFACE_3, theme::FAINT_DECOR)
             } else {
-                (theme::DIM, theme::SURFACE_2, theme::FAINT)
+                (theme::DIM, theme::SURFACE_2, theme::FAINT_DECOR)
             };
             theme::pill(&painter, pos2(x, cy), text, fg, bg, Some(dot));
             // Soft pulse ring after the newest event arrived: a few cycles, then steady. Reduce
@@ -636,7 +636,7 @@ impl Timeline {
             let c = if bx <= head_x {
                 theme::ACCENT.gamma_multiply(0.75)
             } else {
-                theme::FAINT.gamma_multiply(0.5)
+                theme::FAINT_DECOR.gamma_multiply(0.5)
             };
             painter.rect_filled(r, CornerRadius::same(1), c);
         }
