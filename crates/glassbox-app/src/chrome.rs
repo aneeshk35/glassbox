@@ -205,7 +205,7 @@ pub fn slot_frame(
                 .with(("slot_tab", slot.panels.first().copied(), *p));
             let resp = ui.interact(r, id, Sense::click());
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::Button, true, *p == active, p.title())
+                egui::WidgetInfo::selected(egui::Role::Tab, true, *p == active, p.title())
             });
             let resp = if labels {
                 resp

@@ -342,7 +342,8 @@ fn tabs_and_menu_are_usable_when_small() {
         ("Files", "small_tab_files"),
         ("Code", "small_tab_code"),
     ] {
-        h.get_by_label(tab).click();
+        // By role: activity rows for Scene/Bash/... tool calls are buttons with the same label.
+        h.get_by_role_and_label(egui::Role::Tab, tab).click();
         for _ in 0..4 {
             h.step();
         }
@@ -424,6 +425,10 @@ fn survives_extreme_content() {
     require_gpu!();
     let data = tempfile::tempdir().expect("tempdir");
     let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    // The real app draws a box for a character no installed font has; machines without CJK or
+    // Arabic fonts (e.g. CI runners) must not fail this test on glyph coverage.
+    h.ctx
+        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
     let long_dir = format!(
         "C:\\Users\\someone\\{}\\プロジェクト\\تطبيق",
         "very_long_directory_name_".repeat(12)

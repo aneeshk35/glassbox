@@ -503,15 +503,14 @@ mod tests {
         let target = dotfiles.join("settings.json");
         fs::write(&target, "{\"keep\": true}").unwrap();
         let link = live.join("settings.json");
-        // A relative link, as GNU stow creates them.
-        if !try_symlink(Path::new("../dotfiles/settings.json"), &link) {
+        // A relative link, as GNU stow creates them. Built from components: Windows cannot follow
+        // a symlink whose target uses `/` separators.
+        let rel = Path::new("..").join("dotfiles").join("settings.json");
+        if !try_symlink(&rel, &link) {
             eprintln!("skipping: cannot create symlinks on this system");
             return;
         }
-        assert_eq!(
-            resolve_write_target(&link).unwrap(),
-            live.join("../dotfiles/settings.json")
-        );
+        assert_eq!(resolve_write_target(&link).unwrap(), live.join(&rel));
         let (o, ()) = edit_json_file(&link, false, |v| {
             v["x"] = json!(1);
             Ok(())
