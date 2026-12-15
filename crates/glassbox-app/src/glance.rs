@@ -751,7 +751,12 @@ pub fn paint_pill(
             let first = f.current.is_empty();
             f.previous = (!first).then(|| std::mem::take(&mut f.current));
             f.key = key;
-            f.at = now;
+            // The first headline appears at once; only a change crossfades.
+            f.at = if first {
+                now - CROSSFADE.as_secs_f64()
+            } else {
+                now
+            };
         }
         f.current.clone_from(text);
         f.clone()

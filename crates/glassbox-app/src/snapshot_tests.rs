@@ -3341,3 +3341,101 @@ fn alert_and_hud_settings_are_editable() {
     );
     assert!(!h.state().test_hud_free(), "picking a corner docks the HUD");
 }
+
+/// First run: the welcome card and its checklist take the empty window (IPC ticked) at every
+/// shape that fits it, smaller windows show only the checklist text, "Play the demo" copies its
+/// command and says so, and "I'll do it later" puts the panels back.
+#[test]
+fn onboarding_card_renders() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label_contains("GlassBox is listening: done")
+            .is_some(),
+        "IPC ticked"
+    );
+    assert!(h.query_by_label("Watch Claude work").is_some(), "the card");
+    assert!(h.query_by_label("Play the demo").is_some());
+    assert!(
+        h.query_by_label_contains("Claude Code hooks installed")
+            .is_some()
+    );
+    save(&mut h, "onboarding_desktop_1440x900");
+    for name in [
+        "side_strip_360x900",
+        "4k_hidpi_3840x2160_x2",
+        "small_800x500",
+        "wide_short_1600x360",
+        "tall_narrow_480x1000",
+        "min_window_360x260",
+        "minimal_120x80",
+        "micro_180x120",
+        "ticker_900x90",
+        "tiny_320x240",
+    ] {
+        resize(&mut h, shape(name));
+        save(&mut h, &format!("onboarding_{name}"));
+        let screen = h.ctx.content_rect();
+        for node in h.query_all_by_label_contains("GlassBox is listening") {
+            assert!(
+                screen.contains_rect(node.rect()),
+                "{name}: {:?}",
+                node.rect()
+            );
+        }
+    }
+    // Tiny: only the checklist text.
+    assert!(
+        h.query_by_label("Play the demo").is_none(),
+        "tiny shows only the checklist text"
+    );
+    assert!(h.query_by_label_contains("GlassBox is listening").is_some());
+
+    resize(&mut h, shape("desktop_1440x900"));
+    enter_hud(&mut h);
+    save(&mut h, "onboarding_hud_capsule");
+    hover_expand(&mut h);
+    save(&mut h, "onboarding_hud_expanded");
+    h.event(egui::Event::PointerGone);
+    h.state_mut().test_set_hud(false);
+    resize(&mut h, shape("desktop_1440x900"));
+
+    h.get_by_label("Play the demo").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label("Copied \u{b7} run it in a terminal")
+            .is_some(),
+        "the demo button says what it did"
+    );
+    save(&mut h, "onboarding_demo_copied");
+    h.get_by_label("I'll do it later").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("Watch Claude work").is_none(), "dismissed");
+    save(&mut h, "onboarding_dismissed");
+}
+
+/// The welcome card leaves as soon as the demo starts streaming.
+#[test]
+fn onboarding_card_leaves_when_the_demo_starts() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    h.step();
+    assert!(h.query_by_label("Watch Claude work").is_some());
+    play_demo(&mut h, Scenario::Code, 2);
+    assert!(
+        h.query_by_label("Watch Claude work").is_none(),
+        "the card is gone once the demo starts"
+    );
+    save(&mut h, "onboarding_after_demo");
+}
