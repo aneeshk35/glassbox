@@ -40,9 +40,26 @@ First public release.
   copy of the scene, which it replays when the app (re)appears.
 - **MCP stdio proxy** (`glassbox-proxy`): byte-exact pass-through that mirrors another MCP
   server's JSON-RPC traffic to the app.
-- **CLI** (`glassbox`): `install`, `uninstall`, `wrap`, `unwrap`, `list`, `doctor`, `demo` and
-  `launch`. Every config edit is backed up, written atomically, keeps key order and supports
+- **CLI** (`glassbox`): `install`, `uninstall`, `wrap`, `unwrap`, `list`, `doctor`, `demo`,
+  `replay` and `launch`. Every config edit is backed up, written atomically, keeps key order and supports
   `--dry-run`.
+- **`glassbox replay <PATH>`**: plays a recorded Claude Code transcript
+  (`~/.claude/projects/<project>/<session>.jsonl`) into the app as the hook events it would have
+  sent live (prompts, tool calls and results, failures, text, turn ends, subagents), with the
+  real pauses capped by `--max-gap` and scaled by `--speed` (0.1 to 50, clamped with a note);
+  `--dry-run` counts the events. It converts while it reads and sends, so memory does not grow
+  with the transcript: it holds one line (up to 32 MiB; longer lines, and lines of more than
+  256k JSON values, are salvaged rather than parsed), that line's steps, and the inputs of calls
+  still waiting for their result as JSON text within 64 MiB (measured peaks: 40 to 95 MB on
+  hostile synthetic transcripts). It sends at most about 1,000 events a second, and warns when it
+  had to hold back or sent more than the app's queue holds (8,192) within 30 seconds. Unknown, malformed and oversized lines never stop it. An ignored UI test
+  (`real_transcripts_replay`) replays transcripts named in `GLASSBOX_REPLAY_TRANSCRIPTS`.
+  The desktop app's first prompt (behind a `<system-reminder>` block), image-only prompts and
+  pasted content replay as prompts; local slash commands, synthetic "No response requested."
+  lines and `<tool_use_error>` markup do not show; results carry their recorded durations; a
+  transcript that ends mid-call leaves that turn open (and the dry run says so), though a
+  subagent's open call holds only its subagent; a subagent's own transcript ends its subagent and
+  turn; and replayed file changes come from the recording, never from the file as it is today.
 - **Redesigned interface**: bundled Inter and JetBrains Mono; a status pill that says what
   Claude is doing (working, needs you, done, error) and drives the window title and taskbar
   badge; an activity feed of turn cards that fold finished turns and group tool calls; an
@@ -53,6 +70,30 @@ First public release.
 - Installers for Windows (`install.ps1`), macOS and Linux (`install.sh`), a universal macOS
   `.dmg`, a Windows `.zip`, a Linux `.tar.gz`, Claude Desktop extensions (`.mcpb`) and a Claude
   Code plugin + marketplace.
+
+### Fixed
+
+- A turn that ends while a call is still open ends that call too ("no result"), so a finished
+  session stops spinning and asking for frames; calls that start right after a turn ended,
+  without a new prompt, reopen that turn so the feed keeps following them.
+- Feed rows stamped in the same millisecond go to the card of the prompt they followed, and
+  equal-length replies of one millisecond no longer share a layout (no doubled reply cards);
+  `glassbox replay` stamps events at least a millisecond apart.
+- The live edge never targets past the end of the feed (it asked for a frame every frame).
+- The inspector of a call its turn ended reads "No result" instead of a running timer that asked
+  for a frame every frame; every "is this call running" check now goes through one rule.
+- A failed or denied `Write` / `Edit` takes back the change it showed when it started when no
+  re-read of the file follows (replays, or with file reading off), instead of staying shown as
+  applied. Only a change that is still the file's latest is taken back: when parallel edits of
+  one file run at once and an earlier one fails after a later one changed the file, the failed
+  change stays shown.
+- Tool rows keep the file name of paths with spaces (`…/dir/file.ext`), the host and last segment
+  of URLs, and the tool name of MCP tools (UUID connector names shortened to 8 characters);
+  `cd <dir> &&` prefixes give way to the command; Skill, ToolSearch, TaskStop, SendUserFile,
+  AskUserQuestion, Artifact, SendMessage and Workflow rows say what they did.
+- Failure reasons show a traceback's exception and a missing command rather than a bare number;
+  revert loops read "an edit undid an earlier one" or "reverted N×", and counts read "once" /
+  "2 times"; the terminal header says "latest 200 of N" once older commands were let go.
 
 ### Known limitations
 

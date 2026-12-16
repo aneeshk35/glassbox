@@ -17,7 +17,6 @@ use glassbox_core::model::{Model, PlanStatus, RunKind, RunState, RunStateView, S
 use glassbox_core::normalize::truncate_chars;
 use serde_json::Value;
 
-use crate::activity::SPIN_LIMIT_MS;
 use crate::motion::{self, Class, FrameCtx};
 use crate::theme::{self, StateGlyph};
 
@@ -201,8 +200,8 @@ impl Glance {
 /// True when `v` is an implicit turn (MCP clients and proxied servers never say when they are
 /// done) that is still Working with nothing running: it only waits for the model to settle it.
 /// Agrees with the model, which settles it [`glassbox_core::model::IMPLICIT_SETTLE_MS`] after
-/// its last event: a call open for [`SPIN_LIMIT_MS`] or more (its end was probably lost) does
-/// not hold it up.
+/// its last event: a call open for [`crate::activity::SPIN_LIMIT_MS`] or more (its end was
+/// probably lost) does not hold it up.
 pub fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
     v.kind == RunKind::Working
         && view
@@ -232,8 +231,9 @@ fn pick_unsettled(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Opt
         .map(|(v, _)| v)
 }
 
-/// The newest running tool call of `session` (calls whose end was probably lost stop counting
-/// after [`SPIN_LIMIT_MS`]), and how many subagents run in it.
+/// The newest running tool call of `session` ([`ToolCall::is_running`]: calls whose end was
+/// probably lost stop counting after [`crate::activity::SPIN_LIMIT_MS`]), and how many subagents
+/// run in it.
 fn running_tool<'m>(
     view: &'m Model,
     session: &SessionKey,
@@ -242,11 +242,7 @@ fn running_tool<'m>(
     let mut newest = None;
     let mut agents = 0;
     for t in view.tool_calls().iter().rev().take(RUNNING_SEARCH) {
-        if t.session != *session
-            || t.ok.is_some()
-            || t.ended_ms.is_some()
-            || now_ms.saturating_sub(t.started_ms) >= SPIN_LIMIT_MS
-        {
+        if t.session != *session || !t.is_running(now_ms) {
             continue;
         }
         newest.get_or_insert(t);
@@ -891,6 +887,7 @@ mod tests {
             agent: None,
             origin: Origin::ClaudeCode,
             started_ms: 0,
+            start_seq: 0,
             ended_ms: None,
             ok: None,
             output_preview: String::new(),
@@ -1064,7 +1061,7 @@ mod tests {
         assert!(!g.settling, "a request under the spin limit runs");
         assert_eq!(g.running_tool.as_deref(), Some("hung"));
         // Past the spin limit it no longer counts: the turn settles at once.
-        let now = 1_000 + SPIN_LIMIT_MS + 1_000;
+        let now = 1_000 + crate::activity::SPIN_LIMIT_MS + 1_000;
         let g = build(&m, None, now);
         assert_eq!(g.view.kind, RunKind::Done, "{g:?}");
         assert!(!g.settling);

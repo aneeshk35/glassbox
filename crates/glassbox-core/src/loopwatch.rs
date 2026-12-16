@@ -49,29 +49,60 @@ const ERROR_MARKERS: [&str; 8] = [
     "\u{2717}",
 ];
 
+/// Weaker markers, looked for when no [`ERROR_MARKERS`] line is found (a warning that something
+/// was "not found" must not hide a compiler error further down).
+const WEAK_ERROR_MARKERS: [&str; 4] = [
+    "not found",
+    "not recognized",
+    "Exception",
+    "No such file or directory",
+];
+
 /// Bytes at the start of each output stream searched for an error marker. Compilers and test
 /// runners print the first error early; this bounds the work for huge outputs.
 const MAX_SCAN_BYTES: usize = 16 * 1024;
 
 /// The line of a command's output that best explains its failure: the first line (stdout first,
-/// then stderr) containing an error marker such as `error[`, `error:`, `FAIL`, `Traceback` or
-/// `panicked`, otherwise the last non-empty stderr line. Trimmed, and cut to 200 chars. Only the
-/// first 16 KiB of each stream are searched for markers.
+/// then stderr) containing an error marker such as `error[`, `error:`, `FAIL`, `panicked` or
+/// `command not found` (for a Python `Traceback`, the exception line that ends it), otherwise the
+/// last stderr line with a word in it (not a bare number or punctuation). Trimmed, and cut to
+/// 200 chars. Only the first 16 KiB of each stream are searched for markers.
 pub fn first_error_line<'a>(stdout: &'a str, stderr: &'a str) -> Option<&'a str> {
-    marker_line(stdout)
-        .or_else(|| marker_line(stderr))
-        .or_else(|| stderr.lines().map(str::trim).rev().find(|l| !l.is_empty()))
+    marker_line(stdout, &ERROR_MARKERS)
+        .or_else(|| marker_line(stderr, &ERROR_MARKERS))
+        .or_else(|| marker_line(stdout, &WEAK_ERROR_MARKERS))
+        .or_else(|| marker_line(stderr, &WEAK_ERROR_MARKERS))
+        .or_else(|| {
+            stderr
+                .lines()
+                .map(str::trim)
+                .rev()
+                .find(|l| l.chars().any(char::is_alphabetic))
+        })
         .map(|l| clip_str(l, MAX_CAUSE_CHARS))
 }
 
-/// The trimmed first line of `text` holding an error marker, searching its head only.
-fn marker_line(text: &str) -> Option<&str> {
+/// The trimmed first line of `text` holding an error marker, searching its head only. A Python
+/// traceback gives its exception line: the last unindented line after `Traceback ...`.
+fn marker_line<'a>(text: &'a str, markers: &[&str]) -> Option<&'a str> {
     let head = &text[..text.floor_char_boundary(MAX_SCAN_BYTES)];
     // The earliest marker occurrence lies on the first line that holds any marker.
-    let at = ERROR_MARKERS.iter().filter_map(|m| head.find(m)).min()?;
+    let at = markers.iter().filter_map(|m| head.find(m)).min()?;
     let start = head[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-    Some(text[start..end].trim())
+    let line = text[start..end].trim();
+    if line.starts_with("Traceback") {
+        let after = &text[end..];
+        let exception = after[..after.floor_char_boundary(MAX_SCAN_BYTES)]
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with(char::is_whitespace))
+            .take_while(|l| !l.starts_with("Traceback"))
+            .last();
+        if let Some(e) = exception {
+            return Some(e.trim());
+        }
+    }
+    Some(line)
 }
 
 /// Whether a non-zero exit is the command's normal "no" answer rather than a failure: exit 1 of
@@ -1353,6 +1384,29 @@ mod tests {
             Some("last line")
         );
         assert_eq!(first_error_line("all good", ""), None);
+        // A traceback is explained by its exception, not its first line.
+        let traceback = "Traceback (most recent call last):\n  File \"x.py\", line 3, in <module>\n    \
+                         fetch()\nurllib.error.HTTPError: HTTP Error 404: Not Found\n";
+        assert_eq!(
+            first_error_line("", traceback),
+            Some("urllib.error.HTTPError: HTTP Error 404: Not Found")
+        );
+        // A missing command, and output ending in a bare number.
+        assert_eq!(
+            first_error_line(
+                "",
+                "Exit code 127\nline 1\nbash: frobnicate: command not found\n20\n"
+            ),
+            Some("bash: frobnicate: command not found")
+        );
+        assert_eq!(
+            first_error_line("", "Exit code 3\nstep one\n20\n--\n"),
+            Some("step one")
+        );
+        assert_eq!(
+            first_error_line("", "warning: cache not found\nerror: build failed\n"),
+            Some("error: build failed")
+        );
         let long = "x".repeat(500);
         assert_eq!(first_error_line("", &long).map(str::len), Some(200));
     }

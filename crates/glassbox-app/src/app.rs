@@ -17,7 +17,7 @@ use egui::{
 use glassbox_core::event::{Level, Origin, SessionKey};
 use glassbox_core::ipc::{IpcServer, ServerStats};
 use glassbox_core::layout::{self, LayoutInput, Orientation, PanelId};
-use glassbox_core::loopwatch::{LoopKind, ProblemIndex, Thresholds};
+use glassbox_core::loopwatch::{ProblemIndex, Thresholds};
 use glassbox_core::model::{
     DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind,
 };
@@ -1079,16 +1079,7 @@ impl GlassBoxApp {
             return;
         }
         let label = truncate_chars(&alert.label, 80);
-        let text = match alert.kind {
-            LoopKind::Repeat => format!("{label} has failed {} times in a row", alert.count),
-            LoopKind::Alternate => {
-                format!("{label} keep failing in turn ({} cycles)", alert.count)
-            }
-            LoopKind::Revert => format!(
-                "{label}: edits keep undoing each other ({} times)",
-                alert.count
-            ),
-        };
+        let text = crate::activity::loop_message(alert.kind, &label, alert.count);
         self.notice(text, Level::Warning, None);
     }
 
@@ -2556,6 +2547,11 @@ impl GlassBoxApp {
     /// Test hook: the "clear everything?" dialog is open.
     pub(crate) fn test_clear_dialog_open(&self) -> bool {
         self.clear_confirm
+    }
+
+    /// Test hook: the live model.
+    pub(crate) fn test_model(&self) -> &Model {
+        &self.model
     }
 
     /// Test hook: the live glance as of the last frame.

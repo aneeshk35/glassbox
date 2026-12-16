@@ -470,6 +470,13 @@ impl Normalizer {
     /// After `Write`/`Edit`/`MultiEdit` (successful or not), emits the file's real content from
     /// disk when a file reader is set. File changes are shown at `PreToolUse`, before the tool
     /// runs, so this both completes snippet-only edits and undoes edits that never happened.
+    ///
+    /// A replayed transcript (`glassbox_replay` in the payload) is never completed from disk:
+    /// the file there is as it is today, not as the session left it. A successful `Edit` /
+    /// `MultiEdit` is completed from what the transcript recorded instead (the file before the
+    /// edit, `originalFile`, with the edit applied). A replayed call that failed or was denied
+    /// emits nothing here: with no re-read after it, the model takes back the change it showed
+    /// at `PreToolUse` (see `crate::model`).
     fn reread_edited_file(
         &self,
         tool: &str,
@@ -478,6 +485,17 @@ impl Normalizer {
         out: &mut Out,
     ) {
         if !matches!(tool, "Write" | "Edit" | "MultiEdit") {
+            return;
+        }
+        if obj.get("glassbox_replay").and_then(Value::as_bool) == Some(true) {
+            if let Some((path, content)) = recorded_edit_result(tool, obj, response) {
+                out.push(EventKind::FileWrite {
+                    language: language_for_path(&path).to_string(),
+                    path,
+                    content,
+                    preview_root: None,
+                });
+            }
             return;
         }
         let Some(reader) = &self.file_reader else {
@@ -1053,6 +1071,41 @@ fn text_edit(o: &Map<String, Value>) -> Option<TextEdit> {
     })
 }
 
+/// The file an `Edit` / `MultiEdit` left, from its recorded result: the file before the edit
+/// (`originalFile`) with the call's edits applied. `None` when the result does not hold the file
+/// or the edits do not apply to it.
+fn recorded_edit_result(
+    tool: &str,
+    obj: &Map<String, Value>,
+    response: &Value,
+) -> Option<(String, String)> {
+    let input = obj.get("tool_input")?.as_object()?;
+    let original = response.get("originalFile")?.as_str()?;
+    let path = str_field(input, "file_path")
+        .or_else(|| response.get("filePath").and_then(Value::as_str))?;
+    let edits: Vec<TextEdit> = match tool {
+        "Edit" => vec![text_edit(input)?],
+        "MultiEdit" => input
+            .get("edits")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(text_edit)
+            .collect(),
+        _ => return None,
+    };
+    let edits: Vec<TextEdit> = edits
+        .into_iter()
+        .map(|e| TextEdit {
+            old: crate::model::normalize_newlines(&e.old),
+            new: crate::model::normalize_newlines(&e.new),
+            replace_all: e.replace_all,
+        })
+        .collect();
+    let content = crate::model::apply_edits(&crate::model::normalize_newlines(original), &edits)?;
+    Some((path.to_string(), content))
+}
+
 fn is_shell_tool(tool: &str) -> bool {
     matches!(tool, "Bash" | "PowerShell")
 }
@@ -1532,12 +1585,60 @@ pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("");
-            return clip(first, 80);
+            // `cd "<project>" && cargo test` reads as `cargo test`: the folder is the same for a
+            // whole run of calls, the command is what tells them apart.
+            return clip(strip_cd_prefix(first), 80);
         }
         "Grep" | "Glob" => s("pattern").to_string(),
         "WebFetch" => s("url").to_string(),
         "WebSearch" => s("query").to_string(),
         "Task" | "Agent" => s("description").to_string(),
+        "Skill" => s("skill").to_string(),
+        "ToolSearch" => s("query").to_string(),
+        "TaskStop" | "KillShell" | "KillBash" => {
+            if s("task_id").is_empty() {
+                s("shell_id").to_string()
+            } else {
+                s("task_id").to_string()
+            }
+        }
+        "SendUserFile" => input
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|f| f.first())
+            .and_then(Value::as_str)
+            .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f).to_string())
+            .unwrap_or_default(),
+        "AskUserQuestion" => input
+            .get("questions")
+            .and_then(Value::as_array)
+            .and_then(|q| q.first())
+            .and_then(|q| q.get("question"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "Artifact" => {
+            if s("intent").is_empty() {
+                s("action").to_string()
+            } else {
+                s("intent").to_string()
+            }
+        }
+        "SendMessage" => {
+            if s("summary").is_empty() {
+                s("to").to_string()
+            } else {
+                s("summary").to_string()
+            }
+        }
+        "Workflow" => {
+            let script = s("script");
+            if script.contains('\n') || script.is_empty() {
+                s("name").to_string()
+            } else {
+                short_path(script)
+            }
+        }
         "TodoWrite" => match input.get("todos").and_then(Value::as_array) {
             Some(t) => format!("{} todo{}", t.len(), plural(t.len())),
             None => String::new(),
@@ -1587,6 +1688,38 @@ fn first_short_string(input: &Value) -> String {
             })
         })
         .unwrap_or_default()
+}
+
+/// A shell command without the `cd <dir> &&` (or `;`) it starts with, when a command follows.
+fn strip_cd_prefix(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    loop {
+        let Some(after) = ["cd ", "Set-Location ", "pushd ", "Push-Location "]
+            .iter()
+            .find_map(|p| rest.strip_prefix(p))
+        else {
+            return rest;
+        };
+        let after = after.trim_start();
+        let after = after.strip_prefix("/d ").map_or(after, str::trim_start);
+        let tail = match after.chars().next() {
+            Some(q @ ('"' | '\'')) => match after[1..].find(q) {
+                Some(end) => &after[end + 2..],
+                None => return rest,
+            },
+            _ => {
+                let end = after
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '&')
+                    .unwrap_or(after.len());
+                &after[end..]
+            }
+        };
+        let tail = tail.trim_start();
+        match tail.strip_prefix("&&").or_else(|| tail.strip_prefix(';')) {
+            Some(next) if !next.trim().is_empty() => rest = next.trim_start(),
+            _ => return rest,
+        }
+    }
 }
 
 /// Last three components of a path, `/`-separated.
@@ -1890,6 +2023,53 @@ mod tests {
             "2 ops"
         );
         assert_eq!(summarize_tool_input("Unknown", &json!({"x":"y"})), "");
+        // A leading `cd` gives way to the command it runs.
+        for (cmd, shown) in [
+            (
+                "cd \"/w/my project\" && cargo test --all",
+                "cargo test --all",
+            ),
+            ("cd /w/app; npm run build", "npm run build"),
+            ("cd /d C:\\w && cd sub && make", "make"),
+            ("Set-Location 'C:\\a b'; ./build.ps1", "./build.ps1"),
+            ("cd /w/app", "cd /w/app"),
+            ("cd \"/w/unclosed && ls", "cd \"/w/unclosed && ls"),
+            ("cdk deploy", "cdk deploy"),
+        ] {
+            assert_eq!(
+                summarize_tool_input("Bash", &json!({ "command": cmd })),
+                shown,
+                "{cmd}"
+            );
+        }
+        // Tools whose input names what they did.
+        for (tool, input, shown) in [
+            ("Skill", json!({"skill": "pdf"}), "pdf"),
+            ("ToolSearch", json!({"query": "select:Read"}), "select:Read"),
+            ("TaskStop", json!({"task_id": "b7"}), "b7"),
+            (
+                "SendUserFile",
+                json!({"files": ["C:\\out\\report.html", "b.png"]}),
+                "report.html",
+            ),
+            (
+                "AskUserQuestion",
+                json!({"questions": [{"question": "Which port?"}]}),
+                "Which port?",
+            ),
+            (
+                "Artifact",
+                json!({"action": "create", "intent": "dashboard"}),
+                "dashboard",
+            ),
+            (
+                "Workflow",
+                json!({"script": "/w/flows/nightly.js"}),
+                "w/flows/nightly.js",
+            ),
+        ] {
+            assert_eq!(summarize_tool_input(tool, &input), shown, "{tool}");
+        }
         assert_eq!(summarize_tool_input("Write", &Value::Null), "");
     }
 
@@ -2207,6 +2387,56 @@ mod tests {
                 "{tool}: {ev:?}"
             );
         }
+    }
+
+    /// A replayed transcript never shows today's file: the content comes from the recording.
+    #[test]
+    fn replayed_edits_use_the_recorded_file() {
+        let mut n =
+            Normalizer::new().with_file_reader(Box::new(|_| Some("today's content\n".into())));
+        let edit = |event: &str, extra: Value| {
+            let mut p = json!({"hook_event_name": event, "session_id": "s", "tool_name": "Edit",
+                "tool_use_id": "e1", "glassbox_replay": true,
+                "tool_input": {"file_path": "/w/a.rs", "old_string": "one", "new_string": "two"}});
+            if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            env(Source::Hook, p)
+        };
+        let ev = n.normalize(&edit(
+            "PostToolUse",
+            json!({"tool_response": {"filePath": "/w/a.rs", "originalFile": "one\r\nend\r\n"}}),
+        ));
+        let writes: Vec<&str> = ev
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::FileWrite { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, ["two\nend\n"]);
+        // Without the recorded file (or when it failed) nothing is read from disk.
+        for (event, extra) in [
+            ("PostToolUse", json!({"tool_response": "updated"})),
+            ("PostToolUseFailure", json!({"error": "no match"})),
+        ] {
+            let ev = n.normalize(&edit(event, extra));
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e.kind, EventKind::FileWrite { .. })),
+                "{event}"
+            );
+        }
+        // Live, the file is read back.
+        let mut live = edit("PostToolUse", json!({"tool_response": "updated"}));
+        live.payload
+            .as_object_mut()
+            .unwrap()
+            .remove("glassbox_replay");
+        let ev = n.normalize(&live);
+        assert!(ev.iter().any(
+            |e| matches!(&e.kind, EventKind::FileWrite { content, .. } if content == "today's content\n")
+        ));
     }
 
     #[test]

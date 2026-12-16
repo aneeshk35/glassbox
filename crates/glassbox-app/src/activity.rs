@@ -387,31 +387,32 @@ pub fn build_feed(
     for v in starts.values_mut() {
         v.sort_unstable();
     }
-    let card_of = |s: &SessionKey, ts: u64| -> TurnRef {
+    // The card of something that happened at `ts` (event sequence number `seq`): the latest
+    // turn that started before it. Events of the same millisecond (a replay sent back to back)
+    // are ordered by their sequence number.
+    let card_of = |s: &SessionKey, ts: u64, seq: u64| -> TurnRef {
         starts
             .get(s)
             .and_then(|v| {
-                let p = v.partition_point(|e| e.0 <= ts);
+                let p = v.partition_point(|e| (e.0, e.1) <= (ts, seq));
                 p.checked_sub(1).map(|i| TurnRef::Turn(v[i].2))
             })
             .unwrap_or_else(|| TurnRef::Earlier(s.clone()))
     };
-    // Each card's entries: (timestamp, insertion order, item). Within one source later entries
-    // are newer, so the insertion order breaks timestamp ties.
-    let mut cards: HashMap<TurnRef, Vec<(u64, usize, FeedItem)>> = HashMap::new();
+    // Each card's entries: (timestamp, sequence number, insertion order, item).
+    type Entries = Vec<(u64, u64, usize, FeedItem)>;
+    let mut cards: HashMap<TurnRef, Entries> = HashMap::new();
     for v in starts.values() {
         for (_, _, k) in v {
             cards.insert(TurnRef::Turn(*k), Vec::new());
         }
     }
     let mut order = 0usize;
-    let mut put = |cards: &mut HashMap<TurnRef, Vec<(u64, usize, FeedItem)>>,
-                   card: TurnRef,
-                   ts: u64,
-                   item: FeedItem| {
-        order += 1;
-        cards.entry(card).or_default().push((ts, order, item));
-    };
+    let mut put =
+        |cards: &mut HashMap<TurnRef, Entries>, card: TurnRef, (ts, seq): (u64, u64), item| {
+            order += 1;
+            cards.entry(card).or_default().push((ts, seq, order, item));
+        };
 
     // Subagents: each `Task` call claims the earliest unclaimed subagent of its session that
     // started while it ran; the others get a group of their own.
@@ -487,12 +488,12 @@ pub fn build_feed(
         if !keep(&t.session) || grouped(t) {
             continue;
         }
-        let card = card_of(&t.session, t.started_ms);
+        let card = card_of(&t.session, t.started_ms, t.start_seq);
         let item = match group_of_task.get(&i) {
             Some(k) => group(&t.session, *k, Some(i)),
             None => FeedItem::Tool(i),
         };
-        put(&mut cards, card, t.started_ms, item);
+        put(&mut cards, card, (t.started_ms, t.start_seq), item);
     }
     for (key, s) in model.sessions() {
         if !keep(key) {
@@ -502,8 +503,8 @@ pub fn build_feed(
             if !claimed.contains(&(key, k)) {
                 put(
                     &mut cards,
-                    card_of(key, a.started_ms),
-                    a.started_ms,
+                    card_of(key, a.started_ms, a.started_seq),
+                    (a.started_ms, a.started_seq),
                     group(key, k, None),
                 );
             }
@@ -513,12 +514,12 @@ pub fn build_feed(
         if !keep(&e.session) {
             continue;
         }
-        let card = card_of(&e.session, e.ts_ms);
+        let card = card_of(&e.session, e.ts_ms, e.seq);
         // A prompt shows in its card's header.
         let prompt = e.speaker == Speaker::User
-            && matches!(&card, TurnRef::Turn(k) if turns[*k].prompt_ts == e.ts_ms && !turns[*k].implicit);
+            && matches!(&card, TurnRef::Turn(k) if turns[*k].prompt_seq == e.seq && !turns[*k].implicit);
         if !prompt {
-            put(&mut cards, card, e.ts_ms, FeedItem::Transcript(i));
+            put(&mut cards, card, (e.ts_ms, e.seq), FeedItem::Transcript(i));
         }
     }
     // GlassBox narration arrives both as a `status_note` tool call and as a status line: show
@@ -541,8 +542,8 @@ pub fn build_feed(
         {
             put(
                 &mut cards,
-                card_of(&e.session, e.ts_ms),
-                e.ts_ms,
+                card_of(&e.session, e.ts_ms, e.seq),
+                (e.ts_ms, e.seq),
                 FeedItem::Event(i),
             );
         }
@@ -561,8 +562,8 @@ pub fn build_feed(
     let mut used = 0usize;
     for (shown, (_, _, card)) in order_keys.into_iter().enumerate() {
         let mut entries = cards.remove(&card).unwrap_or_default();
-        entries.sort_by_key(|e| (e.0, e.1));
-        let mut body: Vec<FeedItem> = entries.into_iter().map(|e| e.2).collect();
+        entries.sort_by_key(|e| (e.0, e.1, e.2));
+        let mut body: Vec<FeedItem> = entries.into_iter().map(|e| e.3).collect();
         if merge {
             body = merge_runs(body, model);
         }
@@ -1219,12 +1220,34 @@ fn utc_time(ms: u64) -> String {
     )
 }
 
+/// `once`, `2 times`.
+pub(crate) fn times(n: u32) -> String {
+    if n == 1 {
+        "once".to_owned()
+    } else {
+        format!("{n} times")
+    }
+}
+
+/// What a loop alert says, in its kind's words: `npm test has failed 3 times in a row`,
+/// `a / b keep failing in turn (2 cycles)`, `main.rs: an edit undid an earlier one`, `main.rs: edits undid each other 3 times`.
+pub(crate) fn loop_message(kind: LoopKind, label: &str, count: u32) -> String {
+    match kind {
+        LoopKind::Repeat => format!("{label} has failed {} in a row", times(count)),
+        LoopKind::Alternate => format!(
+            "{label} keep failing in turn ({})",
+            plural(count as usize, "cycle", "cycles")
+        ),
+        LoopKind::Revert if count <= 1 => format!("{label}: an edit undid an earlier one"),
+        LoopKind::Revert => format!("{label}: edits undid each other {}", times(count)),
+    }
+}
+
 /// The loop banner's message.
 fn banner_text(alert: &LoopAlert, since_ms: u64, cost_usd: Option<f64>) -> String {
     let mut s = format!(
-        "{} has failed {} times in a row · {}",
-        alert.label,
-        alert.count,
+        "{} · {}",
+        loop_message(alert.kind, &alert.label, alert.count),
         clock_mmss(since_ms)
     );
     if let Some(c) = cost_usd {
@@ -1252,15 +1275,27 @@ impl BannerText {
         let n = alert.count;
         let t = clock_mmss(since_ms);
         let cost = cost_usd.map(|c| format!(" · ~${c:.2}")).unwrap_or_default();
+        // What happened n times, in the loop's own words.
+        let (long, short) = match alert.kind {
+            LoopKind::Repeat => (
+                format!("failed {n}\u{d7} in a row"),
+                format!("failed {n}\u{d7}"),
+            ),
+            LoopKind::Alternate => (
+                format!("failing in turn {n}\u{d7}"),
+                format!("in turn {n}\u{d7}"),
+            ),
+            LoopKind::Revert => (format!("reverted {n}\u{d7}"), format!("reverted {n}\u{d7}")),
+        };
         BannerText {
             full: banner_text(alert, since_ms, cost_usd),
             label: alert.label.clone(),
             details: [
-                format!("failed {n}\u{d7} in a row · {t}{cost}"),
-                format!("failed {n}\u{d7} · {t}{cost}"),
-                format!("failed {n}\u{d7} · {t}"),
+                format!("{long} · {t}{cost}"),
+                format!("{short} · {t}{cost}"),
+                format!("{short} · {t}"),
             ],
-            tail: format!(" failed {n}\u{d7} · {t}"),
+            tail: format!(" {short} · {t}"),
         }
     }
 }
@@ -1346,9 +1381,11 @@ impl Card {
 /// Key of a laid-out reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MdKey {
-    /// Hash of the session (two sessions may reply in the same millisecond).
+    /// Hash of the session.
     session: u64,
-    ts_ms: u64,
+    /// The reply's [`TranscriptEntry::seq`]: two replies of the same length in the same
+    /// millisecond are still two replies.
+    seq: u64,
     len: usize,
     /// Layout width in 8px steps.
     width8: u32,
@@ -1369,7 +1406,7 @@ impl MdKey {
         let width8 = (width / 8.0).floor().max(1.0) as u32;
         MdKey {
             session: h.finish(),
-            ts_ms: t.ts_ms,
+            seq: t.seq,
             len: t.text.len(),
             width8,
             full,
@@ -1692,7 +1729,7 @@ fn item_keys(items: &[FeedItem], cards: &[Card], model: &Model) -> Vec<u64> {
                 } => ("g", group_id(model, session, *agent_idx, *parent_tool)).hash(&mut h),
                 FeedItem::Transcript(i) => {
                     if let Some(t) = model.transcript().get(*i) {
-                        ("s", &t.session, t.ts_ms).hash(&mut h);
+                        ("s", &t.session, t.seq).hash(&mut h);
                     }
                 }
                 FeedItem::Event(i) => {
@@ -1797,6 +1834,161 @@ pub(crate) fn middle_ellipsis(
 /// Whether a summary looks like a file path.
 fn is_path(s: &str) -> bool {
     !s.contains(' ') && (s.contains('/') || s.contains('\\'))
+}
+
+/// Whether a tool's summary is the file path its input names (whatever characters it holds).
+fn is_path_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Write" | "Edit" | "MultiEdit" | "Read" | "NotebookRead" | "NotebookEdit" | "LS"
+    )
+}
+
+/// The largest `k` in `1..=n` for which `fits(k)` holds, `fits` holding for every `k` below one
+/// that holds.
+fn longest_fit(n: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
+    if n == 0 || !fits(1) {
+        return None;
+    }
+    let (mut lo, mut hi) = (1, n);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
+}
+
+/// `path` cut from the left at a separator so that it `fits`, keeping the whole file name and
+/// as much of its folders as fit (`…/src/main.rs`). `None` when even `…/main.rs` does not fit.
+/// A binary search over the separators: O(log n) measures for a path of n folders.
+fn elide_path(path: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let seps: Vec<usize> = path
+        .char_indices()
+        .filter(|(i, c)| matches!(c, '/' | '\\') && *i + 1 < path.len())
+        .map(|(i, _)| i)
+        .collect();
+    // `cut(k)` keeps the last `k` separators: the larger `k`, the longer the text.
+    let cut = |k: usize| format!("\u{2026}{}", &path[seps[seps.len() - k]..]);
+    longest_fit(seps.len(), |k| fits(&cut(k))).map(cut)
+}
+
+/// A URL shortened to fit: without its scheme, then its host and last path segment
+/// (`example.com/…/page.html`). `None` when neither fits.
+fn elide_url(url: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    if fits(rest) {
+        return Some(rest.to_owned());
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let last = path.rsplit('/').find(|s| !s.is_empty());
+    let candidates = match last {
+        Some(last) => vec![
+            format!("{host}/\u{2026}/{last}"),
+            format!("\u{2026}/{last}"),
+        ],
+        None => vec![host.to_owned()],
+    };
+    candidates.into_iter().find(|c| fits(c))
+}
+
+fn is_url(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+/// A row's `summary` of a `tool` call fitted to `max_w`: a path keeps its file name
+/// (`…/dir/file.ext`, the file name cut in its middle when even that is too wide), a URL its host
+/// and last segment. Other text is returned as it is, for the caller to cut at the end.
+pub(crate) fn fit_summary(
+    painter: &egui::Painter,
+    tool: &str,
+    summary: &str,
+    font: &FontId,
+    max_w: f32,
+) -> String {
+    let fits = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_w
+    };
+    if fits(summary) {
+        return summary.to_owned();
+    }
+    if is_url(summary) {
+        return elide_url(summary, fits).unwrap_or_else(|| {
+            let rest = summary.split_once("://").map_or(summary, |(_, r)| r);
+            middle_ellipsis(painter, rest, font, max_w)
+        });
+    }
+    if is_path_tool(tool) || is_path(summary) {
+        return fit_path(painter, summary, font, max_w);
+    }
+    summary.to_owned()
+}
+
+/// A file path fitted to `max_w`, keeping its file name (`…/dir/file.ext`; the file name cut in
+/// its middle when even that is too wide).
+pub(crate) fn fit_path(painter: &egui::Painter, path: &str, font: &FontId, max_w: f32) -> String {
+    let fits = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_w
+    };
+    if fits(path) {
+        return path.to_owned();
+    }
+    elide_path(path, fits).unwrap_or_else(|| {
+        let name = path
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(path);
+        middle_ellipsis(painter, name, font, max_w)
+    })
+}
+
+/// A tool's display name fitted to `max_w`: an MCP name (`server · tool`) gives up its server's
+/// characters first and always keeps the tool's (`claude-in-c… · navigate`, then `navigate`).
+pub(crate) fn fit_tool_name(
+    painter: &egui::Painter,
+    name: &str,
+    font: &FontId,
+    max_w: f32,
+) -> String {
+    let fits = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_w
+    };
+    elide_server(name, fits)
+}
+
+/// [`fit_tool_name`] with a measure of its own.
+fn elide_server(name: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(name) {
+        return name.to_owned();
+    }
+    let Some((server, tool)) = name.split_once(" \u{b7} ") else {
+        return name.to_owned();
+    };
+    let chars: Vec<char> = server.chars().collect();
+    let cut = |k: usize| {
+        let head: String = chars[..k].iter().collect();
+        format!("{head}\u{2026} \u{b7} {tool}")
+    };
+    match longest_fit(chars.len().saturating_sub(1), |k| fits(&cut(k))) {
+        Some(k) => cut(k),
+        None => tool.to_owned(),
+    }
 }
 
 impl ActivityView {
@@ -2097,7 +2289,7 @@ impl ActivityView {
             .filter(|t| filter.is_none_or(|f| *f == t.session))
         {
             tools += 1;
-            if t.ok.is_none() && now_ms.saturating_sub(t.started_ms) < SPIN_LIMIT_MS {
+            if t.is_running(now_ms) {
                 running += 1;
             }
         }
@@ -2399,7 +2591,7 @@ impl ActivityView {
         }
         let settling = self.nav_until.is_some_and(|t| now < t);
         if let Some(bottom) = first_bottom {
-            let edge = live_edge(bottom, view_h, first_running);
+            let edge = live_edge(bottom, view_h, first_running, max_offset);
             self.edge_target = edge.target;
             if !settling {
                 if user_scroll && (offset - last_offset).abs() > 0.5 {
@@ -2859,12 +3051,12 @@ fn make_cards(
             None => v.first().copied(),
         })
     };
-    // Full prompts, by (session, timestamp).
+    // Full prompts, by (session, sequence number).
     let prompts: HashMap<(&SessionKey, u64), &str> = model
         .transcript()
         .iter()
         .filter(|e| e.speaker == Speaker::User)
-        .map(|e| ((&e.session, e.ts_ms), e.text.as_str()))
+        .map(|e| ((&e.session, e.seq), e.text.as_str()))
         .collect();
     let calls = model.tool_calls();
     let mut sessions: HashSet<SessionKey> = HashSet::new();
@@ -2956,7 +3148,7 @@ fn make_cards(
                     ""
                 } else {
                     prompts
-                        .get(&(&t.session, t.prompt_ts))
+                        .get(&(&t.session, t.prompt_seq))
                         .copied()
                         .unwrap_or(t.prompt.as_str())
                 };
@@ -3216,8 +3408,7 @@ impl FeedDraw<'_> {
     /// Whether a call stays visible in a folded card: it runs, or failed loudly.
     fn pinned(&self, i: usize) -> bool {
         self.env.model.tool_calls().get(i).is_some_and(|t| {
-            (t.ok.is_none() && self.env.now_ms.saturating_sub(t.started_ms) < SPIN_LIMIT_MS)
-                || self.fails.get(&i).is_some_and(|f| f.loud)
+            t.is_running(self.env.now_ms) || self.fails.get(&i).is_some_and(|f| f.loud)
         })
     }
 
@@ -3291,7 +3482,7 @@ impl FeedDraw<'_> {
                 let Some(t) = model.transcript().get(*i) else {
                     return;
                 };
-                let id = (t.session.as_str().to_string(), t.ts_ms);
+                let id = (t.session.as_str().to_string(), t.seq);
                 let expanded = self.expanded.contains(&id);
                 // A row known not to be in view is skipped at its last height.
                 let key = MdKey::new(
@@ -3435,7 +3626,10 @@ impl FeedDraw<'_> {
             Some(t) => t.ended_ms.or_else(|| t.ok.and(Some(t.started_ms))),
             None => node.and_then(|n| n.ended_ms),
         };
-        let running = ended.is_none() && self.env.now_ms.saturating_sub(started) < SPIN_LIMIT_MS;
+        let running = match task {
+            Some(t) => t.is_running(self.env.now_ms),
+            None => ended.is_none() && self.env.now_ms.saturating_sub(started) < SPIN_LIMIT_MS,
+        };
         let loud = parent.is_some_and(|i| self.fails.get(&i).is_some_and(|f| f.loud));
         // A folded card keeps the header above any call of the group it keeps.
         if mode == Mode::Full || running || loud || children.iter().any(|c| self.pinned(*c)) {
@@ -4391,11 +4585,13 @@ impl LiveEdge {
     }
 }
 
-/// The [`LiveEdge`] of a feed whose first card ends at `bottom`, in a view `view_h` high.
-fn live_edge(bottom: f32, view_h: f32, running: bool) -> LiveEdge {
+/// The [`LiveEdge`] of a feed whose first card ends at `bottom`, in a view `view_h` high that
+/// scrolls at most to `max_offset` (a target past it could never be reached, and following it
+/// would ask for a frame every frame).
+fn live_edge(bottom: f32, view_h: f32, running: bool, max_offset: f32) -> LiveEdge {
     LiveEdge {
         target: if running {
-            (bottom - view_h).max(0.0)
+            (bottom - view_h).min(max_offset).max(0.0)
         } else {
             0.0
         },
@@ -4961,7 +5157,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     // Status at the far right; duration (or the running timer) and its bar left of it.
     let status_c = pos2(row.max.x - 10.0, cy);
     let elapsed = env.now_ms.saturating_sub(t.started_ms);
-    let running = t.ok.is_none() && elapsed < SPIN_LIMIT_MS;
+    let running = t.is_running(env.now_ms);
     match t.ok {
         None if running => {
             paint_spinner(&p, status_c, 5.0, env.time_s, theme::ACCENT);
@@ -5039,9 +5235,10 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 },
             );
         }
-        right -= DUR_W + 6.0;
-        if cols.bar {
-            if shown {
+        // The columns take room only when they show something.
+        if shown {
+            right -= DUR_W + 6.0;
+            if cols.bar {
                 p.rect_filled(
                     Rect::from_min_size(
                         pos2(right - BAR_W, cy - 0.75),
@@ -5054,8 +5251,8 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                         theme::FAINT_DECOR
                     },
                 );
+                right -= BAR_W + 8.0;
             }
-            right -= BAR_W + 8.0;
         }
         let hit = Rect::from_min_max(pos2(right, row.min.y), pos2(dur_right, row.max.y));
         if shown && hover.is_some_and(|h| hit.contains(h)) {
@@ -5117,13 +5314,15 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             } else {
                 theme::label()
             };
-            let g = one_line(
-                &p,
-                look.name.clone(),
-                name_font,
-                theme::TEXT,
-                text_right - text_x,
-            );
+            // The name leaves room for the summary; an MCP name gives up its server first.
+            let room = text_right - text_x;
+            let name_room = if summary.is_empty() {
+                room
+            } else {
+                (room * 0.55).max(room.min(64.0))
+            };
+            let name = fit_tool_name(&p, &look.name, &name_font, name_room);
+            let g = one_line(&p, name, name_font, theme::TEXT, name_room);
             let mut sx = text_x + g.size().x;
             p.galley(pos2(text_x, cy - g.size().y / 2.0), g, theme::TEXT);
             let diff = is_file_tool(&t.tool)
@@ -5141,11 +5340,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             let avail = text_right - sx - 8.0 - if diff.is_some() { diff_w + 8.0 } else { 0.0 };
             if !summary.is_empty() && avail > 24.0 {
                 let font = theme::small();
-                let text = if is_path(&summary) {
-                    middle_ellipsis(&p, &summary, &font, avail)
-                } else {
-                    summary
-                };
+                let text = fit_summary(&p, &t.tool, &summary, &font, avail);
                 let g = one_line(&p, text, font, theme::DIM, avail);
                 p.galley(pos2(sx + 8.0, cy - g.size().y / 2.0), g.clone(), theme::DIM);
                 sx += 8.0 + g.size().x;
@@ -5464,7 +5659,7 @@ fn transcript_row(
                     }
                     let resp = ui.interact(
                         r,
-                        ui.scope_id().with(("md_link", t.ts_ms, bi, li)),
+                        ui.scope_id().with(("md_link", t.seq, bi, li)),
                         Sense::click(),
                     );
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
@@ -5575,14 +5770,29 @@ pub fn paint_cross(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
     painter.line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], s);
 }
 
-/// Shortens MCP tool names: `mcp__server__tool` → `server · tool`.
+/// Shortens MCP tool names: `mcp__server__tool` → `server · tool`. A server named by a UUID
+/// (claude.ai connectors) keeps its first eight characters.
 pub fn display_tool_name(tool: &str) -> String {
     if let Some(rest) = tool.strip_prefix("mcp__")
         && let Some((server, name)) = rest.split_once("__")
     {
+        let server = if is_uuid(server) {
+            &server[..8]
+        } else {
+            server
+        };
         return format!("{server} · {name}");
     }
     tool.to_string()
+}
+
+/// Whether `s` is a UUID (`8-4-4-4-12` hex digits).
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 #[cfg(test)]
@@ -5590,6 +5800,79 @@ mod tests {
     use super::*;
     use glassbox_core::event::{Event, Origin};
     use serde_json::json;
+
+    /// Shortened by characters, as the painter shortens by width.
+    fn chars_fit(n: usize) -> impl Fn(&str) -> bool {
+        move |s: &str| s.chars().count() <= n
+    }
+
+    #[test]
+    fn paths_keep_their_file_name() {
+        let path = "demo app/src/very long folder name/main window.rs";
+        assert_eq!(
+            elide_path(path, chars_fit(40)).as_deref(),
+            Some("\u{2026}/very long folder name/main window.rs")
+        );
+        assert_eq!(
+            elide_path(path, chars_fit(20)).as_deref(),
+            Some("\u{2026}/main window.rs")
+        );
+        assert_eq!(elide_path(path, chars_fit(10)), None);
+        assert_eq!(
+            elide_path("C:\\Users\\dev\\notes.md", chars_fit(14)).as_deref(),
+            Some("\u{2026}\\dev\\notes.md")
+        );
+        assert_eq!(elide_path("no-separator.md", chars_fit(5)), None);
+        assert!(is_path_tool("Edit") && !is_path_tool("Bash"));
+    }
+
+    #[test]
+    fn urls_keep_their_host_and_last_segment() {
+        let url = "https://docs.example.com/guide/chapter-two/install.html?ref=x";
+        assert_eq!(
+            elide_url(url, chars_fit(80)).as_deref(),
+            Some("docs.example.com/guide/chapter-two/install.html?ref=x")
+        );
+        assert_eq!(
+            elide_url(url, chars_fit(40)).as_deref(),
+            Some("docs.example.com/\u{2026}/install.html")
+        );
+        assert_eq!(
+            elide_url(url, chars_fit(16)).as_deref(),
+            Some("\u{2026}/install.html")
+        );
+        assert_eq!(
+            elide_url("https://example.com", chars_fit(11)).as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(elide_url(url, chars_fit(5)), None);
+    }
+
+    #[test]
+    fn mcp_names_keep_the_tool() {
+        assert_eq!(
+            display_tool_name("mcp__00000000-1111-4222-8333-444455556666__prose"),
+            "00000000 · prose"
+        );
+        assert_eq!(
+            display_tool_name("mcp__claude-in-chrome__navigate"),
+            "claude-in-chrome · navigate"
+        );
+        assert!(is_uuid("00000000-1111-4222-8333-444455556666"));
+        assert!(!is_uuid("00000000-1111-4222-8333-44445555666"));
+        assert!(!is_uuid("00000000x1111-4222-8333-444455556666"));
+        let name = "claude-in-chrome \u{b7} navigate";
+        assert_eq!(elide_server(name, chars_fit(40)), name);
+        assert_eq!(
+            elide_server(name, chars_fit(20)),
+            "claude-i\u{2026} \u{b7} navigate"
+        );
+        assert_eq!(elide_server(name, chars_fit(8)), "navigate");
+        assert_eq!(elide_server("Bash", chars_fit(2)), "Bash");
+        assert_eq!(longest_fit(5, |k| k <= 3), Some(3));
+        assert_eq!(longest_fit(5, |_| false), None);
+        assert_eq!(longest_fit(0, |_| true), None);
+    }
 
     #[test]
     fn title_counts_agree_in_number() {
@@ -5917,6 +6200,43 @@ mod tests {
         assert_eq!(t.details[0], "failed 3\u{d7} in a row · 01:05 · ~$0.42");
         assert_eq!(t.details[2], "failed 3\u{d7} · 01:05");
         assert_eq!(t.tail, " failed 3\u{d7} · 01:05");
+        // A revert loop is not a failure loop, and counts read as words.
+        let revert = LoopAlert {
+            label: "build.bat".into(),
+            count: 1,
+            kind: LoopKind::Revert,
+            ..alert.clone()
+        };
+        assert_eq!(
+            banner_text(&revert, 0, None),
+            "build.bat: an edit undid an earlier one · 00:00"
+        );
+        let t = BannerText::new(&revert, 0, None);
+        assert_eq!(t.details[0], "reverted 1\u{d7} · 00:00");
+        assert_eq!(t.tail, " reverted 1\u{d7} · 00:00");
+        assert_eq!(
+            loop_message(LoopKind::Revert, "build.bat", 3),
+            "build.bat: edits undid each other 3 times"
+        );
+        let alternate = LoopAlert {
+            label: "a / b".into(),
+            count: 2,
+            kind: LoopKind::Alternate,
+            ..alert.clone()
+        };
+        assert_eq!(
+            loop_message(alternate.kind, &alternate.label, 2),
+            "a / b keep failing in turn (2 cycles)"
+        );
+        assert_eq!(
+            BannerText::new(&alternate, 0, None).tail,
+            " in turn 2\u{d7} · 00:00"
+        );
+        assert_eq!(
+            loop_message(LoopKind::Repeat, "x", 1),
+            "x has failed once in a row"
+        );
+        assert_eq!(times(2), "2 times");
     }
 
     #[test]
@@ -6005,6 +6325,128 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Where each tool row and reply of a feed sits: (call id or reply text, its card's prompt).
+    fn placement(m: &Model, items: &[FeedItem]) -> Vec<(String, String)> {
+        let turns = feed_turns(m, None);
+        let mut card = String::new();
+        let mut out = Vec::new();
+        for it in items {
+            match it {
+                FeedItem::TurnHeader {
+                    turn: TurnRef::Turn(k),
+                } => card.clone_from(&turns[*k].prompt),
+                FeedItem::Tool(i) => out.push((m.tool_calls()[*i].id.clone(), card.clone())),
+                FeedItem::Transcript(i) => {
+                    out.push((m.transcript()[*i].text.clone(), card.clone()));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Everything stamped in one millisecond (a replay sent back to back): rows go to the card
+    /// of the prompt they followed, in the order they came.
+    #[test]
+    fn same_millisecond_rows_go_to_the_prompt_they_followed() {
+        let mut m = Model::new(1_000);
+        let t = 5_000;
+        let say = |text: &str, id: &str| {
+            ev(
+                t,
+                EventKind::AssistantText {
+                    message_id: Some(id.into()),
+                    text: text.into(),
+                    final_: true,
+                },
+            )
+        };
+        m.push(prompt(t, "first"));
+        m.push(say("Looking.", "r1"));
+        m.push(ev(t, call("a1", "Bash", json!({"command": "ls"}))));
+        m.push(ev(t, end("a1", "Bash", true, "ok", 1)));
+        m.push(say("Listed.", "r2"));
+        m.push(turn_end(t));
+        m.push(prompt(t, "second"));
+        m.push(ev(t, call("b1", "Bash", json!({"command": "ls"}))));
+        m.push(ev(t, end("b1", "Bash", true, "ok", 1)));
+        m.push(say("Again.", "r3"));
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            placement(&m, &feed(&m, None, false)),
+            pairs(&[
+                ("b1", "second"),
+                ("Again.", "second"),
+                ("Looking.", "first"),
+                ("a1", "first"),
+                ("Listed.", "first"),
+            ])
+        );
+    }
+
+    /// Two replies of the same length in the same millisecond are laid out (and sized) apart:
+    /// one never borrows the other's layout.
+    #[test]
+    fn same_millisecond_replies_keep_their_own_layout() {
+        let entry = |seq: u64, text: &str| TranscriptEntry {
+            session: SessionKey::new("s"),
+            speaker: Speaker::Assistant,
+            message_id: None,
+            text: text.into(),
+            complete: true,
+            ts_ms: 5_000,
+            seq,
+        };
+        let (a, b) = (entry(1, "First reply."), entry(2, "Other reply."));
+        assert_eq!(a.text.len(), b.text.len());
+        assert_ne!(
+            MdKey::new(&a, 320.0, false, 1.0, false),
+            MdKey::new(&b, 320.0, false, 1.0, false)
+        );
+        // And the feed lists each once.
+        let mut m = Model::new(1_000);
+        m.push(prompt(5_000, "go"));
+        for id in ["x1", "x2"] {
+            m.push(ev(
+                5_000,
+                EventKind::AssistantText {
+                    message_id: Some(id.into()),
+                    text: format!("Reply {id}."),
+                    final_: true,
+                },
+            ));
+        }
+        let shown: Vec<String> = placement(&m, &feed(&m, None, false))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(shown, ["Reply x1.", "Reply x2."]);
+    }
+
+    /// Calls after a turn ended, without a new prompt (a background task's follow-up), make its
+    /// card run again, so the feed follows its newest rows.
+    #[test]
+    fn calls_after_the_end_make_the_card_run_again() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "serve"));
+        done(&mut m, 1_100, "a1", "Bash", true);
+        m.push(turn_end(1_200));
+        let mut v = ActivityView::default();
+        v.rebuild(&m, None, None, true);
+        assert!(v.cards[0].end_ms.is_some());
+        m.push(ev(
+            9_000,
+            call("a2", "Bash", json!({"command": "tail log"})),
+        ));
+        v.rebuild(&m, None, None, true);
+        assert_eq!(v.cards.len(), 1);
+        assert_eq!(v.cards[0].end_ms, None, "the card runs");
     }
 
     #[test]
@@ -6466,7 +6908,7 @@ mod tests {
     #[test]
     fn the_live_edge_follows_a_running_card() {
         // A running card taller than the view: its bottom sits at the bottom of the view.
-        let e = live_edge(2_000.0, 800.0, true);
+        let e = live_edge(2_000.0, 800.0, true, 5_000.0);
         assert!((e.target - 1_200.0).abs() < 1e-3);
         assert!(e.contains(1_200.0));
         assert!(
@@ -6476,10 +6918,15 @@ mod tests {
         assert!(!e.contains(1_100.0), "scrolled up to older rows");
         assert!(!e.contains(1_700.0), "scrolled down to older cards");
         // A short or finished card: the top.
-        assert_eq!(live_edge(300.0, 800.0, true).target, 0.0);
-        let e = live_edge(2_000.0, 800.0, false);
+        assert_eq!(live_edge(300.0, 800.0, true, 0.0).target, 0.0);
+        let e = live_edge(2_000.0, 800.0, false, 5_000.0);
         assert_eq!(e.target, 0.0);
         assert!(e.contains(4.0) && !e.contains(100.0));
+        // The card's bottom a pixel past the content (rounding): the target is the furthest the
+        // view scrolls, which the view reaches and then stays at.
+        let e = live_edge(1_412.0, 732.0, true, 679.0);
+        assert!((e.target - 679.0).abs() < 1e-3);
+        assert!(e.contains(679.0));
     }
 
     #[test]
@@ -6488,10 +6935,10 @@ mod tests {
         m.push(prompt(1_000, "old"));
         done(&mut m, 1_100, "ok", "Bash", true);
         done(&mut m, 1_200, "bad", "Bash", false);
-        m.push(ev(
-            1_300,
-            call("hung", "Bash", json!({"command": "sleep 9"})),
-        ));
+        // A subagent's call (a background agent's): the turn's end does not end it.
+        let mut hung = ev(1_300, call("hung", "Bash", json!({"command": "sleep 9"})));
+        hung.agent = Some("bg".into());
+        m.push(hung);
         m.push(turn_end(1_400));
         m.push(prompt(2_000, "new"));
         let mut v = ActivityView::default();

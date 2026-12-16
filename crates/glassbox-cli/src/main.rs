@@ -1,5 +1,5 @@
 //! `glassbox`: the GlassBox command line (install, uninstall, wrap, unwrap, list, doctor, demo,
-//! launch). See `glassbox --help`.
+//! replay, launch). See `glassbox --help`.
 
 use clap::Parser;
 

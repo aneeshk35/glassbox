@@ -35,6 +35,7 @@ not exact positions.)
 - [Platform status](#platform-status)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Replaying a recorded session](#replaying-a-recorded-session)
 - [Using with Claude Code](#using-with-claude-code)
 - [Using with Claude Desktop](#using-with-claude-desktop)
 - [Wrapping other MCP servers](#wrapping-other-mcp-servers)
@@ -246,6 +247,36 @@ Then check your setup:
 ```bash
 glassbox doctor
 ```
+
+## Replaying a recorded session
+
+Claude Code keeps a transcript of every session in
+`~/.claude/projects/<project>/<session>.jsonl`. `glassbox replay` plays one into the app as the
+hook events Claude Code would have sent live:
+
+```bash
+glassbox replay ~/.claude/projects/my-project/<session-id>.jsonl
+glassbox replay session.jsonl --speed 4 --max-gap 0.5
+glassbox replay session.jsonl --dry-run     # count the events by kind; sends nothing
+```
+
+Prompts you typed become `UserPromptSubmit`, tool calls `PreToolUse` and `PostToolUse` (or
+`PostToolUseFailure`), Claude's text `MessageDisplay`, and the end of each turn `Stop`.
+Subagent (sidechain) lines keep their subagent; Claude Code's own meta, reminder and
+notification lines are skipped, as are lines it cannot read, without stopping the replay. Pauses
+follow the real timestamps, capped at `--max-gap` seconds (default 2) and divided by `--speed`
+(0.1 to 50; values outside are clamped, and the command says so). Events with no pause between
+them are still sent at most about 1,000 a second; the app takes them into a queue of 8,192 and
+drops what does not fit, so if its window is hidden or busy during a very fast replay of a long
+session, some events may be lost (the command warns when it had to hold back, or sent more than 8,192
+within 30 seconds). A transcript that ends mid-call (a session still running) leaves that call
+and its turn open, as they were (a subagent's open call leaves only its subagent open); the dry
+run says how many calls had no result. File changes come from the transcript, never from the
+files as they are today, and a write or edit the transcript records as failed or denied is taken
+back (unless another edit of the same file changed it since). The events carry the transcript's
+session id, so the replay shows up as that session. The transcript is read as it is sent, so
+memory does not grow with its length (a few tens of MB beyond the 64 MiB it may keep for calls
+still waiting for their result), and it is only read; nothing in it leaves your machine. Like `demo`, it starts the app if it is not running (`--no-launch` to fail instead).
 
 ## Using with Claude Code
 
@@ -508,6 +539,16 @@ folder to save each render as a PNG for review:
 
 ```bash
 GLASSBOX_UI_SNAPSHOT_DIR=/tmp/glassbox-ui cargo test -p glassbox-app
+```
+
+An ignored test replays your own Claude Code transcripts through the app (no pauses, in chunks of
+50 events), saves renders at 25/50/75/100% and at small shapes and in the HUD, checks that the
+app goes idle afterwards and prints the event count, the slowest frame and the events kept
+(`GLASSBOX_REPLAY_LIMIT` caps the events per transcript):
+
+```bash
+GLASSBOX_REPLAY_TRANSCRIPTS="a.jsonl;b.jsonl" GLASSBOX_UI_SNAPSHOT_DIR=/tmp/glassbox-ui \
+  cargo test -p glassbox-app real_transcripts_replay -- --ignored --nocapture
 ```
 
 On Linux, install the windowing and GPU development packages first, e.g. on Debian/Ubuntu:

@@ -1,6 +1,6 @@
 [package]
 name = "glassbox-cli"
-description = "GlassBox command line: install/uninstall, wrap MCP servers, doctor, demo."
+description = "GlassBox command line: install/uninstall, wrap MCP servers, doctor, demo, replay."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

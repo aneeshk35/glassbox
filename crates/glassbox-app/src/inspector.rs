@@ -19,7 +19,7 @@ use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
 use crate::actions::UiAction;
-use crate::activity::{self, MAX_DETAIL_BYTES, SPIN_LIMIT_MS};
+use crate::activity::{self, MAX_DETAIL_BYTES};
 use crate::motion::{Class, FrameCtx};
 use crate::panels;
 use crate::theme;
@@ -506,8 +506,11 @@ fn byte_size(n: usize) -> String {
     }
 }
 
-/// The status pill's text and colour: `Succeeded · 2.14s`, `Failed · exit 1`, `Running 0:14`.
-/// `now_ms` is `None` in a replay (a running call's timer does not run).
+/// The status pill's text and colour: `Succeeded · 2.14s`, `Failed · exit 1`, `Running 0:14`,
+/// and whether its timer runs. `now_ms` is `None` in a replay (a running call's timer does not
+/// run). A call without a result reads as running only while [`ToolCall::is_running`]: one its
+/// turn ended, or one open for [`activity::SPIN_LIMIT_MS`], reads "No result" and asks for no
+/// frames.
 fn status(call: &ToolCall, body: &DetailBody, now_ms: Option<u64>) -> (String, Color32, bool) {
     let dur = call
         .duration_ms
@@ -536,9 +539,12 @@ fn status(call: &ToolCall, body: &DetailBody, now_ms: Option<u64>) -> (String, C
             };
             (text, theme::ERR, false)
         }
-        None => match now_ms.map(|n| n.saturating_sub(call.started_ms)) {
-            Some(e) if e < SPIN_LIMIT_MS => (
-                format!("Running {}", activity::clock_mmss(e)),
+        None => match now_ms {
+            Some(now) if call.is_running(now) => (
+                format!(
+                    "Running {}",
+                    activity::clock_mmss(now.saturating_sub(call.started_ms))
+                ),
                 theme::ACCENT,
                 true,
             ),
@@ -696,7 +702,7 @@ fn path_row(ui: &mut egui::Ui, id: egui::Id, path: &str, shown: &str) -> bool {
     if max_w > 16.0 {
         let shown = if shown.is_empty() { path } else { shown };
         let font = theme::mono();
-        let text = activity::middle_ellipsis(&p, shown, &font, max_w);
+        let text = activity::fit_path(&p, shown, &font, max_w);
         let g = activity::one_line(&p, text, font, theme::TEXT, max_w);
         let text_r = Rect::from_min_size(pos2(r.min.x, r.center().y - g.size().y / 2.0), g.size());
         p.galley(text_r.min, g, theme::TEXT);
@@ -1294,8 +1300,10 @@ fn bash_well(
                 any = true;
             }
             if !any {
-                let none = if call.ok.is_none() {
+                let none = if call.is_running(fx.now_ms) {
                     "Running\u{2026}"
+                } else if call.ok.is_none() {
+                    "No result"
                 } else {
                     "No output"
                 };
@@ -1512,6 +1520,39 @@ mod tests {
         assert_eq!(status(call, &body, None).0, "Failed \u{b7} exit 1");
         assert_eq!(copy_text(&m, "b").as_deref(), Some("cargo test"));
         assert!(DetailBody::from(&m, "nope").is_none());
+    }
+
+    /// A call without a result runs (and its timer ticks) only while it is running: once its turn
+    /// ended it, or after SPIN_LIMIT_MS, it reads "No result" and asks for no frames.
+    #[test]
+    fn status_runs_only_while_the_call_runs() {
+        let mut m = Model::new(1000);
+        m.push(ev(1_000, EventKind::UserPrompt { text: "go".into() }));
+        m.push(ev(1_000, start("r", "Bash", json!({"command": "serve"}))));
+        let body = DetailBody::Generic {
+            json: String::new(),
+        };
+        let call = m.tool("r").expect("call");
+        assert_eq!(
+            status(call, &body, Some(15_000)),
+            ("Running 00:14".to_owned(), theme::ACCENT, true)
+        );
+        let stale = 1_000 + activity::SPIN_LIMIT_MS;
+        assert!(!status(call, &body, Some(stale)).2);
+        assert_eq!(status(call, &body, None).0, "No result");
+        // The turn ends with the call still open: it ended too.
+        m.push(ev(
+            2_000,
+            EventKind::TurnEnd {
+                stop_hook_active: false,
+            },
+        ));
+        let call = m.tool("r").expect("call");
+        assert!(call.ok.is_none() && call.ended_ms.is_some());
+        assert_eq!(
+            status(call, &body, Some(3_000)),
+            ("No result".to_owned(), theme::FAINT, false)
+        );
     }
 
     #[test]

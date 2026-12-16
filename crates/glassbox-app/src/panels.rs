@@ -115,7 +115,8 @@ pub(crate) fn command_result(
 fn current_result(t: &TerminalEntry, call: Option<&ToolCall>, now_ms: u64) -> BlockResult {
     match block_result(t, call.and_then(|c| c.ok)) {
         BlockResult::Running
-            if now_ms.saturating_sub(t.started_ms) >= crate::activity::SPIN_LIMIT_MS =>
+            if now_ms.saturating_sub(t.started_ms) >= crate::activity::SPIN_LIMIT_MS
+                || call.is_some_and(|c| !c.is_running(now_ms)) =>
         {
             BlockResult::Lost
         }
@@ -883,6 +884,18 @@ fn sticky_header(
     }
 }
 
+/// The terminal panel's count: `1 command`, `12 commands`, or `latest 200 of 537` once older
+/// commands (`seen` in all) are no longer kept.
+fn terminal_meta(kept: usize, seen: usize) -> String {
+    if seen > kept {
+        format!("latest {kept} of {seen}")
+    } else if kept == 1 {
+        "1 command".to_owned()
+    } else {
+        format!("{kept} commands")
+    }
+}
+
 /// Draws the terminal panel into `content`: one block per shell command (newest last), with a
 /// header of chips, the output below and the older successful ones collapsed. Counts go into the
 /// slot's title `bar`. `replaying` is set while `model` is a timeline replay: running commands
@@ -917,11 +930,14 @@ pub fn terminal_ui(
         return;
     }
     let n = entries.len();
-    let meta = if n == 1 {
-        "1 command".to_owned()
-    } else {
-        format!("{n} commands")
-    };
+    // The model keeps the latest commands only: say so once older ones were let go.
+    let seen: usize = model
+        .sessions()
+        .values()
+        .filter(|s| filter.is_none_or(|f| *f == s.key))
+        .map(|s| s.shell_commands as usize)
+        .sum();
+    let meta = terminal_meta(n, seen);
     crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
     let clock = TermClock {
         now_ms: if replaying {
@@ -1640,11 +1656,7 @@ fn call_label(c: &ToolCall) -> String {
 fn call_end(c: &ToolCall, edge: u64) -> u64 {
     match c.ended_ms {
         Some(end) => end,
-        None if c.ok.is_none()
-            && edge.saturating_sub(c.started_ms) < crate::activity::SPIN_LIMIT_MS =>
-        {
-            edge.max(c.started_ms)
-        }
+        None if c.is_running(edge) => edge.max(c.started_ms),
         None => c.started_ms,
     }
 }
@@ -1935,7 +1947,7 @@ fn readout(model: &Model, cache: &TrackCache, x: f32, now_ms: u64) -> (f32, Stri
         })
         .take(MAX_SPANS)
         .map(|c| {
-            if c.ended_ms.is_none() {
+            if c.is_running(now_ms) {
                 format!(
                     "running: {} \u{b7} {}",
                     call_label(c),
@@ -1996,9 +2008,7 @@ fn running_calls(model: &Model, now_ms: u64) -> Vec<&ToolCall> {
         .tool_calls()
         .iter()
         .rev()
-        .filter(|c| {
-            c.ok.is_none() && now_ms.saturating_sub(c.started_ms) < crate::activity::SPIN_LIMIT_MS
-        })
+        .filter(|c| c.is_running(now_ms))
         .take(MAX_RUNNING_LANES)
         .collect()
 }
@@ -2663,6 +2673,7 @@ mod tests {
             agent: None,
             origin: Origin::Demo,
             started_ms: 1_000,
+            start_seq: 0,
             ended_ms: ok.map(|_| 2_500),
             ok,
             output_preview: String::new(),
@@ -2818,6 +2829,13 @@ mod tests {
         assert_eq!(middle_truncate("abcdefgh", 5), "ab\u{2026}gh");
         assert_eq!(middle_truncate("héllo wörld", 4), "hé\u{2026}d");
         assert_eq!(middle_truncate("abc", 1), "\u{2026}");
+    }
+
+    #[test]
+    fn terminal_count_says_when_older_commands_were_let_go() {
+        assert_eq!(terminal_meta(1, 1), "1 command");
+        assert_eq!(terminal_meta(12, 12), "12 commands");
+        assert_eq!(terminal_meta(200, 537), "latest 200 of 537");
     }
 
     #[test]

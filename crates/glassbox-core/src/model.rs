@@ -34,7 +34,7 @@
 //! [`Model::usage_series`], [`Model::usage_between`], [`file_key`], [`MAX_SESSIONS`],
 //! [`MAX_AGENTS_PER_SESSION`], [`MAX_DIFF_LINES`], [`MAX_TERMINAL_OUTPUT_BYTES`],
 //! [`MAX_TRANSCRIPT_TEXT_BYTES`], [`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`],
-//! [`MAX_TOOL_INPUT_BYTES`].
+//! [`MAX_TOOL_INPUT_BYTES`], [`MAX_FILE_UNDOS`].
 //!
 //! Semantics:
 //! * Sessions are created by `SessionStart` or by the first event of an unknown session (Reset
@@ -67,6 +67,17 @@
 //!   failed call takes its lines back out of the turn and the totals. The counts do not depend on
 //!   deferred replay diffs, so live and replayed models agree. (`NotebookEdit` carries no file
 //!   change event, so it gets no diffstat.)
+//! * A failed file tool call also takes back the change it showed when it started (the event
+//!   right after its `ToolStart`), if that change is still the file's latest: the file returns
+//!   to what it was before (or is forgotten, if the call made it). Live, the file re-read from
+//!   disk after the call usually came first and is kept. A replayed transcript has no disk to
+//!   re-read, so this is what stops a denied or failed `Write` / `Edit` from showing as applied.
+//!   The content before the change is kept only for the last [`MAX_FILE_UNDOS`] such calls
+//!   still running. Known limits: a change that is no longer the file's latest is not taken
+//!   back, so when several edits of one file run at once (parallel `Edit`s in one message) and
+//!   an earlier one fails after a later one changed the file, the failed change stays shown as
+//!   applied; and a live re-read that finds the file exactly as the failed call predicted makes
+//!   no new change, so the change is taken back although the disk has it.
 //! * Sessions that never send a turn end (MCP clients, proxied servers) settle to done once no
 //!   tool runs for [`IMPLICIT_SETTLE_MS`]; done, error and quiet states fade to idle after
 //!   [`DONE_FADES_AFTER_MS`]. A working session silent for [`SPIN_LIMIT_MS`] reads as idle even
@@ -171,6 +182,9 @@ pub struct AgentNode {
     pub id: String,
     pub agent_type: Option<String>,
     pub started_ms: u64,
+    /// Sequence number of the event that first named it (orders it among events of the same
+    /// millisecond).
+    pub started_seq: u64,
     pub ended_ms: Option<u64>,
     pub tool_count: u32,
 }
@@ -353,6 +367,8 @@ pub struct Session {
     pub turn_started_ms: Option<u64>,
     /// Tool calls started and not yet ended in the running turn.
     pub open_tools: u32,
+    /// Shell commands seen, including those [`MAX_TERMINAL_ENTRIES`] no longer keeps.
+    pub shell_commands: u32,
 }
 
 /// A tool call, correlated from start to end.
@@ -366,8 +382,13 @@ pub struct ToolCall {
     pub agent: Option<String>,
     pub origin: Origin,
     pub started_ms: u64,
+    /// Sequence number of the event that created it (orders it among events of the same
+    /// millisecond).
+    pub start_seq: u64,
+    /// When the call ended. Set with `ok` still `None` when its turn or session ended without
+    /// its result (no result).
     pub ended_ms: Option<u64>,
-    /// `None` while running.
+    /// `None` while running, and for a call that ended without a result.
     pub ok: Option<bool>,
     pub output_preview: String,
     pub duration_ms: Option<u64>,
@@ -378,6 +399,17 @@ pub struct ToolCall {
     pub target_key: Option<String>,
     /// The call wrote a file GlassBox had not seen before.
     pub new_file: bool,
+}
+
+impl ToolCall {
+    /// Whether the call is running at `now_ms`: started, not ended (no result and no end of its
+    /// turn), and under [`SPIN_LIMIT_MS`] ago (an older one probably lost its end, as when the
+    /// terminal closed mid-command or a proxied request was never answered).
+    pub fn is_running(&self, now_ms: u64) -> bool {
+        self.ok.is_none()
+            && self.ended_ms.is_none()
+            && now_ms.saturating_sub(self.started_ms) < SPIN_LIMIT_MS
+    }
 }
 
 /// Kind of a diff line.
@@ -459,6 +491,9 @@ pub struct TranscriptEntry {
     pub text: String,
     pub complete: bool,
     pub ts_ms: u64,
+    /// Sequence number of the event that created it: orders it among events of the same
+    /// millisecond, and identifies it.
+    pub seq: u64,
 }
 
 /// Accumulated usage from telemetry.
@@ -490,6 +525,22 @@ pub struct PreviewState {
     /// Set when the latest update asked to open the browser; the app clears it via
     /// [`Model::take_open_request`].
     pub open_requested: bool,
+}
+
+/// Most running file tool calls whose pre-change content is kept (see the module docs).
+pub const MAX_FILE_UNDOS: usize = 8;
+
+/// The change a running file tool call showed when it started, kept so that its failure can
+/// take it back.
+#[derive(Clone, Debug)]
+struct FileUndo {
+    session: SessionKey,
+    id: String,
+    key: String,
+    /// The file before the change (content, complete); `None` if GlassBox did not know it.
+    before: Option<(String, bool)>,
+    /// The file's revision right after the change.
+    revision: u64,
 }
 
 /// Event store + derived state.
@@ -530,6 +581,8 @@ pub struct Model {
     task_creates: HashMap<(SessionKey, String), String>,
     /// Usage events, oldest first (bounded by [`MAX_USAGE_POINTS`]).
     usage_series: VecDeque<UsagePoint>,
+    /// Changes of running file tool calls, oldest first (at most [`MAX_FILE_UNDOS`]).
+    file_undos: VecDeque<FileUndo>,
 }
 
 /// Replay bookkeeping.
@@ -602,6 +655,7 @@ impl Model {
             turns: VecDeque::new(),
             plans: HashMap::new(),
             usage_series: VecDeque::new(),
+            file_undos: VecDeque::new(),
         }
     }
 
@@ -727,12 +781,10 @@ impl Model {
     /// under [`SPIN_LIMIT_MS`] ago (an older one probably lost its end, as when the terminal
     /// closed mid-command or a proxied request was never answered).
     pub fn has_running_tool(&self, key: &SessionKey, now_ms: u64) -> bool {
-        self.tool_calls.iter().rev().any(|t| {
-            t.session == *key
-                && t.ok.is_none()
-                && t.ended_ms.is_none()
-                && now_ms.saturating_sub(t.started_ms) < SPIN_LIMIT_MS
-        })
+        self.tool_calls
+            .iter()
+            .rev()
+            .any(|t| t.session == *key && t.is_running(now_ms))
     }
 
     /// The session's plan, if Claude made one.
@@ -1031,6 +1083,7 @@ impl Model {
         self.usage_series.clear();
         self.orphan_tool_ends.clear();
         self.orphan_outputs.clear();
+        self.file_undos.clear();
         if let Some(r) = self.replay.as_mut() {
             r.pending_diffs.clear();
         }
@@ -1066,6 +1119,7 @@ impl Model {
                     s.turn_started_ms = None;
                     s.open_tools = 0;
                 }
+                self.end_open_calls(ev, true);
                 if let Some(t) = self.turn_mut(&ev.session)
                     && t.end_ms.is_none()
                 {
@@ -1080,6 +1134,7 @@ impl Model {
                     text: clip_head(text, MAX_TRANSCRIPT_TEXT_BYTES),
                     complete: true,
                     ts_ms: ev.ts_ms,
+                    seq: ev.seq,
                 });
                 self.open_turn(
                     ev,
@@ -1111,7 +1166,7 @@ impl Model {
                         .iter()
                         .any(|t| t.id == *id && t.session == ev.session);
                 if !late {
-                    self.begin_tool(ev, prev_last);
+                    self.begin_tool(ev, prev_last, true);
                     if let Some(s) = self.sessions.get_mut(&ev.session) {
                         s.open_tools = s.open_tools.saturating_add(1);
                     }
@@ -1147,7 +1202,7 @@ impl Model {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.tool_count = s.tool_count.saturating_add(1);
                     if let Some(agent) = &ev.agent {
-                        let node = agent_node(s, agent, ev.ts_ms);
+                        let node = agent_node(s, agent, ev.ts_ms, ev.seq);
                         node.tool_count = node.tool_count.saturating_add(1);
                     }
                 }
@@ -1160,6 +1215,7 @@ impl Model {
                     agent: ev.agent.clone(),
                     origin: ev.origin,
                     started_ms: ev.ts_ms,
+                    start_seq: ev.seq,
                     ended_ms: None,
                     ok: None,
                     output_preview: String::new(),
@@ -1219,6 +1275,9 @@ impl Model {
                     t.started_ms = t.started_ms.min(ev.ts_ms);
                     self.trim_terminal();
                     return;
+                }
+                if let Some(s) = self.sessions.get_mut(&ev.session) {
+                    s.shell_commands = s.shell_commands.saturating_add(1);
                 }
                 self.terminal.push_back(TerminalEntry {
                     id: id.clone(),
@@ -1287,7 +1346,7 @@ impl Model {
                 agent_type,
             } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
-                    let node = agent_node(s, agent_id, ev.ts_ms);
+                    let node = agent_node(s, agent_id, ev.ts_ms, ev.seq);
                     if agent_type.is_some() {
                         node.agent_type.clone_from(agent_type);
                     }
@@ -1300,7 +1359,7 @@ impl Model {
             }
             EventKind::SubagentStop { agent_id } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
-                    let node = agent_node(s, agent_id, ev.ts_ms);
+                    let node = agent_node(s, agent_id, ev.ts_ms, ev.seq);
                     node.ended_ms = Some(ev.ts_ms);
                 }
                 self.resume_working(ev);
@@ -1442,8 +1501,10 @@ impl Model {
     }
 
     /// A tool call started (or its end arrived first): opens an implicit turn when needed,
-    /// counts the call and marks the session working.
-    fn begin_tool(&mut self, ev: &Event, prev_last: Option<u64>) {
+    /// counts the call and marks the session working. A call that starts (`started`) soon after
+    /// its turn ended without a new prompt (a background task's follow-up) reopens that turn, so
+    /// it reads as running again.
+    fn begin_tool(&mut self, ev: &Event, prev_last: Option<u64>, started: bool) {
         let Some(s) = self.sessions.get(&ev.session) else {
             return;
         };
@@ -1465,8 +1526,22 @@ impl Model {
         if implicit {
             self.open_turn(ev, prev_last, String::new(), true);
         }
+        let mut reopened = None;
         if let Some(t) = self.turn_mut(&ev.session) {
             t.tools = t.tools.saturating_add(1);
+            if started && t.end_ms.is_some() {
+                t.end_ms = None;
+                t.end_seq = None;
+                reopened = Some(t.prompt_ts);
+            }
+        }
+        if let Some(prompt_ts) = reopened
+            && let Some(s) = self.sessions.get_mut(&ev.session)
+        {
+            s.turn_started_ms = Some(prompt_ts);
+            s.state = RunState::Working {
+                since_ms: prompt_ts,
+            };
         }
         if let Some(s) = self.sessions.get_mut(&ev.session)
             && !matches!(s.state, RunState::Working { .. })
@@ -1734,6 +1809,22 @@ impl Model {
         };
         s.turn_started_ms = None;
         s.open_tools = 0;
+        self.end_open_calls(ev, false);
+    }
+
+    /// The end of a turn (or, with `subagents`, of the session) ends the session's calls still
+    /// open without a result: they stop counting as running. Their result, if it comes later
+    /// (hooks run in separate processes), still completes them.
+    fn end_open_calls(&mut self, ev: &Event, subagents: bool) {
+        for t in self.tool_calls.iter_mut().rev() {
+            if t.session == ev.session
+                && t.ok.is_none()
+                && t.ended_ms.is_none()
+                && (subagents || t.agent.is_none())
+            {
+                t.ended_ms = Some(ev.ts_ms.max(t.started_ms));
+            }
+        }
     }
 
     /// Creates the event's session if needed and updates its activity time.
@@ -1765,6 +1856,7 @@ impl Model {
                 state: RunState::Idle,
                 turn_started_ms: None,
                 open_tools: 0,
+                shell_commands: 0,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -1809,11 +1901,11 @@ impl Model {
                 i
             }
             None => {
-                self.begin_tool(ev, prev_last);
+                self.begin_tool(ev, prev_last, false);
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.tool_count = s.tool_count.saturating_add(1);
                     if let Some(agent) = &ev.agent {
-                        let node = agent_node(s, agent, ev.ts_ms);
+                        let node = agent_node(s, agent, ev.ts_ms, ev.seq);
                         node.tool_count = node.tool_count.saturating_add(1);
                     }
                 }
@@ -1827,6 +1919,7 @@ impl Model {
                     agent: ev.agent.clone(),
                     origin: ev.origin,
                     started_ms: started,
+                    start_seq: ev.seq,
                     ended_ms: None,
                     ok: None,
                     output_preview: String::new(),
@@ -1855,7 +1948,15 @@ impl Model {
                 undo = Some((key.clone(), stat));
             }
         }
-        // A failed file tool call changed nothing: take its lines back out.
+        // A failed file tool call changed nothing: take back the change it showed.
+        let file_undo = self.take_file_undo(&ev.session, id);
+        if !ok
+            && was_running
+            && let Some(u) = file_undo
+        {
+            self.revert_change(ev, u);
+        }
+        // ... and its lines.
         if let Some((key, (added, removed))) = undo {
             if let Some(f) = self.files.get_mut(&key) {
                 f.total_added = f.total_added.saturating_sub(added);
@@ -1928,6 +2029,7 @@ impl Model {
             text: clip_head(text, MAX_TRANSCRIPT_TEXT_BYTES),
             complete: final_,
             ts_ms: ev.ts_ms,
+            seq: ev.seq,
         });
     }
 
@@ -1999,6 +2101,7 @@ impl Model {
         let key = file_key(path);
         let (content, complete) = cap_content(normalize_newlines(content));
         let target = self.diffstat_target(&ev.session, &key);
+        let starts = target.filter(|i| self.change_starts_call(*i, ev));
         let new_file = !self.files.contains_key(&key);
         let plan = match self.files.get_mut(&key) {
             Some(f) if f.content_complete && complete && f.content == content => {
@@ -2018,7 +2121,9 @@ impl Model {
         self.edit_snippets.remove(&key);
         let defer = self.replay.is_some();
         let f = self.file_entry(&key, path, language);
+        let was_complete = f.content_complete;
         let old = std::mem::replace(&mut f.content, content);
+        let before = starts.map(|_| (!new_file).then(|| (old.clone(), was_complete)));
         f.content_complete = complete;
         f.writes = f.writes.saturating_add(1);
         if let Some(root) = preview_root {
@@ -2040,6 +2145,9 @@ impl Model {
         let stat = own_stat.unwrap_or((change.added, change.removed));
         finish_change(f, change, ev);
         self.set_pending_diff(&key, pending);
+        if let (Some(idx), Some(before)) = (starts, before) {
+            self.keep_file_undo(idx, &key, before);
+        }
         if let Some(idx) = target {
             self.record_diffstat(ev, idx, path, stat, new_file);
         }
@@ -2116,6 +2224,12 @@ impl Model {
             },
             None => None,
         };
+        let starts = target.filter(|i| self.change_starts_call(*i, ev));
+        let before = starts.map(|_| {
+            self.files
+                .get(&key)
+                .map(|f| (f.content.clone(), f.content_complete))
+        });
         match applied {
             Some(new) => {
                 let (new, complete) = cap_content(new);
@@ -2149,10 +2263,84 @@ impl Model {
                 self.set_pending_diff(&key, None);
             }
         }
+        if let (Some(idx), Some(before)) = (starts, before) {
+            self.keep_file_undo(idx, &key, before);
+        }
         if let (Some(idx), Some(stat)) = (target, stat) {
             self.record_diffstat(ev, idx, path, stat, false);
         }
         self.evict_files(&key);
+    }
+
+    /// Whether `ev` is the change the running call at `idx` showed when it started (the event
+    /// right after its `ToolStart`), not a later re-read.
+    fn change_starts_call(&self, idx: usize, ev: &Event) -> bool {
+        self.tool_calls.get(idx).is_some_and(|t| {
+            t.session == ev.session
+                && t.ok.is_none()
+                && t.ended_ms.is_none()
+                && t.start_seq.checked_add(1) == Some(ev.seq)
+        })
+    }
+
+    /// Keeps the content `key` had before the change of the call at `idx` (see [`FileUndo`]).
+    fn keep_file_undo(&mut self, idx: usize, key: &str, before: Option<(String, bool)>) {
+        let (Some(t), Some(f)) = (self.tool_calls.get(idx), self.files.get(key)) else {
+            return;
+        };
+        let (session, id, revision) = (t.session.clone(), t.id.clone(), f.revision);
+        self.file_undos
+            .retain(|u| !(u.session == session && u.id == id));
+        self.file_undos.push_back(FileUndo {
+            session,
+            id,
+            key: key.to_string(),
+            before,
+            revision,
+        });
+        while self.file_undos.len() > MAX_FILE_UNDOS {
+            self.file_undos.pop_front();
+        }
+    }
+
+    fn take_file_undo(&mut self, session: &SessionKey, id: &str) -> Option<FileUndo> {
+        let i = self
+            .file_undos
+            .iter()
+            .position(|u| u.session == *session && u.id == id)?;
+        self.file_undos.remove(i)
+    }
+
+    /// Takes back the change of a failed call, if it is still the file's latest.
+    fn revert_change(&mut self, ev: &Event, u: FileUndo) {
+        if self
+            .files
+            .get(&u.key)
+            .is_none_or(|f| f.revision != u.revision)
+        {
+            return;
+        }
+        self.edit_snippets.remove(&u.key);
+        let Some((content, complete)) = u.before else {
+            // The call made the file: it never existed.
+            self.files.remove(&u.key);
+            self.set_pending_diff(&u.key, None);
+            return;
+        };
+        let defer = self.replay.is_some();
+        let Some(f) = self.files.get_mut(&u.key) else {
+            return;
+        };
+        let plan = if complete && f.content_complete {
+            ChangePlan::Diff
+        } else {
+            ChangePlan::Ready(whole_file_change(&content))
+        };
+        let now = std::mem::replace(&mut f.content, content);
+        f.content_complete = complete;
+        let (change, pending) = describe_change(plan, now, &f.content, defer);
+        finish_change(f, change, ev);
+        self.set_pending_diff(&u.key, pending);
     }
 
     fn file_entry(&mut self, key: &str, path: &str, language: &str) -> &mut FileState {
@@ -2311,7 +2499,7 @@ fn clip_chars(s: &str, max: usize) -> String {
 }
 
 /// Finds or creates an agent node, bounding the per-session list.
-fn agent_node<'a>(s: &'a mut Session, id: &str, ts_ms: u64) -> &'a mut AgentNode {
+fn agent_node<'a>(s: &'a mut Session, id: &str, ts_ms: u64, seq: u64) -> &'a mut AgentNode {
     let idx = match s.agents.iter().position(|a| a.id == id) {
         Some(i) => i,
         None => {
@@ -2327,6 +2515,7 @@ fn agent_node<'a>(s: &'a mut Session, id: &str, ts_ms: u64) -> &'a mut AgentNode
                 id: id.to_string(),
                 agent_type: None,
                 started_ms: ts_ms,
+                started_seq: seq,
                 ended_ms: None,
                 tool_count: 0,
             });
@@ -2502,7 +2691,7 @@ fn finish_change(f: &mut FileState, change: Change, ev: &Event) {
     f.last_change_ms = ev.ts_ms;
 }
 
-fn normalize_newlines(s: &str) -> String {
+pub(crate) fn normalize_newlines(s: &str) -> String {
     if s.contains('\r') {
         s.replace("\r\n", "\n")
     } else {
@@ -2559,7 +2748,7 @@ const MAX_EDIT_RESULT_BYTES: usize = MAX_FILE_BYTES * 4;
 /// Applies edits in order; `None` if any `old` text is missing (or empty on a non-empty file), or
 /// if a result would exceed [`MAX_EDIT_RESULT_BYTES`]. The size is checked before replacing, so a
 /// hostile `replace_all` cannot allocate gigabytes.
-fn apply_edits(content: &str, edits: &[TextEdit]) -> Option<String> {
+pub(crate) fn apply_edits(content: &str, edits: &[TextEdit]) -> Option<String> {
     let mut s = content.to_string();
     for e in edits {
         if e.old.is_empty() {
@@ -3730,6 +3919,101 @@ mod tests {
         m.run_state(&key(s), now).kind
     }
 
+    /// A turn that ends while a call is still open (its result lost, or a replay of a session
+    /// that ended mid-call) ends the call too: it stops reading as running. A result that comes
+    /// later still completes it.
+    #[test]
+    fn turn_end_ends_open_calls() {
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("build")));
+        m.push(ev(1_100, "s", tool_start("t1")));
+        let mut sub = ev(1_150, "s", tool_start("t2"));
+        sub.agent = Some("agent-1".into());
+        m.push(sub);
+        assert!(m.has_running_tool(&key("s"), 1_200));
+        m.push(ev(1_300, "s", turn_end()));
+        assert_eq!(kind_at(&m, "s", 1_400), RunKind::Done);
+        let t1 = m.tool_calls().iter().find(|t| t.id == "t1").unwrap();
+        assert_eq!((t1.ok, t1.ended_ms), (None, Some(1_300)));
+        assert!(!t1.is_running(1_400));
+        // A subagent's call is not the main turn's: it may still run (in the background).
+        let t2 = m.tool_calls().iter().find(|t| t.id == "t2").unwrap();
+        assert!(t2.is_running(1_400));
+        // The late result completes the call; the session stays done.
+        m.push(ev(1_350, "s", tool_end("t1", true)));
+        let t1 = m.tool_calls().iter().find(|t| t.id == "t1").unwrap();
+        assert_eq!(t1.ok, Some(true));
+        assert_eq!(kind_at(&m, "s", 1_400), RunKind::Done);
+        // The session's end ends everything.
+        m.push(ev(1_500, "s", EventKind::SessionEnd { reason: None }));
+        assert!(!m.has_running_tool(&key("s"), 1_600));
+    }
+
+    /// Calls that start soon after a turn ended, without a new prompt (a background task's
+    /// follow-up), reopen that turn: it runs again until its next end.
+    #[test]
+    fn calls_after_a_turn_end_reopen_it() {
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("start the server")));
+        m.push(ev(1_100, "s", tool_start("t1")));
+        m.push(ev(1_200, "s", tool_end("t1", true)));
+        m.push(ev(1_300, "s", turn_end()));
+        assert_eq!(m.current_turn(&key("s")).unwrap().end_ms, Some(1_300));
+        m.push(ev(5_000, "s", tool_start("t2")));
+        let turn = m.current_turn(&key("s")).unwrap();
+        assert_eq!((turn.end_ms, turn.end_seq, turn.tools), (None, None, 2));
+        assert_eq!(m.turns().len(), 1, "no new turn");
+        assert_eq!(kind_at(&m, "s", 5_100), RunKind::Working);
+        m.push(ev(5_200, "s", tool_end("t2", true)));
+        m.push(ev(5_300, "s", turn_end()));
+        assert_eq!(m.current_turn(&key("s")).unwrap().end_ms, Some(5_300));
+        assert_eq!(kind_at(&m, "s", 5_400), RunKind::Done);
+        // A result whose start never came (hooks out of order) does not reopen it.
+        m.push(ev(5_500, "s", tool_end("t9", true)));
+        assert_eq!(m.current_turn(&key("s")).unwrap().end_ms, Some(5_300));
+    }
+
+    /// Sessions count every shell command, also those the terminal no longer keeps.
+    #[test]
+    fn shell_commands_are_counted_past_the_cap() {
+        let mut m = Model::default();
+        let n = MAX_TERMINAL_ENTRIES + 7;
+        for k in 0..n {
+            m.push(ev(
+                1_000 + k as u64,
+                "s",
+                EventKind::Command {
+                    id: format!("c{k}"),
+                    command: "ls".into(),
+                    description: None,
+                },
+            ));
+        }
+        assert_eq!(m.terminal().len(), MAX_TERMINAL_ENTRIES);
+        assert_eq!(m.sessions()[&key("s")].shell_commands as usize, n);
+    }
+
+    /// Entries carry the sequence number of the event that made them.
+    #[test]
+    fn entries_carry_sequence_numbers() {
+        let mut m = Model::default();
+        let p = m.push(ev(1_000, "s", prompt("go")));
+        let t = m.push(ev(1_000, "s", tool_start("t1")));
+        let r = m.push(ev(
+            1_000,
+            "s",
+            EventKind::AssistantText {
+                message_id: None,
+                text: "ok".into(),
+                final_: true,
+            },
+        ));
+        assert_eq!(m.turns()[0].prompt_seq, p);
+        assert_eq!(m.tool_calls()[0].start_seq, t);
+        let seqs: Vec<u64> = m.transcript().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [p, r]);
+    }
+
     #[test]
     fn run_state_transitions() {
         let mut m = Model::default();
@@ -4466,6 +4750,73 @@ mod tests {
         assert_eq!(m.current_turn(&key("s")).unwrap().files.len(), 2);
         assert_eq!(m.files()["/w/r.rs"].total_added, 0);
         assert_eq!(m.tool("all").unwrap().diffstat, Some((3, 3)));
+    }
+
+    /// A failed file tool call takes back the change it showed when it started, unless something
+    /// changed the file since (live, the re-read from disk); a successful one keeps it.
+    #[test]
+    fn failed_file_calls_take_their_change_back() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1, "s", write("/w/a.rs", "one\ntwo\n")));
+        // A failed Edit (as replayed: nothing re-read): the file is as before.
+        m.push(ev(2, "s", edit_call("e1", "/w/a.rs")));
+        m.push(ev(2, "s", edit("/w/a.rs", "two", "2", false)));
+        assert_eq!(m.files()["/w/a.rs"].content, "one\n2\n");
+        m.push(ev(3, "s", edit_end("e1", false)));
+        let f = &m.files()["/w/a.rs"];
+        assert_eq!(f.content, "one\ntwo\n");
+        assert!(f.content_complete);
+        assert_eq!((f.added, f.removed), (1, 1), "the revert shows as a change");
+        assert_eq!(f.total_added, 0);
+        // A denied Write of a file GlassBox never saw: the file is forgotten.
+        m.push(ev(
+            4,
+            "s",
+            tool_call("w1", "Write", json!({"file_path": "/w/new.rs"})),
+        ));
+        m.push(ev(4, "s", write("/w/new.rs", "fresh\n")));
+        assert!(m.files().contains_key("/w/new.rs"));
+        m.push(ev(5, "s", end_of("w1", "Write", false)));
+        assert!(!m.files().contains_key("/w/new.rs"));
+        // A failed Write over a known file: back to the old content.
+        m.push(ev(
+            6,
+            "s",
+            tool_call("w2", "Write", json!({"file_path": "/w/a.rs"})),
+        ));
+        m.push(ev(6, "s", write("/w/a.rs", "replaced\n")));
+        m.push(ev(7, "s", end_of("w2", "Write", false)));
+        assert_eq!(m.files()["/w/a.rs"].content, "one\ntwo\n");
+        // Live: the file re-read from disk after the call comes first and is kept.
+        m.push(ev(8, "s", edit_call("e2", "/w/a.rs")));
+        m.push(ev(8, "s", edit("/w/a.rs", "one", "1", false)));
+        m.push(ev(9, "s", write("/w/a.rs", "one\ntwo\nthree\n")));
+        m.push(ev(9, "s", edit_end("e2", false)));
+        assert_eq!(m.files()["/w/a.rs"].content, "one\ntwo\nthree\n");
+        // A change that did not come with the call's start (a re-read) is not taken back.
+        m.push(ev(10, "s", edit_call("e3", "/w/a.rs")));
+        m.push(ev(10, "s", edit("/w/a.rs", "missing", "x", false)));
+        m.push(ev(11, "s", write("/w/a.rs", "one\ntwo\nthree\nfour\n")));
+        m.push(ev(11, "s", edit_end("e3", false)));
+        assert_eq!(m.files()["/w/a.rs"].content, "one\ntwo\nthree\nfour\n");
+        // A successful call keeps its change.
+        m.push(ev(12, "s", edit_call("e4", "/w/a.rs")));
+        m.push(ev(12, "s", edit("/w/a.rs", "four", "4", false)));
+        m.push(ev(13, "s", edit_end("e4", true)));
+        assert_eq!(m.files()["/w/a.rs"].content, "one\ntwo\nthree\n4\n");
+        // A replay of the log agrees.
+        let last = m.events().back().map(|e| e.seq).unwrap();
+        let r = m.replay_until(last);
+        assert_eq!(r.files()["/w/a.rs"].content, "one\ntwo\nthree\n4\n");
+        assert!(!r.files().contains_key("/w/new.rs"));
+        // Only the last MAX_FILE_UNDOS running calls keep what they replaced.
+        for i in 0..MAX_FILE_UNDOS + 3 {
+            let id = format!("h{i}");
+            m.push(ev(20, "s", edit_call(&id, &format!("/w/h{i}.rs"))));
+            m.push(ev(20, "s", write(&format!("/w/h{i}.rs"), "x\n")));
+        }
+        assert_eq!(m.file_undos.len(), MAX_FILE_UNDOS);
     }
 
     #[test]

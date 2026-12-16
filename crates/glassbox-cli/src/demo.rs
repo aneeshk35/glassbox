@@ -5,6 +5,7 @@
 //! envelopes exactly as scripted). Payloads follow cross-crate contract 5: Claude Code hook
 //! payloads carry `hook_event_name`, GlassBox tool calls are [`McpToolPayload`]s.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -812,8 +813,8 @@ pub fn scaled_delay(delay_ms: u64, speed: f64) -> Duration {
 }
 
 /// Writes preview files for a step, creating directories.
-fn write_step_files(step: &Step) -> Result<()> {
-    for (path, content) in &step.files {
+fn write_step_files(files: &[(PathBuf, String)]) -> Result<()> {
+    for (path, content) in files {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -824,33 +825,108 @@ fn write_step_files(step: &Step) -> Result<()> {
     Ok(())
 }
 
+/// Most events [`play_stream_to`] sends a second: events are stamped at least a millisecond
+/// apart, and the player never runs more than [`PACE_LEAD_MS`] ahead of its stamps. The app
+/// takes envelopes into a bounded queue and drops what does not fit, so an unpaced replay could
+/// lose events while the app is busy.
+pub const MAX_EVENTS_PER_SEC: u64 = 1000;
+
+/// How far (in milliseconds, so in events) the player may run ahead of the clock before it waits.
+pub const PACE_LEAD_MS: u64 = 64;
+
+/// Envelopes the app queues before it drops new ones (`glassbox-app`'s `ingest::ENVELOPE_QUEUE`).
+pub const APP_QUEUE_ENVELOPES: usize = 8192;
+
+/// Window over which [`PlayReport::burst`] counts the envelopes sent.
+pub const BURST_WINDOW_MS: u64 = 30_000;
+
+/// What [`play_stream_to`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayReport {
+    /// Envelopes sent.
+    pub sent: usize,
+    /// The player had to wait to stay under [`MAX_EVENTS_PER_SEC`] (events came back to back).
+    pub paced: bool,
+    /// More than [`APP_QUEUE_ENVELOPES`] envelopes were sent within [`BURST_WINDOW_MS`]: more
+    /// than the app's queue holds, so an app that stopped draining it for that long (a hidden
+    /// or busy window) dropped some. Set whether or not the player had to wait.
+    pub burst: bool,
+}
+
 /// Plays `steps` to `out` (one NDJSON line per envelope), sleeping between steps.
 pub fn play_to(out: &mut impl Write, steps: &[Step], speed: f64, sleep: bool) -> Result<usize> {
-    let mut sent = 0;
+    Ok(play_stream_to(out, steps.iter().cloned(), speed, sleep)?.sent)
+}
+
+/// Plays steps to `out` as they come from `steps` (one NDJSON line per envelope), sleeping
+/// between steps when `sleep` is set; nothing is kept once sent. Envelopes are re-stamped with
+/// the current time, at least a millisecond apart, and (when sleeping) at most
+/// [`MAX_EVENTS_PER_SEC`] are sent a second. Each step is consumed: its envelope is re-stamped in
+/// place, not copied.
+pub fn play_stream_to(
+    out: &mut impl Write,
+    steps: impl IntoIterator<Item = Step>,
+    speed: f64,
+    sleep: bool,
+) -> Result<PlayReport> {
+    let mut report = PlayReport::default();
+    let mut last_ts = 0u64;
+    // Stamps of the envelopes sent within the last BURST_WINDOW_MS (at most one more than the
+    // app's queue holds).
+    let mut recent: VecDeque<u64> = VecDeque::new();
     for step in steps {
+        let Step {
+            delay_ms,
+            files,
+            envelope: mut env,
+        } = step;
         if sleep {
-            std::thread::sleep(scaled_delay(step.delay_ms, speed));
+            std::thread::sleep(scaled_delay(delay_ms, speed));
         }
-        write_step_files(step)?;
-        // Re-stamp so the app sees real-time timestamps.
-        let mut env = step.envelope.clone();
-        env.ts_ms = glassbox_core::now_ms();
+        write_step_files(&files)?;
+        // Re-stamp so the app sees real-time timestamps, at least a millisecond apart so that
+        // events sent back to back (`--max-gap 0`) keep their order in time.
+        let mut now = glassbox_core::now_ms();
+        if sleep && last_ts > now.saturating_add(PACE_LEAD_MS) {
+            // Back to back: let the clock catch up with the stamps.
+            std::thread::sleep(Duration::from_millis(last_ts - now));
+            now = glassbox_core::now_ms();
+            report.paced = true;
+        }
+        env.ts_ms = now.max(last_ts.saturating_add(1));
+        last_ts = env.ts_ms;
         out.write_all(&env.encode_line())
             .and_then(|()| out.flush())
             .context("the GlassBox app closed the connection")?;
-        sent += 1;
+        report.sent += 1;
+        recent.push_back(last_ts);
+        while recent
+            .front()
+            .is_some_and(|t| last_ts.saturating_sub(*t) >= BURST_WINDOW_MS)
+        {
+            recent.pop_front();
+        }
+        if recent.len() > APP_QUEUE_ENVELOPES {
+            report.burst = true;
+            recent.pop_front();
+        }
     }
-    Ok(sent)
+    Ok(report)
 }
 
 /// Plays `steps` to the running app over one IPC connection.
 pub fn play(steps: &[Step], speed: f64) -> Result<usize> {
-    let mut stream = glassbox_core::ipc::connect(Duration::from_secs(2))
-        .context("cannot connect to the GlassBox app")?;
     if steps.is_empty() {
         bail!("nothing to play");
     }
-    play_to(&mut stream, steps, speed, true)
+    Ok(play_stream(steps.iter().cloned(), speed)?.sent)
+}
+
+/// Plays steps to the running app over one IPC connection as they come from `steps`.
+pub fn play_stream(steps: impl IntoIterator<Item = Step>, speed: f64) -> Result<PlayReport> {
+    let mut stream = glassbox_core::ipc::connect(Duration::from_secs(2))
+        .context("cannot connect to the GlassBox app")?;
+    play_stream_to(&mut stream, steps, speed, true)
 }
 
 #[cfg(test)]
@@ -1037,9 +1113,67 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
         assert_eq!(lines.len(), n);
+        let mut last = 0;
         for l in lines {
-            Envelope::decode_line(l).unwrap();
+            let env = Envelope::decode_line(l).unwrap();
+            assert!(env.ts_ms > last, "timestamps strictly increase");
+            last = env.ts_ms;
         }
+    }
+
+    /// Steps with no pause between them are paced: the player waits rather than outrun the
+    /// app's queue (only a lower bound on the time is checked).
+    #[test]
+    fn back_to_back_steps_are_paced() {
+        let step = Step {
+            delay_ms: 0,
+            files: Vec::new(),
+            envelope: Envelope::new(Source::Hook, json!({"hook_event_name": "Stop"})),
+        };
+        let n = 200;
+        let started = std::time::Instant::now();
+        let mut buf = Vec::new();
+        let report = play_stream_to(&mut buf, std::iter::repeat_n(step, n), 1.0, true).unwrap();
+        assert_eq!(report.sent, n);
+        assert!(report.paced);
+        // Stamps are a millisecond apart and the player runs at most PACE_LEAD_MS ahead of them:
+        // 200 events take at least about 135 ms (100 ms leaves room for clock rounding).
+        let floor = 100;
+        assert!(
+            started.elapsed() >= Duration::from_millis(floor),
+            "{:?}",
+            started.elapsed()
+        );
+        // Without sleeping (tests, `--print`) nothing waits.
+        let mut buf = Vec::new();
+        let step = Step {
+            delay_ms: 0,
+            files: Vec::new(),
+            envelope: Envelope::new(Source::Hook, json!({})),
+        };
+        let report = play_stream_to(&mut buf, std::iter::repeat_n(step, n), 1.0, false).unwrap();
+        assert!(!report.paced);
+        assert!(!report.burst);
+    }
+
+    /// More envelopes than the app's queue holds within the burst window are reported, paced
+    /// or not.
+    #[test]
+    fn bursts_past_the_app_queue_are_reported() {
+        let step = Step {
+            delay_ms: 0,
+            files: Vec::new(),
+            envelope: Envelope::new(Source::Hook, json!({})),
+        };
+        let mut sink = std::io::sink();
+        let n = APP_QUEUE_ENVELOPES;
+        let report =
+            play_stream_to(&mut sink, std::iter::repeat_n(step.clone(), n), 1.0, false).unwrap();
+        assert!(!report.burst);
+        let report =
+            play_stream_to(&mut sink, std::iter::repeat_n(step, n + 1), 1.0, false).unwrap();
+        assert!(report.burst);
+        assert!(!report.paced);
     }
 
     #[test]

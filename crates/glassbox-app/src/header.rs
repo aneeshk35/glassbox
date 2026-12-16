@@ -26,7 +26,6 @@ use glassbox_core::model::{MAX_USAGE_POINTS, Model, Turn, UsagePoint, UsageTotal
 use glassbox_core::normalize::truncate_chars;
 
 pub use crate::actions::UiAction;
-use crate::activity;
 use crate::app::human_count;
 use crate::glance::{self, Glance};
 use crate::hotkeys::HotkeyAction;
@@ -1419,7 +1418,7 @@ fn header_stats(
         .filter(|t| f.is_none_or(|k| *k == t.session))
     {
         tools += 1;
-        if t.ok.is_none() && now_ms.saturating_sub(t.started_ms) < activity::SPIN_LIMIT_MS {
+        if t.is_running(now_ms) {
             running += 1;
         }
     }

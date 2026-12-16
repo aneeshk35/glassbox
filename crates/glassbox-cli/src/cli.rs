@@ -12,6 +12,7 @@ use crate::doctor;
 use crate::install::{self, InstallOptions, Targets, UninstallOptions};
 use crate::launch;
 use crate::servers::{self, Selection};
+use crate::transcript::{self, ReplayOptions};
 
 /// GlassBox: watch Claude work, live.
 #[derive(Parser, Debug)]
@@ -42,6 +43,8 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Play a scripted session in the app (Claude Code + 3D city).
     Demo(DemoArgs),
+    /// Play a recorded Claude Code session transcript in the app, as the hooks would have sent it.
+    Replay(ReplayArgs),
     /// Start the GlassBox app in the background.
     Launch(LaunchArgs),
 }
@@ -135,6 +138,26 @@ pub struct DemoArgs {
     pub print: bool,
 }
 
+/// `glassbox replay`.
+#[derive(Args, Debug)]
+pub struct ReplayArgs {
+    /// The transcript: `~/.claude/projects/<project>/<session>.jsonl`.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    /// Playback speed multiplier (2 = twice as fast), from 0.1 to 50; values outside are clamped.
+    #[arg(long, default_value_t = 1.0)]
+    pub speed: f64,
+    /// Longest pause between two events, in seconds, before --speed (0 = no pauses).
+    #[arg(long, default_value_t = 2.0, value_name = "SECS")]
+    pub max_gap: f64,
+    /// Print how many events the transcript makes, by kind, instead of sending them.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not start the app if it is not running (fail instead).
+    #[arg(long)]
+    pub no_launch: bool,
+}
+
 /// `glassbox launch`.
 #[derive(Args, Debug)]
 pub struct LaunchArgs {
@@ -181,6 +204,10 @@ pub fn run(cli: Cli) -> Result<i32> {
             run_demo(&a, bin_dir)?;
             Ok(0)
         }
+        Command::Replay(a) => {
+            run_replay(&a, bin_dir)?;
+            Ok(0)
+        }
         Command::Launch(a) => {
             run_launch(a.hud, bin_dir)?;
             Ok(0)
@@ -213,23 +240,7 @@ fn run_demo(a: &DemoArgs, bin_dir: Option<PathBuf>) -> Result<()> {
         demo::play_to(&mut lock, &steps, a.speed, false)?;
         return Ok(());
     }
-    if !glassbox_core::ipc::is_app_running() {
-        if a.no_launch {
-            bail!(
-                "the GlassBox app is not running (endpoint {}). Start it with `glassbox launch` or drop --no-launch.",
-                glassbox_core::paths::ipc_endpoint()
-            );
-        }
-        let bins = BinDir::resolve(bin_dir.as_deref())?;
-        println!("Starting the GlassBox app...");
-        launch::launch_app(&bins, false)?;
-        if !launch::wait_for_app(launch::APP_START_TIMEOUT) {
-            bail!(
-                "the GlassBox app did not start within {} s; run `glassbox doctor`",
-                launch::APP_START_TIMEOUT.as_secs()
-            );
-        }
-    }
+    ensure_app(a.no_launch, bin_dir)?;
     let speed = a.speed.clamp(demo::SPEED_RANGE.0, demo::SPEED_RANGE.1);
     let total: Duration = steps
         .iter()
@@ -247,6 +258,156 @@ fn run_demo(a: &DemoArgs, bin_dir: Option<PathBuf>) -> Result<()> {
         println!("Preview files written to {}", root.display());
     }
     Ok(())
+}
+
+/// Starts the app unless it is running (or fails when `no_launch` is set).
+fn ensure_app(no_launch: bool, bin_dir: Option<PathBuf>) -> Result<()> {
+    if glassbox_core::ipc::is_app_running() {
+        return Ok(());
+    }
+    if no_launch {
+        bail!(
+            "the GlassBox app is not running (endpoint {}). Start it with `glassbox launch` or drop --no-launch.",
+            glassbox_core::paths::ipc_endpoint()
+        );
+    }
+    let bins = BinDir::resolve(bin_dir.as_deref())?;
+    println!("Starting the GlassBox app...");
+    launch::launch_app(&bins, false)?;
+    if !launch::wait_for_app(launch::APP_START_TIMEOUT) {
+        bail!(
+            "the GlassBox app did not start within {} s; run `glassbox doctor`",
+            launch::APP_START_TIMEOUT.as_secs()
+        );
+    }
+    Ok(())
+}
+
+/// Longest accepted `--max-gap`, in seconds.
+const MAX_GAP_LIMIT_SECS: f64 = 3600.0;
+
+fn run_replay(a: &ReplayArgs, bin_dir: Option<PathBuf>) -> Result<()> {
+    if !a.speed.is_finite() || a.speed <= 0.0 {
+        bail!("--speed must be a positive number");
+    }
+    if !a.max_gap.is_finite() || !(0.0..=MAX_GAP_LIMIT_SECS).contains(&a.max_gap) {
+        bail!("--max-gap must be between 0 and {MAX_GAP_LIMIT_SECS} seconds");
+    }
+    let speed = a.speed.clamp(demo::SPEED_RANGE.0, demo::SPEED_RANGE.1);
+    #[allow(clippy::float_cmp)]
+    if speed != a.speed {
+        println!(
+            "note: --speed {} is outside {}..={}; using {speed}.",
+            a.speed,
+            demo::SPEED_RANGE.0,
+            demo::SPEED_RANGE.1
+        );
+    }
+    let mut opts = ReplayOptions::new(a.path.to_string_lossy());
+    opts.max_gap = Duration::from_secs_f64(a.max_gap);
+    // The transcript is converted while it is read (and, below, while it is sent): memory does
+    // not grow with its length.
+    let mut replay = transcript::open_file(&a.path, &opts)
+        .with_context(|| format!("cannot read {}", a.path.display()))?;
+    if a.dry_run {
+        let mut counts = transcript::StepCounts::default();
+        for step in replay.by_ref() {
+            counts.add(&step);
+        }
+        print!("{}", replay_summary(&a.path, counts.steps, replay.stats()));
+        if let Some(e) = &replay.stats().read_error {
+            println!("warning: reading stopped early: {e}");
+        }
+        for (kind, n) in counts.kinds() {
+            println!("  {kind:<20} {n:>7}");
+        }
+        println!(
+            "Playing it would take about {} s at --speed {speed} (pauses capped at {} s).",
+            demo::scaled_delay(counts.delay_ms, speed).as_secs(),
+            a.max_gap
+        );
+        return Ok(());
+    }
+    let mut steps = replay.by_ref().peekable();
+    if steps.peek().is_none() {
+        drop(steps);
+        print!("{}", replay_summary(&a.path, 0, replay.stats()));
+        bail!("{} holds no Claude Code events to replay", a.path.display());
+    }
+    ensure_app(a.no_launch, bin_dir)?;
+    println!(
+        "Replaying {} (pauses capped at {} s, --speed {speed})...",
+        a.path.display(),
+        a.max_gap
+    );
+    let report = demo::play_stream(&mut steps, speed)?;
+    drop(steps);
+    print!("{}", replay_summary(&a.path, report.sent, replay.stats()));
+    if let Some(e) = &replay.stats().read_error {
+        println!("warning: reading stopped early: {e}");
+    }
+    println!("Done: sent {} events.", report.sent);
+    if report.paced || report.burst {
+        println!(
+            "note: events were sent faster than the app may take them (back to back, about {} \
+             a second at most, or more than {} within {} s). If the GlassBox window was hidden \
+             or busy, the app may have dropped some once its queue filled; a larger --max-gap \
+             or a lower --speed sends them slower.",
+            demo::MAX_EVENTS_PER_SEC,
+            demo::APP_QUEUE_ENVELOPES,
+            demo::BURST_WINDOW_MS / 1000
+        );
+    }
+    Ok(())
+}
+
+/// One line saying what the conversion of `path` read and skipped and how many `steps` it made.
+fn replay_summary(path: &std::path::Path, steps: usize, s: &transcript::ReplayStats) -> String {
+    let mut skipped = Vec::new();
+    for (n, what) in [
+        (s.malformed, "malformed"),
+        (s.oversized, "oversized (salvaged)"),
+        (s.sidechain_skipped, "unattributed sidechain"),
+        (s.unmatched_results, "results without their call"),
+        (s.salvage_skipped, "salvaged calls not opened"),
+    ] {
+        if n > 0 {
+            skipped.push(format!("{n} {what}"));
+        }
+    }
+    let skipped = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", skipped.join(", "))
+    };
+    let main = s.pending_at_end.saturating_sub(s.pending_in_subagents);
+    let mut pending = match main {
+        0 => String::new(),
+        1 => "; 1 call without a result (the transcript ends mid-call: its turn stays open)"
+            .to_string(),
+        n => format!(
+            "; {n} calls without a result (the transcript ends mid-call: their turn stays open)"
+        ),
+    };
+    match s.pending_in_subagents {
+        0 => {}
+        1 => pending.push_str("; 1 subagent call without a result (its subagent stays open)"),
+        n => pending.push_str(&format!(
+            "; {n} subagent calls without a result (their subagents stay open)"
+        )),
+    }
+    format!(
+        "{}: {} events from {} lines ({} lines without events{skipped}){}{pending}\n",
+        path.display(),
+        steps,
+        s.lines,
+        s.ignored,
+        if s.truncated_payloads > 0 {
+            format!(", {} payloads summarised for size", s.truncated_payloads)
+        } else {
+            String::new()
+        }
+    )
 }
 
 fn run_launch(hud: bool, bin_dir: Option<PathBuf>) -> Result<()> {
@@ -308,6 +469,108 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(d.scenario, Scenario::City);
+    }
+
+    #[test]
+    fn replay_args() {
+        let c = Cli::try_parse_from(["glassbox", "replay", "s.jsonl"]).unwrap();
+        let Command::Replay(r) = c.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(r.path, PathBuf::from("s.jsonl"));
+        assert!((r.speed - 1.0).abs() < f64::EPSILON);
+        assert!((r.max_gap - 2.0).abs() < f64::EPSILON);
+        assert!(!r.dry_run);
+        let c = Cli::try_parse_from([
+            "glassbox",
+            "replay",
+            "s.jsonl",
+            "--speed",
+            "4",
+            "--max-gap",
+            "0.5",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Command::Replay(r) = c.command else {
+            panic!("wrong command")
+        };
+        assert!((r.max_gap - 0.5).abs() < f64::EPSILON);
+        assert!(r.dry_run);
+        assert!(Cli::try_parse_from(["glassbox", "replay"]).is_err());
+    }
+
+    #[test]
+    fn replay_dry_run_reads_without_an_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"sessionId\":\"s\",\"message\":{\"content\":\"hi\"}}\nnot json\n",
+        )
+        .unwrap();
+        let args = ReplayArgs {
+            path: path.clone(),
+            speed: 1.0,
+            max_gap: 2.0,
+            dry_run: true,
+            no_launch: true,
+        };
+        run_replay(&args, None).unwrap();
+        let conv = transcript::convert_file(&path, &ReplayOptions::new("x")).unwrap();
+        let line = replay_summary(&path, conv.steps.len(), &conv.stats);
+        assert!(line.contains("3 events from 2 lines"), "{line}");
+        assert!(line.contains("1 malformed"), "{line}");
+        assert!(!line.contains("without a result"), "{line}");
+        // A transcript that ends mid-call says so.
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"sessionId\":\"s\",\"message\":{\"content\":\"hi\"}}\n\
+             {\"type\":\"assistant\",\"sessionId\":\"s\",\"message\":{\"id\":\"m\",\"content\":\
+             [{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{}}]}}\n",
+        )
+        .unwrap();
+        let conv = transcript::convert_file(&path, &ReplayOptions::new("x")).unwrap();
+        let line = replay_summary(&path, conv.steps.len(), &conv.stats);
+        assert!(line.contains("1 call without a result"), "{line}");
+        // A subagent's open call keeps its subagent open, not the main turn.
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"sessionId\":\"s\",\"message\":{\"content\":\"hi\"}}\n\
+             {\"type\":\"assistant\",\"sessionId\":\"s\",\"isSidechain\":true,\"agentId\":\"a\",\
+             \"message\":{\"id\":\"m\",\"content\":\
+             [{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{}}]}}\n",
+        )
+        .unwrap();
+        let conv = transcript::convert_file(&path, &ReplayOptions::new("x")).unwrap();
+        let line = replay_summary(&path, conv.steps.len(), &conv.stats);
+        assert!(line.contains("1 subagent call without a result"), "{line}");
+        assert!(!line.contains("turn stays open"), "{line}");
+        // A speed outside the range is clamped, not refused.
+        let fast = ReplayArgs {
+            speed: 500.0,
+            ..ReplayArgs {
+                path: path.clone(),
+                speed: 1.0,
+                max_gap: 2.0,
+                dry_run: true,
+                no_launch: true,
+            }
+        };
+        run_replay(&fast, None).unwrap();
+        let bad = ReplayArgs {
+            max_gap: -1.0,
+            ..args
+        };
+        assert!(run_replay(&bad, None).is_err());
+        let missing = ReplayArgs {
+            path: dir.path().join("missing.jsonl"),
+            speed: 1.0,
+            max_gap: 2.0,
+            dry_run: true,
+            no_launch: true,
+        };
+        assert!(run_replay(&missing, None).is_err());
     }
 
     #[test]

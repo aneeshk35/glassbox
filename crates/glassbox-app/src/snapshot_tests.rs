@@ -1208,6 +1208,73 @@ fn lost_tool_end_stops_asking_for_frames() {
     }
 }
 
+/// A turn that ends while its call is still open (the call's result was lost, or a replayed
+/// transcript ended mid-call) settles: the pill says done, nothing reads as running, and the app
+/// asks for no frame within the settle window, in the window and in HUD mode. Runs without a
+/// graphics device.
+#[test]
+fn stop_with_an_open_call_settles() {
+    use glassbox_core::model::RunKind;
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let t0 = h.state().test_now_ms();
+    send_hook(
+        &h,
+        "open-at-stop",
+        "UserPromptSubmit",
+        json!({"prompt": "Run it"}),
+        t0,
+    );
+    send_call(
+        &h,
+        "open-at-stop",
+        "run",
+        ("PowerShell", json!({"command": "./serve.ps1"})),
+        t0 + 10,
+        None,
+    );
+    send_hook(&h, "open-at-stop", "Stop", json!({}), t0 + 20);
+    wait_ingest(&mut h);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_glance().shown_kind(), RunKind::Done);
+    assert!(
+        !h.state()
+            .test_model()
+            .tool_calls()
+            .iter()
+            .any(|t| t.is_running(h.state().test_now_ms())),
+        "the call stopped running with its turn"
+    );
+    settle_idle(
+        &mut h,
+        "a call left open by its turn's end keeps asking for frames",
+    );
+    // Inspected, it reads "No result", not a running timer, and asks for no frames either.
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::SelectTool("run".into()));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), Some("run"));
+    settle_idle(
+        &mut h,
+        "the inspector of a call its turn ended keeps asking for frames",
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::ClearSelection);
+    enter_hud(&mut h);
+    for _ in 0..3 {
+        h.step();
+        assert!(is_idle(&h), "the HUD: {:?}", h.state().test_next_frame_in());
+    }
+}
+
 /// A finished turn fades to idle ten minutes after it ended, with nothing ticking until then:
 /// the app asks for that one frame, so the title, badge and pill do not keep saying "Done".
 /// Runs without a graphics device.
@@ -4720,5 +4787,164 @@ fn empty_app_first_frames_poll_nothing() {
     assert!(
         h.query_by_label("Watch Claude work").is_some(),
         "onboarding is up"
+    );
+}
+
+/// Envelopes fed between two drains of the ingest queue in [`real_transcripts_replay`], so the
+/// UI folds a replay in chunks the way it would live.
+const REPLAY_CHUNK: usize = 50;
+
+/// Window shapes a replayed transcript is rendered at once it has been fed.
+const REPLAY_SHAPES: &[&str] = &["side_strip_360x900", "small_800x500", "tiny_320x240"];
+
+/// Steps one frame, keeping the slowest frame's wall time.
+fn timed_step(h: &mut Harness<'static, GlassBoxApp>, slowest: &mut Duration, frames: &mut usize) {
+    let start = Instant::now();
+    h.step();
+    *slowest = (*slowest).max(start.elapsed());
+    *frames += 1;
+}
+
+/// [`wait_ingest`] with every frame timed.
+fn wait_ingest_timed(
+    h: &mut Harness<'static, GlassBoxApp>,
+    slowest: &mut Duration,
+    frames: &mut usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        while !h.state().test_envelopes_taken() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        timed_step(h, slowest, frames);
+        if h.state().test_ingest_idle() || Instant::now() >= deadline {
+            break;
+        }
+    }
+}
+
+/// Replays real Claude Code transcripts (`GLASSBOX_REPLAY_TRANSCRIPTS`, paths separated by `;`)
+/// through `glassbox replay`'s converter into the real app, with no pauses, in chunks of
+/// [`REPLAY_CHUNK`] envelopes. Renders a quarter, half, three quarters and all of each, then the
+/// side strip, small and tiny shapes and the HUD (capsule and card), and checks that the app
+/// asks for no frame once 61 s have passed. Prints one line per transcript: events, the
+/// slowest frame and the events the model kept. `GLASSBOX_REPLAY_LIMIT` caps the envelopes per
+/// transcript. Ignored by default: transcripts are private and machine-specific.
+#[test]
+#[ignore = "replays the real transcripts named in GLASSBOX_REPLAY_TRANSCRIPTS"]
+fn real_transcripts_replay() {
+    let Some(list) = std::env::var_os("GLASSBOX_REPLAY_TRANSCRIPTS") else {
+        eprintln!("GLASSBOX_REPLAY_TRANSCRIPTS is not set: nothing to replay");
+        return;
+    };
+    let limit = std::env::var("GLASSBOX_REPLAY_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let list = list.to_string_lossy().into_owned();
+    for path in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        replay_transcript(std::path::Path::new(path), limit);
+    }
+}
+
+fn replay_transcript(path: &std::path::Path, limit: Option<usize>) {
+    use glassbox_cli::transcript::{ReplayOptions, convert_file};
+
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "transcript".into());
+    let mut opts = ReplayOptions::new(path.to_string_lossy());
+    opts.max_gap = Duration::ZERO;
+    opts.limit = limit;
+    let started = Instant::now();
+    let conv = match convert_file(path, &opts) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{stem}: cannot read {}: {e}", path.display());
+            return;
+        }
+    };
+    let convert_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    resize(&mut h, shape("desktop_1440x900"));
+    let total = conv.steps.len();
+    let marks = [
+        ((total / 4).max(1), "25"),
+        ((total / 2).max(1), "50"),
+        ((total * 3 / 4).max(1), "75"),
+    ];
+    let mut slowest = Duration::ZERO;
+    let mut frames = 0usize;
+    for (i, step) in conv.steps.into_iter().enumerate() {
+        let mut env = step.envelope;
+        // As `glassbox replay` does: the app sees the events as happening now, a millisecond
+        // apart so that they keep their order in time.
+        h.state_mut().test_skip_time(Duration::from_millis(1));
+        env.ts_ms = h.state().test_now_ms();
+        h.state().test_send(env);
+        let sent = i + 1;
+        if sent % REPLAY_CHUNK == 0 {
+            wait_ingest_timed(&mut h, &mut slowest, &mut frames);
+        }
+        for (at, pct) in marks {
+            if sent == at {
+                wait_ingest_timed(&mut h, &mut slowest, &mut frames);
+                for _ in 0..30 {
+                    timed_step(&mut h, &mut slowest, &mut frames);
+                }
+                save(&mut h, &format!("{stem}_{pct}"));
+            }
+        }
+    }
+    wait_ingest_timed(&mut h, &mut slowest, &mut frames);
+    for _ in 0..60 {
+        timed_step(&mut h, &mut slowest, &mut frames);
+    }
+    save(&mut h, &format!("{stem}_100"));
+    let retained = h.state().test_event_count();
+
+    for name in REPLAY_SHAPES {
+        resize(&mut h, shape(name));
+        save(&mut h, &format!("{stem}_{name}"));
+    }
+    resize(&mut h, shape("desktop_1440x900"));
+    enter_hud(&mut h);
+    save(&mut h, &format!("{stem}_hud_capsule"));
+    hover_expand(&mut h);
+    save(&mut h, &format!("{stem}_hud_expanded"));
+    h.event(egui::Event::PointerGone);
+    h.state_mut().test_set_hud(false);
+    for _ in 0..4 {
+        h.step();
+    }
+    resize(&mut h, shape("desktop_1440x900"));
+
+    // A transcript that ends mid-call leaves that call running, as the session was: it spins
+    // until the spin limit.
+    if conv.stats.pending_at_end > 0 {
+        h.state_mut()
+            .test_skip_time(Duration::from_millis(glassbox_core::model::SPIN_LIMIT_MS));
+    }
+    settle_idle(
+        &mut h,
+        &format!("{stem}: still wants frames 61 s after the replay"),
+    );
+    let s = &conv.stats;
+    println!(
+        "{stem}: {total} events ({} lines, {} malformed, {} oversized, {} unmatched results, \
+         {} calls open at the end{}), converted in {convert_ms:.0} ms; {frames} frames, slowest \
+         {:.1} ms; {retained} model events retained",
+        s.lines,
+        s.malformed,
+        s.oversized,
+        s.unmatched_results,
+        s.pending_at_end,
+        if s.limited { ", limited" } else { "" },
+        slowest.as_secs_f64() * 1000.0,
     );
 }

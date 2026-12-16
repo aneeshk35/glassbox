@@ -1246,7 +1246,7 @@ fn tool_rows(
         let x = rect.min.x + 20.0;
         // Status at the right.
         let mut right = rect.max.x;
-        let running = t.ok.is_none() && t.ended_ms.is_none();
+        let running = t.is_running(fx.now_ms);
         let failed = t.ok == Some(false);
         if running {
             let time_s = if fx.reduce_motion { 0.0 } else { fx.time_s };
@@ -1270,24 +1270,35 @@ fn tool_rows(
                 right -= 16.0;
             }
         }
+        // An MCP name gives up its server before its tool; a path keeps its file name.
+        let name_room = (right - x).min(120.0);
+        let name = activity::fit_tool_name(painter, &look.name, &theme::small(), name_room);
         let name_w = text_at(
             painter,
             x,
             cy,
-            &look.name,
+            &name,
             theme::small(),
             if failed { theme::ERR } else { theme::TEXT },
-            (right - x).min(120.0),
+            name_room,
         );
         let sx = x + name_w + 6.0;
+        let summary_room = right - sx - 4.0;
+        let summary = activity::fit_summary(
+            painter,
+            &t.tool,
+            t.summary.lines().next().unwrap_or(""),
+            &theme::small(),
+            summary_room,
+        );
         text_at(
             painter,
             sx,
             cy,
-            t.summary.lines().next().unwrap_or(""),
+            &summary,
             theme::small(),
             theme::DIM,
-            right - sx - 4.0,
+            summary_room,
         );
     }
     if spinning && !fx.reduce_motion {
