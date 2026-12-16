@@ -529,7 +529,8 @@ impl GlassBoxApp {
     fn reply(&mut self, text: impl Into<String>) {
         let text = text.into();
         log::info!("{text}");
-        self.toasts.reply(text);
+        let now = self.now().0;
+        self.toasts.reply_at(now, text);
     }
 
     /// Logs a notice and shows it (as a toast, or in the status bar for plain info).
@@ -2545,6 +2546,11 @@ impl GlassBoxApp {
     /// Test hook: sets the largest model whose clear can be undone.
     pub(crate) fn test_set_undo_limit(&mut self, bytes: usize) {
         self.undo_limit = bytes;
+    }
+
+    /// Test hook: a cleared session's copy is still kept for Undo.
+    pub(crate) fn test_has_undo(&self) -> bool {
+        self.undo.is_some()
     }
 
     /// Test hook: the "clear everything?" dialog is open.

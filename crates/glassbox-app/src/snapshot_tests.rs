@@ -1421,10 +1421,19 @@ fn undo_lasts_as_long_as_its_toast() {
         h.step();
     }
     enter_hud(&mut h);
+    // Past the toast's own timer but inside the minute: the paused toast still holds the copy,
+    // so it is the minute's cap (not the toast timing out) that drops it below.
+    h.state_mut()
+        .test_skip_time(crate::motion::NOTICE_TTL + Duration::from_secs(20));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_has_undo(), "held while the toast is paused");
     h.state_mut().test_skip_time(Duration::from_secs(61));
     for _ in 0..3 {
         h.step();
     }
+    assert!(!h.state().test_has_undo(), "dropped at the cap");
     h.state_mut().test_apply(&ctx, UiAction::UndoClear);
     assert_eq!(h.state().test_event_count(), 0, "the copy went");
 }

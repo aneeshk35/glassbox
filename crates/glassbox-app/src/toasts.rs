@@ -207,8 +207,9 @@ impl Toasts {
 
     /// Answers a click with a short info toast (it times out after 3 s), such as "nothing to
     /// preview yet" after the preview button: unlike other plain info, the user is looking for it.
-    pub fn reply(&mut self, text: impl Into<String>) {
-        self.post(Instant::now(), text.into(), Level::Info, None, true);
+    /// `now` is the app's clock, which toast timers are checked against.
+    pub fn reply_at(&mut self, now: Instant, text: impl Into<String>) {
+        self.post(now, text.into(), Level::Info, None, true);
     }
 
     /// [`Toasts::push`] at a given time.
