@@ -72,6 +72,13 @@ pub struct InstallArgs {
     /// is off by default (text then appears at the end of each turn).
     #[arg(long, conflicts_with = "no_hooks")]
     pub stream_text: bool,
+    /// Connect DeepSeek Harness (dsh, experimental) through its Claude Code hook bridge: writes
+    /// a hooks file and profile patch under $DSH_HOME and prints the dsh commands to run.
+    #[arg(long)]
+    pub dsh: bool,
+    /// Connect Codewhale (formerly DeepSeek-TUI): adds hooks to ~/.codewhale/config.toml.
+    #[arg(long)]
+    pub codewhale: bool,
 }
 
 /// `glassbox uninstall`.
@@ -86,6 +93,12 @@ pub struct UninstallArgs {
     /// Print the changes without writing anything.
     #[arg(long)]
     pub dry_run: bool,
+    /// Disconnect DeepSeek Harness (the files `install --dsh` wrote).
+    #[arg(long)]
+    pub dsh: bool,
+    /// Disconnect Codewhale (GlassBox's hooks in ~/.codewhale/config.toml).
+    #[arg(long)]
+    pub codewhale: bool,
 }
 
 /// `glassbox wrap` / `glassbox unwrap`.
@@ -197,6 +210,32 @@ pub struct ChatArgs {
 pub fn run(cli: Cli) -> Result<i32> {
     let bin_dir = cli.bin_dir;
     match cli.command {
+        Command::Install(a) if a.dsh || a.codewhale => {
+            // DeepSeek's agents are their own targets: Claude's only when named too.
+            crate::deepseek::install(bin_dir.as_deref(), a.dsh, a.codewhale, a.dry_run)?;
+            if a.desktop || a.code {
+                println!();
+                install::install(&InstallOptions {
+                    targets: Targets::from_flags(a.desktop, a.code),
+                    bin_dir,
+                    dry_run: a.dry_run,
+                    no_hooks: a.no_hooks,
+                    stream_text: a.stream_text,
+                })?;
+            }
+            Ok(0)
+        }
+        Command::Uninstall(a) if a.dsh || a.codewhale => {
+            crate::deepseek::uninstall(a.dsh, a.codewhale, a.dry_run)?;
+            if a.desktop || a.code {
+                println!();
+                install::uninstall(&UninstallOptions {
+                    targets: Targets::from_flags(a.desktop, a.code),
+                    dry_run: a.dry_run,
+                })?;
+            }
+            Ok(0)
+        }
         Command::Install(a) => {
             install::install(&InstallOptions {
                 targets: Targets::from_flags(a.desktop, a.code),
@@ -696,6 +735,25 @@ mod tests {
         assert!(
             Cli::try_parse_from(["glassbox", "install", "--stream-text", "--no-hooks"]).is_err()
         );
+    }
+
+    #[test]
+    fn deepseek_flags() {
+        let c = Cli::try_parse_from(["glassbox", "install", "--dsh", "--codewhale"]).unwrap();
+        let Command::Install(i) = c.command else {
+            panic!("wrong command")
+        };
+        assert!(i.dsh && i.codewhale && !i.desktop && !i.code);
+        let c = Cli::try_parse_from(["glassbox", "uninstall", "--dsh", "--dry-run"]).unwrap();
+        let Command::Uninstall(u) = c.command else {
+            panic!("wrong command")
+        };
+        assert!(u.dsh && !u.codewhale && u.dry_run);
+        let c = Cli::try_parse_from(["glassbox", "install"]).unwrap();
+        let Command::Install(i) = c.command else {
+            panic!("wrong command")
+        };
+        assert!(!i.dsh && !i.codewhale, "DeepSeek's agents only when asked");
     }
 
     #[test]

@@ -37,6 +37,7 @@
 #![recursion_limit = "512"]
 
 pub mod chat_cmd;
+pub mod deepseek;
 pub mod event;
 pub mod highlight;
 pub mod ipc;

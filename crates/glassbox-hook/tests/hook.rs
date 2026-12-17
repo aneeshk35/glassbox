@@ -85,6 +85,8 @@ fn run_hook(stdin: Vec<u8>, envs: &[(&str, &str)], args: &[&str]) -> (u32, Outpu
         // Never start a real app from a test, whatever the test sends.
         .env("GLASSBOX_HOOK_NO_LAUNCH", "1")
         .env_remove("GLASSBOX_HOOK_DEBUG")
+        // The test runner's own API endpoint must not tag the payloads.
+        .env_remove("ANTHROPIC_BASE_URL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -349,4 +351,167 @@ fn glassbox_off_with_no_app_takes_the_chat_off_the_saved_list() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!left.contains("chat-off"), "the chat turned off is gone");
     assert!(left.contains("chat-kept"));
+}
+
+#[test]
+fn claude_on_another_api_forwards_the_backend_not_the_url() {
+    sink();
+    let payload = json!({"session_id": "ds", "hook_event_name": "Stop"});
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (pid, out, _) = run_hook(
+        raw,
+        &[(
+            "ANTHROPIC_BASE_URL",
+            "https://user:sk-not-a-real-key@api.deepseek.com/anthropic",
+        )],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload["glassbox_backend"], "DeepSeek");
+    let text = got[0].payload.to_string();
+    assert!(!text.contains("sk-not-a-real-key"), "{text}");
+    assert!(!text.contains("api.deepseek.com"), "{text}");
+}
+
+#[test]
+fn dsh_payloads_are_tagged_and_forwarded() {
+    sink();
+    let payload = json!({"session_id": "dsh-1", "transcript_path": "", "cwd": "/w",
+                         "hook_event_name": "PreToolUse", "tool_name": "bash",
+                         "tool_input": {"command": "ls"}});
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (pid, out, _) = run_hook(raw, &[], &["--client", "dsh"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    let mut want = payload;
+    want["glassbox_provider"] = json!("deepseek_harness");
+    assert_eq!(got[0].payload, want);
+}
+
+/// dsh drops a prompt its hook blocks with exit code 2, so `/glassbox on` never reaches the
+/// model; the reason goes to stderr.
+#[test]
+fn dsh_glassbox_on_turns_the_chat_on_and_blocks_the_prompt() {
+    sink();
+    let payload = json!({"session_id": "dsh-on", "transcript_path": "", "cwd": "/w",
+                         "hook_event_name": "UserPromptSubmit", "prompt": "/glassbox on"});
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (pid, out, _) = run_hook(raw, &[], &["--client", "dsh"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("GlassBox: showing this chat"), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload["prompt"], "/glassbox on");
+    assert_eq!(got[0].payload["glassbox_provider"], "deepseek_harness");
+
+    // Without the app: still blocked, and the reason says so.
+    let nowhere = unique_endpoint("dsh-no-app");
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (_, out, _) = run_hook(raw, &[(ENV_SOCKET, nowhere.as_str())], &["--client", "dsh"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
+
+    // An ordinary prompt goes through.
+    let plain = json!({"session_id": "dsh-on", "hook_event_name": "UserPromptSubmit",
+                       "prompt": "fix the glassbox tests"});
+    let (_, out, _) = run_hook(
+        serde_json::to_vec(&plain).expect("encode"),
+        &[],
+        &["--client", "dsh"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+}
+
+/// dsh runs its hooks one at a time and waits for each, so with no app the hook must return in
+/// milliseconds, not wait out its send deadline. The first run warms the binary up (a freshly
+/// linked one can be slowed by a virus scan); the fastest of three timed runs is compared with
+/// the 2 s deadline the hook is given: a hook that waited for the app could not beat it.
+#[test]
+fn dsh_hook_without_the_app_returns_in_milliseconds() {
+    sink();
+    let payload = json!({"session_id": "dsh-fast", "hook_event_name": "PreToolUse",
+                         "tool_name": "read", "tool_input": {"path": "/w/a"}});
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let nowhere = unique_endpoint("dsh-fast");
+    let run = || {
+        let (_, out, took) = run_hook(
+            raw.clone(),
+            &[
+                (ENV_SOCKET, nowhere.as_str()),
+                ("GLASSBOX_HOOK_TIMEOUT_MS", "2000"),
+            ],
+            &["--client", "dsh"],
+        );
+        assert_eq!(out.status.code(), Some(0));
+        took
+    };
+    run();
+    let fastest = (0..3).map(|_| run()).min().expect("three runs");
+    assert!(
+        fastest < Duration::from_millis(1500),
+        "the hook waited for an app that is not there: {fastest:?}"
+    );
+}
+
+#[test]
+fn codewhale_hooks_are_built_from_its_variables() {
+    sink();
+    let (pid, out, _) = run_hook(
+        Vec::new(),
+        &[
+            ("DEEPSEEK_SESSION_ID", "sess_cw000001"),
+            ("DEEPSEEK_WORKSPACE", "/w"),
+            ("DEEPSEEK_MODEL", "deepseek-chat"),
+            ("DEEPSEEK_TOOL_NAME", "bash"),
+            ("DEEPSEEK_TOOL_CALL_ID", "call-9"),
+            ("DEEPSEEK_TOOL_ARGS", r#"{"command":"cargo test"}"#),
+        ],
+        &["--client", "codewhale", "--event", "tool_call_before"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].payload,
+        json!({"hook_event_name": "PreToolUse", "session_id": "sess_cw000001", "cwd": "/w",
+               "model": "deepseek-chat", "glassbox_provider": "codewhale", "tool_name": "bash",
+               "tool_use_id": "call-9", "tool_input": {"command": "cargo test"}})
+    );
+
+    // `/glassbox on` in message_submit: blocked with a structured reason on stdout.
+    let doc = json!({"event": "message_submit", "text": "/glassbox on",
+                     "session_id": "sess_cw000001", "workspace": "/w"});
+    let (pid, out, _) = run_hook(
+        serde_json::to_vec(&doc).expect("encode"),
+        &[("DEEPSEEK_SESSION_ID", "sess_cw000001")],
+        &["--client", "codewhale", "--event", "message_submit"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("a JSON reason");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("GlassBox: showing this chat"))
+    );
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got[0].payload["prompt"], "/glassbox on");
+
+    // An event GlassBox shows nothing of sends nothing.
+    let (pid, out, _) = run_hook(
+        Vec::new(),
+        &[("DEEPSEEK_SESSION_ID", "sess_cw000001")],
+        &["--client", "codewhale", "--event", "mode_change"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(wait_for(pid, 1, Duration::from_millis(500)).is_empty());
 }

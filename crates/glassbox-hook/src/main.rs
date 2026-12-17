@@ -1,11 +1,12 @@
 //! `glassbox-hook`: the Claude Code command hook.
 //!
 //! Claude Code runs this binary for every configured hook event and writes the event's JSON to
-//! its stdin. The hook forwards those bytes, untouched, to the GlassBox app as one
+//! its stdin. The hook forwards that JSON (plus, when Claude Code talks to another API than
+//! Anthropic's, the backend it runs on: see [`client::tag_claude`]) to the GlassBox app as one
 //! [`Source::Hook`] envelope and exits. It is built to never get in Claude's way:
 //!
-//! * it always exits with status 0 (any other code could be read as a hook failure, and 2 would
-//!   block the action),
+//! * it always exits with status 0 for Claude Code (any other code could be read as a hook
+//!   failure, and 2 would block the action),
 //! * it never writes to stdout (Claude Code parses hook stdout and some events feed it to Claude),
 //! * it gives up on the app after `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms),
 //! * it starts fast: no argument parser, no logging framework, one read of stdin.
@@ -22,16 +23,25 @@
 //! Manual use: `glassbox-hook --version` and `glassbox-hook --check` (the latter prints whether
 //! the app is reachable to stdout and exits 0 if it is, 1 otherwise; it is meant for `glassbox
 //! doctor`, never for a hook configuration).
+//!
+//! Other agents run the same binary with `--client <name>` (see [`client`]): DeepSeek Harness
+//! (`--client dsh`) and Codewhale (`--client codewhale --event <name>`). For them, and only for
+//! them, a `/glassbox on|off` prompt exits with code 2 so the agent drops it.
 
+mod client;
 mod json_repair;
 mod payload;
 
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use glassbox_core::chat_cmd::ChatCmd;
 use glassbox_core::ipc;
-use glassbox_core::protocol::Envelope;
+use glassbox_core::protocol::{Envelope, Source};
+use glassbox_core::provider::{ENV_ANTHROPIC_BASE_URL, Provider};
+
+use crate::client::Client;
 
 /// Environment variable with the send deadline in milliseconds.
 const ENV_TIMEOUT: &str = "GLASSBOX_HOOK_TIMEOUT_MS";
@@ -41,8 +51,8 @@ const ENV_DEBUG: &str = "GLASSBOX_HOOK_DEBUG";
 const ENV_NO_LAUNCH: &str = "GLASSBOX_HOOK_NO_LAUNCH";
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    if let Some(first) = args.next() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(first) = args.first() {
         match first.to_str() {
             Some("--version" | "-V") => {
                 print_stdout(&format!("glassbox-hook {}\n", env!("CARGO_PKG_VERSION")));
@@ -66,25 +76,17 @@ fn main() {
         }
     }
 
-    let mut stdin = std::io::stdin().lock();
-    if stdin.is_terminal() {
-        usage();
+    let client = Client::from_args(&args);
+    let Some((env, bytes, truncated)) = read_envelope(&client) else {
         return;
-    }
-
-    let input = payload::read_capped(&mut stdin, payload::MAX_STDIN_BYTES);
-    if input.data.iter().all(u8::is_ascii_whitespace) {
-        // Nothing to forward (closed or empty stdin).
-        return;
-    }
-    let env = payload::build_envelope(&input);
-    let bytes = input.data.len();
-    let truncated = input.truncated;
-    // Free the input buffer before the send: it can be tens of MiB for a large `Write`.
-    drop(input);
+    };
 
     let deadline = payload::deadline_from(std::env::var(ENV_TIMEOUT).ok().as_deref());
     let want = launch_wanted(&env, std::env::var(ENV_NO_LAUNCH).ok().as_deref());
+    let command = client
+        .blocks_commands()
+        .then(|| glassbox_core::watch::chat_command(&env).map(|(c, _)| c))
+        .flatten();
     let (sent, launch) = deliver(env, deadline, want, &mut RealSystem);
 
     if std::env::var_os(ENV_DEBUG).is_some_and(|v| v == "1") {
@@ -96,7 +98,56 @@ fn main() {
             launch.note()
         );
     }
+    if let Some(cmd) = command {
+        // The chat command was for GlassBox, not the model: the agent drops the prompt.
+        let reply = client.command_reply(cmd, sent || launch == LaunchOutcome::OffSaved);
+        if matches!(client, Client::Codewhale { .. }) {
+            print_stdout(&format!("{reply}\n"));
+        } else {
+            let _ = writeln!(std::io::stderr(), "{reply}");
+        }
+        std::process::exit(2);
+    }
     // Returning from `main` ends the process even if the sender thread is still trying to connect.
+}
+
+/// The envelope to forward for `client`, with the size of the input and whether it was cut
+/// (for the debug line); `None` when there is nothing to forward.
+fn read_envelope(client: &Client) -> Option<(Envelope, usize, bool)> {
+    let mut stdin = std::io::stdin().lock();
+    if let Client::Codewhale { event } = client {
+        // Codewhale passes its context in variables; only two events have a stdin document.
+        let doc = (glassbox_core::deepseek::codewhale_reads_stdin(event) && !stdin.is_terminal())
+            .then(|| {
+                let input = payload::read_capped(&mut stdin, payload::MAX_STDIN_BYTES);
+                serde_json::from_slice::<serde_json::Value>(&input.data).ok()
+            })
+            .flatten();
+        let var = |k: &str| std::env::var(k).ok();
+        let payload = glassbox_core::deepseek::codewhale_payload(event, &var, doc.as_ref())?;
+        return Some((Envelope::new(Source::Hook, payload), 0, false));
+    }
+    if stdin.is_terminal() {
+        usage();
+        return None;
+    }
+    let input = payload::read_capped(&mut stdin, payload::MAX_STDIN_BYTES);
+    if input.data.iter().all(u8::is_ascii_whitespace) {
+        // Nothing to forward (closed or empty stdin).
+        return None;
+    }
+    let mut env = payload::build_envelope(&input);
+    match client {
+        Client::Dsh => client::tag_provider(&mut env.payload, Provider::DeepSeekHarness),
+        _ => client::tag_claude(
+            &mut env.payload,
+            std::env::var(ENV_ANTHROPIC_BASE_URL).ok().as_deref(),
+        ),
+    }
+    let out = (env, input.data.len(), input.truncated);
+    // Free the input buffer before the send: it can be tens of MiB for a large `Write`.
+    drop(input);
+    Some(out)
 }
 
 /// Whether an envelope asks for the app to be started when it is not running.
@@ -253,7 +304,7 @@ fn usage() {
     let _ = writeln!(
         std::io::stderr(),
         "glassbox-hook {}: Claude Code hook for GlassBox. Claude Code pipes hook JSON to stdin; \
-         flags: --version, --check",
+         flags: --version, --check, --client dsh|codewhale [--event <name>]",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -20,6 +20,13 @@
 //! then the buffered live envelopes it did not already have, normalised in that order by the
 //! backfill's own normaliser. Messages keep their order, so live events after the fill come
 //! after it. A failed backfill only ends the loading.
+//!
+//! Before all that, a live hook envelope from an agent turned off under `[providers]` in
+//! `config.toml` is dropped ([`provider_allowed`]: only its provider tag is read), and DeepSeek
+//! Harness envelopes go through [`HarnessSessions`]: a child session's events become its parent
+//! chat's, and a dsh chat idle for [`glassbox_core::deepseek::HARNESS_IDLE_CLOSE_MS`] is closed
+//! (dsh sends no `SessionEnd`). The ingest thread waits for that deadline only while a dsh chat
+//! is open; nothing polls.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -27,8 +34,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use glassbox_core::deepseek::{HarnessSessions, Route};
 use glassbox_core::event::{Event, SessionKey};
 use glassbox_core::logs;
 use glassbox_core::normalize::{FileReader, Normalizer};
@@ -234,6 +243,14 @@ fn run_ingest(
 ) {
     let done_rx = pipeline.done_rx.clone();
     loop {
+        // A DeepSeek Harness chat open: wake when it would go idle (else never).
+        let idle = pipeline
+            .idle_deadline()
+            .map_or_else(crossbeam_channel::never, |at| {
+                crossbeam_channel::after(Duration::from_millis(
+                    at.saturating_sub(glassbox_core::now_ms()),
+                ))
+            });
         let revision = pipeline.gate.revision();
         let mut sent = 0usize;
         let mut send = |msgs: Vec<UiMsg>| -> bool {
@@ -274,6 +291,11 @@ fn run_ingest(
                     return;
                 }
             }
+            recv(idle) -> _ => {}
+        }
+        // Whatever woke the thread, close the dsh chats that went idle.
+        if !send(pipeline.expire_idle(glassbox_core::now_ms())) {
+            return;
         }
         // Chats that are not shown cost the UI no frames: wake it only for news.
         if sent > 0 || pipeline.gate.revision() != revision {
@@ -403,6 +425,23 @@ pub struct Pipeline {
     filled: HashSet<String>,
     /// Halves of a `/clear` waiting for the other (at most [`MAX_CLEAR_NOTES`]).
     clears: VecDeque<ClearNote>,
+    /// DeepSeek Harness chats: child sessions and idle closing (see the module docs).
+    harness: HarnessSessions,
+}
+
+/// Whether `env` comes from an agent turned on under `[providers]` in `config.toml`. Only a live
+/// hook payload's provider tag is read (absent: Claude Code); every other envelope passes.
+pub fn provider_allowed(gate: &Gate, env: &Envelope) -> bool {
+    if env.src != Source::Hook {
+        return true;
+    }
+    let provider = env
+        .payload
+        .get(PROVIDER_KEY)
+        .and_then(Value::as_str)
+        .and_then(Provider::from_wire)
+        .unwrap_or_default();
+    gate.provider_enabled(provider)
 }
 
 impl Pipeline {
@@ -420,7 +459,24 @@ impl Pipeline {
             done_rx,
             filled: HashSet::new(),
             clears: VecDeque::new(),
+            harness: HarnessSessions::new(),
         }
+    }
+
+    /// When the next DeepSeek Harness chat goes idle, ms since the Unix epoch; `None` while none
+    /// is open (nothing to wake for).
+    pub fn idle_deadline(&self) -> Option<u64> {
+        self.harness.next_deadline()
+    }
+
+    /// Closes the DeepSeek Harness chats idle at `now_ms` (the app's clock): each gets a
+    /// `SessionEnd`, handled like a live one.
+    pub fn expire_idle(&mut self, now_ms: u64) -> Vec<UiMsg> {
+        if self.harness.next_deadline().is_none_or(|at| at > now_ms) {
+            return Vec::new();
+        }
+        let ends = self.harness.expire(now_ms);
+        ends.iter().flat_map(|env| self.handle(env)).collect()
     }
 
     /// Where finished backfills arrive (hand each to [`Pipeline::finish_backfill`]).
@@ -446,6 +502,18 @@ impl Pipeline {
         if env.src == Source::Control {
             return self.control(env);
         }
+        if !provider_allowed(&self.gate, env) {
+            return Vec::new();
+        }
+        let routed;
+        let env = match self.harness.route(env) {
+            Route::Keep => env,
+            Route::Drop => return Vec::new(),
+            Route::Replace(e) => {
+                routed = e;
+                &routed
+            }
+        };
         let mut out = Vec::new();
         let chat = watch::chat_info(env).map(|info| (info.session.to_string(), info));
         if let Some((session, info)) = &chat {
@@ -1792,5 +1860,178 @@ mod tests {
             g.lock().watched().get("cx").map(|e| e.provider),
             Some(Provider::Codex)
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // DeepSeek: provider toggles, later backends, DeepSeek Harness chats.
+
+    /// A DeepSeek Harness hook envelope of `session` at `ts_ms`, in the folder `/dsh`.
+    fn dsh(session: &str, event: &str, ts_ms: u64, extra: Value) -> Envelope {
+        let mut env = hook(session, event, extra);
+        env.payload["cwd"] = json!("/dsh");
+        env.payload["transcript_path"] = json!("");
+        env.payload["glassbox_provider"] = json!("deepseek_harness");
+        env.ts_ms = ts_ms;
+        env
+    }
+
+    #[test]
+    fn events_of_a_provider_turned_off_are_dropped() {
+        let g = gate(ChatsSetting::Every);
+        let mut p = pipeline(&g);
+        g.set_provider_enabled(Provider::DeepSeekHarness, false);
+        assert!(!g.provider_enabled(Provider::DeepSeekHarness));
+        assert!(g.provider_enabled(Provider::ClaudeCode));
+        // Not even a chat command gets through, and nothing is noted.
+        assert!(
+            p.handle(&dsh(
+                "d",
+                "UserPromptSubmit",
+                1,
+                json!({"prompt": "/glassbox on"})
+            ))
+            .is_empty()
+        );
+        assert!(p.handle(&dsh("d", "Stop", 2, json!({}))).is_empty());
+        assert!(g.lock().seen().get("d").is_none());
+        assert!(g.lock().watched().get("d").is_none());
+        assert_eq!(p.idle_deadline(), None, "a dropped chat is not tracked");
+        // Other agents' events still come.
+        assert!(!events(&p.handle(&prompt("c", "hi"))).is_empty());
+        // Turned back on.
+        g.set_provider_enabled(Provider::DeepSeekHarness, true);
+        assert!(!events(&p.handle(&dsh("d", "Stop", 3, json!({})))).is_empty());
+        // Claude Code itself can be turned off; envelopes that are not hook payloads still pass.
+        g.set_provider_enabled(Provider::ClaudeCode, false);
+        assert!(p.handle(&prompt("c", "again")).is_empty());
+        let demo = Envelope::new(
+            Source::Demo,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "demo", "prompt": "x"}),
+        );
+        assert!(!events(&p.handle(&demo)).is_empty());
+    }
+
+    #[test]
+    fn the_settings_choose_the_providers() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut s = crate::settings::Settings::default();
+        s.apply_providers(&g);
+        assert!(g.provider_enabled(Provider::ClaudeCode));
+        assert!(g.provider_enabled(Provider::Codex));
+        assert!(
+            !g.provider_enabled(Provider::DeepSeekHarness),
+            "experimental: off by default"
+        );
+        assert!(!g.provider_enabled(Provider::Codewhale));
+        s.provider_deepseek_harness = true;
+        s.provider_claude_code = false;
+        s.apply_providers(&g);
+        assert!(g.provider_enabled(Provider::DeepSeekHarness));
+        assert!(!g.provider_enabled(Provider::ClaudeCode));
+    }
+
+    #[test]
+    fn a_backend_named_later_updates_the_watched_chat() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&prompt("w", "/glassbox on"));
+        let agent = |g: &Arc<Gate>| {
+            g.lock()
+                .watched()
+                .get("w")
+                .map(|e| (e.provider, e.backend.clone()))
+        };
+        assert_eq!(agent(&g), Some((Provider::ClaudeCode, None)));
+        // No new SessionStart from Claude Code: a tool hook names the backend.
+        let mut t = tool("w", "PreToolUse", "t1");
+        t.payload["glassbox_backend"] = json!("DeepSeek");
+        let out = p.handle(&t);
+        assert_eq!(
+            agent(&g),
+            Some((Provider::ClaudeCode, Some("DeepSeek".into())))
+        );
+        // The model hears of it through the normaliser's announcement.
+        let mut m = Model::new(100);
+        for e in events(&out) {
+            m.push(e.clone());
+        }
+        assert!(!m.anthropic_priced(&SessionKey::new("w")));
+    }
+
+    #[test]
+    fn deepseek_harness_children_join_their_chat_and_idle_chats_close() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        // Turned on by its own `/glassbox on`: no history to read (dsh passes no log).
+        let out = p.handle(&dsh(
+            "parent",
+            "UserPromptSubmit",
+            1_000,
+            json!({"prompt": "/glassbox on"}),
+        ));
+        assert_eq!(chat_msgs(&out), [&on("parent", true, false)]);
+        assert_eq!(p.backfills_pending(), 0);
+        assert_eq!(
+            g.lock().watched().get("parent").map(|e| e.provider),
+            Some(Provider::DeepSeekHarness)
+        );
+        // A subagent arrives as a session of its own: it is shown as the chat's subagent.
+        let out = p.handle(&dsh(
+            "child",
+            "SubagentStart",
+            2_000,
+            json!({"agent_type": "general-purpose"}),
+        ));
+        let ev = events(&out);
+        assert!(ev.iter().all(|e| e.session.as_str() == "parent"));
+        assert!(ev.iter().any(
+            |e| matches!(&e.kind, EventKind::SubagentStart { agent_id, .. } if agent_id == "child")
+        ));
+        let out = p.handle(&dsh(
+            "child",
+            "PreToolUse",
+            3_000,
+            json!({"tool_name": "bash", "tool_use_id": "c1", "tool_input": {"command": "ls"}}),
+        ));
+        let ev = events(&out);
+        assert!(
+            ev.iter()
+                .all(|e| e.session.as_str() == "parent" && e.agent.as_deref() == Some("child"))
+        );
+        assert!(
+            ev.iter()
+                .any(|e| matches!(&e.kind, EventKind::Command { command, .. } if command == "ls"))
+        );
+        // The child's own turn end does not end the chat's turn.
+        assert!(p.handle(&dsh("child", "Stop", 4_000, json!({}))).is_empty());
+        assert!(g.lock().watched().get("child").is_none());
+        assert!(g.lock().seen().get("child").is_none());
+
+        // Idle: nothing until ten minutes after the last event (the child's, at 4 s)...
+        let idle = glassbox_core::deepseek::HARNESS_IDLE_CLOSE_MS;
+        assert_eq!(p.idle_deadline(), Some(4_000 + idle));
+        assert!(p.expire_idle(4_000 + idle - 1).is_empty());
+        // ...then the chat ends, as a Claude Code chat does on SessionEnd.
+        let out = p.expire_idle(4_000 + idle);
+        let ev = events(&out);
+        assert!(
+            ev.iter().any(|e| e.session.as_str() == "parent"
+                && matches!(&e.kind, EventKind::SessionEnd { reason: Some(r) } if r == "idle")),
+            "{ev:?}"
+        );
+        assert_eq!(p.idle_deadline(), None);
+        assert!(p.expire_idle(u64::MAX).is_empty());
+        // It stays turned on: its next event opens it again.
+        assert!(g.lock().watched().contains("parent"));
+        assert!(
+            !events(&p.handle(&dsh(
+                "parent",
+                "UserPromptSubmit",
+                900_000_000,
+                json!({"prompt": "go on"})
+            )))
+            .is_empty()
+        );
+        assert_eq!(p.idle_deadline(), Some(900_000_000 + idle));
     }
 }

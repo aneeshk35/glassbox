@@ -47,6 +47,11 @@
 //!   notifications stay `Status` lines.
 //! * Failed `Write`/`Edit`/`MultiEdit` calls (`PostToolUseFailure`) re-read the file like
 //!   successful ones, so an edit shown at `PreToolUse` that never happened is undone.
+//! * DeepSeek Harness's lowercase tools (`write`, `edit`, `str_replace_editor`, `bash`, ...) make
+//!   the same file and shell events: their kinds come from [`crate::provider::TOOL_KINDS`], and
+//!   their inputs' other field names (`path`, `file_text`, `old_str`/`new_str`) are read too.
+//!   `str_replace_editor`'s `command` says whether a call writes (`create`), edits
+//!   (`str_replace`) or changes nothing.
 //! * [`Source::Demo`]: hook-shaped payloads (with `hook_event_name`) or MCP-shaped payloads
 //!   (with `tool`), normalised like the real thing with [`Origin::Demo`].
 //! * [`Source::Otel`]: OTLP/HTTP JSON `ExportLogsServiceRequest`; Claude Code `api_request`
@@ -424,11 +429,12 @@ impl Normalizer {
         };
         // By kind, then by the input's shape: a list of `edits` (`MultiEdit`) or one
         // `old_string`/`new_string` pair (`Edit`); `NotebookEdit` has neither.
-        match ToolKind::of(&tool) {
+        match input_kind(&tool, input) {
             ToolKind::Write => {
-                if let (Some(path), Some(content)) =
-                    (str_field(input, "file_path"), str_field(input, "content"))
-                {
+                if let (Some(path), Some(content)) = (
+                    first_str(input, &PATH_KEYS),
+                    first_str(input, &CONTENT_KEYS),
+                ) {
                     out.push(EventKind::FileWrite {
                         path: path.to_string(),
                         content: content.to_string(),
@@ -438,8 +444,7 @@ impl Normalizer {
                 }
             }
             ToolKind::Edit if !input.contains_key("edits") => {
-                if let (Some(path), Some(edit)) = (str_field(input, "file_path"), text_edit(input))
-                {
+                if let (Some(path), Some(edit)) = (first_str(input, &PATH_KEYS), text_edit(input)) {
                     out.push(EventKind::FileEdit {
                         path: path.to_string(),
                         edits: vec![edit],
@@ -549,7 +554,14 @@ impl Normalizer {
         response: &Value,
         out: &mut Out,
     ) {
-        if !matches!(tool, "Write" | "Edit" | "MultiEdit") {
+        let input = obj.get("tool_input").and_then(Value::as_object);
+        let harness_change = input.is_some_and(|i| {
+            matches!(
+                input_kind(tool, i),
+                ToolKind::Write | ToolKind::Edit if HARNESS_FILE_TOOLS.contains(&tool)
+            )
+        });
+        if !matches!(tool, "Write" | "Edit" | "MultiEdit") && !harness_change {
             return;
         }
         if obj.get("glassbox_replay").and_then(Value::as_bool) == Some(true) {
@@ -566,10 +578,8 @@ impl Normalizer {
         let Some(reader) = &self.file_reader else {
             return;
         };
-        let path = obj
-            .get("tool_input")
-            .and_then(Value::as_object)
-            .and_then(|i| str_field(i, "file_path"))
+        let path = input
+            .and_then(|i| first_str(i, &PATH_KEYS))
             .or_else(|| response.as_object().and_then(|r| str_field(r, "filePath")));
         if let Some(path) = path
             && let Some(content) = reader(path)
@@ -1168,8 +1178,8 @@ fn plural(n: usize) -> &'static str {
 
 fn text_edit(o: &Map<String, Value>) -> Option<TextEdit> {
     Some(TextEdit {
-        old: str_field(o, "old_string")?.to_string(),
-        new: str_field(o, "new_string")?.to_string(),
+        old: first_str(o, &OLD_KEYS)?.to_string(),
+        new: first_str(o, &NEW_KEYS)?.to_string(),
         replace_all: o
             .get("replace_all")
             .and_then(Value::as_bool)
@@ -1215,6 +1225,51 @@ fn recorded_edit_result(
 /// Whether `tool` runs a shell command (its result is the command's output).
 fn is_shell_tool(tool: &str) -> bool {
     ToolKind::of(tool) == ToolKind::Shell
+}
+
+/// Input fields naming the file a tool reads or changes: Claude Code's `file_path`, then the
+/// `path` of DeepSeek Harness's file tools and of `str_replace_editor`.
+const PATH_KEYS: [&str; 3] = ["file_path", "path", "filePath"];
+/// Input fields holding a whole file's new content (`file_text`: `str_replace_editor create`).
+const CONTENT_KEYS: [&str; 2] = ["content", "file_text"];
+/// Input fields holding the text an edit replaces.
+const OLD_KEYS: [&str; 4] = ["old_string", "old_str", "oldText", "old_text"];
+/// Input fields holding the text an edit puts in its place.
+const NEW_KEYS: [&str; 4] = ["new_string", "new_str", "newText", "new_text"];
+/// DeepSeek Harness's tools that write or edit a file (their changes are re-read from disk like
+/// Claude Code's `Write` / `Edit`).
+const HARNESS_FILE_TOOLS: [&str; 3] = ["write", "edit", "str_replace_editor"];
+
+/// The first of `keys` that `o` holds as a string.
+fn first_str<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| str_field(o, k))
+}
+
+/// The kind of one call of `tool` with `input`: the tool's [`ToolKind`], except for
+/// `str_replace_editor`, whose `command` says what it does (`create` writes a file,
+/// `str_replace` edits one; viewing, inserting and undoing are not file changes GlassBox shows).
+fn input_kind(tool: &str, input: &Map<String, Value>) -> ToolKind {
+    if tool != "str_replace_editor" {
+        return ToolKind::of(tool);
+    }
+    match str_field(input, "command") {
+        Some("create") => ToolKind::Write,
+        Some("str_replace") => ToolKind::Edit,
+        _ => ToolKind::Other,
+    }
+}
+
+/// The one-line summary of a DeepSeek Harness tool call (lowercase names, see
+/// [`crate::provider::TOOL_KINDS`]).
+fn harness_summary(tool: &str, input: &Value) -> String {
+    let Some(o) = input.as_object() else {
+        return String::new();
+    };
+    match tool {
+        "bash" => summarize_tool_input("Bash", input),
+        "grep" | "glob" => str_field(o, "pattern").unwrap_or("").to_string(),
+        _ => short_path(first_str(o, &PATH_KEYS).unwrap_or("")),
+    }
 }
 
 /// Builds `CommandOutput` from a shell tool's `tool_response`.
@@ -1783,6 +1838,8 @@ pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
             Some(t) => format!("{} todo{}", t.len(), plural(t.len())),
             None => String::new(),
         },
+        "bash" | "read" | "read_image" | "glob" | "grep" | "write" | "edit"
+        | "str_replace_editor" | "apply_patch" => harness_summary(tool, input),
         t if is_glassbox_tool(t) || t.starts_with(GLASSBOX_TOOL_PREFIX) => {
             glassbox_summary(t.rsplit("__").next().unwrap_or(""), input)
         }
@@ -2201,6 +2258,145 @@ mod tests {
         assert_eq!(
             agent(&ev),
             Some((Some(Provider::Codex), Some("DeepSeek".into())))
+        );
+    }
+
+    #[test]
+    fn a_backend_named_later_reaches_the_model_without_a_new_session_start() {
+        use crate::model::Model;
+        use crate::provider::Provider;
+        let mut n = Normalizer::new();
+        let mut m = Model::new(100);
+        let feed = |n: &mut Normalizer, m: &mut Model, payload: Value| {
+            for e in n.normalize(&env(Source::Hook, payload)) {
+                m.push(e);
+            }
+        };
+        // The chat started before its hook knew the backend (or its history said nothing)...
+        feed(
+            &mut n,
+            &mut m,
+            json!({"hook_event_name": "SessionStart", "session_id": "d", "cwd": "/w"}),
+        );
+        feed(
+            &mut n,
+            &mut m,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "d", "prompt": "hi"}),
+        );
+        let key = SessionKey::new("d");
+        assert!(m.anthropic_priced(&key));
+        // ...then a tool hook names it: the session is on DeepSeek from now on, cost hidden.
+        feed(
+            &mut n,
+            &mut m,
+            json!({"hook_event_name": "PreToolUse", "session_id": "d", "tool_name": "Read",
+                    "tool_input": {"file_path": "/w/a"}, "tool_use_id": "t1",
+                    "glassbox_backend": "DeepSeek"}),
+        );
+        let s = &m.sessions()[&key];
+        assert_eq!(
+            (s.provider, s.backend.as_deref()),
+            (Some(Provider::ClaudeCode), Some("DeepSeek"))
+        );
+        assert_eq!(s.cwd.as_deref(), Some("/w"), "what was known is kept");
+        assert!(!m.anthropic_priced(&key));
+        // Later payloads without it keep it.
+        feed(
+            &mut n,
+            &mut m,
+            json!({"hook_event_name": "Stop", "session_id": "d"}),
+        );
+        assert!(!m.anthropic_priced(&key));
+    }
+
+    #[test]
+    fn deepseek_harness_tools_make_file_and_shell_events() {
+        let pre = |tool: &str, input: Value| {
+            let mut n = Normalizer::new();
+            let ev = n.normalize(&env(
+                Source::Hook,
+                json!({"hook_event_name": "PreToolUse", "session_id": "h", "tool_name": tool,
+                       "tool_input": input, "tool_use_id": "c1",
+                       "glassbox_provider": "deepseek_harness"}),
+            ));
+            ev.into_iter()
+                .map(|e| e.kind)
+                .filter(|k| !matches!(k, EventKind::SessionStart { .. }))
+                .collect::<Vec<_>>()
+        };
+        let ev = pre("write", json!({"path": "/w/a.rs", "content": "fn a() {}"}));
+        assert!(matches!(&ev[0], EventKind::ToolStart { summary, .. } if summary == "w/a.rs"));
+        assert!(matches!(&ev[1], EventKind::FileWrite { path, content, .. }
+            if path == "/w/a.rs" && content == "fn a() {}"));
+        let ev = pre(
+            "edit",
+            json!({"path": "/w/a.rs", "old_string": "a", "new_string": "b"}),
+        );
+        assert!(matches!(&ev[1], EventKind::FileEdit { path, edits, .. }
+            if path == "/w/a.rs" && edits[0].old == "a" && edits[0].new == "b"));
+        let ev = pre(
+            "str_replace_editor",
+            json!({"command": "str_replace", "path": "/w/b.py", "old_str": "x", "new_str": "y"}),
+        );
+        assert!(matches!(&ev[1], EventKind::FileEdit { path, edits, .. }
+            if path == "/w/b.py" && edits[0].old == "x" && edits[0].new == "y"));
+        let ev = pre(
+            "str_replace_editor",
+            json!({"command": "create", "path": "/w/c.py", "file_text": "print()"}),
+        );
+        assert!(matches!(&ev[1], EventKind::FileWrite { path, content, .. }
+            if path == "/w/c.py" && content == "print()"));
+        // Viewing a file is not a change.
+        let ev = pre(
+            "str_replace_editor",
+            json!({"command": "view", "path": "/w/c.py"}),
+        );
+        assert_eq!(ev.len(), 1);
+        let ev = pre("bash", json!({"command": "cd /w && cargo test"}));
+        assert!(matches!(&ev[0], EventKind::ToolStart { summary, .. } if summary == "cargo test"));
+        assert!(
+            matches!(&ev[1], EventKind::Command { command, .. } if command == "cd /w && cargo test")
+        );
+        let ev = pre("grep", json!({"pattern": "fn main", "path": "/w"}));
+        assert!(matches!(&ev[0], EventKind::ToolStart { summary, .. } if summary == "fn main"));
+
+        // A harness edit is re-read from disk afterwards, as Claude Code's are; a view is not.
+        let mut n = Normalizer::new().with_file_reader(Box::new(|p: &str| {
+            (p == "/w/a.rs").then(|| "disk".to_string())
+        }));
+        let post = |n: &mut Normalizer, tool: &str, input: Value| {
+            n.normalize(&env(
+                Source::Hook,
+                json!({"hook_event_name": "PostToolUse", "session_id": "h", "tool_name": tool,
+                       "tool_input": input, "tool_use_id": "c2", "tool_response": "ok",
+                       "glassbox_provider": "deepseek_harness"}),
+            ))
+        };
+        let ev = post(
+            &mut n,
+            "edit",
+            json!({"path": "/w/a.rs", "old_string": "a", "new_string": "b"}),
+        );
+        assert!(
+            ev.iter().any(
+                |e| matches!(&e.kind, EventKind::FileWrite { content, .. } if content == "disk")
+            )
+        );
+        let ev = post(
+            &mut n,
+            "str_replace_editor",
+            json!({"command": "view", "path": "/w/a.rs"}),
+        );
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::FileWrite { .. }))
+        );
+        // Flattened shell output is the command's output.
+        let ev = post(&mut n, "bash", json!({"command": "ls"}));
+        assert!(
+            ev.iter().any(
+                |e| matches!(&e.kind, EventKind::CommandOutput { stdout, .. } if stdout == "ok")
+            )
         );
     }
 

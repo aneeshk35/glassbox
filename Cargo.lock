@@ -1538,6 +1538,7 @@ dependencies = [
  "serde_json",
  "similar",
  "tempfile",
+ "toml_edit",
 ]
 
 [[package]]

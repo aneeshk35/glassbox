@@ -438,6 +438,7 @@ impl GlassBoxApp {
             .map(|p| glassbox_core::watch::WatchList::load(p, glassbox_core::now_ms()))
             .unwrap_or_default();
         let gate = Arc::new(Gate::new(opts.settings.chats, watched));
+        opts.settings.apply_providers(&gate);
         let (early_queue, ipc) = match opts.ipc {
             Ok(early) => {
                 // Envelopes that came before the UI are drained with the first frame.
@@ -677,6 +678,7 @@ impl GlassBoxApp {
         if new.chats != old.chats {
             self.chats.set_mode(new.chats);
         }
+        new.apply_providers(self.chats.gate());
         if new.quality != old.quality {
             self.quality = new.quality;
         }
