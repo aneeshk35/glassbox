@@ -486,7 +486,8 @@ pub struct Settings {
     pub notify_native: bool,
     /// No alerts while the OS is in Do Not Disturb / Focus.
     pub respect_os_dnd: bool,
-    /// Fetch favicons of the sites Claude visited (network access).
+    /// Ask each site the agent opened (read or visited; not a search result it only listed)
+    /// for its favicon (network access).
     pub research_site_icons: bool,
     /// Plain-English research errors ("Blocked", "Timed out").
     pub research_friendly_errors: bool,

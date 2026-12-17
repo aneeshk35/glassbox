@@ -1,6 +1,7 @@
 //! Starting the GlassBox app as a detached background process, shared by the CLI (`glassbox
 //! launch`, `demo`, `replay`, `chat`) and `glassbox-hook` (which starts the app on `/glassbox on`).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,8 +16,92 @@ pub const APP_START_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often [`wait_for_app`] probes the endpoint.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Variables kept even though they match [`is_agent_secret`]'s patterns: where an agent keeps
+/// its files, which GlassBox itself reads (Codex's and Claude Code's homes).
+const KEEP_VARS: [&str; 2] = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"];
+
+/// Name prefixes of agent and cloud-credential variables (compared without case, as Windows
+/// does).
+const SECRET_PREFIXES: [&str; 6] = [
+    "ANTHROPIC_",
+    "CLAUDE",
+    "OPENAI_",
+    "CODEX_",
+    "DEEPSEEK_",
+    "AZURE_OPENAI_",
+];
+
+/// Name suffixes of credential variables, whatever their prefix.
+const SECRET_SUFFIXES: [&str; 6] = [
+    "_API_KEY",
+    "_APIKEY",
+    "_TOKEN",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_ACCESS_KEY",
+];
+
+/// Cloud credentials Claude Code on Bedrock or Vertex reads.
+const SECRET_NAMES: [&str; 6] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_API_KEY",
+];
+
+/// Whether the environment variable `name` belongs to an agent or holds a credential, so that
+/// no process GlassBox starts may inherit it.
+///
+/// The hook runs inside the agent (Claude Code, Codex, a DeepSeek agent) and, on `/glassbox on`,
+/// starts the app; the app in turn starts VS Code, Codex or a browser for Jump to chat. Without
+/// this, the agent's `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`, API keys and `CLAUDECODE`
+/// would travel down that chain (a VS Code started that way would hand them to every terminal
+/// it opens). Matched: `ANTHROPIC_*`, `CLAUDE*` (`CLAUDECODE`, `CLAUDE_CODE_*`), `OPENAI_*`,
+/// `CODEX_*`, `DEEPSEEK_*`, `AZURE_OPENAI_*`, any `*_API_KEY`, `*_TOKEN`, `*_SECRET` or
+/// `*_ACCESS_KEY`, and the AWS / Google credential variables. Kept: GlassBox's own `GLASSBOX_*`
+/// (test overrides) and the agents' home folders ([`KEEP_VARS`]: `CODEX_HOME`,
+/// `CLAUDE_CONFIG_DIR`).
+pub fn is_agent_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("GLASSBOX_") || KEEP_VARS.contains(&upper.as_str()) {
+        return false;
+    }
+    SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
+        || SECRET_NAMES.contains(&upper.as_str())
+}
+
+/// The names among `names` that [`is_agent_secret`] matches (names that are not Unicode are
+/// kept: no agent uses one).
+pub fn agent_secret_vars(names: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    names
+        .into_iter()
+        .filter(|n| n.to_str().is_some_and(is_agent_secret))
+        .collect()
+}
+
+/// The agent and credential variables in this process's environment ([`is_agent_secret`]).
+pub fn own_agent_secret_vars() -> Vec<OsString> {
+    agent_secret_vars(std::env::vars_os().map(|(k, _)| k))
+}
+
+/// Takes this process's agent and credential variables ([`is_agent_secret`]) out of `cmd`'s
+/// environment. Every process GlassBox starts goes through this (or, in the app, starts after
+/// they were removed from the app's own environment).
+pub fn scrub_agent_env(cmd: &mut Command) -> &mut Command {
+    for name in own_agent_secret_vars() {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// Spawns `exe args...` fully detached: null stdio, its own process group (Unix) or no console
 /// window and its own process group (Windows), and not waited for. Returns the child's pid.
+///
+/// The child does not inherit the agent's variables or credentials ([`scrub_agent_env`]): the
+/// hook that starts the app runs inside the agent.
 ///
 /// On Windows the child is also taken out of the caller's job object when the job allows it, so
 /// a hook runner that kills its job when the hook exits does not take the app down with it.
@@ -49,6 +134,7 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> io::Result<u32> {
 
 fn spawn_with(exe: &Path, args: &[&str], extra_flags: u32) -> io::Result<u32> {
     let mut cmd = Command::new(exe);
+    scrub_agent_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -281,6 +367,143 @@ mod tests {
             got.iter().any(|(_, s)| s.contains("1 passed")),
             "the hook helper did not run: {got:?}"
         );
+    }
+
+    #[test]
+    fn agent_variables_and_credentials_are_recognised() {
+        for name in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "anthropic_api_key",
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_THREAD_ID",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_SESSION_ID",
+            "AZURE_OPENAI_ENDPOINT",
+            "GITHUB_TOKEN",
+            "MISTRAL_API_KEY",
+            "SOME_SERVICE_SECRET",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(is_agent_secret(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "TEMP",
+            "TERM_PROGRAM",
+            "WGPU_BACKEND",
+            "RUST_LOG",
+            "CODEX_HOME",
+            "codex_home",
+            "CLAUDE_CONFIG_DIR",
+            "GLASSBOX_DATA_DIR",
+            "GLASSBOX_SOCKET",
+            "GLASSBOX_HOOK_NO_LAUNCH",
+            "GLASSBOX_SOME_TOKEN",
+            "AWS_REGION",
+            "DSH_HOME",
+        ] {
+            assert!(!is_agent_secret(name), "{name}");
+        }
+        let names = [
+            "PATH",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CODEX_HOME",
+            "OPENAI_API_KEY",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            agent_secret_vars(names),
+            [
+                OsString::from("ANTHROPIC_AUTH_TOKEN"),
+                OsString::from("OPENAI_API_KEY")
+            ]
+        );
+    }
+
+    /// Set (to an output file) in the processes the environment test starts.
+    const ENV_OUT: &str = "GLASSBOX_TEST_ENV_OUT";
+    /// The variables the environment test sets in the "hook" and looks for in the app.
+    const PROBED: [&str; 6] = [
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDECODE",
+        "OPENAI_API_KEY",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        ENV_OUT,
+    ];
+
+    /// "Hook" role of [`a_detached_child_gets_no_agent_secrets`]: starts the "app" with
+    /// [`spawn_detached`]. A no-op in a normal run.
+    #[test]
+    #[ignore = "helper process of a_detached_child_gets_no_agent_secrets"]
+    fn env_helper_hook() {
+        if std::env::var_os(ENV_OUT).is_none() {
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary");
+        let args = ["--exact", "launch::tests::env_helper_app", "--ignored"];
+        spawn_detached(&exe, &args).expect("spawn the app helper");
+    }
+
+    /// "App" role: writes which of [`PROBED`] it was given. A no-op in a normal run.
+    #[test]
+    #[ignore = "helper process of a_detached_child_gets_no_agent_secrets"]
+    fn env_helper_app() {
+        let Some(out) = std::env::var_os(ENV_OUT) else {
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        let seen: Vec<&str> = PROBED
+            .into_iter()
+            .filter(|k| std::env::var_os(k).is_some())
+            .collect();
+        let tmp = out.with_extension("tmp");
+        std::fs::write(&tmp, seen.join("\n")).expect("write");
+        std::fs::rename(&tmp, &out).expect("rename");
+    }
+
+    /// The hook runs inside the agent; the app it starts must not inherit the agent's
+    /// credentials (it would hand them to VS Code, Codex or a browser on Jump to chat).
+    #[test]
+    fn a_detached_child_gets_no_agent_secrets() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = dir.path().join("seen");
+        let exe = std::env::current_exe().expect("test binary");
+        let status = Command::new(&exe)
+            .args(["--exact", "launch::tests::env_helper_hook", "--ignored"])
+            .env(ENV_OUT, &out)
+            .env("ANTHROPIC_AUTH_TOKEN", "sk-test")
+            .env("CLAUDECODE", "1")
+            .env("OPENAI_API_KEY", "sk-test")
+            .env("CODEX_HOME", dir.path())
+            .env("CLAUDE_CONFIG_DIR", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run the hook helper");
+        assert!(status.success());
+        assert!(
+            wait_until(Duration::from_secs(20), || out.exists()),
+            "the app helper did not run"
+        );
+        let seen = std::fs::read_to_string(&out).expect("read");
+        let mut seen: Vec<&str> = seen.lines().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, ["CLAUDE_CONFIG_DIR", "CODEX_HOME", ENV_OUT]);
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //! `glassbox-hook --client codewhale --event <name>`. All but `message_submit` run in the
 //! background. Uninstall removes exactly those entries.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,10 @@ use crate::jsonfile::{
 
 /// Environment variable naming DeepSeek Harness's home directory (default `~/.dsh`).
 pub const ENV_DSH_HOME: &str = "DSH_HOME";
+
+/// Environment variable naming Codewhale's config file instead of `~/.codewhale/config.toml`
+/// (for tests: on Windows the home directory does not follow `USERPROFILE`).
+pub const ENV_CODEWHALE_CONFIG: &str = "GLASSBOX_CODEWHALE_CONFIG";
 
 /// The dsh plugin that runs Claude Code command hooks.
 pub const DSH_BRIDGE: &str = "@deepseek-ai/dsh-hooks-claude-code";
@@ -102,22 +107,39 @@ pub fn dsh_files(home: &Path) -> (PathBuf, PathBuf) {
     (dir.join(DSH_HOOKS_FILE), dir.join(DSH_PATCH_FILE))
 }
 
-/// Codewhale's config file: `~/.codewhale/config.toml`.
+/// Codewhale's config file: `$GLASSBOX_CODEWHALE_CONFIG`, else `~/.codewhale/config.toml`.
 pub fn codewhale_config() -> Option<PathBuf> {
-    glassbox_core::paths::home_dir().map(|h| h.join(".codewhale").join("config.toml"))
+    std::env::var_os(ENV_CODEWHALE_CONFIG)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            glassbox_core::paths::home_dir().map(|h| h.join(".codewhale").join("config.toml"))
+        })
 }
 
-/// A shell command line running `program` with `args`: the program quoted only when it has to
-/// be (a bare path survives every shell's quoting rules, `cmd /C` included).
+/// A shell command line running `program` with `args` (the agents run it with `cmd /C` on
+/// Windows, `sh -c` elsewhere): the program quoted only when it has to be.
 pub fn shell_command(program: &str, args: &[&str]) -> String {
+    shell_command_for(program, args, cfg!(windows))
+}
+
+/// [`shell_command`] for `cmd /C` (`windows`) or `sh -c`. A bare path (letters, digits and
+/// `/ : . _ - + ~`, plus `\` on Windows; not starting with `~` elsewhere) survives both
+/// shells as it is. Anything else goes in double quotes, except a Unix path that double quotes
+/// would not keep as it is (one with `"`, `$`, `` ` `` or `\`), which goes in single quotes, as
+/// Codex's hook command does. (Windows paths cannot hold `"`.)
+fn shell_command_for(program: &str, args: &[&str], windows: bool) -> String {
     let plain = !program.is_empty()
+        && (windows || !program.starts_with('~'))
         && program
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "\\/:._-+~".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || "/:._-+~".contains(c) || (windows && c == '\\'));
     let mut out = if plain {
         program.to_string()
-    } else {
+    } else if windows || !program.contains(['"', '$', '`', '\\']) {
         format!("\"{program}\"")
+    } else {
+        format!("'{}'", program.replace('\'', "'\\''"))
     };
     for a in args {
         out.push(' ');
@@ -127,17 +149,40 @@ pub fn shell_command(program: &str, args: &[&str]) -> String {
 }
 
 /// The program a hook command line runs (undoes [`shell_command`]).
-pub fn program_of(command: &str) -> &str {
+pub fn program_of(command: &str) -> Cow<'_, str> {
     let c = command.trim();
     if let Some(rest) = c.strip_prefix('"') {
-        return rest.split('"').next().unwrap_or("");
+        return Cow::Borrowed(rest.split('"').next().unwrap_or(""));
     }
-    c.split(" --").next().unwrap_or(c).trim()
+    if let Some(rest) = c.strip_prefix('\'') {
+        return Cow::Owned(single_quoted(rest));
+    }
+    Cow::Borrowed(c.split(" --").next().unwrap_or(c).trim())
+}
+
+/// The word a single-quoted shell string starting at `rest` (just after its opening quote)
+/// stands for: up to the closing quote, with each `'\''` (close, escaped quote, reopen) read as
+/// one `'`.
+fn single_quoted(rest: &str) -> String {
+    let mut out = String::new();
+    let mut rest = rest;
+    while let Some(i) = rest.find('\'') {
+        out.push_str(&rest[..i]);
+        match rest[i + 1..].strip_prefix("\\''") {
+            Some(more) => {
+                out.push('\'');
+                rest = more;
+            }
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether a hook command line is GlassBox's for `client`.
 fn is_glassbox_command(command: &str, client: &str) -> bool {
-    bins::command_is(program_of(command), bins::HOOK)
+    bins::command_is(&program_of(command), bins::HOOK)
         && command.contains(&format!("--client {client}"))
 }
 
@@ -661,6 +706,44 @@ pub fn install(bin_dir: Option<&Path>, dsh: bool, codewhale: bool, dry_run: bool
 
 /// `glassbox uninstall --dsh` / `--codewhale`.
 pub fn uninstall(dsh: bool, codewhale: bool, dry_run: bool) -> Result<()> {
+    disconnect(dsh, codewhale, dry_run)?;
+    if dry_run {
+        println!("\nDry run: nothing was changed.");
+    }
+    Ok(())
+}
+
+/// Which of DeepSeek's agents GlassBox connected: dsh when GlassBox's folder under the dsh home
+/// holds one of its files, Codewhale when its config has GlassBox's hook entries.
+pub fn connected(dsh_home: Option<&Path>, codewhale_config: Option<&Path>) -> (bool, bool) {
+    let dsh = dsh_home.is_some_and(|home| {
+        let (hooks, patch) = dsh_files(home);
+        hooks.is_file() || patch.is_file()
+    });
+    let codewhale = codewhale_config
+        .and_then(|p| read_text(p).ok().flatten())
+        .is_some_and(|text| codewhale_hook_count(&text) > 0);
+    (dsh, codewhale)
+}
+
+/// The part of a plain `glassbox uninstall` for DeepSeek's agents: disconnects each one
+/// GlassBox connected ([`connected`]; only GlassBox's own files and entries go, as with
+/// `--dsh` / `--codewhale`), and prints nothing for the others.
+pub fn uninstall_connected(dry_run: bool) -> Result<()> {
+    let (dsh, codewhale) = connected(dsh_home().as_deref(), codewhale_config().as_deref());
+    if !(dsh || codewhale) {
+        return Ok(());
+    }
+    let done = disconnect(dsh, codewhale, dry_run);
+    if let Err(e) = &done {
+        println!("  x {e:#}");
+    }
+    println!();
+    done
+}
+
+/// Removes GlassBox's dsh files and / or Codewhale hooks.
+fn disconnect(dsh: bool, codewhale: bool, dry_run: bool) -> Result<()> {
     if dsh {
         println!("DeepSeek Harness");
         match dsh_home() {
@@ -683,9 +766,6 @@ pub fn uninstall(dsh: bool, codewhale: bool, dry_run: bool) -> Result<()> {
             }
             _ => println!("  - no Codewhale config; no hooks to remove."),
         }
-    }
-    if dry_run {
-        println!("\nDry run: nothing was changed.");
     }
     Ok(())
 }
@@ -715,6 +795,58 @@ mod tests {
         }
         assert_eq!(program_of(&format!("{HOOK} --client dsh")), HOOK);
         assert!(!is_glassbox_command("other-hook --client dsh", "dsh"));
+    }
+
+    /// `sh -c` must get the path back as it is: `$`, `` ` ``, `\` and `"` are not safe in double
+    /// quotes or bare, so such a Unix path goes in single quotes (as Codex's hook command does).
+    #[test]
+    fn unix_commands_survive_the_shell() {
+        let cmd = |p: &str| shell_command_for(p, &["--client", "dsh"], false);
+        assert_eq!(
+            cmd("/usr/local/bin/glassbox-hook"),
+            "/usr/local/bin/glassbox-hook --client dsh"
+        );
+        assert_eq!(
+            cmd("/opt/glass box/glassbox-hook"),
+            "\"/opt/glass box/glassbox-hook\" --client dsh"
+        );
+        assert_eq!(
+            cmd("/home/me/$tools/glassbox-hook"),
+            "'/home/me/$tools/glassbox-hook' --client dsh"
+        );
+        assert_eq!(
+            cmd(r"/opt/a\b/glassbox-hook"),
+            r"'/opt/a\b/glassbox-hook' --client dsh"
+        );
+        assert_eq!(
+            cmd("/opt/it's \"x\"/glassbox-hook"),
+            r#"'/opt/it'\''s "x"/glassbox-hook' --client dsh"#
+        );
+        assert_eq!(
+            cmd("~/bin/glassbox-hook"),
+            "\"~/bin/glassbox-hook\" --client dsh"
+        );
+        for path in [
+            "/usr/local/bin/glassbox-hook",
+            "/opt/glass box/glassbox-hook",
+            "/home/me/$tools/glassbox-hook",
+            r"/opt/a\b/glassbox-hook",
+            "/opt/it's \"x\"/glassbox-hook",
+            "/a/`b`/glassbox-hook",
+        ] {
+            let c = cmd(path);
+            assert_eq!(program_of(&c), path, "{c}");
+            assert!(is_glassbox_command(&c, "dsh"), "{c}");
+        }
+        // Windows keeps backslashes bare and quotes with double quotes.
+        assert_eq!(
+            shell_command_for(HOOK, &["--client", "dsh"], true),
+            format!("{HOOK} --client dsh")
+        );
+        assert_eq!(
+            shell_command_for(r"C:\Program Files\GlassBox\glassbox-hook.exe", &[], true),
+            r#""C:\Program Files\GlassBox\glassbox-hook.exe""#
+        );
     }
 
     #[test]

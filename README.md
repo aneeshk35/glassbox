@@ -191,7 +191,7 @@ Binaries go to `%LOCALAPPDATA%\Programs\GlassBox\bin` (change with `-InstallDir 
 use instead. The installer does not create a Start menu entry: start the app with
 `glassbox launch` (or run `glassbox-app.exe` from the install directory). To remove:
 `.\uninstall.ps1` (add `-RemoveData` to also delete `%LOCALAPPDATA%\GlassBox`, the preview
-sandbox and settings; `-KeepConfig` leaves the Claude configs untouched; pass the same
+sandbox and settings; `-KeepConfig` leaves the agents' configs untouched; pass the same
 `-InstallDir` if you used one).
 
 ### macOS
@@ -210,7 +210,7 @@ right-click > Open once, or `xattr -dr com.apple.quarantine ~/Applications/Glass
 `install.sh` options: `--desktop-only`, `--code-only`, `--no-hooks`, `--skip-configure`,
 `--bin-dir DIR`, `--app-dir DIR`. If `~/.local/bin` is not on your `PATH`, the installer says so
 and prints the line to add. To remove: `uninstall.sh` (`--remove-data` also deletes the data
-directory, `--keep-config` leaves the Claude configs untouched).
+directory, `--keep-config` leaves the agents' configs untouched).
 
 ### Linux
 
@@ -639,10 +639,13 @@ macOS and Linux have not been measured yet (see [Platform status](#platform-stat
 - No network access except the optional preview server and OTLP receiver, both bound to
   `127.0.0.1`, and the opt-in site icons below.
 - **Site icons are off by default.** With `[research] site_icons = true` (Settings > Research >
-  Show site icons), GlassBox asks each site shown in the Research panel for its
-  `/favicon.ico`: only sites on screen, once per run, on a short background thread (never at
-  idle), at most 16 KB each and about 3 s per site, no cookies or credentials, never an IP
-  address or a local name (redirects included). Turning it off stops fetching at once. PNG and ICO icons
+  Show site icons), GlassBox asks each site the agent opened (read or visited; not search
+  results it only listed) for its `/favicon.ico`: only sites on screen, once per run, on a
+  short background thread (never at idle), at most 16 KB each and about 3 s per site, no
+  cookies or credentials. Never an IP address or a local or internal name, and never a name
+  that resolves to a loopback, private or link-local address (checked before each request,
+  redirects included; a DNS answer that changes between that check and the connection is not
+  caught). Turning it off stops fetching at once. PNG and ICO icons
   are cached in the data directory's `favicons` folder (at most 200, least recently used
   removed first). This is Windows only in 0.3 (it uses WinHTTP); on macOS and Linux sites keep
   their letter badges.
@@ -681,7 +684,11 @@ It exits with status 1 when something is broken. `--skip-claude` skips the
   `env` of its entry in `claude_desktop_config.json`, or a user environment variable for a
   `.mcpb` install) and restart Claude Desktop.
 - **Undo an install by hand.** Every edited file has `.glassbox-backup-<unix-ms>` copies next to
-  it (the 10 newest are kept). `glassbox uninstall` removes exactly what GlassBox added.
+  it (the 10 newest are kept). A plain `glassbox uninstall` removes exactly what GlassBox added:
+  its Claude Desktop, Claude Code and Codex entries, its DeepSeek Harness files and Codewhale
+  hook entries when it connected them (nobody else's hooks are touched), and the app's
+  notification registration. `--desktop`, `--code`, `--codex`, `--dsh` or `--codewhale` limit
+  it to that agent. The uninstall scripts run the plain form.
 - **Two copies of every event.** You installed both the Claude Code plugin and
   `glassbox install --code`; remove one.
 - **The app shows a black or blank window, or will not start.** Try the other graphics backend:

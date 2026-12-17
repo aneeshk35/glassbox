@@ -311,11 +311,13 @@ fn app_file_name() -> String {
 /// Starts `glassbox-app` (located by [`AppSearch`]) fully detached: no inherited stdio (so it
 /// can never write into the JSON-RPC stream), its own process group, and on Windows no console
 /// window and, when the job allows it, outside the MCP client's job object so it survives the
-/// client.
+/// client. The app does not inherit the MCP client's agent variables or credentials
+/// ([`glassbox_core::launch::scrub_agent_env`]).
 fn launch_app() -> Result<PathBuf, String> {
     let path = AppSearch::from_env().find()?;
     disinherit_std_handles();
     let mut cmd = Command::new(&path);
+    glassbox_core::launch::scrub_agent_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

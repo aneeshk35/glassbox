@@ -395,14 +395,16 @@ mod imp {
     fn reg(args: &[&str]) -> bool {
         let root = std::env::var_os("SystemRoot")
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        Command::new(root.join("System32").join("reg.exe"))
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success())
+        glassbox_core::launch::scrub_agent_env(&mut Command::new(
+            root.join("System32").join("reg.exe"),
+        ))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
     }
 
     /// An app is registered for `url`'s scheme (else Windows would offer to find one in the
@@ -690,7 +692,7 @@ const OPENER_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_opener(opener: &str, url: &str) -> bool {
     use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new(opener)
+    let Ok(mut child) = glassbox_core::launch::scrub_agent_env(&mut Command::new(opener))
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

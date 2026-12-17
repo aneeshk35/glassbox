@@ -71,6 +71,7 @@ use crate::args::{Args, USAGE};
 use crate::settings::QualitySetting;
 
 fn main() -> ExitCode {
+    forget_agent_secrets();
     let args = Args::parse(std::env::args().skip(1));
     if args.version {
         println!("glassbox-app {}", env!("CARGO_PKG_VERSION"));
@@ -157,6 +158,25 @@ fn main() -> ExitCode {
             eprintln!("glassbox-app: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Removes the agent's variables and credentials from this process's environment
+/// ([`glassbox_core::launch::is_agent_secret`]), before anything else runs.
+///
+/// When `/glassbox on` starts the app, the hook that starts it runs inside the agent, so the
+/// app may have been given `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDECODE` or API
+/// keys (the hook's own spawn drops them too, but an app started by an older hook, or by hand
+/// from an agent's terminal, may have them). The app never needs them, and every program it
+/// starts (Jump to chat's VS Code or Codex through `ShellExecuteW`, `open` or `xdg-open`, a
+/// browser for a link) would inherit them; `ShellExecuteW` and the browser opener take no
+/// environment of their own, so they go from the app's.
+#[allow(unsafe_code)]
+fn forget_agent_secrets() {
+    for name in glassbox_core::launch::own_agent_secret_vars() {
+        // SAFETY: called first thing in `main`, before this process starts any thread of its
+        // own or calls into code that could read the environment concurrently.
+        unsafe { std::env::remove_var(name) };
     }
 }
 

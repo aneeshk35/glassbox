@@ -78,7 +78,7 @@ done_after_s = 60           # "done" only for turns that ran at least this long 
 do_not_disturb = false      # GlassBox's own switch: no alerts at all
 
 [research]
-site_icons = false          # true: fetch favicons from sites Claude visited (network access)
+site_icons = false          # true: ask each site the agent opened (read or visited, not search results) for https://<site>/favicon.ico (network access)
 friendly_errors = true
 
 [layout]
@@ -462,7 +462,7 @@ pub fn load_or_migrate(config: &Path, legacy: &Path) -> Settings {
     }
     let migrating = std::fs::symlink_metadata(legacy).is_ok();
     let settings = if migrating {
-        Settings::load(legacy)
+        from_v2(Settings::load(legacy))
     } else {
         Settings::default()
     };
@@ -482,6 +482,18 @@ pub fn load_or_migrate(config: &Path, legacy: &Path) -> Settings {
             Err(e) => log::warn!("cannot rename {}: {e}", legacy.display()),
         }
     }
+    settings
+}
+
+/// A 0.2 `settings.json`'s settings as 0.3 starts with them.
+///
+/// `alert_done` changed meaning: in 0.2 it only glowed and flashed the taskbar (on by default),
+/// in 0.3 it is `[notifications] done`, which also raises an OS notification for every long
+/// turn. 0.2 wrote its whole struct, so a default `true` cannot be told from one the user
+/// chose: the migration keeps 0.3's default (off) rather than turning notifications on for
+/// everyone who upgrades.
+fn from_v2(mut settings: Settings) -> Settings {
+    settings.alert_done = false;
     settings
 }
 
@@ -838,6 +850,38 @@ mod tests {
         // The next start reads config.toml (a new settings.json is ignored).
         std::fs::write(&legacy, br#"{"pinned":false}"#).unwrap();
         assert_eq!(load_or_migrate(&config, &legacy), expect);
+    }
+
+    /// 0.2's `alert_done` (on by default, a taskbar flash) does not become 0.3's "done"
+    /// notifications.
+    #[test]
+    fn migrating_0_2_does_not_turn_on_done_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, legacy) = (
+            dir.path().join("config.toml"),
+            dir.path().join("settings.json"),
+        );
+        // What 0.2 wrote for a user who never touched alerts (its defaults, in full).
+        std::fs::write(
+            &legacy,
+            br#"{"alert_permission": true, "alert_done": true, "alert_error": false,
+                 "alert_sound": false, "flash_done_after_s": 60, "pinned": true}"#,
+        )
+        .unwrap();
+        let got = load_or_migrate(&config, &legacy);
+        assert!(!got.alert_done, "done notifications stay off");
+        assert!(got.alert_permission && got.pinned, "the rest is kept");
+        let doc: DocumentMut = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(doc["notifications"]["done"].as_bool(), Some(false));
+        assert_eq!(load(&config).map(|s| s.alert_done), Some(false));
+        // Turned on again in 0.3, it stays on.
+        let on = Settings {
+            alert_done: true,
+            ..got
+        };
+        let mut file = ConfigFile::new(config.clone(), load(&config).unwrap());
+        file.save(&on).unwrap();
+        assert!(load_or_migrate(&config, &legacy).alert_done);
     }
 
     #[test]

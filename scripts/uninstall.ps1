@@ -3,13 +3,17 @@
     Removes GlassBox for the current user on Windows.
 
 .DESCRIPTION
-    Runs `glassbox uninstall` (removes the GlassBox entries from Claude Desktop and Claude Code and
-    unwraps every wrapped MCP server; backups of the edited files are kept), closes the app,
+    Runs `glassbox uninstall`, which removes everything GlassBox added to the agents'
+    configuration: its entries in Claude Desktop and Claude Code (hooks, MCP server, the
+    /glassbox skill), unwrapping every wrapped MCP server; its Codex hooks and $glassbox skill;
+    its DeepSeek Harness files and Codewhale hook entries when it connected them; and the app's
+    notification registration. Backups of the edited files are kept. It then closes the app,
     deletes the binaries from %LOCALAPPDATA%\Programs\GlassBox\bin and removes that directory from
     the user PATH.
 
 .PARAMETER KeepConfig
-    Do not run `glassbox uninstall` (leave the Claude configuration as it is).
+    Do not run `glassbox uninstall` (leave the agents' configuration as it is). The app's
+    notification registration is still removed.
 
 .PARAMETER RemoveData
     Also delete GlassBox's data directory (%LOCALAPPDATA%\GlassBox: preview sandbox, settings).
@@ -113,7 +117,7 @@ $Glassbox = Join-Path $InstallDir 'glassbox.exe'
 # --- 1. Remove GlassBox from the Claude configuration --------------------------------------------
 if (-not $KeepConfig) {
     if (Test-Path -LiteralPath $Glassbox -PathType Leaf) {
-        Write-Step 'Removing GlassBox from Claude Desktop and Claude Code (glassbox uninstall)'
+        Write-Step 'Removing GlassBox from the agents (glassbox uninstall)'
         & $Glassbox uninstall
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "glassbox uninstall reported a problem (exit code $LASTEXITCODE); continuing with file removal."
@@ -122,6 +126,18 @@ if (-not $KeepConfig) {
     else {
         Write-Warning "$Glassbox not found; skipping the Claude configuration cleanup."
     }
+}
+
+# The app's notification registration (HKCU only, GlassBox's own key), which `glassbox uninstall`
+# takes back above; with -KeepConfig it is removed here, when the app's marker says it made one.
+$NotifyMarker = Join-Path $env:LOCALAPPDATA 'GlassBox\GlassBox\data\notifications-registered'
+if ($KeepConfig -and (Test-Path -LiteralPath $NotifyMarker -PathType Leaf)) {
+    $Aumid = 'HKCU:\Software\Classes\AppUserModelId\GlassBox.App'
+    if (Test-Path -LiteralPath $Aumid) {
+        Write-Step 'Removing the notification registration'
+        Remove-Item -LiteralPath $Aumid -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $NotifyMarker -Force -ErrorAction SilentlyContinue
 }
 
 # --- 2. Close running GlassBox processes from the install dir ------------------------------------

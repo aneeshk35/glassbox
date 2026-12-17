@@ -19,7 +19,9 @@ DeepSeek"). Turn an agent off entirely with `[providers]` in `config.toml` (see
 [CONFIG.md](CONFIG.md#providers)).
 
 `glassbox doctor` checks each agent's setup and says what to do next. `glassbox uninstall` with
-the same flag removes exactly what install added.
+the same flag removes exactly what install added. A plain `glassbox uninstall` (what the
+uninstall scripts run) removes all of it, DeepSeek Harness and Codewhale included when
+GlassBox's files or hook entries are there; nobody else's hooks are touched.
 
 ## Codex
 

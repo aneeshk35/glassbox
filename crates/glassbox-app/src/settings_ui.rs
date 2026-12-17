@@ -426,7 +426,8 @@ pub fn settings_window(
                         hint(
                             ui,
                             if cfg!(windows) {
-                                "Off by default: GlassBox then asks each site shown for its icon \
+                                "Off by default: GlassBox then asks each site the agent opened \
+                                 (not search results it only listed) for its icon \
                                  (https://<site>/favicon.ico), so those sites see a request from \
                                  this computer. Icons are kept on disk (200 at most)."
                             } else {
