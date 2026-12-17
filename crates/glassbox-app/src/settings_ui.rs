@@ -898,6 +898,10 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
 
 /// One colour of the appearance: its name, a picker and a reset to the default. A colour at its
 /// default shows the theme's own (`theme_color`), the colour actually in use.
+///
+/// A colour dragged in the picker is held until the pointer is released and only then set: every
+/// new colour rebuilds the palettes (which live for the rest of the process), so a drag sets one,
+/// not one per frame.
 fn color_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -906,18 +910,33 @@ fn color_row(
     theme_color: egui::Color32,
 ) -> bool {
     ui.label(label);
-    let mut rgb = if *slot == default {
+    let current = if *slot == default {
         [theme_color.r(), theme_color.g(), theme_color.b()]
     } else {
         slot.0
     };
-    let shown = rgb;
+    let held_id = ui.scope_id().with(("gb_color_held", label));
+    let held: Option<[u8; 3]> = ui.data(|d| d.get_temp(held_id));
+    let mut rgb = held.unwrap_or(current);
+    let before = rgb;
     let mut changed = false;
     let picked = ui.color_edit_button_srgb(&mut rgb);
     picked.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, label));
-    if picked.changed() && rgb != shown {
-        *slot = HexColor(rgb);
-        changed = true;
+    let held = if picked.changed() && rgb != before {
+        Some(rgb)
+    } else {
+        held
+    };
+    if let Some(rgb) = held {
+        if ui.input(|i| i.pointer.any_down()) {
+            ui.data_mut(|d| d.insert_temp(held_id, rgb));
+        } else {
+            ui.data_mut(|d| d.remove_temp::<[u8; 3]>(held_id));
+            if rgb != current {
+                *slot = HexColor(rgb);
+                changed = true;
+            }
+        }
     }
     let reset = ui.add_enabled(*slot != default, egui::Button::new("Default").small());
     if reset.clicked() {

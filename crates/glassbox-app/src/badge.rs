@@ -3,7 +3,9 @@
 //! [`theme::chip`] (caption text on a faint surface), in neutral ink so it never competes with
 //! a chat's state colour.
 
-use egui::{CornerRadius, Rect, pos2, vec2};
+use std::sync::Arc;
+
+use egui::{CornerRadius, Galley, Rect, pos2, vec2};
 
 use crate::theme;
 
@@ -63,4 +65,42 @@ pub fn paint_right(
         return right;
     }
     paint(painter, right - w, cy, text, opacity).min.x
+}
+
+/// The badge's text laid out, for callers that keep it between frames ([`paint_right_galley`]).
+pub fn layout(painter: &egui::Painter, text: &str) -> Arc<Galley> {
+    painter.layout_no_wrap(text.to_owned(), theme::caption(), *theme::FAINT)
+}
+
+/// The width of the badge showing `galley` ([`layout`]).
+pub fn galley_width(galley: &Galley) -> f32 {
+    galley.size().x + 2.0 * PAD_X
+}
+
+/// [`paint_right`] with the text laid out already ([`layout`]): lays out nothing.
+pub fn paint_right_galley(
+    painter: &egui::Painter,
+    left: f32,
+    right: f32,
+    cy: f32,
+    galley: &Arc<Galley>,
+    min_room: f32,
+    opacity: f32,
+) -> f32 {
+    let w = galley_width(galley);
+    if right - w - left < min_room {
+        return right;
+    }
+    let r = Rect::from_min_size(pos2(right - w, cy - H / 2.0), vec2(w, H));
+    painter.rect_filled(
+        r,
+        CornerRadius::same(theme::CHIP_ROUNDING),
+        theme::with_opacity(theme::SURFACE_3, opacity),
+    );
+    painter.galley_with_override_text_color(
+        pos2(r.min.x + PAD_X, r.center().y - galley.size().y / 2.0),
+        Arc::clone(galley),
+        theme::with_opacity(*theme::FAINT, opacity),
+    );
+    r.min.x
 }

@@ -1987,6 +1987,8 @@ impl GlassBoxApp {
                     self.chats.turned_off(&session, &self.model, now_ms);
                 }
                 UiMsg::Chat(ChatMsg::Moved { from, to, loading }) => {
+                    // Its chip keeps its place.
+                    self.strip.moved(&from, &to);
                     self.chats.moved(&from, to, loading, &self.model, now_ms);
                 }
                 UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.model),
@@ -2111,7 +2113,9 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        // Esc clears a selection first (the feed's keys); only then does it leave fullscreen.
+        // Esc clears a selection first (the feed's keys), or cancels a chip's drag or rename;
+        // only then does it leave fullscreen.
+        let esc = esc && !self.strip.owns_escape();
         if f11 || (esc && fullscreen && self.main.selected.is_none()) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
         }
@@ -2875,9 +2879,13 @@ impl eframe::App for GlassBoxApp {
                         let skill = self.test_skill.or(skill);
                         crate::chats_ui::empty_state(ui, central, &seen_chats, skill, &mut fx);
                     } else if !onboarding && self.overview && replay_seq.is_none() {
-                        // Every chat at once, each a live mini view.
-                        let tiles: Vec<Tile<'_>> = chat_rows
+                        // Every chat at once, each a live mini view, in the chip bar's order
+                        // (`chats.order`, pinned first; arranged above this frame).
+                        let order = self.strip.order();
+                        let tiles: Vec<Tile<'_>> = order
                             .iter()
+                            .filter_map(|k| chat_rows.iter().find(|r| r.key == *k))
+                            .chain(chat_rows.iter().filter(|r| !order.contains(&r.key)))
                             .map(|r| Tile {
                                 row: r,
                                 model: self.chats.model_for(&r.key).unwrap_or(&self.model),
@@ -3117,6 +3125,11 @@ impl GlassBoxApp {
     /// Test hook: index of the first tool call named `tool`.
     pub(crate) fn test_tool_index(&self, tool: &str) -> Option<usize> {
         self.model.tool_calls().iter().position(|t| t.tool == tool)
+    }
+
+    /// Test hook: selects the main view's row `id`.
+    pub(crate) fn test_select(&mut self, id: &str) {
+        self.main.selected = Some(id.to_owned());
     }
 
     /// Test hook: the selected tool call id.

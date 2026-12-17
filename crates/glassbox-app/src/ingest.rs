@@ -609,12 +609,19 @@ impl Pipeline {
     }
 
     /// Shows `to` in place of `from` (see [`Pipeline::follow_clear`]): `from` is turned off,
-    /// `to` on (with `from`'s title until its own history names it, and `from`'s agent unless
-    /// `known` says).
+    /// `to` on (with `from`'s title until its own history names it, `from`'s agent unless
+    /// `known` says, and `from`'s pin and nickname).
     fn move_watch(&mut self, from: &str, to: &str, known: Known<'_>, ts_ms: u64) -> Vec<UiMsg> {
-        let (title, agent) = self.gate.lock().watched().get(from).map_or_else(
-            || (None, None),
-            |e| (e.title.clone(), Some((e.provider, e.backend.clone()))),
+        let (title, agent, pinned, nickname) = self.gate.lock().watched().get(from).map_or_else(
+            || (None, None, false, None),
+            |e| {
+                (
+                    e.title.clone(),
+                    Some((e.provider, e.backend.clone())),
+                    e.pinned,
+                    e.nickname.clone(),
+                )
+            },
         );
         let off = self.turn(from, false, false, true, Known::default(), ts_ms);
         let known = Known {
@@ -628,9 +635,13 @@ impl Pipeline {
             return off;
         };
         let loading = *loading;
-        if let Some(t) = title {
+        {
             let mut g = self.gate.lock();
-            if g.watched_mut().set_info(to, None, None, Some(&t)) {
+            let w = g.watched_mut();
+            let mut dirty = title.is_some_and(|t| w.set_info(to, None, None, Some(&t)));
+            dirty |= w.set_pinned(to, pinned);
+            dirty |= nickname.is_some_and(|n| w.set_nickname(to, &n));
+            if dirty {
                 g.mark_watch_dirty();
             }
         }

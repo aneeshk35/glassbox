@@ -2323,6 +2323,9 @@ mod tests {
                 json!({"prompt": "/glassbox on", "cwd": "/work/shop"}),
             );
             r.chats.keep_shards([SessionKey::new("old")]);
+            // Pinned and renamed: the new session keeps both.
+            assert!(r.chats.set_pinned(&SessionKey::new("old"), true));
+            assert!(r.chats.set_nickname(&SessionKey::new("old"), "API work"));
             let end = json!({"reason": "clear", "cwd": "/work/shop"});
             let start = json!({"source": "clear", "cwd": "/work/shop"});
             if start_first {
@@ -2333,6 +2336,9 @@ mod tests {
                 r.send(Source::Hook, "new", "SessionStart", start);
             }
             assert_eq!(r.keys(), ["new"], "start first: {start_first}");
+            let rows = r.chats.list(&r.global, r.ts);
+            assert!(rows[0].pinned, "still pinned");
+            assert_eq!(rows[0].title, "API work", "still named");
             assert_eq!(r.chats.active().map(|k| k.as_str()), Some("new"));
             assert_eq!(r.chats.take_closed(), [SessionKey::new("old")]);
             assert_eq!(r.chats.take_moved(), [SessionKey::new("new")]);

@@ -129,10 +129,20 @@ fn chips_keep_their_order_and_move_by_drag() {
     );
     settle_idle(&mut h, "after a drag");
 
-    // Esc cancels a drag: nothing moves.
+    // Esc cancels a drag: nothing moves, and the Esc does nothing else (a feed row selected
+    // stays selected; fullscreen would stay on).
+    h.state_mut().test_select("a-row");
     let to = chip_rect(&h, CHATS[1].0).left_center();
     drag_chip(&mut h, CHATS[0].0, to, true);
     assert_eq!(chip_titles(&h), moved);
+    assert_eq!(
+        h.state().test_selected(),
+        Some("a-row"),
+        "only the drag ends"
+    );
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 2);
+    assert_eq!(h.state().test_selected(), None, "a second Esc clears it");
 
     // The keys step through the new order.
     h.hover_at(egui::pos2(700.0, 600.0));
@@ -169,6 +179,16 @@ fn pins_and_nicknames_from_the_chip_menu() {
     h.hover_at(egui::pos2(700.0, 600.0));
     steps(&mut h, 3);
     assert_eq!(chip_titles(&h), [CHATS[2].0, CHATS[0].0, CHATS[1].0]);
+    // The overview's tiles follow the chips' order: the pinned chat first.
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    steps(&mut h, 3);
+    let tile = |h: &Harness<'static, GlassBoxApp>, i: usize| {
+        let r = h.get_by_label(&format!("Open {}", CHATS[i].0)).rect();
+        (r.min.y, r.min.x)
+    };
+    assert!(tile(&h, 2) < tile(&h, 0) && tile(&h, 0) < tile(&h, 1));
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    steps(&mut h, 2);
     assert!(
         h.state()
             .test_chats()

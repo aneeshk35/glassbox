@@ -110,6 +110,14 @@ struct Rename {
     shown: bool,
 }
 
+/// The overview chip's label and icon, laid out (kept while they fit).
+#[derive(Debug)]
+struct OverviewPlan {
+    made: PlanFor,
+    label: Arc<Galley>,
+    icon: Arc<Galley>,
+}
+
 /// What the strip remembers between frames.
 #[derive(Debug, Default)]
 pub struct StripState {
@@ -142,8 +150,12 @@ pub struct StripState {
     idx: Vec<usize>,
     /// Scratch space for reordering `idx`.
     scratch: Vec<usize>,
-    /// The chips' measurements, in drawn order.
+    /// The chips' measurements, in drawn order (reused while they fit, see [`plan_chips`]).
     plans: Vec<ChipPlan>,
+    /// Room for the next frame's plans.
+    spare_plans: Vec<ChipPlan>,
+    /// The overview chip's label and icon, laid out.
+    overview: Option<OverviewPlan>,
     /// Where each chip was laid out, in drawn order.
     rects: Vec<Rect>,
     /// The chips out of view (indices into the rows).
@@ -209,9 +221,27 @@ impl StripState {
         }
     }
 
+    /// `/clear` moved a chat to a new session (`from` to `to`): `to` takes `from`'s place in the
+    /// manual order (so `from` turned off right after leaves no gap and `to` does not go last).
+    pub fn moved(&mut self, from: &SessionKey, to: &SessionKey) {
+        if from == to || !self.manual.contains(from) {
+            return;
+        }
+        self.manual.retain(|k| k != to);
+        if let Some(k) = self.manual.iter_mut().find(|k| *k == from) {
+            *k = to.clone();
+            self.manual_rev += 1;
+        }
+    }
+
     /// A chip is being dragged.
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    /// A chip is being dragged or renamed: Esc is the strip's (it cancels that) this frame.
+    pub fn owns_escape(&self) -> bool {
+        self.drag.is_some() || self.rename.is_some()
     }
 
     /// A switch by key or swipe at `t` (egui input time): the order holds still for
@@ -395,21 +425,66 @@ fn drop_index(rows: &[ChatRow], idx: &[usize], rects: &[Rect], from: usize, x: f
     }
 }
 
-/// How a chip looks, measured.
+/// What a chip's plan was laid out for, besides its chat's text: the form, the colours and font
+/// atlas ([`theme::epoch`]) and the scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlanFor {
+    compact: bool,
+    epoch: u64,
+    /// Pixels per point, as bits (galleys are rasterised for one scale).
+    ppp: u32,
+}
+
+impl PlanFor {
+    /// For laying out with `painter` now.
+    fn now(painter: &egui::Painter, compact: bool) -> PlanFor {
+        PlanFor {
+            compact,
+            epoch: theme::epoch(),
+            ppp: painter.pixels_per_point().to_bits(),
+        }
+    }
+}
+
+/// How a chip looks, measured. Kept between frames ([`StripState`]) and laid out again only when
+/// its chat's title, folder, agent or pin, the strip's form, the theme or the scale change.
 #[derive(Debug)]
 struct ChipPlan {
+    /// Its chat.
+    key: SessionKey,
+    /// What it was laid out for.
+    made: PlanFor,
     /// The title laid out at its widest (drawn as is when it fits).
     title: Arc<Galley>,
     /// The folder laid out at its widest (not in the compact strip).
     project: Option<Arc<Galley>>,
-    /// The provider badge's text (not in the compact strip).
-    badge: Option<std::borrow::Cow<'static, str>>,
+    /// The provider badge's text laid out ([`badge::layout`]; not in the compact strip).
+    badge: Option<Arc<Galley>>,
+    /// The agent and backend the badge names.
+    agent: (Option<glassbox_core::provider::Provider>, Option<String>),
+    /// The pin laid out, when pinned.
+    pin: Option<Arc<Galley>>,
     w: f32,
+}
+
+impl ChipPlan {
+    /// Still right for `row` laid out for `made` (compares; allocates nothing).
+    fn fits(&self, row: &ChatRow, made: PlanFor) -> bool {
+        self.made == made
+            && self.key == row.key
+            && self.pin.is_some() == row.pinned
+            && self.title.text() == row.title
+            && self.project.as_ref().map(|g| g.text())
+                == row.project.as_deref().filter(|_| !made.compact)
+            && self.agent.0 == row.provider
+            && self.agent.1 == row.backend
+    }
 }
 
 /// Measures a chip: the title (elided at its widest), the folder, the provider badge (not when
 /// compact), the pin, the glyph and the padding.
 fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan {
+    let made = PlanFor::now(painter, compact);
     let title_max = if compact {
         COMPACT_TITLE_MAX_W
     } else {
@@ -432,21 +507,56 @@ fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan 
         )
     });
     let project_w = project.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-    let badge = row.badge().filter(|_| !compact);
-    let badge_w = badge
-        .as_deref()
-        .map_or(0.0, |b| badge::width(painter, b) + 6.0);
+    let badge = row
+        .badge()
+        .filter(|_| !compact)
+        .map(|b| badge::layout(painter, &b));
+    let badge_w = badge.as_ref().map_or(0.0, |g| badge::galley_width(g) + 6.0);
+    let pin = row.pinned.then(|| {
+        painter.layout_no_wrap(
+            icon::PUSH_PIN.to_owned(),
+            egui::FontId::proportional(11.0),
+            *theme::DIM,
+        )
+    });
     let pin_w = if row.pinned { PIN_W } else { 0.0 };
     let pad = if compact { 7.0 } else { 9.0 };
     // Room for the two hover buttons at least.
     let w = (pad + 12.0 + 6.0 + pin_w + title.size().x + project_w + badge_w + pad + 2.0)
         .max(2.0 * HOVER_BTN + 40.0);
     ChipPlan {
+        key: row.key.clone(),
+        made,
         title,
         project,
         badge,
+        agent: (row.provider, row.backend.clone()),
+        pin,
         w,
     }
+}
+
+/// The plans of the chips `idx` (rows `rows`) into `plans`, reusing those of `prev` that still
+/// fit (`prev` is left empty, its room kept): a frame where no chip changed lays out nothing.
+fn plan_chips(
+    painter: &egui::Painter,
+    rows: &[ChatRow],
+    idx: &[usize],
+    compact: bool,
+    prev: &mut Vec<ChipPlan>,
+    plans: &mut Vec<ChipPlan>,
+) {
+    let made = PlanFor::now(painter, compact);
+    plans.clear();
+    for &i in idx {
+        let row = &rows[i];
+        let plan = match prev.iter().position(|p| p.fits(row, made)) {
+            Some(at) => prev.swap_remove(at),
+            None => plan_chip(painter, row, compact),
+        };
+        plans.push(plan);
+    }
+    prev.clear();
 }
 
 fn chip_font(compact: bool) -> egui::FontId {
@@ -496,14 +606,27 @@ pub fn strip_ui(
     let cy = rect.center().y;
 
     // The overview chip, at the left.
+    let made = PlanFor::now(&painter, cx.compact);
+    if st.overview.as_ref().is_none_or(|o| o.made != made) {
+        let icon_size = 14.0;
+        st.overview = Some(OverviewPlan {
+            made,
+            label: painter.layout_no_wrap(OVERVIEW.to_owned(), theme::small(), *theme::TEXT),
+            icon: painter.layout_no_wrap(
+                icon::SQUARES_FOUR.to_owned(),
+                egui::FontId::proportional(icon_size),
+                *theme::TEXT,
+            ),
+        });
+    }
+    let Some(ov_plan) = st.overview.as_ref() else {
+        return;
+    };
+    let (ov_label, ov_icon) = (Arc::clone(&ov_plan.label), Arc::clone(&ov_plan.icon));
     let ov_w = if cx.compact {
         chip_h + 6.0
     } else {
-        painter
-            .layout_no_wrap(OVERVIEW.to_owned(), theme::small(), *theme::TEXT)
-            .size()
-            .x
-            + 38.0
+        ov_label.size().x + 38.0
     };
     let ov = Rect::from_min_size(pos2(rect.min.x, cy - chip_h / 2.0), vec2(ov_w, chip_h));
     let resp = ui.interact(ov, ui.scope_id().with("overview"), Sense::click());
@@ -517,27 +640,22 @@ pub fn strip_ui(
     } else {
         theme::DIM
     };
-    if cx.compact {
-        painter.text(
-            ov.center(),
-            egui::Align2::CENTER_CENTER,
-            icon::SQUARES_FOUR,
-            egui::FontId::proportional(14.0),
-            theme::with_opacity(fg, opacity),
-        );
+    let (icon_at, icon_align) = if cx.compact {
+        (ov.center(), egui::Align2::CENTER_CENTER)
     } else {
-        painter.text(
-            pos2(ov.min.x + 9.0, cy),
-            egui::Align2::LEFT_CENTER,
-            icon::SQUARES_FOUR,
-            egui::FontId::proportional(14.0),
-            theme::with_opacity(fg, opacity),
-        );
-        painter.text(
-            pos2(ov.min.x + 28.0, cy),
-            egui::Align2::LEFT_CENTER,
-            OVERVIEW,
-            theme::small(),
+        (pos2(ov.min.x + 9.0, cy), egui::Align2::LEFT_CENTER)
+    };
+    let icon_rect = icon_align.anchor_size(icon_at, ov_icon.size());
+    painter.galley_with_override_text_color(
+        icon_rect.min,
+        ov_icon,
+        theme::with_opacity(fg, opacity),
+    );
+    if !cx.compact {
+        let at = egui::Align2::LEFT_CENTER.anchor_size(pos2(ov.min.x + 28.0, cy), ov_label.size());
+        painter.galley_with_override_text_color(
+            at.min,
+            ov_label,
             theme::with_opacity(if cx.overview { theme::TEXT } else { theme::DIM }, opacity),
         );
     }
@@ -555,14 +673,12 @@ pub fn strip_ui(
     // The chips between, scrolling sideways when they overflow. The buffers are taken for the
     // frame and given back at the end.
     let idx = std::mem::take(&mut st.idx);
-    let mut plans = std::mem::take(&mut st.plans);
+    let mut prev = std::mem::take(&mut st.plans);
+    let mut plans = std::mem::take(&mut st.spare_plans);
     let mut rects = std::mem::take(&mut st.rects);
-    plans.clear();
     rects.clear();
-    plans.extend(
-        idx.iter()
-            .map(|&i| plan_chip(&painter, &cx.rows[i], cx.compact)),
-    );
+    plan_chips(&painter, cx.rows, &idx, cx.compact, &mut prev, &mut plans);
+    st.spare_plans = prev;
     let total: f32 = plans.iter().map(|p| p.w + CHIP_GAP).sum();
     let mut mid = Rect::from_min_max(
         pos2(ov.max.x + 8.0, rect.min.y),
@@ -725,9 +841,10 @@ fn drag_ui(
         return;
     };
     let from = st.drag.as_ref().and_then(|d| st.idx_of(cx.rows, &d.key));
-    let (esc, down, pos) = ui.input(|i| {
+    // Esc is taken: it cancels the drag and nothing else (the feed's selection, fullscreen).
+    let (esc, down, pos) = ui.input_mut(|i| {
         (
-            i.key_pressed(egui::Key::Escape),
+            take_key(i, egui::Key::Escape),
             i.pointer.primary_down(),
             i.pointer.latest_pos(),
         )
@@ -843,7 +960,8 @@ fn rename_ui(
                 if !r.focused {
                     edit.request_focus();
                 }
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // Enter and Esc are taken: the feed under the box does not act on them too.
+                if edit.lost_focus() && ui.input_mut(|i| take_key(i, egui::Key::Enter)) {
                     done = Some(true);
                 }
                 ui.horizontal(|ui| {
@@ -862,7 +980,7 @@ fn rename_ui(
             });
         });
     if done.is_none()
-        && (ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && (ui.input_mut(|i| take_key(i, egui::Key::Escape))
             || (!opening && area.response.clicked_elsewhere()))
     {
         done = Some(false);
@@ -878,6 +996,12 @@ fn rename_ui(
         Some(false) => st.rename = None,
         None => st.menu_open = true,
     }
+}
+
+/// Takes a press of `key` (with any modifiers) from this frame's input: true if there was one.
+fn take_key(i: &mut egui::InputState, key: egui::Key) -> bool {
+    let modifiers = i.modifiers;
+    i.consume_key(modifiers, key)
 }
 
 /// A fade over `r` from `color` at its left (`solid_left`) or right edge to nothing at the other.
@@ -993,12 +1117,11 @@ fn paint_chip(
         theme::with_opacity(glance::state_color(row.state), opacity),
     );
     let mut x = rect.min.x + pad + 2.0 * r + 7.0;
-    if row.pinned {
-        painter.text(
-            pos2(x, cy),
-            egui::Align2::LEFT_CENTER,
-            icon::PUSH_PIN,
-            egui::FontId::proportional(11.0),
+    if let Some(pin) = &plan.pin {
+        let at = egui::Align2::LEFT_CENTER.anchor_size(pos2(x, cy), pin.size());
+        painter.galley_with_override_text_color(
+            at.min,
+            Arc::clone(pin),
             theme::with_opacity(theme::DIM, opacity),
         );
         x += PIN_W;
@@ -1010,9 +1133,9 @@ fn paint_chip(
         rect.max.x - pad
     };
     if !look.over
-        && let Some(b) = plan.badge.as_deref()
+        && let Some(b) = &plan.badge
     {
-        let left = badge::paint_right(painter, x, right, cy, b, 40.0, opacity);
+        let left = badge::paint_right_galley(painter, x, right, cy, b, 40.0, opacity);
         if left < right {
             right = left - 6.0;
         }
@@ -1422,16 +1545,17 @@ mod tests {
                 ..claude.clone()
             };
             let plan = |r: &ChatRow, compact| plan_chip(&painter, r, compact);
-            assert_eq!(plan(&plain, false).badge, None);
-            assert_eq!(plan(&claude, false).badge.as_deref(), Some("Claude"));
+            let badge = |r: &ChatRow, compact| plan(r, compact).badge.map(|g| g.text().to_owned());
+            assert_eq!(badge(&plain, false), None);
+            assert_eq!(badge(&claude, false).as_deref(), Some("Claude"));
             assert_eq!(
-                plan(&deepseek, false).badge.as_deref(),
+                badge(&deepseek, false).as_deref(),
                 Some("Claude \u{b7} DeepSeek")
             );
             assert!(plan(&claude, false).w > plan(&plain, false).w);
             assert!(plan(&deepseek, false).w > plan(&claude, false).w);
             // The compact strip has no room for it.
-            assert_eq!(plan(&claude, true).badge, None);
+            assert_eq!(badge(&claude, true), None);
             assert!((plan(&claude, true).w - plan(&plain, true).w).abs() < f32::EPSILON);
         });
         out.textures_delta.clear();
@@ -1729,5 +1853,110 @@ mod tests {
         }
         assert_eq!(st.manual().0, rev);
         assert_eq!(st.order().as_ptr(), ptr, "the drawn order is not rebuilt");
+    }
+
+    #[test]
+    fn a_chat_moved_by_clear_keeps_its_place() {
+        let mut st = StripState::default();
+        let rows = [on("a", 10, 1), on("b", 20, 1), on("c", 30, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        st.move_chip(&rows, 2, 0);
+        assert_eq!(keys(&st), ["c", "a", "b"]);
+        let rev = st.manual().0;
+        // `/clear` in "c": "n" takes its place, and "c" turned off right after changes nothing.
+        st.moved(&SessionKey::new("c"), &SessionKey::new("n"));
+        st.forget(&SessionKey::new("c"));
+        assert!(st.manual().0 > rev, "saved");
+        let rows = [on("a", 10, 1), on("b", 20, 1), on("n", 90, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["n", "a", "b"]);
+        // A chat the order does not know moves nothing.
+        let rev = st.manual().0;
+        st.moved(&SessionKey::new("zz"), &SessionKey::new("a"));
+        assert_eq!(st.manual().0, rev);
+        assert_eq!(keys(&st), ["n", "a", "b"]);
+    }
+
+    /// Draws the strip over `rows` once; `st` keeps what it keeps between frames.
+    fn draw(ctx: &egui::Context, st: &mut StripState, rows: &[ChatRow]) {
+        let mut clock = motion::AnimClock::new(std::time::Instant::now(), 1_000);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut fx = FrameCtx {
+                now_ms: 1_000,
+                time_s: 0.0,
+                clock: &mut clock,
+                reduce_motion: true,
+                last_event_at: None,
+                density: crate::settings::Density::default(),
+                opacity: 1.0,
+                selected: None,
+                actions: &mut actions,
+            };
+            let cx = StripCx {
+                rows,
+                active: None,
+                overview: false,
+                seen: &[],
+                popped: &[],
+                compact: false,
+                order: ChatOrder::Manual,
+            };
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, STRIP_H));
+            strip_ui(ui, rect, st, &cx, &mut fx);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// The chips' titles as laid out last frame.
+    fn titles(st: &StripState) -> Vec<Arc<Galley>> {
+        st.plans.iter().map(|p| Arc::clone(&p.title)).collect()
+    }
+
+    /// A frame where no chip changed lays nothing out again (the plans, the overview chip's
+    /// label); a chip whose title, pin or folder changed is laid out again, the others not.
+    #[test]
+    fn a_strip_redrawn_unchanged_lays_out_nothing() {
+        use glassbox_core::provider::Provider;
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut st = StripState::default();
+        let mut rows = vec![
+            ChatRow {
+                project: Some("shop".into()),
+                provider: Some(Provider::ClaudeCode),
+                ..on("a", 10, 1)
+            },
+            on("b", 20, 1),
+        ];
+        draw(&ctx, &mut st, &rows);
+        let (first, label) = (titles(&st), st.overview.as_ref().map(|o| o.label.clone()));
+        assert_eq!(first.len(), 2);
+        for _ in 0..3 {
+            draw(&ctx, &mut st, &rows);
+        }
+        let again = titles(&st);
+        assert!(first.iter().zip(&again).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(
+            label
+                .zip(st.overview.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b.label))
+        );
+        // "b" renamed and "a" pinned: both laid out again, in their new order.
+        rows[1].title = "Release train".into();
+        draw(&ctx, &mut st, &rows);
+        let renamed = titles(&st);
+        assert!(Arc::ptr_eq(&renamed[0], &first[0]));
+        assert!(!Arc::ptr_eq(&renamed[1], &first[1]));
+        assert_eq!(renamed[1].text(), "Release train");
+        rows[0].pinned = true;
+        draw(&ctx, &mut st, &rows);
+        assert!(st.plans[0].pin.is_some());
+        assert!(!Arc::ptr_eq(&st.plans[0].title, &first[0]));
+        // A new palette lays every chip out again.
+        theme::set_palette(&theme::LIGHT);
+        draw(&ctx, &mut st, &rows);
+        assert!(!Arc::ptr_eq(&st.plans[1].title, &renamed[1]));
+        theme::set_palette(&theme::DARK);
     }
 }
