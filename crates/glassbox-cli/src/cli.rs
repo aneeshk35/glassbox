@@ -270,6 +270,33 @@ fn chat_control(a: &ChatArgs) -> Result<glassbox_core::protocol::ControlPayload>
     })
 }
 
+/// What `glassbox chat` does, given whether the app runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatPlan {
+    /// `off` with the app closed: nothing is shown, nothing to do.
+    NothingToStop,
+    /// `on` without `--session` with the app closed: start it, but send nothing. A freshly
+    /// started app has seen no chat yet, so it could only guess (an older chat from its saved
+    /// list, or none).
+    StartOnly,
+    /// Make sure the app runs and send the request.
+    Send,
+}
+
+fn chat_plan(a: &ChatArgs, running: bool) -> ChatPlan {
+    match (a.state, a.session.is_some(), running) {
+        (_, _, true) => ChatPlan::Send,
+        (OnOff::Off, _, false) => ChatPlan::NothingToStop,
+        (OnOff::On, false, false) => ChatPlan::StartOnly,
+        (OnOff::On, true, false) => ChatPlan::Send,
+    }
+}
+
+/// What `glassbox chat on` without `--session` says when it had to start the app.
+const CHAT_TARGET_UNKNOWN: &str = "GlassBox was not running, so it has not seen any Claude Code \
+     chat yet and cannot tell which one you mean. Type /glassbox on in the chat, or run \
+     glassbox chat on --session <id>.";
+
 fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
     let cmd = chat_control(a)?;
     let which = match (&a.session, a.state) {
@@ -277,11 +304,18 @@ fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
         (None, OnOff::On) => "the most recently active Claude Code chat".to_string(),
         (None, OnOff::Off) => "the most recently active chat it was showing".to_string(),
     };
-    if a.state == OnOff::Off && !glassbox_core::ipc::is_app_running() {
-        println!("GlassBox is not running; nothing to stop showing.");
-        return Ok(());
+    match chat_plan(a, glassbox_core::ipc::is_app_running()) {
+        ChatPlan::NothingToStop => {
+            println!("GlassBox is not running; nothing to stop showing.");
+            return Ok(());
+        }
+        ChatPlan::StartOnly => {
+            ensure_app(a.no_launch, bin_dir)?;
+            println!("{CHAT_TARGET_UNKNOWN}");
+            return Ok(());
+        }
+        ChatPlan::Send => ensure_app(a.no_launch, bin_dir)?,
     }
-    ensure_app(a.no_launch, bin_dir)?;
     let env = glassbox_core::protocol::Envelope::control(&cmd);
     glassbox_core::ipc::send_blocking(&[env], Duration::from_secs(2))
         .context("the app is running but did not accept the request")?;
@@ -700,6 +734,32 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["glassbox", "chat"]).is_err());
         assert!(Cli::try_parse_from(["glassbox", "chat", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn chat_on_without_a_session_does_not_guess_in_a_new_app() {
+        let args = |state, session: Option<&str>| ChatArgs {
+            state,
+            session: session.map(str::to_string),
+            no_launch: true,
+        };
+        // A running app knows the chats it has seen.
+        assert_eq!(chat_plan(&args(OnOff::On, None), true), ChatPlan::Send);
+        assert_eq!(chat_plan(&args(OnOff::Off, None), true), ChatPlan::Send);
+        // A new one has seen none: it starts, but is not asked to pick one.
+        assert_eq!(
+            chat_plan(&args(OnOff::On, None), false),
+            ChatPlan::StartOnly
+        );
+        assert_eq!(
+            chat_plan(&args(OnOff::On, Some("abc")), false),
+            ChatPlan::Send
+        );
+        assert_eq!(
+            chat_plan(&args(OnOff::Off, Some("abc")), false),
+            ChatPlan::NothingToStop
+        );
+        assert!(CHAT_TARGET_UNKNOWN.contains("--session"));
     }
 
     #[test]

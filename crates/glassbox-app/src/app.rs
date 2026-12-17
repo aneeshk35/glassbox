@@ -125,8 +125,8 @@ pub struct StartOptions {
     pub pinned: bool,
     /// Viewport quality for this run.
     pub quality: QualitySetting,
-    /// The bound IPC server (or the bind error).
-    pub ipc: Result<IpcServer, String>,
+    /// The IPC server, accepting since before the window (or the bind error).
+    pub ipc: Result<EarlyIpc, String>,
     /// The swapchain supports per-pixel transparency (false on OpenGL: HUD uses window alpha).
     pub transparent_surface: bool,
     /// Headless rendering (snapshot tests): no global hotkeys, never opens a browser, never
@@ -134,6 +134,43 @@ pub struct StartOptions {
     pub headless: bool,
     /// Where the chats turned on are kept between runs (`None`: not kept).
     pub watch_path: Option<PathBuf>,
+}
+
+/// The IPC server started by `main` before the window exists, so a producer that saw the
+/// endpoint (the hook that started the app, a second app handing over) is taken at once: its
+/// envelopes wait in the queue until the app drains it, and the UI is woken from when it is up.
+pub struct EarlyIpc {
+    endpoint: String,
+    stats: Arc<ServerStats>,
+    queue: (
+        crossbeam_channel::Sender<glassbox_core::protocol::Envelope>,
+        crossbeam_channel::Receiver<glassbox_core::protocol::Envelope>,
+    ),
+    wake: Arc<std::sync::OnceLock<Waker>>,
+}
+
+impl EarlyIpc {
+    /// Starts `server`'s accept loop into a new envelope queue.
+    pub fn start(server: IpcServer) -> Result<EarlyIpc, String> {
+        let endpoint = server.endpoint().to_string();
+        let stats = server.stats();
+        let queue = crate::ingest::envelope_queue();
+        let wake: Arc<std::sync::OnceLock<Waker>> = Arc::default();
+        let slot = Arc::clone(&wake);
+        server
+            .spawn(queue.0.clone(), move || {
+                if let Some(w) = slot.get() {
+                    w();
+                }
+            })
+            .map_err(|e| format!("IPC thread failed: {e}"))?;
+        Ok(EarlyIpc {
+            endpoint,
+            stats,
+            queue,
+            wake,
+        })
+    }
 }
 
 /// IPC status for the header/status bar.
@@ -386,37 +423,39 @@ impl GlassBoxApp {
             .map(|p| glassbox_core::watch::WatchList::load(p, glassbox_core::now_ms()))
             .unwrap_or_default();
         let gate = Arc::new(Gate::new(opts.settings.chats, watched));
-        let ingest = Ingest::spawn(Arc::clone(&read_files), Arc::clone(&wake), gate);
+        let (early_queue, ipc) = match opts.ipc {
+            Ok(early) => {
+                // Envelopes that came before the UI are drained with the first frame.
+                let _ = early.wake.set(Arc::clone(&wake));
+                (
+                    Some(early.queue),
+                    IpcStatus {
+                        endpoint: early.endpoint,
+                        stats: Some(early.stats),
+                        error: None,
+                    },
+                )
+            }
+            Err(e) => (
+                None,
+                IpcStatus {
+                    endpoint: glassbox_core::paths::ipc_endpoint().to_string(),
+                    stats: None,
+                    error: (!opts.headless).then_some(e),
+                },
+            ),
+        };
+        let ingest = Ingest::spawn(
+            Arc::clone(&read_files),
+            Arc::clone(&wake),
+            gate,
+            early_queue,
+        );
         let chats = Chats::new(
             Arc::clone(&ingest.gate),
             Some(ingest.commands.clone()),
             opts.watch_path.clone(),
         );
-
-        let ipc = match opts.ipc {
-            Ok(server) => {
-                let endpoint = server.endpoint().to_string();
-                let stats = server.stats();
-                let w = Arc::clone(&wake);
-                match server.spawn(ingest.envelopes.clone(), move || w()) {
-                    Ok(_) => IpcStatus {
-                        endpoint,
-                        stats: Some(stats),
-                        error: None,
-                    },
-                    Err(e) => IpcStatus {
-                        endpoint,
-                        stats: None,
-                        error: Some(format!("IPC thread failed: {e}")),
-                    },
-                }
-            }
-            Err(e) => IpcStatus {
-                endpoint: glassbox_core::paths::ipc_endpoint().to_string(),
-                stats: None,
-                error: (!opts.headless).then_some(e),
-            },
-        };
 
         let (viewport, gpu_name) = match cc.wgpu_render_state.as_ref() {
             Some(rs) => {
@@ -1533,6 +1572,10 @@ impl GlassBoxApp {
         for k in self.chats.take_closed() {
             self.popouts.close(&k);
         }
+        // A chat `/clear` moved to a new session gets its window back.
+        for k in self.chats.take_moved() {
+            self.pop_out(ctx, k);
+        }
         // The pop-outs' chats keep their shards (never evicted while shown, also while the next
         // frame drains its events before this).
         self.chats.keep_shards(self.popouts.keys());
@@ -1582,6 +1625,7 @@ impl GlassBoxApp {
         };
         self.overview = false;
         self.show_chat(Some(next));
+        self.strip.switched(t);
         #[allow(clippy::cast_precision_loss)]
         let dir = dir as f32;
         self.slide = (!reduce_motion).then_some(Slide { dir, start_s: t });
@@ -1746,6 +1790,9 @@ impl GlassBoxApp {
                 }) => self.chats.turned_on(session, focus, loading, &self.model),
                 UiMsg::Chat(ChatMsg::Off { session }) => {
                     self.chats.turned_off(&session, &self.model, now_ms);
+                }
+                UiMsg::Chat(ChatMsg::Moved { from, to, loading }) => {
+                    self.chats.moved(&from, to, loading, &self.model, now_ms);
                 }
                 UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.model),
                 UiMsg::Backfilling { session, fresh } => self.chats.backfilling(&session, fresh),
@@ -2201,11 +2248,18 @@ impl eframe::App for GlassBoxApp {
         let keys_to = self.key_focus.target(&ctx, ViewId::MAIN);
         self.chat_switching(ui, reduce_motion);
 
-        // Replay playback.
+        // Replay playback, in the main view and in each pop-out.
         if self.main.timeline.playing {
             let live = self.chats.main_model(&self.model);
             self.main.timeline.advance(live, dt);
             self.main.sync_replay(live);
+        }
+        for p in &mut self.popouts.list {
+            if p.view.timeline.playing {
+                let live = self.chats.model_for(&p.key).unwrap_or(&self.model);
+                p.view.timeline.advance(live, dt);
+                p.view.sync_replay(live);
+            }
         }
 
         let full = ui.max_rect();
@@ -2361,7 +2415,7 @@ impl eframe::App for GlassBoxApp {
             let strip_full = tier == Tier::Full && header_h > 0.0 && !chat_rows.is_empty();
             let strip_compact = tier == Tier::Strip && !chat_rows.is_empty();
             if !strip_full && !strip_compact {
-                self.strip.follow(&chat_rows);
+                self.strip.follow(&chat_rows, ui.input(|i| i.time));
             }
             let strip_cx = |compact: bool| StripCx {
                 rows: &chat_rows,
@@ -2496,7 +2550,7 @@ impl eframe::App for GlassBoxApp {
                             );
                             central.min.y = (r.max.y + margin).min(central.max.y);
                         } else if strip_compact {
-                            self.strip.follow(&chat_rows);
+                            self.strip.follow(&chat_rows, ui.input(|i| i.time));
                         }
                     }
                     if picked != picked_before {
@@ -2565,6 +2619,12 @@ impl eframe::App for GlassBoxApp {
                             &mut fx,
                         );
                     } else if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
+                        // A view of every chat follows only the chats still shown.
+                        let shown = self
+                            .main
+                            .session
+                            .is_none()
+                            .then(|| self.chats.shown_keys(&self.model));
                         let cx = ViewCx {
                             live,
                             replay: replay.as_ref().map(|(s, m)| (*s, m)),
@@ -2579,6 +2639,7 @@ impl eframe::App for GlassBoxApp {
                                 model: &self.model,
                             }),
                             keys: keys_to == ViewId::MAIN,
+                            shown: shown.as_ref(),
                         };
                         // The chrome's requests so far go first, as they were asked.
                         routed.extend(fx.actions.drain(..).map(|a| (ViewId::MAIN, a)));

@@ -315,3 +315,38 @@ mod test_env {
         unsafe { std::env::set_var(key, value) };
     }
 }
+
+#[test]
+fn glassbox_off_with_no_app_takes_the_chat_off_the_saved_list() {
+    sink();
+    let dir = std::env::temp_dir().join(unique_endpoint("hookdata"));
+    std::fs::create_dir_all(&dir).expect("data dir");
+    let file = dir.join("watched-chats.json");
+    let mut list = glassbox_core::watch::WatchList::new();
+    let now = glassbox_core::now_ms();
+    list.watch("chat-off", now);
+    list.watch("chat-kept", now);
+    list.save(&file).expect("save list");
+    let payload = json!({
+        "session_id": "chat-off",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "/glassbox off",
+    });
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    // No app listens on this endpoint.
+    let endpoint = unique_endpoint("hook-noapp");
+    let (_, out, _) = run_hook(
+        raw,
+        &[
+            (ENV_SOCKET, endpoint.as_str()),
+            ("GLASSBOX_DATA_DIR", dir.to_str().expect("utf-8 temp dir")),
+            ("GLASSBOX_HOOK_TIMEOUT_MS", "200"),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let left = glassbox_core::watch::WatchList::load(&file, glassbox_core::now_ms());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!left.contains("chat-off"), "the chat turned off is gone");
+    assert!(left.contains("chat-kept"));
+}

@@ -72,6 +72,9 @@ pub enum HookCheck {
 pub enum SkillCheck {
     /// GlassBox's skill file is there.
     Installed,
+    /// No skill file of its own, but the GlassBox plugin is on: it brings the command as
+    /// `/glassbox:glassbox` (and the hooks).
+    Plugin,
     /// A `glassbox` skill that is not GlassBox's is in the way.
     Foreign,
     /// No skill file.
@@ -181,12 +184,49 @@ fn mentions_hook(v: &Value) -> bool {
     }
 }
 
+/// The plugin GlassBox ships (`glassbox_cli::hooks::PLUGIN_NAME`).
+const PLUGIN_NAME: &str = "glassbox";
+
+/// Whether the text of a Claude Code `settings.json` turns the GlassBox plugin on
+/// (`enabledPlugins: {"glassbox@<marketplace>": true}`, like
+/// `glassbox_cli::hooks::enabled_glassbox_plugins`).
+pub fn plugin_in_settings(text: &str) -> bool {
+    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        .ok()
+        .and_then(|v| v.get("enabledPlugins").and_then(Value::as_object).cloned())
+        .is_some_and(|plugins| {
+            plugins.iter().any(|(k, v)| {
+                v.as_bool() == Some(true)
+                    && k.split_once('@')
+                        .is_some_and(|(name, market)| name == PLUGIN_NAME && !market.is_empty())
+            })
+        })
+}
+
+/// The setup a settings file and a skill file show: the GlassBox plugin brings its own hooks
+/// and command, so with it on and no skill file of GlassBox's, nothing is missing.
+fn setup_of(settings: Option<&str>, skill: SkillCheck) -> (HookCheck, SkillCheck) {
+    let hooks = settings.map_or(HookCheck::Unknown, hooks_in_settings);
+    if !settings.is_some_and(plugin_in_settings) {
+        return (hooks, skill);
+    }
+    let skill = match skill {
+        SkillCheck::Missing | SkillCheck::Unknown => SkillCheck::Plugin,
+        s => s,
+    };
+    (HookCheck::Installed, skill)
+}
+
 /// Reads a settings file (read-only); a missing or unreadable file, one that is not a regular
-/// file (a FIFO would block the read) or one over [`MAX_CLAUDE_SETTINGS_BYTES`] is
-/// [`HookCheck::Unknown`].
-fn hooks_in_file(path: Option<&Path>) -> HookCheck {
+/// file (a FIFO would block the read) or one over [`MAX_CLAUDE_SETTINGS_BYTES`] is `None`.
+fn settings_text(path: Option<&Path>) -> Option<String> {
     path.and_then(|p| crate::ingest::read_text_file_limited(p, MAX_CLAUDE_SETTINGS_BYTES))
-        .map_or(HookCheck::Unknown, |text| hooks_in_settings(&text))
+}
+
+/// The hooks check of a settings file alone.
+#[cfg(test)]
+fn hooks_in_file(path: Option<&Path>) -> HookCheck {
+    settings_text(path).map_or(HookCheck::Unknown, |text| hooks_in_settings(&text))
 }
 
 /// Looks at the skill file at `path` (read-only), the way `glassbox doctor` does.
@@ -254,17 +294,20 @@ fn finish_check((found, skill): (HookCheck, SkillCheck)) {
     p.running = false;
 }
 
-/// Reads the hooks and skill checks (from the files; read-only).
+/// Reads the hooks and skill checks (from the files, the settings once; read-only).
 fn read_setup() -> (HookCheck, SkillCheck) {
-    (
-        hooks_in_file(claude_settings_file().as_deref()),
-        skill_in_file(skill_file().as_deref()),
-    )
+    let settings = settings_text(claude_settings_file().as_deref());
+    setup_of(settings.as_deref(), skill_in_file(skill_file().as_deref()))
 }
 
 /// The skill check's latest answer (`None` until the first read finishes).
 fn skill_check() -> Option<SkillCheck> {
     probe().skill
+}
+
+/// The skill check's latest answer, for small hints: reads nothing, starts no read.
+pub fn cached_skill() -> Option<SkillCheck> {
+    skill_check()
 }
 
 /// Whether the `/glassbox` command is installed, for views other than the checklist (the empty
@@ -462,6 +505,12 @@ fn checklist(
             Status::Done,
             "Type /glassbox on in a chat to watch it".to_owned(),
             "installed",
+            Fix::None,
+        ),
+        Some(SkillCheck::Plugin) => (
+            Status::Done,
+            "From the GlassBox plugin \u{b7} type /glassbox:glassbox on".to_owned(),
+            "plugin",
             Fix::None,
         ),
         Some(SkillCheck::Foreign) => (
@@ -1535,6 +1584,60 @@ mod tests {
         assert_eq!(hooks_in_settings("{\"hooks\": "), HookCheck::Unknown);
         assert_eq!(hooks_in_settings("not json"), HookCheck::Unknown);
         assert_eq!(hooks_in_settings(""), HookCheck::Unknown);
+    }
+
+    #[test]
+    fn the_plugin_brings_the_hooks_and_the_command() {
+        let plugin = r#"{"enabledPlugins": {"glassbox@glassbox-market": true, "other@m": true}}"#;
+        assert!(plugin_in_settings(plugin));
+        assert!(!plugin_in_settings(
+            r#"{"enabledPlugins": {"glassbox@glassbox-market": false}}"#
+        ));
+        assert!(!plugin_in_settings(
+            r#"{"enabledPlugins": {"glassbox": true}}"#
+        ));
+        assert!(!plugin_in_settings(
+            r#"{"enabledPlugins": {"glassboxer@m": true}}"#
+        ));
+        assert!(!plugin_in_settings("not json"));
+        // With the plugin on, nothing tells the user to run glassbox install.
+        assert_eq!(
+            setup_of(Some(plugin), SkillCheck::Missing),
+            (HookCheck::Installed, SkillCheck::Plugin)
+        );
+        assert_eq!(
+            setup_of(Some(plugin), SkillCheck::Installed),
+            (HookCheck::Installed, SkillCheck::Installed)
+        );
+        assert_eq!(
+            setup_of(Some("{}"), SkillCheck::Missing),
+            (HookCheck::NotFound, SkillCheck::Missing)
+        );
+        assert_eq!(
+            setup_of(None, SkillCheck::Unknown),
+            (HookCheck::Unknown, SkillCheck::Unknown)
+        );
+        let items = checklist(
+            &inputs(),
+            (Some(HookCheck::Installed), Some(SkillCheck::Plugin)),
+            None,
+        );
+        assert!(
+            items[1..=2]
+                .iter()
+                .all(|i| i.fix == Fix::None && i.status == Status::Done)
+        );
+        assert_eq!(items[2].status, Status::Done);
+        assert!(items[2].caption.contains("/glassbox:glassbox on"));
+        assert_eq!(crate::chats_ui::skill_line(Some(SkillCheck::Plugin)), None);
+        assert_eq!(
+            crate::chats_ui::command_for(Some(SkillCheck::Plugin)),
+            "/glassbox:glassbox on"
+        );
+        assert_eq!(
+            crate::chats_ui::command_for(Some(SkillCheck::Installed)),
+            "/glassbox on"
+        );
     }
 
     #[test]

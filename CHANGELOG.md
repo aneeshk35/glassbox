@@ -75,6 +75,26 @@ All notable changes to GlassBox are documented here. The format follows
 - `glassbox demo --scenario all` ends with the `chats` scenario.
 - A `WebFetch` that returns an HTTP error now counts as a failed call.
 
+### Fixed
+
+- The first `/glassbox on` that starts the app is no longer lost: the hook waits up to 3 s for
+  the new app, and the app listens before its window opens. A second app hands over to the
+  running one instead of opening a window that hears nothing.
+- `/glassbox off` with the app closed takes the chat off the saved list. `/clear` keeps a
+  watched chat watched (the new session takes its place). `glassbox chat on` without
+  `--session` with the app closed starts it and says which chat it cannot tell.
+- With the GlassBox plugin on, the checklist and the empty state no longer ask for
+  `glassbox install`, and say `/glassbox:glassbox on`.
+- Turning a chat on again does not read its history again; the per-chat memory budget no longer
+  rebuilds shards round and round, and counts transcript and terminal text.
+- Pop-outs play their replays, close when the chats setting hides their chat, and keep their
+  chat's model. Ctrl+Tab no longer jumps as the strip reorders.
+- Research: web search errors show as failures, a failed browser batch fails only at its failed
+  action, parallel subagents of different types keep their own `Agent` call, docs tools keep
+  their own URL, the every-chat view follows only chats shown that really research, history
+  that arrives does not land as new cards, a paused replay asks for no frames, and the overview
+  no longer rebuilds its trails every frame.
+
 ## [0.1.0] - 2026-12-15
 
 First public release.

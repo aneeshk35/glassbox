@@ -13,9 +13,11 @@
 //! One event starts the app: a `UserPromptSubmit` whose prompt is `/glassbox on` (see
 //! [`glassbox_core::chat_cmd`]). When the app is not running, the hook starts the
 //! `glassbox-app` installed next to it, detached, waits up to 3 s for it to listen and then
-//! sends the event, so typing `/glassbox on` opens GlassBox on that chat. Every other event (and
-//! `/glassbox off`) costs one string comparison more than before and never starts anything.
-//! `GLASSBOX_HOOK_NO_LAUNCH=1` turns launching off.
+//! sends the event (waiting up to as long again for the new app to take it), so typing
+//! `/glassbox on` opens GlassBox on that chat. Every other event (and `/glassbox off`) costs one
+//! string comparison more than before and never starts anything. `GLASSBOX_HOOK_NO_LAUNCH=1`
+//! turns launching off. A `/glassbox off` the app cannot be reached for takes the chat off the
+//! watch list the app saved, so it does not come back when the app next starts.
 //!
 //! Manual use: `glassbox-hook --version` and `glassbox-hook --check` (the latter prints whether
 //! the app is reachable to stdout and exits 0 if it is, 1 otherwise; it is meant for `glassbox
@@ -106,6 +108,9 @@ enum LaunchWant {
     Disabled,
     /// `/glassbox on`.
     Yes,
+    /// `/glassbox off`: never starts the app, but when the app cannot be reached the chat is
+    /// taken off its saved watch list.
+    Off,
 }
 
 /// What [`deliver`] did about starting the app.
@@ -121,6 +126,8 @@ enum LaunchOutcome {
     StartFailed,
     /// Launching is turned off (`GLASSBOX_HOOK_NO_LAUNCH=1`) and the app was not running.
     Disabled,
+    /// `/glassbox off` with the app not reachable: the chat was taken off the saved watch list.
+    OffSaved,
 }
 
 impl LaunchOutcome {
@@ -132,6 +139,7 @@ impl LaunchOutcome {
             LaunchOutcome::StartedNotReady => " (started the app; it was not ready in time)",
             LaunchOutcome::StartFailed => " (could not start the app)",
             LaunchOutcome::Disabled => " (not starting the app: GLASSBOX_HOOK_NO_LAUNCH=1)",
+            LaunchOutcome::OffSaved => " (took the chat off the saved watch list)",
         }
     }
 }
@@ -148,7 +156,8 @@ fn launch_wanted(env: &Envelope, no_launch: Option<&str>) -> LaunchWant {
         }
         Some((ChatCmd::On, _)) => LaunchWant::Yes,
         // `/glassbox off` never starts the app: there is nothing to stop showing.
-        Some((ChatCmd::Off, _)) | None => LaunchWant::No,
+        Some((ChatCmd::Off, _)) => LaunchWant::Off,
+        None => LaunchWant::No,
     }
 }
 
@@ -163,6 +172,8 @@ trait System {
     fn wait_for_app(&mut self, timeout: Duration) -> bool;
     /// Sends `env`, giving up after `deadline`.
     fn send(&mut self, env: Envelope, deadline: Duration) -> bool;
+    /// Takes `session` off the watch list the app saved; true when it was on it.
+    fn forget_watch(&mut self, session: &str) -> bool;
 }
 
 /// The real thing: the IPC endpoint and the sibling `glassbox-app`.
@@ -185,10 +196,24 @@ impl System for RealSystem {
     fn send(&mut self, env: Envelope, deadline: Duration) -> bool {
         ipc::send_with_deadline(vec![env], deadline)
     }
+
+    fn forget_watch(&mut self, session: &str) -> bool {
+        glassbox_core::watch::WatchList::unwatch_in_file(
+            &glassbox_core::paths::watch_list_file(),
+            session,
+            glassbox_core::now_ms(),
+        )
+        .unwrap_or(false)
+    }
 }
 
 /// Sends `env`, first starting the app when `want` asks for it and it is not running. Returns
 /// whether the envelope was sent and what was done about the app.
+///
+/// An app just started is given [`glassbox_core::launch::APP_START_TIMEOUT`] to take the event,
+/// not the usual `deadline`: it listens before its window is up, but the probe that saw it
+/// listening may have taken the one connection it offers until its accept loop runs. A
+/// `/glassbox off` that cannot be sent takes the chat off the saved watch list instead.
 fn deliver(
     env: Envelope,
     deadline: Duration,
@@ -196,7 +221,7 @@ fn deliver(
     sys: &mut impl System,
 ) -> (bool, LaunchOutcome) {
     let launch = match want {
-        LaunchWant::No => LaunchOutcome::None,
+        LaunchWant::No | LaunchWant::Off => LaunchOutcome::None,
         _ if sys.app_running() => LaunchOutcome::None,
         LaunchWant::Disabled => LaunchOutcome::Disabled,
         LaunchWant::Yes if !sys.start_app() => LaunchOutcome::StartFailed,
@@ -205,7 +230,23 @@ fn deliver(
         }
         LaunchWant::Yes => LaunchOutcome::StartedNotReady,
     };
-    (sys.send(env, deadline), launch)
+    let deadline = match launch {
+        LaunchOutcome::Started | LaunchOutcome::StartedNotReady => {
+            deadline.max(glassbox_core::launch::APP_START_TIMEOUT)
+        }
+        _ => deadline,
+    };
+    let off = (want == LaunchWant::Off)
+        .then(|| glassbox_core::watch::chat_command(&env).map(|(_, s)| s.to_string()))
+        .flatten();
+    let sent = sys.send(env, deadline);
+    if !sent
+        && let Some(session) = off
+        && sys.forget_watch(&session)
+    {
+        return (false, LaunchOutcome::OffSaved);
+    }
+    (sent, launch)
 }
 
 fn usage() {
@@ -252,12 +293,11 @@ mod tests {
             launch_wanted(&prompt("/glassbox on"), Some("1")),
             LaunchWant::Disabled
         );
-        for p in [
-            "/glassbox off",
-            "/glassbox foo",
-            "fix the glassbox tests",
-            "",
-        ] {
+        assert_eq!(
+            launch_wanted(&prompt("/glassbox off"), None),
+            LaunchWant::Off
+        );
+        for p in ["/glassbox foo", "fix the glassbox tests", ""] {
             assert_eq!(launch_wanted(&prompt(p), None), LaunchWant::No, "{p}");
         }
         // Other events, even carrying the text, and replays never start the app.
@@ -285,6 +325,8 @@ mod tests {
         started: u32,
         waited: Option<Duration>,
         sent: Vec<Envelope>,
+        deadlines: Vec<Duration>,
+        on_list: Vec<String>,
     }
 
     impl System for Fake {
@@ -300,12 +342,18 @@ mod tests {
             self.running = self.comes_up;
             self.comes_up
         }
-        fn send(&mut self, env: Envelope, _deadline: Duration) -> bool {
+        fn send(&mut self, env: Envelope, deadline: Duration) -> bool {
+            self.deadlines.push(deadline);
             let ok = self.running;
             if ok {
                 self.sent.push(env);
             }
             ok
+        }
+        fn forget_watch(&mut self, session: &str) -> bool {
+            let before = self.on_list.len();
+            self.on_list.retain(|s| s != session);
+            self.on_list.len() != before
         }
     }
 
@@ -325,6 +373,38 @@ mod tests {
         assert_eq!(sys.waited, Some(Duration::from_secs(3)));
         assert_eq!(sys.sent.len(), 1);
         assert_eq!(sys.sent[0].payload["prompt"], "/glassbox on");
+        // The app just started gets as long to take the event as it got to start listening.
+        assert_eq!(sys.deadlines, [Duration::from_secs(3)]);
+    }
+
+    #[test]
+    fn glassbox_off_with_the_app_closed_updates_the_saved_list() {
+        let mut sys = Fake {
+            can_start: true,
+            comes_up: true,
+            on_list: vec!["s".into(), "other".into()],
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox off"), DEADLINE, LaunchWant::Off, &mut sys);
+        assert!(!sent);
+        assert_eq!(launch, LaunchOutcome::OffSaved);
+        assert_eq!(sys.started, 0, "off never starts the app");
+        assert_eq!(sys.on_list, ["other"]);
+        assert_eq!(sys.deadlines, [DEADLINE]);
+        // The app takes it itself when it runs: the list is left alone.
+        let mut sys = Fake {
+            running: true,
+            on_list: vec!["s".into()],
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox off"), DEADLINE, LaunchWant::Off, &mut sys);
+        assert!(sent);
+        assert_eq!(launch, LaunchOutcome::None);
+        assert_eq!(sys.on_list, ["s"]);
+        // A chat that was not on the list: nothing to say.
+        let mut sys = Fake::default();
+        let (_, launch) = deliver(prompt("/glassbox off"), DEADLINE, LaunchWant::Off, &mut sys);
+        assert_eq!(launch, LaunchOutcome::None);
     }
 
     #[test]
@@ -385,5 +465,6 @@ mod tests {
         assert!(!sent);
         assert_eq!(launch, LaunchOutcome::StartedNotReady);
         assert!(!launch.note().is_empty());
+        assert_eq!(sys.deadlines, [Duration::from_secs(3)]);
     }
 }

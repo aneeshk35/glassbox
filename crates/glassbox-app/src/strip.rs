@@ -52,6 +52,18 @@ const HOVER_BTN: f32 = 18.0;
 const MAX_MENU_ROWS: usize = 12;
 /// The "+" menu's hint.
 pub const ADD_HINT: &str = "Type /glassbox on in a Claude Code chat to add it";
+/// The hint for users of the GlassBox plugin, whose command has the plugin's name.
+pub const ADD_HINT_PLUGIN: &str = "Type /glassbox:glassbox on in a Claude Code chat to add it";
+
+/// The "+" menu's hint, in the words of the command the user has (as last read; this reads
+/// nothing).
+pub fn add_hint() -> &'static str {
+    if crate::onboarding::cached_skill() == Some(crate::onboarding::SkillCheck::Plugin) {
+        ADD_HINT_PLUGIN
+    } else {
+        ADD_HINT
+    }
+}
 /// The overview chip's label.
 pub const OVERVIEW: &str = "Overview";
 
@@ -69,7 +81,13 @@ pub struct StripState {
     /// One of the strip's menus was open at the end of the last frame: the order holds still
     /// (a context menu reaches below the strip, and its chip must not move away under it).
     menu_open: bool,
+    /// Until when (egui input time, s) the order holds still after a switch by key or swipe, so
+    /// the next press steps on through the order the user saw, not one re-sorted meanwhile.
+    hold_until: f64,
 }
+
+/// How long the order holds still after switching chats by key or swipe.
+pub const SWITCH_HOLD_S: f64 = 1.5;
 
 /// What the strip draws, besides its own state.
 pub struct StripCx<'a> {
@@ -91,6 +109,17 @@ impl StripState {
     /// The order drawn last, for the keys and the swipe.
     pub fn order(&self) -> &[SessionKey] {
         &self.order
+    }
+
+    /// A switch by key or swipe at `t` (egui input time): the order holds still for
+    /// [`SWITCH_HOLD_S`].
+    pub fn switched(&mut self, t: f64) {
+        self.hold_until = t + SWITCH_HOLD_S;
+    }
+
+    /// The order holds after a switch at `t`.
+    fn switch_hold(&self, t: f64) -> bool {
+        t < self.hold_until
     }
 
     /// The order to draw `rows` in (indices into `rows`): theirs, or the one held while the
@@ -124,10 +153,12 @@ impl StripState {
     }
 
     /// Updates the order without drawing (a tier with no strip): the keys still step through
-    /// the chats in the order the strip would show.
-    pub fn follow(&mut self, rows: &[ChatRow]) {
+    /// the chats in the order the strip would show (held for a moment after a switch at time
+    /// `t`, see [`StripState::switched`]).
+    pub fn follow(&mut self, rows: &[ChatRow], t: f64) {
         self.rect = None;
-        self.arrange(rows, false);
+        let hold = self.switch_hold(t);
+        self.arrange(rows, hold);
     }
 }
 
@@ -202,6 +233,7 @@ pub fn strip_ui(
     fx: &mut FrameCtx,
 ) {
     let hold = st.menu_open
+        || st.switch_hold(ui.input(|i| i.time))
         || st
             .rect
             .zip(ui.ctx().pointer_hover_pos())
@@ -664,7 +696,7 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) ->
             ui.separator();
         }
         ui.label(
-            egui::RichText::new(ADD_HINT)
+            egui::RichText::new(add_hint())
                 .font(theme::small())
                 .color(theme::DIM),
         );
@@ -814,5 +846,31 @@ mod tests {
         // The pointer leaves: the live order.
         st.arrange(&[row("d", 10), row("c", 9), row("a", 3)], false);
         assert_eq!(keys(&st), ["d", "c", "a"]);
+    }
+
+    #[test]
+    fn the_order_holds_still_between_quick_switches() {
+        let mut st = StripState::default();
+        st.follow(&[row("a", 3), row("b", 2), row("c", 1)], 10.0);
+        assert_eq!(keys(&st), ["a", "b", "c"]);
+        // Ctrl+Tab to b; b works on and becomes the most recent: the next press still sees
+        // a, b, c (and goes on to c).
+        st.switched(10.0);
+        st.follow(&[row("b", 9), row("a", 3), row("c", 1)], 10.5);
+        assert_eq!(keys(&st), ["a", "b", "c"]);
+        assert_eq!(
+            crate::switcher::target(
+                st.order(),
+                Some(&SessionKey::new("b")),
+                crate::switcher::Switch::Step(1)
+            ),
+            Some(SessionKey::new("c"))
+        );
+        // A moment later the live order is back.
+        st.follow(
+            &[row("b", 9), row("a", 3), row("c", 1)],
+            10.0 + SWITCH_HOLD_S + 0.1,
+        );
+        assert_eq!(keys(&st), ["b", "a", "c"]);
     }
 }

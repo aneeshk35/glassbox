@@ -496,13 +496,40 @@ fn push_steps(
         ToolDetail::Search(s) => steps.push(base(0, StepKind::Search, s.query.clone())),
         ToolDetail::Fetch(f) => steps.push(base(0, StepKind::Read, f.url.clone())),
         ToolDetail::Browse(b) => {
+            // A failed batch failed at one action: the steps before it ran, those after never
+            // did. Where the error does not say which, the last step takes the failure.
+            let split = match (&error, b.steps.len()) {
+                (Some(e), n) if n > 1 && status == StepStatus::Failed && call.ok.is_some() => {
+                    let batch = matches!(
+                        tool_detail::classify(&call.tool),
+                        Some(tool_detail::ToolClass::Browser { batch: true })
+                    );
+                    Some(
+                        match tool_detail::batch_failed_at(&call.input, e).filter(|_| batch) {
+                            Some(f) => (f.ran, f.failed),
+                            None => (n - 1, true),
+                        },
+                    )
+                }
+                _ => None,
+            };
             for (i, s) in b.steps.iter().enumerate() {
                 let kind = match s.action {
                     BrowseAction::Visit => StepKind::Visit,
                     BrowseAction::Read => StepKind::Read,
                     BrowseAction::Search => StepKind::Search,
                 };
-                steps.push(base(i, kind, s.target.clone()));
+                let mut step = base(i, kind, s.target.clone());
+                if let Some((ran, failed)) = split {
+                    if i < ran {
+                        step.status = StepStatus::Done;
+                        step.error = None;
+                    } else if i > ran || !failed {
+                        // Never ran.
+                        break;
+                    }
+                }
+                steps.push(step);
             }
         }
         ToolDetail::Agent(_) => {}
@@ -513,7 +540,13 @@ fn push_steps(
 fn fill_current_pages(steps: &mut [Step]) {
     let mut page: HashMap<Option<String>, String> = HashMap::new();
     for s in steps.iter_mut() {
-        if !matches!(&*s.detail, ToolDetail::Browse(_)) {
+        // A browser's own pages only: a docs or search tool reads what its input names.
+        if !matches!(&*s.detail, ToolDetail::Browse(_))
+            || !matches!(
+                tool_detail::classify(&s.tool),
+                Some(tool_detail::ToolClass::Browser { .. })
+            )
+        {
             continue;
         }
         let who = s.agent.as_ref().map(|a| a.id.clone());
@@ -1158,6 +1191,173 @@ mod tests {
         let t = f.trail();
         assert_eq!(parent(&t, "qb"), ("Research A".into(), "t1".into(), true));
         assert_eq!(parent(&t, "qa"), ("Research B".into(), "t2".into(), false));
+    }
+
+    #[test]
+    fn parallel_subagents_of_other_types_are_not_swapped() {
+        let mut f = Feed::new();
+        f.hook("UserPromptSubmit", None, json!({"prompt": "look around"}));
+        let explore = json!({"description": "Find the config files", "subagent_type": "Explore"});
+        let research = json!({"description": "Research egui viewports online",
+            "subagent_type": "general-purpose"});
+        f.pre(None, "a1", "Agent", explore);
+        f.pre(None, "a2", "Agent", research);
+        // The hooks of the two subagents arrive the other way round.
+        f.hook(
+            "SubagentStart",
+            None,
+            json!({"agent_id": "bbb", "agent_type": "general-purpose"}),
+        );
+        let b = Some(("bbb", "general-purpose"));
+        f.call(
+            b,
+            "w1",
+            "WebSearch",
+            json!({"query": "egui viewports"}),
+            search_response("egui viewports", &["https://docs.example.org/vp"]),
+        );
+        // Only the general-purpose one has started: the Explore call does not claim it.
+        let t = f.trail();
+        let agent = t.steps[0].agent.as_ref().unwrap();
+        assert_eq!(agent.parent_call.as_deref(), Some("a2"));
+        assert_eq!(
+            agent.description.as_deref(),
+            Some("Research egui viewports online")
+        );
+        f.hook(
+            "SubagentStart",
+            None,
+            json!({"agent_id": "aaa", "agent_type": "Explore"}),
+        );
+        let s = SessionKey::new(S);
+        assert_eq!(
+            f.m.agent_parent(&s, "aaa").map(|c| c.id.as_str()),
+            Some("a1")
+        );
+        assert_eq!(
+            f.m.agent_parent(&s, "bbb").map(|c| c.id.as_str()),
+            Some("a2")
+        );
+    }
+
+    #[test]
+    fn failed_searches_and_batches_fail_where_they_did() {
+        let mut f = Feed::new();
+        // A search result pointing at the page the batch below reads.
+        f.call(
+            None,
+            "s2",
+            "WebSearch",
+            json!({"query": "ex"}),
+            search_response("ex", &["https://ex.org/a"]),
+        );
+        // A search the server refused.
+        f.call(
+            None,
+            "s1",
+            "WebSearch",
+            json!({"query": "egui"}),
+            json!({"query": "egui", "durationSeconds": 0.4,
+                "results": ["Web search error: max_uses_exceeded"]}),
+        );
+        // A batch that stopped at its third action.
+        let batch = json!({"actions": [
+            {"name": "navigate", "input": {"url": "https://ex.org/a"}},
+            {"name": "get_page_text", "input": {}},
+            {"name": "navigate", "input": {"url": "https://ex.org/b"}},
+            {"name": "get_page_text", "input": {}}
+        ]});
+        f.pre(
+            None,
+            "b1",
+            "mcp__Claude_Browser__browser_batch",
+            batch.clone(),
+        );
+        f.fail(
+            None,
+            "b1",
+            "mcp__Claude_Browser__browser_batch",
+            batch,
+            "Action 3 (navigate) failed: net::ERR_NAME_NOT_RESOLVED",
+        );
+        let t = f.trail();
+        let look: Vec<(StepKind, StepStatus, &str)> = t
+            .steps
+            .iter()
+            .map(|s| (s.kind, s.status, s.target.as_str()))
+            .collect();
+        assert_eq!(
+            look,
+            [
+                (StepKind::Search, StepStatus::Done, "ex"),
+                (StepKind::Search, StepStatus::Failed, "egui"),
+                (StepKind::Visit, StepStatus::Done, "https://ex.org/a"),
+                (StepKind::Read, StepStatus::Done, "https://ex.org/a"),
+                (StepKind::Visit, StepStatus::Failed, "https://ex.org/b"),
+            ]
+        );
+        assert_eq!(t.steps[2].error, None);
+        assert!(
+            t.steps[4]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("ERR_NAME_NOT_RESOLVED"))
+        );
+        assert_eq!(t.rollup.failed, 2, "the search, and the batch once");
+        assert!(
+            t.steps[0].opened.iter().any(Option::is_some),
+            "page a was opened"
+        );
+        // A batch error that names no action: the last step takes it.
+        let mut f = Feed::new();
+        let batch = json!({"actions": [
+            {"name": "navigate", "input": {"url": "https://ex.org/c"}},
+            {"name": "get_page_text", "input": {}}
+        ]});
+        f.pre(
+            None,
+            "b2",
+            "mcp__Claude_Browser__browser_batch",
+            batch.clone(),
+        );
+        f.fail(
+            None,
+            "b2",
+            "mcp__Claude_Browser__browser_batch",
+            batch,
+            "Timed out",
+        );
+        let st: Vec<StepStatus> = f.trail().steps.iter().map(|s| s.status).collect();
+        assert_eq!(st, [StepStatus::Done, StepStatus::Failed]);
+    }
+
+    #[test]
+    fn a_docs_read_is_not_given_the_browsers_page() {
+        let mut f = Feed::new();
+        f.call(
+            None,
+            "n1",
+            "mcp__Claude_Browser__navigate",
+            json!({"url": "https://github.com/x"}),
+            json!("ok"),
+        );
+        f.call(
+            None,
+            "x1",
+            "mcp__tavily__tavily-extract",
+            json!({"urls": ["https://a.example.org/x"]}),
+            json!("Extracted text"),
+        );
+        f.call(
+            None,
+            "x2",
+            "mcp__docs__read_doc",
+            json!({"pages": [3]}),
+            json!("Some text"),
+        );
+        let t = f.trail();
+        assert_eq!(t.steps[1].target, "https://a.example.org/x");
+        assert_ne!(t.steps[2].target, "https://github.com/x");
     }
 
     #[test]

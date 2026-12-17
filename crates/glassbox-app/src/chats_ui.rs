@@ -62,6 +62,15 @@ fn ago(now_ms: u64, at_ms: u64) -> String {
     }
 }
 
+/// The command that turns a chat on: the plugin's own name for it when it comes from the
+/// GlassBox plugin.
+pub fn command_for(skill: Option<SkillCheck>) -> &'static str {
+    match skill {
+        Some(SkillCheck::Plugin) => "/glassbox:glassbox on",
+        _ => HEADLINE.1,
+    }
+}
+
 /// What the empty state says about the `/glassbox` command when it would not work: `None` when
 /// it is installed (or unknown).
 pub fn skill_line(skill: Option<SkillCheck>) -> Option<&'static str> {
@@ -98,7 +107,7 @@ pub fn empty_state(
     };
     job.append(HEADLINE.0, 0.0, text_fmt(theme::TEXT));
     job.append(
-        HEADLINE.1,
+        command_for(skill),
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::monospace(theme::FONT_HEADING),

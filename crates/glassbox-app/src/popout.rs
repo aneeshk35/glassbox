@@ -347,6 +347,7 @@ pub fn popout_ui(
                 dialog_open: false,
                 scene: None,
                 keys: cx.keys,
+                shown: None,
             };
             let selected = p.view.selected.clone();
             let mut vfx = FrameCtx {

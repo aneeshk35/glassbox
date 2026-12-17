@@ -48,6 +48,7 @@ mod window_alpha;
 #[cfg(test)]
 mod snapshot_tests;
 
+use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -56,7 +57,7 @@ use eframe::wgpu;
 use glassbox_core::ipc::{IpcServer, is_app_running, send_blocking};
 use glassbox_core::protocol::{ControlPayload, Envelope};
 
-use crate::app::{GlassBoxApp, StartOptions};
+use crate::app::{EarlyIpc, GlassBoxApp, StartOptions};
 use crate::args::{Args, USAGE};
 use crate::settings::{QualitySetting, Settings};
 
@@ -79,13 +80,7 @@ fn main() -> ExitCode {
 
     // Single instance: hand over to the running app.
     if is_app_running() {
-        match send_blocking(
-            &[Envelope::control(&ControlPayload::Focus)],
-            Duration::from_millis(500),
-        ) {
-            Ok(()) => log::info!("GlassBox is already running; focused it"),
-            Err(e) => log::warn!("GlassBox is already running but could not be focused: {e}"),
-        }
+        hand_over();
         return ExitCode::SUCCESS;
     }
 
@@ -100,12 +95,17 @@ fn main() -> ExitCode {
         Some(b) => b == wgpu::Backends::GL,
         None => graphics.uses_gl(),
     };
-    let ipc = IpcServer::bind().map_err(|e| {
-        format!(
+    // Listening starts before the window: a producer that sees the endpoint (the hook that
+    // started this app, say) is taken at once, and its envelopes wait for the UI.
+    let ipc = match listen_or_hand_over(IpcServer::bind, is_app_running, hand_over) {
+        Listen::Bound(server) => EarlyIpc::start(server),
+        // Another GlassBox started at the same moment won the endpoint: it is the one.
+        Listen::HandedOver => return ExitCode::SUCCESS,
+        Listen::Failed(e) => Err(format!(
             "cannot listen on {}: {e}",
             glassbox_core::paths::ipc_endpoint()
-        )
-    });
+        )),
+    };
     if let Err(e) = &ipc {
         log::error!("{e}");
     }
@@ -134,6 +134,58 @@ fn main() -> ExitCode {
             eprintln!("glassbox-app: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// How long a second app keeps trying to bring the running one forward (it may not accept
+/// connections yet when both started at the same moment).
+const HAND_OVER_FOR: Duration = Duration::from_secs(2);
+
+/// Brings the running app forward; true once it took the request.
+fn hand_over() -> bool {
+    let focus = || {
+        send_blocking(
+            &[Envelope::control(&ControlPayload::Focus)],
+            Duration::from_millis(500),
+        )
+        .is_ok()
+    };
+    let ok = glassbox_core::launch::wait_until(HAND_OVER_FOR, focus);
+    if ok {
+        log::info!("GlassBox is already running; focused it");
+    } else {
+        log::warn!("GlassBox is already running but could not be focused");
+    }
+    ok
+}
+
+/// What [`listen_or_hand_over`] came to.
+enum Listen<S> {
+    /// This app holds the endpoint.
+    Bound(S),
+    /// Another GlassBox of this user holds it, and was asked to come forward: this one exits.
+    HandedOver,
+    /// Nothing listens, but the endpoint cannot be bound (held by another user, …): this app
+    /// opens and says so.
+    Failed(io::Error),
+}
+
+/// Binds the IPC endpoint; when another GlassBox of this user holds it (it was already running,
+/// or it bound first when both started at the same moment, which on Windows fails as access
+/// denied, not "in use"), hands over to it instead of opening a second window that would never
+/// receive anything.
+fn listen_or_hand_over<S>(
+    bind: impl FnOnce() -> io::Result<S>,
+    running: impl FnOnce() -> bool,
+    hand_over: impl FnOnce() -> bool,
+) -> Listen<S> {
+    match bind() {
+        Ok(s) => Listen::Bound(s),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse || running() => {
+            hand_over();
+            Listen::HandedOver
+        }
+        Err(e) => Listen::Failed(e),
     }
 }
 
@@ -210,5 +262,46 @@ fn native_options(
         system_font_fallback: true,
         persist_window: false,
         ..eframe::NativeOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_app_hands_over_instead_of_opening() {
+        let mut focused = 0;
+        // Bound: nothing else is asked.
+        let out = listen_or_hand_over(|| Ok(7), || unreachable!(), || unreachable!());
+        assert!(matches!(out, Listen::Bound(7)));
+        // In use: the other app is brought forward.
+        let out = listen_or_hand_over::<()>(
+            || Err(io::Error::from(io::ErrorKind::AddrInUse)),
+            || unreachable!(),
+            || {
+                focused += 1;
+                true
+            },
+        );
+        assert!(matches!(out, Listen::HandedOver));
+        // Lost the race to bind (access denied), and the winner answers: the same.
+        let out = listen_or_hand_over::<()>(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || true,
+            || {
+                focused += 1;
+                false
+            },
+        );
+        assert!(matches!(out, Listen::HandedOver));
+        assert_eq!(focused, 2);
+        // Held by someone else (nothing of ours answers): the app opens and shows the error.
+        let out = listen_or_hand_over::<()>(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || false,
+            || unreachable!(),
+        );
+        assert!(matches!(out, Listen::Failed(e) if e.kind() == io::ErrorKind::PermissionDenied));
     }
 }

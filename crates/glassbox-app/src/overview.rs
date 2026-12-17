@@ -42,8 +42,9 @@ const TILE_ROWS: usize = 6;
 const ROW_H: f32 = 20.0;
 /// A research step shows on its tile for this long after it happened.
 pub const RESEARCH_RECENT_MS: u64 = 5 * 60 * 1000;
-/// Most chats whose research trail is cached at once.
-const MAX_TRAILS: usize = 16;
+/// Most chats whose research trail is cached at once: more than the tiles a window shows, so
+/// the tiles drawn every frame never push each other out (the least recently drawn goes).
+const MAX_TRAILS: usize = 64;
 /// The overview with no chat to show.
 const EMPTY: &str = "No chats shown";
 
@@ -51,7 +52,9 @@ const EMPTY: &str = "No chats shown";
 /// its model changed.
 #[derive(Default)]
 pub struct OverviewState {
-    trails: HashMap<SessionKey, TrailCache>,
+    /// Each chat's trail, with when it was last asked for ([`OverviewState::uses`]).
+    trails: HashMap<SessionKey, (u64, TrailCache)>,
+    uses: u64,
 }
 
 /// One tile's chat.
@@ -87,10 +90,20 @@ pub fn tile_h(rect: Rect, n: usize) -> f32 {
 impl OverviewState {
     /// The research trail of `key` in `model`, cached.
     fn trail(&mut self, model: &Model, key: &SessionKey) -> Arc<ResearchTrail> {
-        if !self.trails.contains_key(key) && self.trails.len() >= MAX_TRAILS {
-            self.trails.clear();
+        if !self.trails.contains_key(key)
+            && self.trails.len() >= MAX_TRAILS
+            && let Some(oldest) = self
+                .trails
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.trails.remove(&oldest);
         }
-        self.trails.entry(key.clone()).or_default().get(model, key)
+        self.uses += 1;
+        let entry = self.trails.entry(key.clone()).or_default();
+        entry.0 = self.uses;
+        entry.1.get(model, key)
     }
 }
 
@@ -132,7 +145,7 @@ pub fn overview_ui(
             rect,
             icon::SQUARES_FOUR,
             EMPTY,
-            crate::strip::ADD_HINT,
+            crate::strip::add_hint(),
         );
         return;
     }
@@ -394,5 +407,25 @@ mod tests {
         // Never shorter than a tile can be.
         let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
         assert!((tile_h(short, 5) - MIN_TILE_H).abs() < 0.5);
+    }
+
+    /// Many tiles drawn every frame, the model unchanged: no trail is built again.
+    #[test]
+    fn trails_of_many_tiles_are_built_once() {
+        let mut st = OverviewState::default();
+        let model = Model::new(10);
+        let keys: Vec<SessionKey> = (0..20).map(|i| SessionKey::new(format!("c{i}"))).collect();
+        let first: Vec<Arc<ResearchTrail>> = keys.iter().map(|k| st.trail(&model, k)).collect();
+        for _ in 0..3 {
+            for (k, t) in keys.iter().zip(&first) {
+                assert!(Arc::ptr_eq(&st.trail(&model, k), t), "{k:?} rebuilt");
+            }
+        }
+        // Bounded: the least recently drawn go.
+        for i in 0..(MAX_TRAILS + 10) {
+            st.trail(&model, &SessionKey::new(format!("more{i}")));
+        }
+        assert_eq!(st.trails.len(), MAX_TRAILS);
+        assert!(!st.trails.contains_key(&keys[0]));
     }
 }

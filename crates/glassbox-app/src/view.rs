@@ -247,6 +247,7 @@ impl ViewState {
             self.files_selected = None;
         }
         self.activity.model_replaced();
+        self.research.model_replaced();
         self.inspector.reset();
         self.problems = ProblemIndex::new();
         self.code.mark_seen(model.last_seq());
@@ -314,6 +315,10 @@ pub struct ViewCx<'a> {
     /// The view takes the selection keys (j/k, Enter, o, c, Esc) this frame: it is the one its
     /// window's keys go to ([`KeyFocus::target`]).
     pub keys: bool,
+    /// The chats shown ([`crate::chats::Chats::shown_keys`]), for a view of every chat: its
+    /// Research panel follows only these (a chat turned off keeps its events in the global
+    /// model). `None`: every chat in the model.
+    pub shown: Option<&'a std::collections::HashSet<SessionKey>>,
 }
 
 /// What a view asks of the app after drawing.
@@ -455,7 +460,13 @@ pub fn view_ui(
         Some(_) => shown.ts_span().map_or(now_ms, |(_, last)| last),
         None => now_ms,
     };
-    research.refresh(shown, session.as_ref(), replay_seq, fx.clock.now());
+    research.refresh(
+        shown,
+        session.as_ref(),
+        cx.shown,
+        replay_seq,
+        fx.clock.now(),
+    );
     let input = LayoutInput {
         width: central.width(),
         height: central.height(),
@@ -557,7 +568,9 @@ pub fn view_ui(
                     );
                 }
             }
-            PanelId::Research => research.ui(ui, content, bar, research_ms, &mut fx),
+            PanelId::Research => {
+                research.ui(ui, content, bar, research_ms, replay_seq.is_none(), &mut fx)
+            }
             PanelId::Timeline => {}
         }
     }
@@ -716,6 +729,7 @@ mod tests {
                 dialog_open: false,
                 scene: None,
                 keys: keys_to == st.views[i].id,
+                shown: None,
             };
             st.focus.note(ViewSpot {
                 id: st.views[i].id,

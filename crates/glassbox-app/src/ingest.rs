@@ -21,7 +21,7 @@
 //! backfill's own normaliser. Messages keep their order, so live events after the fill come
 //! after it. A failed backfill only ends the loading.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -57,6 +57,14 @@ pub const MAX_BACKFILLS: usize = 16;
 pub const MAX_BUFFERED_ENVELOPES: usize = 4_000;
 /// Most payload bytes buffered for one chat while its backfill runs (the oldest go first).
 pub const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+/// Most chats remembered as backfilled this run (a repeated `/glassbox on` reads no history
+/// again); beyond it the memory starts over.
+const MAX_FILLED: usize = 256;
+/// A watched chat's `/clear` (its session ends with reason `clear`) and the session Claude Code
+/// starts for it (source `clear`, same folder) are linked when this close in time.
+pub const CLEAR_LINK_MS: u64 = 10_000;
+/// Most halves of a `/clear` waiting for their other half.
+const MAX_CLEAR_NOTES: usize = 8;
 
 /// What the ingest thread hands to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +98,13 @@ pub enum ChatMsg {
     },
     /// Stop showing the chat.
     Off { session: SessionKey },
+    /// `/clear` in a watched chat: Claude Code went on in a new session (`to`), which is shown in
+    /// place of the old one (`from`, turned off). `loading`: its history is being read.
+    Moved {
+        from: SessionKey,
+        to: SessionKey,
+        loading: bool,
+    },
 }
 
 /// A chat's shard, rebuilt from its transcript (see the module docs).
@@ -145,9 +160,15 @@ pub struct Ingest {
 
 impl Ingest {
     /// Starts the ingest thread. `read_files` gates the disk reader at runtime; `gate` decides
-    /// which chats are shown.
-    pub fn spawn(read_files: Arc<AtomicBool>, wake: Waker, gate: Arc<Gate>) -> Ingest {
-        let (env_tx, env_rx) = bounded::<Envelope>(ENVELOPE_QUEUE);
+    /// which chats are shown. `envelopes` is the envelope queue when producers were started
+    /// before it (see [`envelope_queue`]); a new one otherwise.
+    pub fn spawn(
+        read_files: Arc<AtomicBool>,
+        wake: Waker,
+        gate: Arc<Gate>,
+        envelopes: Option<(Sender<Envelope>, Receiver<Envelope>)>,
+    ) -> Ingest {
+        let (env_tx, env_rx) = envelopes.unwrap_or_else(envelope_queue);
         let (msg_tx, msg_rx) = bounded::<UiMsg>(EVENT_QUEUE);
         let (cmd_tx, cmd_rx) = bounded::<IngestCmd>(COMMAND_QUEUE);
         let normalizer = Normalizer::new().with_file_reader(disk_reader(read_files));
@@ -165,6 +186,11 @@ impl Ingest {
             _thread: thread,
         }
     }
+}
+
+/// A new envelope queue (producers to the ingest thread), [`ENVELOPE_QUEUE`] deep.
+pub fn envelope_queue() -> (Sender<Envelope>, Receiver<Envelope>) {
+    bounded::<Envelope>(ENVELOPE_QUEUE)
 }
 
 /// Builds the file reader handed to the normaliser: reads a regular file of at most
@@ -329,6 +355,15 @@ pub struct BackfillDone {
     result: Option<(Backfill, Vec<Event>, Normalizer)>,
 }
 
+/// Half of a `/clear` (see [`Pipeline::follow_clear`]).
+struct ClearNote {
+    session: String,
+    cwd: String,
+    ts_ms: u64,
+    /// The watched chat's session ended (else: a new session started).
+    ended: bool,
+}
+
 /// What [`Pipeline::admit`] decided for a chat's envelope.
 enum Admit {
     Pass,
@@ -347,6 +382,10 @@ pub struct Pipeline {
     next_gen: u64,
     done_tx: Sender<BackfillDone>,
     done_rx: Receiver<BackfillDone>,
+    /// Chats whose history a backfill brought this run (at most [`MAX_FILLED`]).
+    filled: HashSet<String>,
+    /// Halves of a `/clear` waiting for the other (at most [`MAX_CLEAR_NOTES`]).
+    clears: VecDeque<ClearNote>,
 }
 
 impl Pipeline {
@@ -362,6 +401,8 @@ impl Pipeline {
             next_gen: 1,
             done_tx,
             done_rx,
+            filled: HashSet::new(),
+            clears: VecDeque::new(),
         }
     }
 
@@ -407,8 +448,13 @@ impl Pipeline {
                     // The chat is no longer shown: not even its `/glassbox off`.
                     return out;
                 }
-            } else if let Admit::Drop = self.admit(info, opt_in, env.ts_ms) {
-                return out;
+            } else {
+                if opt_in {
+                    out.extend(self.follow_clear(env, info));
+                }
+                if let Admit::Drop = self.admit(info, opt_in, env.ts_ms) {
+                    return out;
+                }
             }
         }
         if let Some((session, _)) = &chat
@@ -479,6 +525,100 @@ impl Pipeline {
         if shown { Admit::Pass } else { Admit::Drop }
     }
 
+    /// Follows a watched chat through `/clear`: Claude Code ends its session (reason `clear`) and
+    /// starts a new one (source `clear`) in the same folder. Whichever half comes second (they
+    /// come from separate hook processes) within [`CLEAR_LINK_MS`] of the other moves the watch
+    /// to the new session ([`ChatMsg::Moved`]).
+    fn follow_clear(&mut self, env: &Envelope, info: &ChatInfo<'_>) -> Vec<UiMsg> {
+        let field = |k: &str| env.payload.get(k).and_then(Value::as_str);
+        let ended = info.event == "SessionEnd" && field("reason") == Some("clear");
+        let started = info.event == "SessionStart" && field("source") == Some("clear");
+        let Some(cwd) = info.cwd.filter(|_| ended || started) else {
+            return Vec::new();
+        };
+        if self.gate.lock().watched().contains(info.session) != ended {
+            // Only a watched chat's end, and a new session not shown yet, take part.
+            return Vec::new();
+        }
+        let ts = env.ts_ms;
+        self.clears
+            .retain(|c| c.ts_ms.abs_diff(ts) <= CLEAR_LINK_MS && c.session != info.session);
+        let other = self
+            .clears
+            .iter()
+            .position(|c| c.ended != ended && c.cwd == cwd);
+        let Some(other) = other.and_then(|i| self.clears.remove(i)) else {
+            if self.clears.len() >= MAX_CLEAR_NOTES {
+                self.clears.pop_front();
+            }
+            self.clears.push_back(ClearNote {
+                session: info.session.to_string(),
+                cwd: cwd.to_string(),
+                ts_ms: ts,
+                ended,
+            });
+            return Vec::new();
+        };
+        if ended {
+            // The new session started first: it knew its own folder and transcript.
+            let (path, cwd) = {
+                let g = self.gate.lock();
+                let seen = g.seen().get(&other.session);
+                (
+                    seen.and_then(|c| c.transcript_path.clone()),
+                    seen.and_then(|c| c.cwd.clone()),
+                )
+            };
+            self.move_watch(
+                info.session,
+                &other.session,
+                (cwd.as_deref(), path.as_deref()),
+                ts,
+            )
+        } else {
+            self.move_watch(
+                &other.session,
+                info.session,
+                (info.cwd, info.transcript_path),
+                ts,
+            )
+        }
+    }
+
+    /// Shows `to` in place of `from` (see [`Pipeline::follow_clear`]): `from` is turned off,
+    /// `to` on (with `from`'s title until its own history names it).
+    fn move_watch(
+        &mut self,
+        from: &str,
+        to: &str,
+        known: (Option<&str>, Option<&str>),
+        ts_ms: u64,
+    ) -> Vec<UiMsg> {
+        let title = self
+            .gate
+            .lock()
+            .watched()
+            .get(from)
+            .and_then(|e| e.title.clone());
+        let off = self.turn(from, false, false, true, (None, None), ts_ms);
+        let on = self.turn(to, true, false, true, known, ts_ms);
+        let Some(UiMsg::Chat(ChatMsg::On { loading, .. })) = on.first() else {
+            return off;
+        };
+        let loading = *loading;
+        if let Some(t) = title {
+            let mut g = self.gate.lock();
+            if g.watched_mut().set_info(to, None, None, Some(&t)) {
+                g.mark_watch_dirty();
+            }
+        }
+        vec![UiMsg::Chat(ChatMsg::Moved {
+            from: SessionKey::new(from),
+            to: SessionKey::new(to),
+            loading,
+        })]
+    }
+
     /// Turns `session` on or off. `opt_in`: a Claude Code chat (it goes on the watch list);
     /// otherwise a chat shown without the list (demo, replay), which is only hidden or shown
     /// again. `known` is the chat's folder and transcript, when the request says.
@@ -496,6 +636,9 @@ impl Pipeline {
         if on {
             g.unhide(session);
             let mut path = None;
+            // Turned on again while shown, its history already read this run: the chat only
+            // comes forward (a new backfill would replace what its shard got from hooks alone).
+            let again = g.watched().contains(session) && self.filled.contains(session);
             if opt_in {
                 let seen = g.seen_mut().remove(session);
                 if g.watched_mut().watch(session, ts_ms).is_none() {
@@ -522,7 +665,7 @@ impl Pipeline {
             }
             drop(g);
             self.gate.bump();
-            let loading = path.is_some_and(|p| self.start_backfill(session, &p));
+            let loading = !again && path.is_some_and(|p| self.start_backfill(session, &p));
             vec![UiMsg::Chat(ChatMsg::On {
                 session: key,
                 focus,
@@ -551,6 +694,7 @@ impl Pipeline {
             drop(g);
             self.gate.bump();
             self.cancel_backfill(session);
+            self.filled.remove(session);
             vec![UiMsg::Chat(ChatMsg::Off { session: key })]
         }
     }
@@ -562,6 +706,7 @@ impl Pipeline {
                 // Results of backfills under way are of the old models: drop them.
                 self.jobs.clear();
                 self.queue.clear();
+                self.filled.clear();
                 vec![UiMsg::Reset]
             }
             Ok(ControlPayload::Ping) => Vec::new(),
@@ -745,6 +890,10 @@ impl Pipeline {
                         }
                     }
                     self.gate.bump();
+                    if self.filled.len() >= MAX_FILLED {
+                        self.filled.clear();
+                    }
+                    self.filled.insert(done.session.clone());
                     out.push(UiMsg::Shard(Box::new(ShardFill {
                         session,
                         events,
@@ -887,7 +1036,12 @@ mod tests {
     #[test]
     fn threaded_ingest_delivers_focus() {
         let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, Default::default()));
-        let ingest = Ingest::spawn(Arc::new(AtomicBool::new(false)), Arc::new(|| {}), gate);
+        let ingest = Ingest::spawn(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|| {}),
+            gate,
+            None,
+        );
         ingest
             .envelopes
             .send(Envelope::control(&ControlPayload::Focus))
@@ -1439,5 +1593,48 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("done");
         assert!(p.finish_backfill(done).is_empty());
+    }
+
+    #[test]
+    fn glassbox_on_again_reads_no_history_again() {
+        let session = "chat-again";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("chat-again.jsonl");
+        std::fs::write(
+            &path,
+            line(
+                "user",
+                1,
+                session,
+                json!({"message": {"role": "user", "content": "Tidy the shelf"}}),
+            ),
+        )
+        .expect("write");
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let turn_on = |p: &mut Pipeline| {
+            let mut cmd = prompt(session, "/glassbox on");
+            cmd.payload["transcript_path"] = json!(path.to_string_lossy());
+            chat_msgs(&p.handle(&cmd))
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let finish = |p: &mut Pipeline| {
+            let done = p
+                .backfills()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("backfill finishes");
+            p.finish_backfill(done)
+        };
+        assert_eq!(turn_on(&mut p), vec![on(session, true, true)]);
+        assert!(matches!(finish(&mut p).as_slice(), [UiMsg::Shard(f)] if f.ok));
+        // Again: the chat comes forward, its shard (with what only hooks told) stays.
+        assert_eq!(turn_on(&mut p), vec![on(session, true, false)]);
+        assert_eq!(p.backfills_pending(), 0);
+        // Off and on again: read afresh.
+        p.handle(&prompt(session, "/glassbox off"));
+        assert_eq!(turn_on(&mut p), vec![on(session, true, true)]);
+        assert!(matches!(finish(&mut p).as_slice(), [UiMsg::Shard(f)] if f.ok));
     }
 }

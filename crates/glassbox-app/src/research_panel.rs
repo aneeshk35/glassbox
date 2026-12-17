@@ -223,9 +223,48 @@ fn chat_name(model: &Model, key: &SessionKey) -> Option<String> {
     Some(out)
 }
 
-/// Whether `tool` does research (search, fetch, browse; not `Agent`).
-fn is_research_tool(tool: &str) -> bool {
-    tool_detail::classify(tool).is_some_and(|c| c != ToolClass::Agent)
+/// Whether `call` makes a step of a research trail: a search, a fetch, or a browser or docs
+/// call that reads, searches or visits a page (not a click or a screenshot, not `Agent`).
+fn makes_step(call: &ToolCall) -> bool {
+    match &call.detail {
+        Some(d) => d.agent_id().is_none(),
+        None => {
+            tool_detail::classify(&call.tool).is_some_and(|c| c != ToolClass::Agent)
+                && tool_detail::from_input(&call.tool, &call.input).is_some()
+        }
+    }
+}
+
+/// Identifies a set of chats shown (whatever its order); 0 for none given.
+fn shown_sig(shown: Option<&HashSet<SessionKey>>) -> u64 {
+    shown.map_or(0, |set| {
+        set.iter().fold(set.len() as u64 + 1, |acc, k| {
+            let mut h = DefaultHasher::new();
+            k.hash(&mut h);
+            acc.wrapping_add(h.finish())
+        })
+    })
+}
+
+/// Changes whenever the trail does (steps, their states, counts).
+fn trail_sig(t: &ResearchTrail) -> u64 {
+    let running = t
+        .steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Running)
+        .count();
+    let mut h = DefaultHasher::new();
+    let r = &t.rollup;
+    (
+        t.steps.len(),
+        t.dropped,
+        (
+            r.searches, r.reads, r.visits, r.failed, r.sources, r.last_ms,
+        ),
+        running,
+    )
+        .hash(&mut h);
+    h.finish()
 }
 
 /// A step's identity across rebuilds: its call and its part.
@@ -349,6 +388,9 @@ enum Fold {
     Links,
 }
 
+/// A tool call: its session and id.
+type CallAt = (SessionKey, String);
+
 /// Key of a laid-out text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MdKey {
@@ -364,9 +406,9 @@ pub struct ResearchView {
     cache: TrailCache,
     /// The HUD card's own cache (it may show another session than the panel).
     hud: TrailCache,
-    /// The newest research call (its session and id) as of a model state: where the view shows
-    /// every session, the trail shown is its session's.
-    picked: Option<(TrailKey, Option<(SessionKey, String)>)>,
+    /// The newest research call (its session and id) as of a model state and the chats shown
+    /// ([`shown_sig`]): where the view shows every session, the trail shown is its session's.
+    picked: Option<(TrailKey, u64, Option<CallAt>)>,
     /// A call whose chat the trail should show (a feed chip was clicked), resolved on the next
     /// [`ResearchView::refresh`].
     pin_call: Option<String>,
@@ -377,6 +419,9 @@ pub struct ResearchView {
     chat: Option<String>,
     /// The session and replay cursor the trail was built for.
     built_for: Option<(SessionKey, Option<u64>)>,
+    /// The model was replaced under the same session ([`ResearchView::model_replaced`]): the
+    /// next trail is taken as it is, nothing in it lands as new.
+    replaced: bool,
     trail: Arc<ResearchTrail>,
     /// Changes when the trail does (for the slot's tab choice).
     sig: u64,
@@ -405,6 +450,13 @@ impl ResearchView {
     /// Forgets everything (the view was cleared).
     pub fn reset(&mut self) {
         *self = ResearchView::default();
+    }
+
+    /// The view's model was replaced by another of the same chat (its history arrived): the
+    /// steps of the next trail are taken as they are, none lands as new or counts as unseen.
+    /// Folds, the scroll position and a pinned chat stay.
+    pub fn model_replaced(&mut self) {
+        self.replaced = true;
     }
 
     /// Shows the step of tool call `call_id`: the trail of its chat (where the view shows every
@@ -439,11 +491,13 @@ impl ResearchView {
 
     /// Brings the trail up to date with `model` (the view's live model, or the replay's at
     /// cursor `replay`), for session `filter`, or, where the view shows every session, the one
-    /// a feed chip pinned or else the one that researched last. Cheap when nothing changed.
+    /// a feed chip pinned or else the one that researched last, among the chats `shown` (all
+    /// when `None`). Cheap when nothing changed.
     pub fn refresh(
         &mut self,
         model: &Model,
         filter: Option<&SessionKey>,
+        shown: Option<&HashSet<SessionKey>>,
         replay: Option<u64>,
         now: Instant,
     ) {
@@ -455,7 +509,7 @@ impl ResearchView {
                 Some(s.clone())
             }
             None => {
-                let s = self.pick(model);
+                let s = self.pick(model, shown);
                 self.chat = s.as_ref().and_then(|s| chat_name(model, s));
                 s
             }
@@ -478,16 +532,21 @@ impl ResearchView {
         }
         let t = self.cache.get(model, &target.0);
         if !Arc::ptr_eq(&t, &self.trail) {
-            self.take(&t, same, now);
+            if std::mem::take(&mut self.replaced) {
+                self.retake(&t);
+            } else {
+                self.take(&t, same, now);
+            }
             self.trail = t;
         }
         self.built_for = Some(target);
     }
 
     /// The session shown where the view shows every session: the one a feed chip pinned while
-    /// no newer research came, else the newest research call's.
-    fn pick(&mut self, model: &Model) -> Option<SessionKey> {
-        let newest = self.newest(model);
+    /// no newer research came (and while it is still shown), else the newest research call's
+    /// among the chats `shown`.
+    fn pick(&mut self, model: &Model, shown: Option<&HashSet<SessionKey>>) -> Option<SessionKey> {
+        let newest = self.newest(model, shown);
         let newest_id = newest.as_ref().map(|(_, id)| id.clone());
         if let Some(id) = self.pin_call.take()
             && let Some(t) = model.tool(&id)
@@ -495,7 +554,7 @@ impl ResearchView {
             self.pin = Some((t.session.clone(), newest_id.clone()));
         }
         if let Some((s, at)) = &self.pin {
-            if *at == newest_id {
+            if *at == newest_id && shown.is_none_or(|set| set.contains(s)) {
                 return Some(s.clone());
             }
             self.pin = None;
@@ -503,12 +562,19 @@ impl ResearchView {
         newest.map(|(s, _)| s)
     }
 
-    /// The newest research call's session and id, found again when the model's tool calls
-    /// change.
-    fn newest(&mut self, model: &Model) -> Option<(SessionKey, String)> {
+    /// The newest research call's session and id among the chats `shown`, found again when the
+    /// model's tool calls or the chats shown change. Only calls that make a step count: a chat
+    /// merely clicking around in a browser does not take the panel over.
+    fn newest(
+        &mut self,
+        model: &Model,
+        shown: Option<&HashSet<SessionKey>>,
+    ) -> Option<(SessionKey, String)> {
         let key = trail_key(model);
-        if let Some((k, n)) = &self.picked
+        let sig = shown_sig(shown);
+        if let Some((k, g, n)) = &self.picked
             && *k == key
+            && *g == sig
         {
             return n.clone();
         }
@@ -516,10 +582,19 @@ impl ResearchView {
             .tool_calls()
             .iter()
             .rev()
-            .find(|t| is_research_tool(&t.tool))
+            .filter(|t| shown.is_none_or(|set| set.contains(&t.session)))
+            .find(|t| makes_step(t))
             .map(|t| (t.session.clone(), t.id.clone()));
-        self.picked = Some((key, n.clone()));
+        self.picked = Some((key, sig, n.clone()));
         n
+    }
+
+    /// Takes a trail of a model that replaced the last one: its steps are known as they are.
+    fn retake(&mut self, t: &ResearchTrail) {
+        self.arrivals.clear();
+        self.unseen = 0;
+        self.known = t.steps.iter().map(step_key).collect();
+        self.sig = trail_sig(t);
     }
 
     /// Takes a rebuilt trail: steps it did not have before land (when it is the same session's),
@@ -548,23 +623,7 @@ impl ResearchView {
             self.at_bottom = true;
         }
         self.known = keys;
-        let running = t
-            .steps
-            .iter()
-            .filter(|s| s.status == StepStatus::Running)
-            .count();
-        let mut h = DefaultHasher::new();
-        let r = &t.rollup;
-        (
-            t.steps.len(),
-            t.dropped,
-            (
-                r.searches, r.reads, r.visits, r.failed, r.sources, r.last_ms,
-            ),
-            running,
-        )
-            .hash(&mut h);
-        self.sig = h.finish();
+        self.sig = trail_sig(t);
     }
 
     /// The HUD card's research line for `session` at `now_ms`, only while research runs: the
@@ -591,12 +650,15 @@ impl ResearchView {
 
     /// Draws the panel into `content`, its title row's free part `bar` holding the Trail /
     /// Sources toggle. `clock_ms` is "now" for the steps (the replay's moment in a replay).
+    /// `live`: not a replay; in a replay nothing moves (a step running at the replay's moment
+    /// shows a still spinner and asks for no frames).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         content: Rect,
         bar: Rect,
         clock_ms: u64,
+        live: bool,
         fx: &mut FrameCtx,
     ) {
         let trail = Arc::clone(&self.trail);
@@ -615,7 +677,15 @@ impl ResearchView {
         if self.mode_toggle(ui, bar, scope) {
             self.sources = !self.sources;
         }
-        let strip = live_strip(ui, content, &trail, self.chat.as_deref(), clock_ms, fx);
+        let strip = live_strip(
+            ui,
+            content,
+            &trail,
+            self.chat.as_deref(),
+            clock_ms,
+            live,
+            fx,
+        );
         let list = Rect::from_min_max(pos2(content.min.x, content.min.y + strip), content.max);
         if list.height() < 24.0 {
             return;
@@ -623,7 +693,7 @@ impl ResearchView {
         if self.sources {
             self.sources_ui(ui, list, &trail);
         } else {
-            self.trail_ui(ui, list, &trail, clock_ms, fx, scope);
+            self.trail_ui(ui, list, &trail, clock_ms, live, fx, scope);
         }
     }
 
@@ -713,12 +783,14 @@ impl ResearchView {
     }
 
     /// The trail: a card per step, newest at the bottom, following the newest.
+    #[allow(clippy::too_many_arguments)]
     fn trail_ui(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         trail: &ResearchTrail,
         clock_ms: u64,
+        live: bool,
         fx: &mut FrameCtx,
         scope: egui::Id,
     ) {
@@ -760,7 +832,8 @@ impl ResearchView {
         let mut env = CardEnv {
             now,
             clock_ms,
-            time_s: if reduce { 0.0 } else { fx.time_s },
+            time_s: if reduce || !live { 0.0 } else { fx.time_s },
+            live,
             reduce,
             scope,
             jump: jump_key,
@@ -1061,7 +1134,7 @@ impl ResearchView {
             env.jumped = true;
         }
         if !ui.is_rect_visible(rect) {
-            env.spinning |= running;
+            env.spinning |= running && env.live;
             return;
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, step_label(step)));
@@ -1163,8 +1236,8 @@ impl ResearchView {
         match step.status {
             StepStatus::Running if running => {
                 activity::paint_spinner(&p, pos2(sr - 6.0, cy), 5.0, env.time_s, theme::ACCENT);
-                env.spinning = true;
-                env.ticking = true;
+                env.spinning |= env.live;
+                env.ticking |= env.live;
                 sr -= 18.0;
                 let g = p.text(
                     pos2(sr, cy),
@@ -1473,6 +1546,8 @@ struct CardEnv {
     now: Instant,
     clock_ms: u64,
     time_s: f64,
+    /// Not a replay: running steps spin and tick.
+    live: bool,
     reduce: bool,
     scope: egui::Id,
     /// The card to scroll to.
@@ -1754,6 +1829,7 @@ fn live_strip(
     trail: &ResearchTrail,
     chat: Option<&str>,
     clock_ms: u64,
+    live: bool,
     fx: &mut FrameCtx,
 ) -> f32 {
     let p = ui.painter_at(content);
@@ -1831,9 +1907,13 @@ fn live_strip(
     let cy = content.min.y + LIVE_ROW_H / 2.0;
     let x = inner.min.x;
     if current.is_some() {
-        let t = if fx.reduce_motion { 0.0 } else { fx.time_s };
+        let t = if fx.reduce_motion || !live {
+            0.0
+        } else {
+            fx.time_s
+        };
         activity::paint_spinner(&p, pos2(x + 6.0, cy), 5.5, t, theme::ACCENT);
-        if !fx.reduce_motion {
+        if !fx.reduce_motion && live {
             fx.clock.want_in(Duration::ZERO, Class::Indicator);
         }
     } else if failed {
@@ -2097,29 +2177,95 @@ mod tests {
         let mut v = ResearchView::default();
         let now = Instant::now();
         // Every session shown: the one that researched last.
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
         assert_eq!(v.trail().steps.len(), 1);
         assert!(v.arrivals.is_empty(), "the first sight lands nothing");
         let sig = v.signature();
         // Unchanged model: the same trail, the same signature.
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(v.signature(), sig);
         // A new step lands, and changes the signature; scrolled away, it counts as unseen.
         v.at_bottom = false;
         f.fetch("f1", "https://a.example.com/x", 200);
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_ne!(v.signature(), sig);
         assert_eq!(v.arrivals.len(), 1);
         assert_eq!(v.unseen, 1);
         // Another chat's trail: nothing lands, nothing unseen.
-        v.refresh(&f.m, Some(&SessionKey::new("other")), None, now);
+        v.refresh(&f.m, Some(&SessionKey::new("other")), None, None, now);
         assert_eq!(v.trail().steps.len(), 1);
         assert!(v.arrivals.is_empty());
         assert_eq!(v.unseen, 0);
         // A chat without research: the empty trail.
-        v.refresh(&f.m, Some(&SessionKey::new("quiet")), None, now);
+        v.refresh(&f.m, Some(&SessionKey::new("quiet")), None, None, now);
         assert!(v.trail().is_empty());
+    }
+
+    #[test]
+    fn the_every_chat_view_follows_chats_still_shown_that_research() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "first", &["https://a.example.com/x"], true);
+        f.search("gone", "g1", "private", &[], true);
+        let mut v = ResearchView::default();
+        let now = Instant::now();
+        // The newest research is a chat turned off: not shown.
+        let shown: HashSet<SessionKey> = [SessionKey::new(S)].into();
+        v.refresh(&f.m, None, Some(&shown), None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
+        // Clicks and screenshots in a browser make no step: they do not take the panel over.
+        let click = json!({"action": "left_click", "coordinate": [1, 2]});
+        f.hook(
+            "clicker",
+            "PreToolUse",
+            json!({"tool_name": "mcp__Claude_Browser__computer", "tool_input": click,
+                   "tool_use_id": "c1"}),
+        );
+        f.hook(
+            "clicker",
+            "PostToolUse",
+            json!({"tool_name": "mcp__Claude_Browser__computer", "tool_input": click,
+                   "tool_use_id": "c1", "tool_response": "Clicked"}),
+        );
+        v.refresh(&f.m, None, None, None, now);
+        assert_eq!(
+            v.trail().session.as_ref(),
+            Some(&SessionKey::new("gone")),
+            "all chats: the newest real research"
+        );
+        v.refresh(&f.m, None, Some(&shown), None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
+        // A chip of a chat no longer shown does not keep it.
+        v.show_step("g1".to_owned());
+        v.refresh(&f.m, None, Some(&shown), None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
+    }
+
+    #[test]
+    fn a_replaced_model_lands_nothing_as_new() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "live", &[], true);
+        let mut v = ResearchView::default();
+        let now = Instant::now();
+        let key = SessionKey::new(S);
+        v.refresh(&f.m, Some(&key), None, None, now);
+        v.at_bottom = false;
+        // The chat's history arrives: a model with earlier steps too, under the same chat.
+        let mut history = Feed::new();
+        for k in 0..5 {
+            history.search(S, &format!("h{k}"), "older", &[], true);
+        }
+        history.search(S, "s1", "live", &[], true);
+        v.model_replaced();
+        v.refresh(&history.m, Some(&key), None, None, now);
+        assert_eq!(v.trail().steps.len(), 6);
+        assert!(v.arrivals.is_empty(), "history does not land as new");
+        assert_eq!(v.unseen, 0);
+        // A step after it does.
+        history.search(S, "s2", "newer", &[], true);
+        v.refresh(&history.m, Some(&key), None, None, now);
+        assert_eq!(v.arrivals.len(), 1);
+        assert_eq!(v.unseen, 1);
     }
 
     #[test]
@@ -2130,17 +2276,17 @@ mod tests {
         f.search("other", "o1", "something else", &[], true);
         let mut v = ResearchView::default();
         let now = Instant::now();
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new("other")));
         // A chip of the first chat: its trail, at the step.
         v.show_step("f1".to_owned());
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
         assert!(v.trail().step_of("f1").is_some());
         assert_eq!(v.jump.as_deref(), Some("f1"));
         // It stays while nothing newer comes, even as the other chat's call ends.
         f.search("other", "o2", "more", &[], false);
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(
             v.trail().session.as_ref(),
             Some(&SessionKey::new("other")),
@@ -2148,10 +2294,10 @@ mod tests {
         );
         // Pinned again, then the view picks a chat: the pin is gone for good.
         v.show_step("f1".to_owned());
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
-        v.refresh(&f.m, Some(&SessionKey::new("other")), None, now);
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, Some(&SessionKey::new("other")), None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new("other")));
         // Several chats: the live line names the one shown.
         assert_eq!(v.chat.as_deref(), Some("w"));
@@ -2200,6 +2346,19 @@ mod tests {
 
     /// Draws `v` once into a `w`×400 window at `now`.
     fn draw(v: &mut ResearchView, ctx: &egui::Context, w: f32, now: Instant, clock_ms: u64) {
+        draw_as(v, ctx, w, now, clock_ms, true, true);
+    }
+
+    /// Draws the panel once (`live`: not a replay); returns the frame the clock was asked for.
+    fn draw_as(
+        v: &mut ResearchView,
+        ctx: &egui::Context,
+        w: f32,
+        now: Instant,
+        clock_ms: u64,
+        live: bool,
+        reduce_motion: bool,
+    ) -> Option<(Instant, Class)> {
         let mut clock = motion::AnimClock::new(now, clock_ms);
         let mut actions = Vec::new();
         let input = egui::RawInput {
@@ -2211,7 +2370,7 @@ mod tests {
                 now_ms: clock_ms,
                 time_s: 0.0,
                 clock: &mut clock,
-                reduce_motion: true,
+                reduce_motion,
                 last_event_at: None,
                 density: crate::settings::Density::Comfortable,
                 opacity: 1.0,
@@ -2219,9 +2378,29 @@ mod tests {
                 actions: &mut actions,
             };
             let rect = ui.max_rect();
-            v.ui(ui, rect, Rect::NOTHING, clock_ms, &mut fx);
+            v.ui(ui, rect, Rect::NOTHING, clock_ms, live, &mut fx);
         });
         out.textures_delta.clear();
+        clock.pending()
+    }
+
+    #[test]
+    fn a_paused_replay_inside_a_running_step_asks_for_no_frames() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "egui viewports", &[], false);
+        let mut v = ResearchView::default();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let now = Instant::now();
+        v.refresh(&f.m, None, None, None, now);
+        let at = f.ts + 500;
+        for reduce in [false, true] {
+            // Live, the step spins (or, with Reduce Motion, its clock ticks).
+            let live = draw_as(&mut v, &ctx, 600.0, now, at, true, reduce);
+            assert!(live.is_some(), "reduce motion: {reduce}");
+            // At the same moment of a replay, nothing moves.
+            assert_eq!(draw_as(&mut v, &ctx, 600.0, now, at, false, reduce), None);
+        }
     }
 
     #[test]
@@ -2240,13 +2419,13 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let now = Instant::now();
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         for _ in 0..3 {
             draw(&mut v, &ctx, 600.0, now, f.ts);
         }
         let first = step_key(&v.trail().steps[0]);
         v.show_step("s0".to_owned());
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         for _ in 0..3 {
             draw(&mut v, &ctx, 600.0, now, f.ts);
         }
@@ -2271,7 +2450,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let now = Instant::now();
-        v.refresh(&f.m, None, None, now);
+        v.refresh(&f.m, None, None, None, now);
         for _ in 0..3 {
             draw(&mut v, &ctx, 600.0, now, f.ts);
         }

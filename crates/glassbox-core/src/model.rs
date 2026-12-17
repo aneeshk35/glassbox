@@ -573,6 +573,11 @@ pub struct Model {
     max_event_bytes: usize,
     /// Most bytes of file contents kept (see [`Model::with_limits`]).
     max_file_bytes: usize,
+    /// Most bytes of transcript text and of terminal text kept: [`MAX_TRANSCRIPT_TOTAL_BYTES`]
+    /// and [`MAX_TERMINAL_TOTAL_BYTES`], scaled down with `max_event_bytes`.
+    max_text_bytes: (usize, usize),
+    /// Bytes of transcript text and of terminal text held, as of the last trim.
+    text_bytes: (usize, usize),
     events: VecDeque<Event>,
     /// Approximate bytes held by `events` (see [`event_weight`]).
     retained_bytes: usize,
@@ -667,11 +672,30 @@ impl Model {
     /// file contents at most `max_file_bytes`, each no more than the defaults
     /// ([`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`]). A smaller model, such as one
     /// chat's share of the app, keeps its memory down. Replays and `clear()` keep the limits.
+    ///
+    /// The transcript and terminal text derived from the events is bounded in proportion:
+    /// a model keeping a quarter of the default event log keeps at most a quarter of the default
+    /// [`MAX_TRANSCRIPT_TOTAL_BYTES`] and [`MAX_TERMINAL_TOTAL_BYTES`] (never less than one
+    /// whole entry's worth).
     pub fn with_limits(capacity: usize, max_event_bytes: usize, max_file_bytes: usize) -> Self {
+        let max_event_bytes = max_event_bytes.clamp(1, MAX_RETAINED_EVENT_BYTES);
+        let scaled = |total: usize, floor: usize| {
+            let v = (total as u128 * max_event_bytes as u128 / MAX_RETAINED_EVENT_BYTES as u128)
+                as usize;
+            v.clamp(floor.min(total), total)
+        };
         Self {
             capacity: capacity.max(1),
-            max_event_bytes: max_event_bytes.clamp(1, MAX_RETAINED_EVENT_BYTES),
+            max_event_bytes,
             max_file_bytes: max_file_bytes.clamp(1, MAX_RETAINED_FILE_BYTES),
+            max_text_bytes: (
+                scaled(MAX_TRANSCRIPT_TOTAL_BYTES, MAX_TRANSCRIPT_TEXT_BYTES),
+                scaled(
+                    MAX_TERMINAL_TOTAL_BYTES,
+                    2 * MAX_TERMINAL_OUTPUT_BYTES + MAX_COMMAND_BYTES,
+                ),
+            ),
+            text_bytes: (0, 0),
             events: VecDeque::new(),
             retained_bytes: 0,
             next_seq: 1,
@@ -740,6 +764,17 @@ impl Model {
     /// model's own limit).
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
+    }
+
+    /// Bytes of transcript and terminal text held besides the event log (bounded in proportion
+    /// to it, see [`Model::with_limits`]).
+    pub fn derived_text_bytes(&self) -> usize {
+        self.text_bytes.0 + self.text_bytes.1
+    }
+
+    /// The most transcript text and terminal text kept, in bytes (see [`Model::with_limits`]).
+    pub fn text_limits(&self) -> (usize, usize) {
+        self.max_text_bytes
     }
 
     pub fn events(&self) -> &VecDeque<Event> {
@@ -818,7 +853,9 @@ impl Model {
     /// subagent:
     /// 1. a call whose result named its subagent ([`ToolCall::agent_link`]) claims that one;
     /// 2. every other call, in start order, claims the earliest unclaimed subagent that started
-    ///    while it ran (so parallel calls get parallel subagents in order).
+    ///    while it ran (so parallel calls get parallel subagents in order) and whose type does
+    ///    not contradict the call's `subagent_type` (when both are known): a call asking for an
+    ///    `Explore` agent never claims a `general-purpose` one that merely started first.
     ///
     /// A call that named a subagent never claims another by time. The activity feed and the
     /// research trail both use this, so they agree on which call ran which subagent.
@@ -862,12 +899,21 @@ impl Model {
         for i in calls {
             let t = &self.tool_calls[i];
             let until = t.ended_ms.unwrap_or(u64::MAX);
+            let wants = t
+                .input
+                .get("subagent_type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|w| !w.is_empty());
             let node = s
                 .agents
                 .iter()
                 .enumerate()
                 .filter(|(k, a)| {
-                    parent[*k].is_none() && a.started_ms >= t.started_ms && a.started_ms <= until
+                    parent[*k].is_none()
+                        && a.started_ms >= t.started_ms
+                        && a.started_ms <= until
+                        && agent_types_agree(wants, a.agent_type.as_deref())
                 })
                 .min_by_key(|(k, a)| (a.started_ms, a.started_seq, *k))
                 .map(|(k, _)| k);
@@ -1234,6 +1280,7 @@ impl Model {
         self.files.clear();
         self.terminal.clear();
         self.transcript.clear();
+        self.text_bytes = (0, 0);
         // Clearing through an op keeps the scene revision monotonic for GPU caches.
         self.scene.apply_all(&[SceneOp::Clear], ts_ms);
         self.last_scene_summary = None;
@@ -2256,25 +2303,29 @@ impl Model {
         self.trim_transcript();
     }
 
-    /// Evicts the oldest transcript entries beyond [`MAX_TRANSCRIPT_TOTAL_BYTES`].
+    /// Evicts the oldest transcript entries beyond the model's transcript limit
+    /// ([`MAX_TRANSCRIPT_TOTAL_BYTES`] at most).
     fn trim_transcript(&mut self) {
         let mut total: usize = self.transcript.iter().map(|t| t.text.len()).sum();
-        while total > MAX_TRANSCRIPT_TOTAL_BYTES && self.transcript.len() > 1 {
+        while total > self.max_text_bytes.0 && self.transcript.len() > 1 {
             if let Some(t) = self.transcript.pop_front() {
                 total -= t.text.len();
             }
         }
+        self.text_bytes.0 = total;
     }
 
-    /// Evicts the oldest terminal entries beyond [`MAX_TERMINAL_TOTAL_BYTES`].
+    /// Evicts the oldest terminal entries beyond the model's terminal limit
+    /// ([`MAX_TERMINAL_TOTAL_BYTES`] at most).
     fn trim_terminal(&mut self) {
         let size = |t: &TerminalEntry| t.command.len() + t.stdout.len() + t.stderr.len();
         let mut total: usize = self.terminal.iter().map(size).sum();
-        while total > MAX_TERMINAL_TOTAL_BYTES && self.terminal.len() > 1 {
+        while total > self.max_text_bytes.1 && self.terminal.len() > 1 {
             if let Some(t) = self.terminal.pop_front() {
                 total -= size(&t);
             }
         }
+        self.text_bytes.1 = total;
     }
 
     fn note_orphan_tool_end(&mut self, session: &SessionKey, id: &str) {
@@ -2706,6 +2757,17 @@ fn file_tool_target(tool: &str, input: &Value) -> Option<String> {
 }
 
 /// Truncates to at most `max` characters (ellipsis included).
+/// Whether an `Agent` call asking for subagent type `wants` may have run a subagent of type
+/// `is`: yes when either is unknown, or they name the same type (case aside, and a plugin's
+/// `plugin:name` matching a bare `name`).
+fn agent_types_agree(wants: Option<&str>, is: Option<&str>) -> bool {
+    let (Some(w), Some(i)) = (wants, is.map(str::trim).filter(|i| !i.is_empty())) else {
+        return true;
+    };
+    let bare = |s: &str| s.rsplit(':').next().unwrap_or(s).to_ascii_lowercase();
+    w.eq_ignore_ascii_case(i) || bare(w) == bare(i)
+}
+
 fn clip_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -4008,6 +4070,49 @@ mod tests {
         assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
         let big = Model::with_limits(10, usize::MAX, 0);
         assert_eq!(big.byte_limits(), (MAX_RETAINED_EVENT_BYTES, 1));
+    }
+
+    #[test]
+    fn smaller_limits_bound_transcript_and_terminal_text_too() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(
+            Model::default().text_limits(),
+            (MAX_TRANSCRIPT_TOTAL_BYTES, MAX_TERMINAL_TOTAL_BYTES)
+        );
+        // A quarter of the event log: a quarter of the text.
+        let mut m = Model::with_limits(2_000, 16 * MIB, 4 * MIB);
+        assert_eq!(m.text_limits(), (2 * MIB, 2 * MIB));
+        let text = "p".repeat(MAX_TRANSCRIPT_TEXT_BYTES);
+        for k in 0..100u64 {
+            m.push(ev(k, "s", EventKind::UserPrompt { text: text.clone() }));
+            m.push(ev(
+                k,
+                "s",
+                EventKind::CommandOutput {
+                    id: format!("c{k}"),
+                    stdout: "o".repeat(MAX_TERMINAL_OUTPUT_BYTES),
+                    stderr: String::new(),
+                    exit_code: None,
+                    interrupted: false,
+                },
+            ));
+            let transcript: usize = m.transcript().iter().map(|t| t.text.len()).sum();
+            let terminal: usize = m
+                .terminal()
+                .iter()
+                .map(|t| t.command.len() + t.stdout.len() + t.stderr.len())
+                .sum();
+            assert!(transcript <= 2 * MIB && terminal <= 2 * MIB);
+            assert_eq!(m.derived_text_bytes(), transcript + terminal, "counted");
+        }
+        assert!(m.derived_text_bytes() > 3 * MIB, "filled up to the limits");
+        // Replays and a clear keep them; a tiny model still keeps one whole entry.
+        assert_eq!(m.replay_until(m.last_seq()).text_limits(), m.text_limits());
+        m.clear();
+        assert_eq!(m.derived_text_bytes(), 0);
+        assert_eq!(m.text_limits(), (2 * MIB, 2 * MIB));
+        let tiny = Model::with_limits(10, 1, 1).text_limits();
+        assert!(tiny.0 >= MAX_TRANSCRIPT_TEXT_BYTES && tiny.1 >= 2 * MAX_TERMINAL_OUTPUT_BYTES);
     }
 
     #[test]

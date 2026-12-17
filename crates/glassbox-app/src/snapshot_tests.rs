@@ -5946,6 +5946,39 @@ fn popout_window_embedded() {
     settle_idle(&mut h, "a pop-out open");
     save(&mut h, "popout_idle_1440x900");
 
+    // A replay played in the pop-out moves on, through its own chat's events.
+    let (first, last) = {
+        let m = h.state().test_chats().model_for(&key).expect("its model");
+        (m.first_seq(), m.last_seq())
+    };
+    assert!(last > first + 1, "a few events to play");
+    {
+        let m = h
+            .state()
+            .test_chats()
+            .model_for(&key)
+            .expect("its model")
+            .clone();
+        let p = &mut h.state_mut().test_popouts_mut().list[0];
+        p.view.timeline.start_replay(&m, first);
+        p.view.timeline.playing = true;
+        p.view.sync_replay(&m);
+    }
+    for _ in 0..6 {
+        h.state_mut().test_skip_time(Duration::from_millis(250));
+        h.step();
+    }
+    let t = &h.state().test_popouts().list[0].view.timeline;
+    assert!(
+        t.replay_seq.is_none_or(|s| s > first),
+        "the replay played: {:?}",
+        t.replay_seq
+    );
+    h.state_mut().test_popouts_mut().list[0].view.go_live();
+    for _ in 0..2 {
+        h.step();
+    }
+
     // Pop back in: the window goes, the main view shows the chat.
     let had = h.state().test_popouts().size_for(&key);
     h.get_by_label(crate::popout::POP_IN_TIP).click();

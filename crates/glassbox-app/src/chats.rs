@@ -108,6 +108,8 @@ pub const WATCH_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 pub const WATCH_TOUCH_SAVE_AFTER: Duration = Duration::from_secs(60);
 /// A shard neither shown nor fed for this many frames may make room for a new chat's shard.
 const SHARD_IDLE_TICKS: u64 = 60 * 60 * 15;
+/// Most chats remembered as having lost their shard to the byte budget.
+const MAX_BUDGET_EVICTED: usize = 64;
 
 // -------------------------------------------------------------------------------------------------
 // The gate
@@ -383,6 +385,13 @@ pub struct Chats {
     settled: Option<(u64, u64, ChatsSetting)>,
     /// When the chats shown were last cleared: a backfill brings back nothing older.
     cleared: ClearMarks,
+    /// Chats whose shard went to make room under [`SHARDS_EVENT_BUDGET`], oldest first (at most
+    /// [`MAX_BUDGET_EVICTED`]): their events no longer build a new one (which would push another
+    /// out, round and round); [`Chats::ensure_shard`] rebuilds it when a view shows the chat.
+    budget_evicted: VecDeque<SessionKey>,
+    /// Chats `/clear` moved to a new session while they had a pop-out, oldest first (at most
+    /// [`MAX_CLOSED`]): the new session gets one ([`Chats::take_moved`]).
+    moved: VecDeque<SessionKey>,
 }
 
 impl Chats {
@@ -410,6 +419,8 @@ impl Chats {
             dirty_since: None,
             settled: None,
             cleared: ClearMarks::default(),
+            budget_evicted: VecDeque::new(),
+            moved: VecDeque::new(),
         }
     }
 
@@ -498,6 +509,10 @@ impl Chats {
             self.keep_budget(&key);
             return;
         }
+        if self.budget_evicted.contains(&ev.session) {
+            // It made way for chats a view draws: it waits until one shows it.
+            return;
+        }
         if self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(Some(SHARD_IDLE_TICKS)) {
             return;
         }
@@ -528,13 +543,13 @@ impl Chats {
         self.shards.len()
     }
 
-    /// Approximate bytes the live shards hold (event logs; file contents are bounded apart).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "for the chat strip, pop-outs and overview (next)")
-    )]
+    /// Approximate bytes the live shards hold: their event logs and the transcript and terminal
+    /// text derived from them (file contents are bounded apart).
     pub fn shard_bytes(&self) -> usize {
-        self.shards.values().map(|s| s.model.retained_bytes()).sum()
+        self.shards
+            .values()
+            .map(|s| s.model.retained_bytes() + s.model.derived_text_bytes())
+            .sum()
     }
 
     /// Makes sure `key` has a live shard (evicting the least recently used one not in use if
@@ -545,6 +560,7 @@ impl Chats {
             s.used = self.tick;
             return true;
         }
+        self.budget_evicted.retain(|k| k != key);
         if self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(None) {
             return false;
         }
@@ -594,6 +610,11 @@ impl Chats {
             match victim {
                 Some(k) => {
                     self.shards.remove(&k);
+                    self.budget_evicted.retain(|e| *e != k);
+                    if self.budget_evicted.len() >= MAX_BUDGET_EVICTED {
+                        self.budget_evicted.pop_front();
+                    }
+                    self.budget_evicted.push_back(k);
                 }
                 None => return,
             }
@@ -780,6 +801,52 @@ impl Chats {
         self.gate.bump();
         self.active = Some(key.clone());
         self.chose_all = false;
+        self.start_shard(&key, loading, global);
+        if focus {
+            self.focus = Some(key);
+        }
+    }
+
+    /// `/clear` took a watched chat to a new session ([`crate::ingest::ChatMsg::Moved`]): `from`
+    /// is turned off and `to` takes its place, as the main view's chat if `from` was, and in a
+    /// window of its own if `from` had one ([`Chats::take_moved`]).
+    pub fn moved(
+        &mut self,
+        from: &SessionKey,
+        to: SessionKey,
+        loading: bool,
+        global: &Model,
+        now_ms: u64,
+    ) {
+        let follow = self.active.as_ref() == Some(from);
+        let popped = self.kept.contains(from);
+        if follow {
+            // Not another chat in between.
+            self.active = Some(to.clone());
+        }
+        self.turned_off(from, global, now_ms);
+        if follow || popped {
+            self.start_shard(&to, loading, global);
+        }
+        if popped {
+            self.moved.retain(|k| *k != to);
+            self.moved.push_back(to);
+            while self.moved.len() > MAX_CLOSED {
+                self.moved.pop_front();
+            }
+        }
+    }
+
+    /// Chats that `/clear` moved from a chat with a pop-out since last asked: each gets one.
+    pub fn take_moved(&mut self) -> Vec<SessionKey> {
+        self.moved.drain(..).collect()
+    }
+
+    /// Gives a chat just turned on its shard. `loading`: the ingest thread already reads its
+    /// history (no second backfill).
+    fn start_shard(&mut self, key: &SessionKey, loading: bool, global: &Model) {
+        self.budget_evicted.retain(|k| k != key);
+        let key = key.clone();
         if loading && !self.shards.contains_key(&key) {
             // The backfill on its way replaces it: no second one.
             if self.shards.len() < MAX_LIVE_SHARDS || self.evict_one(None) {
@@ -795,9 +862,6 @@ impl Chats {
             if loading && let Some(s) = self.shards.get_mut(&key) {
                 s.loading = true;
             }
-        }
-        if focus {
-            self.focus = Some(key);
         }
     }
 
@@ -898,10 +962,39 @@ impl Chats {
             self.ensure_shard(&k, global);
             self.active = Some(k);
         }
-        // The shards of chats no longer listed go.
+        let listed: HashSet<&SessionKey> = rows.iter().map(|r| &r.key).collect();
+        // A chat with a window of its own that the gate no longer lists (the setting changed to
+        // chats turned on only) closes its window, as one turned off does: its events no longer
+        // arrive. One merely missing from the global model (a clear) keeps it.
+        let gone: Vec<SessionKey> = {
+            let g = self.gate.lock();
+            self.kept
+                .iter()
+                .filter(|k| !listed.contains(k))
+                .filter(|k| {
+                    global
+                        .sessions()
+                        .get(*k)
+                        .is_some_and(|s| !listed_session(&g, mode, s))
+                })
+                .cloned()
+                .collect()
+        };
+        for k in gone {
+            self.kept.remove(&k);
+            self.shards.remove(&k);
+            self.closed.retain(|c| *c != k);
+            self.closed.push_back(k);
+            while self.closed.len() > MAX_CLOSED {
+                self.closed.pop_front();
+            }
+        }
+        // The shards of chats no longer listed go, but never one a window still shows (it would
+        // be rebuilt, transcript and all, on the next frame).
         if self.shards.len() > rows.len() {
-            let listed: HashSet<&SessionKey> = rows.iter().map(|r| &r.key).collect();
-            self.shards.retain(|k, _| listed.contains(k));
+            let kept = &self.kept;
+            self.shards
+                .retain(|k, _| listed.contains(k) || kept.contains(k));
         }
     }
 
@@ -912,7 +1005,7 @@ impl Chats {
         let mode = g.mode();
         let mut rows: Vec<ChatRow> = Vec::new();
         for s in global.sessions().values() {
-            if listed(&g, mode, s) {
+            if listed_session(&g, mode, s) {
                 rows.push(self.row(&s.key, global, &g, now_ms));
             }
         }
@@ -989,7 +1082,7 @@ impl Chats {
         global
             .sessions()
             .values()
-            .filter(|s| listed(&g, mode, s))
+            .filter(|s| listed_session(&g, mode, s))
             .map(|s| s.key.clone())
             .collect()
     }
@@ -1046,7 +1139,7 @@ impl Chats {
 /// Whether the session `s` of the global model is listed: never a hidden chat nor a usage
 /// pseudo-session; Claude Code chats once turned on (replays are noted as auto, and under
 /// [`ChatsSetting::Every`] all are); demos, MCP clients and proxies always.
-fn listed(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
+fn listed_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
     let k = s.key.as_str();
     if g.is_hidden(k) || s.origin == Origin::Telemetry {
         return false;
@@ -1166,6 +1259,9 @@ mod tests {
                 }) => self.chats.turned_on(session, focus, loading, &self.global),
                 UiMsg::Chat(ChatMsg::Off { session }) => {
                     self.chats.turned_off(&session, &self.global, self.ts);
+                }
+                UiMsg::Chat(ChatMsg::Moved { from, to, loading }) => {
+                    self.chats.moved(&from, to, loading, &self.global, self.ts);
                 }
                 UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.global),
                 UiMsg::Backfilling { session, fresh } => self.chats.backfilling(&session, fresh),
@@ -1394,8 +1490,12 @@ mod tests {
             chats.route(ev, &global);
         }
         // 200 events of 256 KiB = 50 MiB offered; the shard keeps its cap.
-        let held = chats.shard_bytes();
+        let held = chats.model_for(&key).expect("shard").retained_bytes();
         assert!(held <= SHARD_EVENT_BYTES, "{held} bytes held");
+        // The prompts' text is counted too, within the shard's own (smaller) text limit.
+        let (text, _) = new_shard_model().text_limits();
+        assert!(text <= SHARD_EVENT_BYTES / 4);
+        assert!(chats.shard_bytes() <= held + text);
         assert!(
             held >= SHARD_EVENT_BYTES / 2,
             "{held} bytes held: it does keep recent ones"
@@ -1928,5 +2028,178 @@ mod tests {
         assert_eq!(folder_name("C:\\work\\beta\\").as_deref(), Some("beta"));
         assert_eq!(folder_name("/"), None);
         assert_eq!(folder_name(""), None);
+    }
+
+    /// Four long chats, more than the budget together, the main view on one: a chat whose shard
+    /// went for the budget is not rebuilt (transcript and all) by its next event, which would
+    /// push another out, round and round. It is rebuilt when a view shows it.
+    #[test]
+    fn the_budget_does_not_rebuild_shards_round_and_round() {
+        let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, WatchList::default()));
+        let names = ["a", "b", "c", "d"];
+        {
+            let mut g = gate.lock();
+            for n in names {
+                g.watched_mut().watch(n, 500);
+                let path = format!("/t/{n}.jsonl");
+                g.watched_mut().set_info(n, None, Some(&path), None);
+            }
+        }
+        let (tx, rx) = crossbeam_channel::bounded(4096);
+        let mut chats = Chats::new(gate, Some(tx), None);
+        let mut global = Model::new(DEFAULT_TEST_CAPACITY);
+        let big = "q".repeat(512 * 1024);
+        let mut ts = 1_000;
+        let mut push = |chats: &mut Chats, global: &mut Model, n: &str, text: &str| {
+            ts += 1;
+            chats.begin_frame();
+            feed(
+                chats,
+                global,
+                ev_at(n, ts, EventKind::UserPrompt { text: text.into() }),
+            );
+        };
+        push(&mut chats, &mut global, "a", "start");
+        chats.set_active(Some(SessionKey::new("a")), &global);
+        // About 14 MiB each.
+        for _ in 0..28 {
+            for n in names {
+                push(&mut chats, &mut global, n, &big);
+            }
+        }
+        while rx.try_recv().is_ok() {}
+        for _ in 0..10 {
+            for n in names {
+                push(&mut chats, &mut global, n, "hi");
+            }
+        }
+        let backfills = rx.try_iter().count();
+        assert_eq!(backfills, 0, "no shard was rebuilt by mere events");
+        assert!(chats.shard_bytes() <= SHARDS_EVENT_BUDGET + SHARD_EVENT_BYTES * 2);
+        // Shown again: rebuilt, history and all.
+        let gone = names
+            .iter()
+            .map(|n| SessionKey::new(*n))
+            .find(|k| chats.model_for(k).is_none())
+            .expect("one chat made way");
+        chats.set_active(Some(gone.clone()), &global);
+        assert!(chats.model_for(&gone).is_some());
+        assert!(
+            matches!(rx.try_recv(), Ok(IngestCmd::Backfill { session, .. }) if session == gone.0)
+        );
+    }
+
+    /// The setting goes from every chat to the chats turned on only: a chat no longer listed
+    /// that has a window of its own closes it (its events no longer arrive), instead of its
+    /// shard being dropped and rebuilt from its transcript with every event elsewhere.
+    #[test]
+    fn popped_out_chats_close_when_the_setting_hides_them() {
+        let mut r = Rig::new(ChatsSetting::Every);
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        for n in ["beta", "gamma"] {
+            let path = format!("/t/{n}.jsonl");
+            r.send(
+                Source::Hook,
+                n,
+                "UserPromptSubmit",
+                json!({"prompt": "Write the docs", "transcript_path": path}),
+            );
+        }
+        let popped = [SessionKey::new("beta"), SessionKey::new("gamma")];
+        r.chats.keep_shards(popped.clone());
+        for k in &popped {
+            assert!(r.chats.ensure_shard(k, &r.global));
+        }
+        while r.cmds.try_recv().is_ok() {}
+        assert!(r.chats.take_closed().is_empty());
+
+        r.chats.set_mode(ChatsSetting::TurnedOn);
+        r.chats.settle(&r.global, r.ts);
+        let mut closed = r.chats.take_closed();
+        closed.sort();
+        assert_eq!(closed, popped);
+        // Work goes on in the chat still shown: nothing is rebuilt.
+        for k in 0..5 {
+            r.send(
+                Source::Hook,
+                "alpha",
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": format!("t{k}")}),
+            );
+            r.chats.keep_shards([]);
+        }
+        assert_eq!(r.cmds.try_iter().count(), 0, "no transcript read again");
+        assert!(r.chats.take_closed().is_empty());
+        assert_eq!(r.keys(), ["alpha"]);
+    }
+
+    /// `/clear` in a watched chat: Claude Code ends its session and starts another in the same
+    /// folder. The new one is shown in its place, in the main view and in its window.
+    #[test]
+    fn a_watched_chat_is_followed_through_clear() {
+        for start_first in [false, true] {
+            let mut r = Rig::new(ChatsSetting::TurnedOn);
+            r.send(
+                Source::Hook,
+                "old",
+                "UserPromptSubmit",
+                json!({"prompt": "/glassbox on", "cwd": "/work/shop"}),
+            );
+            r.chats.keep_shards([SessionKey::new("old")]);
+            let end = json!({"reason": "clear", "cwd": "/work/shop"});
+            let start = json!({"source": "clear", "cwd": "/work/shop"});
+            if start_first {
+                r.send(Source::Hook, "new", "SessionStart", start);
+                r.send(Source::Hook, "old", "SessionEnd", end);
+            } else {
+                r.send(Source::Hook, "old", "SessionEnd", end);
+                r.send(Source::Hook, "new", "SessionStart", start);
+            }
+            assert_eq!(r.keys(), ["new"], "start first: {start_first}");
+            assert_eq!(r.chats.active().map(|k| k.as_str()), Some("new"));
+            assert_eq!(r.chats.take_closed(), [SessionKey::new("old")]);
+            assert_eq!(r.chats.take_moved(), [SessionKey::new("new")]);
+            // Its work shows.
+            r.send(
+                Source::Hook,
+                "new",
+                "UserPromptSubmit",
+                json!({"prompt": "Go on"}),
+            );
+            assert!(
+                r.global
+                    .events()
+                    .iter()
+                    .any(|e| e.session.as_str() == "new")
+            );
+        }
+        // Another folder, or too late: not the same chat.
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Hook, "old", "/glassbox on");
+        r.send(
+            Source::Hook,
+            "old",
+            "SessionEnd",
+            json!({"reason": "clear"}),
+        );
+        r.send(
+            Source::Hook,
+            "other",
+            "SessionStart",
+            json!({"source": "clear"}),
+        );
+        assert_eq!(r.keys(), ["old"]);
+        r.ts += crate::ingest::CLEAR_LINK_MS;
+        r.send(
+            Source::Hook,
+            "late",
+            "SessionStart",
+            json!({"source": "clear", "cwd": "/work/old"}),
+        );
+        assert_eq!(
+            r.keys(),
+            ["old"],
+            "the same folder, but its other half is gone"
+        );
     }
 }

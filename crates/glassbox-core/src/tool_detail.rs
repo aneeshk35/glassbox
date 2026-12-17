@@ -250,8 +250,17 @@ fn fill_search(d: &mut SearchDetail, response: &Value) {
                 .flatten()
             {
                 match item {
-                    Value::String(s) => search_text(d, s, &mut summary),
+                    Value::String(s) => match search_error_text(s) {
+                        Some(e) => {
+                            d.error.get_or_insert(e);
+                        }
+                        None => search_text(d, s, &mut summary),
+                    },
                     Value::Object(r) => {
+                        if let Some(e) = search_error_block(r) {
+                            d.error.get_or_insert(e);
+                            continue;
+                        }
                         let content = r.get("content").and_then(Value::as_array);
                         if let Some(content) = content {
                             for c in content {
@@ -281,12 +290,41 @@ fn fill_search(d: &mut SearchDetail, response: &Value) {
         }
         other => {
             if let Some(text) = response_text(other) {
-                search_text(d, &text, &mut summary);
+                match search_error_text(&text) {
+                    Some(e) => d.error = Some(e),
+                    None => search_text(d, &text, &mut summary),
+                }
             }
         }
     }
     let joined = summary.join("\n\n");
     d.summary = clip_bytes(joined.trim(), MAX_SEARCH_SUMMARY_BYTES);
+}
+
+/// The error a failed server-side search put in its results as text ("Web search error:
+/// max_uses_exceeded").
+fn search_error_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    t.starts_with("Web search error:")
+        .then(|| clip_chars(t, MAX_ERROR_CHARS))
+}
+
+/// The error a failed server-side search put in its results as a block: `{type:
+/// "web_search_tool_result_error", error_code}`, alone or as an item's `content`.
+fn search_error_block(item: &Map<String, Value>) -> Option<String> {
+    let block = match item.get("content") {
+        Some(Value::Object(c)) => c,
+        _ => item,
+    };
+    let code = block.get("error_code").and_then(Value::as_str);
+    let is_error = code.is_some()
+        || block.get("type").and_then(Value::as_str) == Some("web_search_tool_result_error");
+    is_error.then(|| {
+        clip_chars(
+            &format!("Web search error: {}", code.unwrap_or("unknown")),
+            MAX_ERROR_CHARS,
+        )
+    })
 }
 
 /// Reads the transcript's text form of a search: `Web search results for query: "<q>"`, then
@@ -465,29 +503,63 @@ fn browser_steps(
 ) -> Option<Vec<BrowseStep>> {
     let mut steps = Vec::new();
     if batch {
-        let actions = input
-            .and_then(|i| i.get("actions"))
-            .and_then(Value::as_array);
-        for a in actions.into_iter().flatten() {
-            let Some(name) = a
-                .get("name")
-                .or_else(|| a.get("tool"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            let sub = a.get("input").or_else(|| a.get("arguments"));
-            if let Some(step) = browser_step(name, sub.and_then(Value::as_object)) {
-                steps.push(step);
-                if steps.len() >= MAX_BROWSE_STEPS {
-                    break;
-                }
-            }
-        }
+        steps = batch_steps(input).into_iter().map(|(_, s)| s).collect();
     } else if let Some(step) = browser_step(tool, input) {
         steps.push(step);
     }
     (!steps.is_empty()).then_some(steps)
+}
+
+/// The steps a `browser_batch` plans, each with the index of its action in `actions`.
+fn batch_steps(input: Option<&Map<String, Value>>) -> Vec<(usize, BrowseStep)> {
+    let mut steps = Vec::new();
+    let actions = input
+        .and_then(|i| i.get("actions"))
+        .and_then(Value::as_array);
+    for (i, a) in actions.into_iter().flatten().enumerate() {
+        let Some(name) = a
+            .get("name")
+            .or_else(|| a.get("tool"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let sub = a.get("input").or_else(|| a.get("arguments"));
+        if let Some(step) = browser_step(name, sub.and_then(Value::as_object)) {
+            steps.push((i, step));
+            if steps.len() >= MAX_BROWSE_STEPS {
+                break;
+            }
+        }
+    }
+    steps
+}
+
+/// For a failed `browser_batch` call (`input`, its `error`), which of its planned steps
+/// ([`from_input`]) ran and which failed: `Some(n)` when the error names its action ("Action 3
+/// (navigate) failed: ..."): the steps of earlier actions ran, step `n` (if it is the failed
+/// action's) failed, later ones never ran. `None` when the error names no action.
+pub fn batch_failed_at(input: &Value, error: &str) -> Option<BatchFailure> {
+    let at = error.find("Action ")?;
+    let digits: String = error[at + "Action ".len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let action = digits.parse::<usize>().ok()?.checked_sub(1)?;
+    let steps = batch_steps(input.as_object());
+    let ran = steps.iter().filter(|(i, _)| *i < action).count();
+    let failed = steps.iter().any(|(i, _)| *i == action);
+    Some(BatchFailure { ran, failed })
+}
+
+/// What [`batch_failed_at`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchFailure {
+    /// The first this many steps ran (and worked).
+    pub ran: usize,
+    /// Step `ran` is the failed action's own (else the action that failed was not research,
+    /// such as a click, and no step failed).
+    pub failed: bool,
 }
 
 fn browser_step(name: &str, input: Option<&Map<String, Value>>) -> Option<BrowseStep> {
@@ -559,12 +631,22 @@ fn fill_browse(d: &mut BrowseDetail, docs: bool, response: &Value) {
     }
 }
 
-/// A URL-like argument: `url`, `uri`, `href`, `link`, `page`.
+/// A URL-like argument: `url`, `uri`, `href`, `link`, `page`, else the first of a `urls` or
+/// `links` list (`tavily-extract {urls: [...]}`).
 fn url_arg(input: Option<&Map<String, Value>>) -> Option<String> {
     let input = input?;
     ["url", "uri", "href", "link", "page", "pageUrl", "page_url"]
         .iter()
         .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .or_else(|| {
+            ["urls", "links"].iter().find_map(|k| {
+                input
+                    .get(*k)
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .find_map(Value::as_str)
+            })
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| clip_bytes(s, MAX_URL_BYTES))
@@ -1023,6 +1105,42 @@ mod tests {
     }
 
     #[test]
+    fn web_search_server_errors_are_failures() {
+        let input = json!({"query": "egui"});
+        // The error as a string among the results.
+        let response = json!({"query": "egui", "durationSeconds": 0.4,
+            "results": ["Web search error: max_uses_exceeded"]});
+        let d = search(extract("WebSearch", &input, &response));
+        assert_eq!(
+            d.error.as_deref(),
+            Some("Web search error: max_uses_exceeded")
+        );
+        assert!(d.summary.is_empty() && d.links.is_empty());
+        // As a block.
+        let response = json!({"query": "egui", "results": [{"tool_use_id": "srvtoolu_1",
+            "content": {"type": "web_search_tool_result_error", "error_code": "too_many_requests"}}]});
+        let d = search(extract("WebSearch", &input, &response));
+        assert_eq!(
+            d.error.as_deref(),
+            Some("Web search error: too_many_requests")
+        );
+        // The transcript's text form.
+        let d = search(extract(
+            "WebSearch",
+            &input,
+            &json!("Web search error: unavailable"),
+        ));
+        assert_eq!(d.error.as_deref(), Some("Web search error: unavailable"));
+        // Results that merely mention errors are results.
+        let response = json!({"query": "egui", "results": [
+            {"tool_use_id": "srvtoolu_2", "content": [{"title": "Errors in egui", "url": "https://ex.org/e"}]},
+            "Search results about error handling."]});
+        let d = search(extract("WebSearch", &input, &response));
+        assert_eq!(d.error, None);
+        assert_eq!(d.links.len(), 1);
+    }
+
+    #[test]
     fn web_fetch_hook_object() {
         let response = json!({
             "url": "https://docs.example.org/guide",
@@ -1276,6 +1394,14 @@ mod tests {
         ));
         assert_eq!(d.steps[0].action, BrowseAction::Read);
         assert_eq!(d.steps[0].target, "https://r.example/readme");
+
+        // A list of pages: the first one.
+        let d = browse(from_input(
+            "mcp__tavily__tavily-extract",
+            &json!({"urls": ["https://a.example.org/x", "https://b.example.org/y"]}),
+        ));
+        assert_eq!(d.steps[0].action, BrowseAction::Read);
+        assert_eq!(d.steps[0].target, "https://a.example.org/x");
     }
 
     #[test]

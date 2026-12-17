@@ -425,6 +425,20 @@ impl WatchList {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         write_atomic(path, self.to_json().as_bytes())
     }
+
+    /// Takes `session` off the list saved at `path`, for a `/glassbox off` typed while the app
+    /// is not running (the hook does it, so the chat does not come back at the next start).
+    /// True when it was on the list and the file was rewritten; a missing file, or one without
+    /// the chat, is left alone. Not locked: the app, which also writes the file, is not running,
+    /// and two hooks taking different chats off at the same instant is the only lost update.
+    pub fn unwatch_in_file(path: &Path, session: &str, now_ms: u64) -> io::Result<bool> {
+        let mut list = Self::load(path, now_ms);
+        if list.unwatch(session).is_none() {
+            return Ok(false);
+        }
+        list.save(path)?;
+        Ok(true)
+    }
 }
 
 /// Writes `bytes` to `path` through a temp file in the same directory that is flushed to disk
@@ -863,6 +877,25 @@ mod tests {
         assert!(WatchList::load(&path, 0).is_empty());
         // A directory where the file should be is not a list either.
         assert!(WatchList::load(dir.path(), 0).is_empty());
+    }
+
+    #[test]
+    fn a_chat_is_taken_off_the_saved_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watched-chats.json");
+        // No file: nothing to do, and none is made.
+        assert!(!WatchList::unwatch_in_file(&path, "a", 2000).unwrap());
+        assert!(!path.exists());
+        let mut w = WatchList::new();
+        w.watch("a", 1000);
+        w.watch("b", 1000);
+        w.save(&path).unwrap();
+        assert!(WatchList::unwatch_in_file(&path, "a", 2000).unwrap());
+        let left = WatchList::load(&path, 2000);
+        assert!(!left.contains("a") && left.contains("b"));
+        // Not on the list: the file is not touched.
+        assert!(!WatchList::unwatch_in_file(&path, "zz", 2000).unwrap());
+        assert_eq!(WatchList::load(&path, 2000), left);
     }
 
     fn info<'a>(session: &'a str, prompt: Option<&'a str>) -> ChatInfo<'a> {
