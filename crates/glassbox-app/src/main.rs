@@ -12,6 +12,7 @@ mod activity;
 mod app;
 mod args;
 mod attention;
+mod badge;
 mod chats;
 mod chats_ui;
 mod chrome;

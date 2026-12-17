@@ -14,9 +14,15 @@
 //!
 //! # Mapping rules
 //!
-//! * [`Source::Hook`] (Claude Code hook payloads): session key = `session_id`, origin
-//!   [`Origin::ClaudeCode`]. The first sight of a session emits `SessionStart` (label
-//!   "Claude Code"); the first sight of an `agent_id` emits `SubagentStart`; every event carries
+//! * [`Source::Hook`] (coding-agent hook payloads, Claude Code's dialect): session key =
+//!   `session_id`, origin [`Origin::ClaudeCode`]. The first sight of a session emits
+//!   `SessionStart` with the agent and backend the payload names ([`provider::of_payload`]:
+//!   Claude Code unless it says otherwise; label = the agent's name, e.g. "Claude Code"). A later
+//!   payload that names another agent, or a backend other than the one known, announces the
+//!   session again (a `SessionStart` with only the agent): a chat's history, read from a log that
+//!   does not name its backend, is followed by live payloads that do. A payload without a backend
+//!   keeps the known one, as the watch list does. The first sight of an `agent_id` emits
+//!   `SubagentStart`; every event carries
 //!   `agent = agent_id`. Tool hooks become `ToolStart`/`ToolEnd` plus domain events (`FileWrite`,
 //!   `FileEdit`, `Command`, `CommandOutput`). Calls to GlassBox's own MCP tools
 //!   ([`is_glassbox_tool`]) only produce `ToolStart`/`ToolEnd`: their scene/file/preview effects
@@ -66,6 +72,7 @@ use crate::mcp_tools::{
     TOOL_PREVIEW_WRITE, TOOL_SCENE_APPLY, TOOL_STATUS_NOTE,
 };
 use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Source};
+use crate::provider::{self, Provider, ToolKind};
 use crate::tool_detail;
 
 /// Reads a file from disk for the "show the whole file after an edit" feature. Returns `None` if
@@ -110,8 +117,9 @@ const CODE_ARG_KEYS: [&str; 4] = ["code", "script", "python", "source"];
 /// Stateful normaliser (tracks sessions, subagents and in-flight JSON-RPC ids).
 pub struct Normalizer {
     file_reader: Option<FileReader>,
-    /// Sessions already announced with `SessionStart`.
-    sessions: BoundedMap<String, ()>,
+    /// Sessions already announced with `SessionStart`, with the agent announced for a hook
+    /// session.
+    sessions: BoundedMap<String, Option<SessionAgent>>,
     /// (session, agent id) pairs already announced with `SubagentStart`.
     agents: BoundedMap<(String, String), ()>,
     /// Sessions in which a `MessageDisplay` hook was seen (so `Stop` must not repeat the text).
@@ -124,6 +132,9 @@ pub struct Normalizer {
     /// Counter for synthesised ids.
     next_id: u64,
 }
+
+/// A hook session's agent and backend, as announced.
+type SessionAgent = (Provider, Option<String>);
 
 /// (server, proxy pid, request direction, JSON-RPC id as compact JSON).
 type PendingKey = (String, u32, Direction, String);
@@ -234,13 +245,31 @@ impl Normalizer {
             .to_string();
         let mut out = Out::new(env.ts_ms, origin, SessionKey::new(session_id.clone()));
 
-        if self.sessions.insert(session_id.clone(), ()) {
+        let (provider, backend) = provider::of_payload(&env.payload);
+        let announced = self.sessions.get(&session_id).cloned().flatten();
+        let backend = backend
+            .map(str::to_string)
+            .or_else(|| announced.as_ref().and_then(|(_, b)| b.clone()));
+        let agent = (provider, backend.clone());
+        let changed = announced.as_ref() != Some(&agent);
+        if self.sessions.insert(session_id.clone(), Some(agent)) {
             out.push(EventKind::SessionStart {
                 cwd: str_field(obj, "cwd").map(str::to_string),
-                label: "Claude Code".to_string(),
+                label: provider.name().to_string(),
                 transcript_path: str_field(obj, "transcript_path")
                     .filter(|p| !p.is_empty() && p.len() <= MAX_PATH_BYTES)
                     .map(str::to_string),
+                provider: Some(provider),
+                backend,
+            });
+        } else if changed {
+            // The agent or backend changed (see the module docs): only those are announced.
+            out.push(EventKind::SessionStart {
+                cwd: None,
+                label: provider.name().to_string(),
+                transcript_path: None,
+                provider: Some(provider),
+                backend,
             });
         }
 
@@ -393,8 +422,10 @@ impl Normalizer {
         let Some(input) = input.as_object() else {
             return;
         };
-        match tool.as_str() {
-            "Write" => {
+        // By kind, then by the input's shape: a list of `edits` (`MultiEdit`) or one
+        // `old_string`/`new_string` pair (`Edit`); `NotebookEdit` has neither.
+        match ToolKind::of(&tool) {
+            ToolKind::Write => {
                 if let (Some(path), Some(content)) =
                     (str_field(input, "file_path"), str_field(input, "content"))
                 {
@@ -406,7 +437,7 @@ impl Normalizer {
                     });
                 }
             }
-            "Edit" => {
+            ToolKind::Edit if !input.contains_key("edits") => {
                 if let (Some(path), Some(edit)) = (str_field(input, "file_path"), text_edit(input))
                 {
                     out.push(EventKind::FileEdit {
@@ -416,7 +447,7 @@ impl Normalizer {
                     });
                 }
             }
-            "MultiEdit" => {
+            ToolKind::Edit => {
                 let path = str_field(input, "file_path");
                 let edits: Vec<TextEdit> = input
                     .get("edits")
@@ -438,7 +469,7 @@ impl Normalizer {
                     });
                 }
             }
-            t if is_shell_tool(t) => {
+            ToolKind::Shell => {
                 if let Some(command) = str_field(input, "command") {
                     out.push(EventKind::Command {
                         id,
@@ -606,11 +637,13 @@ impl Normalizer {
             .unwrap_or("MCP client")
             .to_string();
         let mut out = Out::new(env.ts_ms, origin, SessionKey::new(session.clone()));
-        if self.sessions.insert(session, ()) {
+        if self.sessions.insert(session, None) {
             out.push(EventKind::SessionStart {
                 cwd: None,
                 label,
                 transcript_path: None,
+                provider: None,
+                backend: None,
             });
         }
         let Ok(payload) = McpToolPayload::deserialize(&env.payload) else {
@@ -670,11 +703,13 @@ impl Normalizer {
             match kind {
                 "start" => {
                     self.note_proxy_pid(&server, pid);
-                    self.sessions.insert(session, ());
+                    self.sessions.insert(session, None);
                     out.push(EventKind::SessionStart {
                         cwd: None,
                         label,
                         transcript_path: None,
+                        provider: None,
+                        backend: None,
                     });
                 }
                 "exit" => {
@@ -715,11 +750,13 @@ impl Normalizer {
         }
 
         self.note_proxy_pid(&server, pid);
-        if self.sessions.insert(session, ()) {
+        if self.sessions.insert(session, None) {
             out.push(EventKind::SessionStart {
                 cwd: None,
                 label,
                 transcript_path: None,
+                provider: None,
+                backend: None,
             });
         }
 
@@ -1175,8 +1212,9 @@ fn recorded_edit_result(
     Some((path.to_string(), content))
 }
 
+/// Whether `tool` runs a shell command (its result is the command's output).
 fn is_shell_tool(tool: &str) -> bool {
-    matches!(tool, "Bash" | "PowerShell")
+    ToolKind::of(tool) == ToolKind::Shell
 }
 
 /// Builds `CommandOutput` from a shell tool's `tool_response`.
@@ -2020,6 +2058,10 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
         self.map.contains_key(key)
     }
 
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|(_, v)| v)
+    }
+
     fn remove(&mut self, key: &K) -> Option<V> {
         self.map.remove(key).map(|(_, v)| v)
     }
@@ -2074,6 +2116,92 @@ mod tests {
 
     fn kinds(events: &[Event]) -> Vec<&EventKind> {
         events.iter().map(|e| &e.kind).collect()
+    }
+
+    #[test]
+    fn hook_sessions_carry_their_provider() {
+        let mut n = Normalizer::new();
+        let ev = n.normalize(&env(
+            Source::Hook,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "c", "prompt": "hi"}),
+        ));
+        assert!(matches!(
+            &ev[0].kind,
+            EventKind::SessionStart { label, provider: Some(crate::provider::Provider::ClaudeCode), backend: None, .. }
+                if label == "Claude Code"
+        ));
+        let ev = n.normalize(&env(
+            Source::Hook,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "x", "prompt": "hi",
+                   "glassbox_provider": "codex", "glassbox_backend": "DeepSeek"}),
+        ));
+        assert!(matches!(
+            &ev[0].kind,
+            EventKind::SessionStart { label, provider: Some(crate::provider::Provider::Codex), backend: Some(b), .. }
+                if label == "Codex" && b == "DeepSeek"
+        ));
+        // MCP sessions have no agent.
+        let ev = n.normalize(&env(
+            Source::Mcp,
+            json!({"tool": "status_note", "args": {"text": "x"}}),
+        ));
+        assert!(matches!(
+            &ev[0].kind,
+            EventKind::SessionStart { provider: None, .. }
+        ));
+    }
+
+    #[test]
+    fn a_session_is_announced_again_when_its_agent_changes() {
+        use crate::provider::Provider;
+        let agent = |ev: &[Event]| match ev.first().map(|e| &e.kind) {
+            Some(EventKind::SessionStart {
+                provider, backend, ..
+            }) => Some((*provider, backend.clone())),
+            _ => None,
+        };
+        let mut n = Normalizer::new();
+        let prompt = |extra: Value| {
+            let mut p = json!({"hook_event_name": "UserPromptSubmit", "session_id": "s",
+                               "prompt": "hi", "cwd": "/w"});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            env(Source::Hook, p)
+        };
+        // History read from a log that does not name the backend...
+        let ev = n.normalize(&prompt(json!({})));
+        assert_eq!(agent(&ev), Some((Some(Provider::ClaudeCode), None)));
+        assert!(
+            n.normalize(&prompt(json!({})))
+                .iter()
+                .all(|e| !matches!(e.kind, EventKind::SessionStart { .. }))
+        );
+        // ...then live payloads that do: announced once, with only the agent.
+        let ev = n.normalize(&prompt(json!({"glassbox_backend": "DeepSeek"})));
+        assert_eq!(
+            agent(&ev),
+            Some((Some(Provider::ClaudeCode), Some("DeepSeek".into())))
+        );
+        assert!(matches!(
+            &ev[0].kind,
+            EventKind::SessionStart {
+                cwd: None,
+                transcript_path: None,
+                ..
+            }
+        ));
+        assert!(matches!(ev[1].kind, EventKind::UserPrompt { .. }));
+        let ev = n.normalize(&prompt(json!({"glassbox_backend": "DeepSeek"})));
+        assert_eq!(agent(&ev), None);
+        // A payload without a backend keeps the known one.
+        assert_eq!(agent(&n.normalize(&prompt(json!({})))), None);
+        // Another agent is announced.
+        let ev = n.normalize(&prompt(json!({"glassbox_provider": "codex"})));
+        assert_eq!(
+            agent(&ev),
+            Some((Some(Provider::Codex), Some("DeepSeek".into())))
+        );
     }
 
     #[test]

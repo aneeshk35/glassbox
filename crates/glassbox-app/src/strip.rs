@@ -27,6 +27,7 @@ use glassbox_core::watch::SeenChat;
 
 use crate::actions::UiAction;
 use crate::activity::one_line;
+use crate::badge;
 use crate::chats::{ChatRow, folder_name};
 use crate::glance;
 use crate::motion::{self, Class, FrameCtx};
@@ -166,11 +167,13 @@ impl StripState {
 struct ChipPlan {
     title: String,
     project: Option<String>,
+    /// The provider badge's text (not in the compact strip).
+    badge: Option<std::borrow::Cow<'static, str>>,
     w: f32,
 }
 
 /// Measures a chip: the title (elided at `title_max`), the folder when at least a few letters
-/// of it fit, the glyph and the padding.
+/// of it fit, the provider badge (not when compact), the glyph and the padding.
 fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan {
     let title_max = if compact {
         COMPACT_TITLE_MAX_W
@@ -206,12 +209,18 @@ fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan 
             .min(PROJECT_MAX_W)
             + 8.0
     });
+    let badge = row.badge().filter(|_| !compact);
+    let badge_w = badge
+        .as_deref()
+        .map_or(0.0, |b| badge::width(painter, b) + 6.0);
     let pad = if compact { 7.0 } else { 9.0 };
     // Room for the two hover buttons at least.
-    let w = (pad + 12.0 + 6.0 + title_w + project_w + pad + 2.0).max(2.0 * HOVER_BTN + 40.0);
+    let w =
+        (pad + 12.0 + 6.0 + title_w + project_w + badge_w + pad + 2.0).max(2.0 * HOVER_BTN + 40.0);
     ChipPlan {
         title: row.title.clone(),
         project,
+        badge,
         w,
     }
 }
@@ -501,12 +510,18 @@ fn chip(
         theme::with_opacity(color, opacity),
     );
     let x = rect.min.x + pad + 2.0 * r + 7.0;
-    // The hover buttons take the chip's right end.
-    let right = if over {
+    // The hover buttons take the chip's right end; else the provider badge does.
+    let mut right = if over {
         rect.max.x - 2.0 * HOVER_BTN - 6.0
     } else {
         rect.max.x - pad
     };
+    if !over && let Some(b) = plan.badge.as_deref() {
+        let left = badge::paint_right(&painter, x, right, cy, b, 40.0, opacity);
+        if left < right {
+            right = left - 6.0;
+        }
+    }
     let ink = if active { theme::TEXT } else { theme::DIM };
     let title = one_line(
         &painter,
@@ -781,7 +796,41 @@ mod tests {
             live_shard: false,
             loading: false,
             watched: true,
+            provider: None,
+            backend: None,
         }
+    }
+
+    #[test]
+    fn chips_make_room_for_their_provider_badge_unless_compact() {
+        use glassbox_core::provider::Provider;
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            let plain = row("a chat with a title", 0);
+            let claude = ChatRow {
+                provider: Some(Provider::ClaudeCode),
+                ..plain.clone()
+            };
+            let deepseek = ChatRow {
+                backend: Some("DeepSeek".into()),
+                ..claude.clone()
+            };
+            let plan = |r: &ChatRow, compact| plan_chip(&painter, r, compact);
+            assert_eq!(plan(&plain, false).badge, None);
+            assert_eq!(plan(&claude, false).badge.as_deref(), Some("Claude"));
+            assert_eq!(
+                plan(&deepseek, false).badge.as_deref(),
+                Some("Claude \u{b7} DeepSeek")
+            );
+            assert!(plan(&claude, false).w > plan(&plain, false).w);
+            assert!(plan(&deepseek, false).w > plan(&claude, false).w);
+            // The compact strip has no room for it.
+            assert_eq!(plan(&claude, true).badge, None);
+            assert!((plan(&claude, true).w - plan(&plain, true).w).abs() < f32::EPSILON);
+        });
+        out.textures_delta.clear();
     }
 
     fn keys(st: &StripState) -> Vec<&str> {

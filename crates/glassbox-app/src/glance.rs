@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Color32, CornerRadius, Galley, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2};
-use glassbox_core::event::{AttentionKind, Origin, SessionKey};
+use glassbox_core::event::{AttentionKind, SessionKey};
 use glassbox_core::model::{Model, PlanStatus, RunKind, RunState, RunStateView, Session, ToolCall};
 use glassbox_core::normalize::truncate_chars;
+use glassbox_core::provider::{Provider, ToolKind};
 use serde_json::Value;
 
 use crate::motion::{self, Class, FrameCtx};
@@ -179,7 +180,7 @@ fn build_from(
             let from = turn.map_or(state.since_ms, |t| t.prompt_ts);
             view.usage_between(from, now_ms, Some(&state.session))
         })
-        .filter(|u| u.requests > 0)
+        .filter(|u| u.requests > 0 && view.anthropic_priced(&state.session))
         .map(|u| format!("~${:.2}", u.cost_usd));
     let detail = (!state.text.trim().is_empty()).then(|| state.text.trim().to_string());
     let mut recent: Vec<&Session> = view
@@ -235,7 +236,7 @@ pub fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
             .is_some_and(|t| t.implicit && t.end_ms.is_none())
         && running_tool(view, &v.session, now_ms).0.is_none()
         && view.sessions().get(&v.session).is_some_and(|s| {
-            s.origin != Origin::ClaudeCode
+            !s.hook_agent().is_some_and(Provider::ends_turns)
                 // The search above stops after RUNNING_SEARCH calls; the model's does not.
                 && (s.open_tools == 0 || !view.has_running_tool(&s.key, now_ms))
         })
@@ -276,15 +277,11 @@ fn running_tool<'m>(
             continue;
         }
         newest.get_or_insert(t);
-        if is_subagent_tool(&t.tool) {
+        if t.kind == ToolKind::Agent {
             agents += 1;
         }
     }
     (newest, agents)
-}
-
-fn is_subagent_tool(tool: &str) -> bool {
-    matches!(tool, "Task" | "Agent")
 }
 
 /// The plan's step in progress: (1-based step, steps, its present-tense form).
@@ -328,39 +325,43 @@ pub fn verb_target(t: &ToolCall, subagents: usize) -> (String, String) {
             .map_or_else(|| short(&t.summary), |p| short(file_name(p)))
     };
     let verb = |v: &str, target: String| (format!("{v} {target}"), target);
-    match t.tool.as_str() {
-        "Bash" => verb("Running", short(field("command").unwrap_or(&t.summary))),
-        "Edit" | "MultiEdit" | "NotebookEdit" => match t.diffstat {
+    match t.kind {
+        ToolKind::Shell => verb("Running", short(field("command").unwrap_or(&t.summary))),
+        ToolKind::Edit => match t.diffstat {
             Some((added, removed)) => {
                 verb("Editing", format!("{} +{added} \u{2212}{removed}", file()))
             }
             None => verb("Editing", file()),
         },
-        "Write" => verb("Writing", file()),
-        "Read" => verb("Reading", file()),
-        "Grep" | "Glob" => verb("Searching", short(field("pattern").unwrap_or(&t.summary))),
-        "Task" | "Agent" => {
+        ToolKind::Write => verb("Writing", file()),
+        // `Grep` and `Glob` search by pattern; the others read a file or folder.
+        ToolKind::Read => match field("pattern") {
+            Some(p) => verb("Searching", short(p)),
+            None => verb("Reading", file()),
+        },
+        ToolKind::Agent => {
             let agents = match subagents.max(1) {
                 1 => "1 subagent".to_string(),
                 n => format!("{n} subagents"),
             };
             (format!("{agents} working"), agents)
         }
-        "WebFetch" => verb("Fetching", short(host(field("url").unwrap_or(&t.summary)))),
-        "WebSearch" => verb(
+        ToolKind::Fetch => verb("Fetching", short(host(field("url").unwrap_or(&t.summary)))),
+        ToolKind::Search => verb(
             "Searching the web for",
             short(field("query").unwrap_or(&t.summary)),
         ),
-        "TodoWrite" => ("Updating the plan".to_string(), "Plan".to_string()),
-        tool => match tool
+        _ if t.tool == "TodoWrite" => ("Updating the plan".to_string(), "Plan".to_string()),
+        _ => match t
+            .tool
             .strip_prefix("mcp__")
             .and_then(|rest| rest.split_once("__"))
         {
             Some((server, name)) => (format!("{}: {}", short(server), short(name)), short(name)),
-            None if t.summary.trim().is_empty() => verb("Running", short(tool)),
+            None if t.summary.trim().is_empty() => verb("Running", short(&t.tool)),
             None => (
-                format!("{} {}", short(tool), short(&t.summary)),
-                short(tool),
+                format!("{} {}", short(&t.tool), short(&t.summary)),
+                short(&t.tool),
             ),
         },
     }
@@ -911,6 +912,7 @@ mod tests {
         ToolCall {
             id: "t1".into(),
             tool: tool.into(),
+            kind: ToolKind::of(tool),
             summary: "summary".into(),
             input,
             session: SessionKey::new("s"),

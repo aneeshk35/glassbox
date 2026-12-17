@@ -5837,6 +5837,82 @@ fn overview_grid_at_desktop_and_narrow_sizes() {
     assert_eq!(main_chat(&h), Some(chat_id(4)));
 }
 
+/// Each chat's chip and tile carry a small provider badge: "Claude", and "Claude · DeepSeek" for
+/// a chat whose model runs on DeepSeek's API, whose Anthropic-priced cost is not shown.
+#[test]
+fn provider_badges_on_chips_and_tiles() {
+    // It renders (snapshots): one graphics device at a time.
+    let _gpu = gpu_lock();
+    require_gpu!();
+    use serde_json::json;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..1, &[], &[0]);
+    let ds = "chat-on-deepseek";
+    for prompt in ["/glassbox on", "Total the March invoices"] {
+        send_claude_hook(
+            &h,
+            ds,
+            "billing",
+            "UserPromptSubmit",
+            json!({"prompt": prompt, "glassbox_backend": "DeepSeek"}),
+        );
+    }
+    wait_ingest(&mut h);
+    // Both report usage priced at Anthropic's rates.
+    let now = h.state().test_now_ms();
+    h.state()
+        .test_send(usage_report(&chat_id(0), now, 0.42, "claude-opus-4-5"));
+    h.state()
+        .test_send(usage_report(ds, now, 0.42, "deepseek-chat"));
+    wait_ingest(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(chips(&h).len(), 2, "{:?}", chips(&h));
+    let st = h.state();
+    let now = st.test_now_ms();
+    let rows = st.test_chats().list(st.test_model(), now);
+    let badge = |key: &str| {
+        rows.iter()
+            .find(|r| r.key.as_str() == key)
+            .and_then(crate::chats::ChatRow::badge)
+            .map(std::borrow::Cow::into_owned)
+    };
+    assert_eq!(badge(&chat_id(0)).as_deref(), Some("Claude"));
+    assert_eq!(badge(ds).as_deref(), Some("Claude \u{b7} DeepSeek"));
+    // The watch list remembers the backend.
+    let entry = st.test_chats().gate().lock().watched().get(ds).cloned();
+    assert_eq!(entry.and_then(|e| e.backend).as_deref(), Some("DeepSeek"));
+    // The cost shows for the chat on Anthropic's API only.
+    let cost = |key: &str| {
+        let k = glassbox_core::event::SessionKey::new(key);
+        crate::glance::build(st.test_model(), Some(&k), now).cost
+    };
+    assert!(cost(&chat_id(0)).is_some());
+    assert_eq!(cost(ds), None);
+    save(&mut h, "strip_provider_badges_1440x900");
+    // Shown (it was turned on last): its header meter, timeline and tile give no cost either,
+    // and the overview's total leaves it out.
+    assert_eq!(main_chat(&h).as_deref(), Some(ds));
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_overview());
+    save(&mut h, "overview_provider_badges_1440x900");
+    // A pop-out's header carries it too.
+    let key = glassbox_core::event::SessionKey::new(ds);
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key.clone()));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().test_popouts().contains(&key));
+    save(&mut h, "popout_provider_badge_1440x900");
+}
+
 /// A chat pops out into a window of its own (embedded as a window in tests): its own header and
 /// view, its size remembered, pinned on top, popped back in, closed when the chat is turned off.
 /// With a pop-out open the app still goes idle, and keys go to the view under the pointer.

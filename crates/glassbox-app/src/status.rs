@@ -704,6 +704,8 @@ pub(crate) mod tests {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         m.push(ev(

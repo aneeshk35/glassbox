@@ -6,8 +6,9 @@ use std::time::Duration;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, pos2, vec2};
 use glassbox_core::event::{EventKind, SessionKey};
 use glassbox_core::loopwatch;
-use glassbox_core::model::{DiffKind, Model, TerminalEntry, ToolCall, Turn};
+use glassbox_core::model::{DiffKind, Model, Session, TerminalEntry, ToolCall, Turn};
 use glassbox_core::normalize::truncate_chars;
+use glassbox_core::provider::ToolKind;
 use glassbox_core::testparse;
 
 use crate::actions::UiAction;
@@ -1392,15 +1393,22 @@ pub fn family(tool: &str) -> usize {
         .and_then(|r| r.split_once("__"))
         .filter(|(server, _)| *server == "glassbox" || server.ends_with("_glassbox"))
         .map(|(_, t)| t);
+    // GlassBox's own tools and the Claude Code helpers that are not their kind, then by kind.
     match own.unwrap_or(tool) {
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "code_show" => 0,
-        "Bash" | "BashOutput" | "KillShell" | "KillBash" | "PowerShell" => 1,
-        "Read" | "NotebookRead" | "Grep" | "Glob" | "LS" | "WebFetch" | "WebSearch"
-        | "ToolSearch" => 2,
-        "scene_apply" | "preview_write" | "status_note" => 3,
-        _ if own.is_some() || tool.starts_with("mcp__") => 3,
-        "Task" | "Agent" => 4,
-        _ => 5,
+        "code_show" => return 0,
+        "scene_apply" | "preview_write" | "status_note" => return 3,
+        _ if own.is_some() => return 3,
+        "BashOutput" | "KillShell" | "KillBash" => return 1,
+        "ToolSearch" => return 2,
+        _ => {}
+    }
+    match ToolKind::of(tool) {
+        ToolKind::Edit | ToolKind::Write => 0,
+        ToolKind::Shell => 1,
+        ToolKind::Read | ToolKind::Fetch | ToolKind::Search => 2,
+        ToolKind::Mcp | ToolKind::Browse => 3,
+        ToolKind::Agent => 4,
+        ToolKind::Plan | ToolKind::Other => 5,
     }
 }
 
@@ -2558,7 +2566,10 @@ impl Timeline {
                     crate::activity::format_duration(t1.saturating_sub(head_ts))
                 )
             } else if has_events {
-                let cost = (!model.usage_series().is_empty()).then(|| model.usage().cost_usd);
+                // Not when a chat runs on another backend: its Anthropic-priced cost is wrong.
+                let priced = model.sessions().values().all(Session::anthropic_priced);
+                let cost =
+                    (priced && !model.usage_series().is_empty()).then(|| model.usage().cost_usd);
                 live_label(t1 - t0, events.len(), cost)
             } else {
                 String::new()
@@ -2674,6 +2685,7 @@ mod tests {
         ToolCall {
             id: "t1".into(),
             tool: "Bash".into(),
+            kind: ToolKind::Shell,
             summary: String::new(),
             input,
             session: SessionKey::new("s"),

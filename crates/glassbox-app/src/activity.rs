@@ -31,6 +31,7 @@ use glassbox_core::model::{
     Model, RunKind, Speaker, TerminalEntry, ToolCall, TranscriptEntry, Turn, UsageTotals,
 };
 use glassbox_core::normalize::truncate_chars;
+use glassbox_core::provider::ToolKind;
 use glassbox_core::testparse::{self, TestSummary};
 use serde_json::Value;
 
@@ -221,13 +222,30 @@ pub fn feed_turns<'m>(model: &'m Model, filter: Option<&SessionKey>) -> Vec<&'m 
         .collect()
 }
 
-/// The merge family of a tool, if it has one.
-fn merge_kind(tool: &str) -> Option<MergeKind> {
-    match tool {
-        "Read" | "Grep" | "Glob" => Some(MergeKind::Explore),
-        _ if tool_look(tool).name == "Scene" => Some(MergeKind::Scene),
-        _ => None,
+/// The merge family of a tool call, if it has one: reading a file or searching files explore
+/// ([`explored`]); GlassBox scene calls make a scene run.
+fn merge_kind(t: &ToolCall) -> Option<MergeKind> {
+    if explored(t).is_some() {
+        return Some(MergeKind::Explore);
     }
+    (tool_look(&t.tool).name == "Scene").then_some(MergeKind::Scene)
+}
+
+/// What a read-kind call of the explore family looked at: `None` for a search (`Grep`, `Glob`,
+/// or any call by `pattern`), else the file a read names (`file_path`). A call with neither
+/// (`LS` lists a folder, `NotebookRead` reads a notebook) is not explored: it keeps its own row.
+#[allow(
+    clippy::option_option,
+    reason = "outer: in the family; inner: the file read"
+)]
+fn explored(t: &ToolCall) -> Option<Option<&str>> {
+    if t.kind != ToolKind::Read {
+        return None;
+    }
+    if matches!(t.tool.as_str(), "Grep" | "Glob") || t.input.get("pattern").is_some() {
+        return Some(None);
+    }
+    t.input.get("file_path").and_then(Value::as_str).map(Some)
 }
 
 /// `n` and the noun, singular or plural.
@@ -250,7 +268,7 @@ fn merged_label(kind: MergeKind, calls: &[&ToolCall]) -> String {
         MergeKind::Scene => {
             let scenes: Vec<&&ToolCall> = calls
                 .iter()
-                .filter(|t| merge_kind(&t.tool) == Some(MergeKind::Scene))
+                .filter(|t| merge_kind(t) == Some(MergeKind::Scene))
                 .collect();
             let ops: usize = scenes
                 .iter()
@@ -264,17 +282,11 @@ fn merged_label(kind: MergeKind, calls: &[&ToolCall]) -> String {
             s
         }
         MergeKind::Explore => {
-            let files: HashSet<&str> = calls
+            let files: HashSet<&str> = calls.iter().filter_map(|t| explored(t)?).collect();
+            let searches = calls
                 .iter()
-                .filter(|t| t.tool == "Read")
-                .map(|t| {
-                    t.input
-                        .get("file_path")
-                        .and_then(Value::as_str)
-                        .unwrap_or(t.summary.as_str())
-                })
-                .collect();
-            let searches = calls.iter().filter(|t| t.tool != "Read").count();
+                .filter(|t| explored(t).is_some_and(|f| f.is_none()))
+                .count();
             let mut parts = Vec::new();
             if !files.is_empty() {
                 parts.push(plural(files.len(), "file", "files"));
@@ -297,7 +309,7 @@ fn merge_runs(items: Vec<FeedItem>, model: &Model) -> Vec<FeedItem> {
         calls
             .get(i)
             .filter(|t| t.ok == Some(true))
-            .and_then(|t| merge_kind(&t.tool))
+            .and_then(merge_kind)
     };
     let narration = |i: usize| {
         calls
@@ -2360,8 +2372,8 @@ impl ActivityView {
                     );
                 let until = if working { now_ms } else { a.last_ms };
                 let since = until.saturating_sub(a.first_ms);
-                let usage = model.usage_between(a.first_ms, until.max(a.last_ms), filter);
-                let cost = (usage.requests > 0).then_some(usage.cost_usd);
+                // Chats on another backend than Anthropic's have no cost to show.
+                let cost = model.priced_cost_between(a.first_ms, until.max(a.last_ms), filter);
                 let text = BannerText::new(a, since, cost);
                 let out = loop_banner(ui, r, &text, self.failures_only.is_some());
                 if out.toggle {
@@ -3144,7 +3156,11 @@ fn make_cards(
                     let grace = e.saturating_add(USAGE_GRACE_MS);
                     newer.map_or(grace, |n| grace.min(n.saturating_sub(1)).max(e))
                 });
-                let usage = model.usage_between(t.prompt_ts, to, Some(&t.session));
+                let mut usage = model.usage_between(t.prompt_ts, to, Some(&t.session));
+                if !model.anthropic_priced(&t.session) {
+                    // Its tokens are real; its Anthropic-priced cost is not.
+                    usage.cost_usd = 0.0;
+                }
                 let prompt = if t.implicit {
                     ""
                 } else {
@@ -5013,25 +5029,26 @@ pub fn tool_look(tool: &str) -> ToolLook {
         }
         _ => {}
     }
+    // Claude Code tools that look like a kind they are not, then by kind.
     match tool {
-        "Read" | "NotebookRead" => look(icon::FILE_TEXT, *theme::INFO, tool),
-        "Write" => look(icon::FILE_PLUS, *theme::FILE, tool),
-        "Edit" | "MultiEdit" | "NotebookEdit" => look(icon::PENCIL_SIMPLE, *theme::FILE, tool),
-        "Bash" | "BashOutput" | "KillShell" | "KillBash" | "PowerShell" => {
-            look(icon::TERMINAL, *theme::OK, tool)
+        "Grep" | "Glob" | "LS" | "ToolSearch" => {
+            return look(icon::MAGNIFYING_GLASS, *theme::DIM, tool);
         }
-        "Grep" | "Glob" | "LS" | "ToolSearch" => look(icon::MAGNIFYING_GLASS, *theme::DIM, tool),
-        "WebFetch" | "WebSearch" => look(icon::GLOBE, *theme::INFO, tool),
-        "Task" | "Agent" => look(icon::ROBOT, *theme::AGENT, tool),
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" => look(icon::LIST_BULLETS, *theme::WARN, tool),
-        _ if tool.starts_with("mcp__") => look(icon::PLUG, *theme::DIM, &display_tool_name(tool)),
-        _ => look(icon::WRENCH, *theme::DIM, tool),
+        "BashOutput" | "KillShell" | "KillBash" => return look(icon::TERMINAL, *theme::OK, tool),
+        "TaskCreate" | "TaskUpdate" => return look(icon::LIST_BULLETS, *theme::WARN, tool),
+        _ => {}
     }
-}
-
-/// Whether a tool writes files (its row shows a diffstat).
-fn is_file_tool(tool: &str) -> bool {
-    matches!(tool, "Edit" | "MultiEdit" | "Write" | "NotebookEdit")
+    match ToolKind::of(tool) {
+        ToolKind::Read => look(icon::FILE_TEXT, *theme::INFO, tool),
+        ToolKind::Write => look(icon::FILE_PLUS, *theme::FILE, tool),
+        ToolKind::Edit => look(icon::PENCIL_SIMPLE, *theme::FILE, tool),
+        ToolKind::Shell => look(icon::TERMINAL, *theme::OK, tool),
+        ToolKind::Fetch | ToolKind::Search => look(icon::GLOBE, *theme::INFO, tool),
+        ToolKind::Agent => look(icon::ROBOT, *theme::AGENT, tool),
+        ToolKind::Plan => look(icon::LIST_BULLETS, *theme::WARN, tool),
+        ToolKind::Mcp | ToolKind::Browse => look(icon::PLUG, *theme::DIM, &display_tool_name(tool)),
+        ToolKind::Other => look(icon::WRENCH, *theme::DIM, tool),
+    }
 }
 
 /// Everything a tool row needs besides the call.
@@ -5442,7 +5459,9 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             let g = one_line(&p, name, name_font, *theme::TEXT, name_room);
             let mut sx = text_x + g.size().x;
             p.galley(pos2(text_x, cy - g.size().y / 2.0), g, *theme::TEXT);
-            let diff = is_file_tool(&t.tool)
+            let diff = t
+                .kind
+                .changes_files()
                 .then_some(t.diffstat)
                 .flatten()
                 .map(|(a, r)| (a, r, cols.diff_squares && !t.new_file));
@@ -6944,6 +6963,29 @@ mod tests {
         // Compact density shows every call.
         let items = feed(&m, None, false);
         assert!(!items.iter().any(|it| matches!(it, FeedItem::Merged { .. })));
+    }
+
+    #[test]
+    fn folder_listings_and_notebook_reads_are_not_merged() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "x"));
+        for (i, (tool, input)) in [
+            ("LS", json!({"path": "/w"})),
+            ("LS", json!({"path": "/w/src"})),
+            ("NotebookRead", json!({"notebook_path": "/w/a.ipynb"})),
+            ("LS", json!({"path": "/w/docs"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("l{i}");
+            let ts = 1_100 + i as u64 * 100;
+            m.push(ev(ts, call(&id, tool, input)));
+            m.push(ev(ts + 5, end(&id, tool, true, "", 5)));
+        }
+        let items = feed(&m, None, true);
+        assert!(!items.iter().any(|it| matches!(it, FeedItem::Merged { .. })));
+        assert_eq!(tool_ids(&m, &items), ["l0", "l1", "l2", "l3"]);
     }
 
     #[test]

@@ -1710,14 +1710,14 @@ impl GlassBoxApp {
         let mut closed = Vec::new();
         for p in &mut pops {
             let model = self.chats.model_for(&p.key).unwrap_or(&self.model);
-            let title = rows
-                .iter()
-                .find(|r| r.key == p.key)
-                .map_or_else(|| p.key.as_str().to_owned(), |r| r.title.clone());
+            let row = rows.iter().find(|r| r.key == p.key);
+            let title = row.map_or_else(|| p.key.as_str().to_owned(), |r| r.title.clone());
+            let badge = row.and_then(crate::chats::ChatRow::badge);
             p.retitle(&title);
             let cx = crate::popout::PopCx {
                 model,
                 title: &title,
+                badge: badge.as_deref(),
                 inspector_w: self.settings.inspector_w,
                 keys: !embedded || keys_to == p.view.id,
             };

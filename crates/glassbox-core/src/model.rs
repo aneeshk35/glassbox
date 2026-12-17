@@ -98,6 +98,7 @@ use crate::event::{
     AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
 };
 use crate::normalize::{truncate_chars, truncate_value};
+use crate::provider::{self, Provider, ToolKind};
 use crate::scene::{ApplySummary, SceneOp, SceneState, Shape};
 
 pub const DEFAULT_CAPACITY: usize = 5_000;
@@ -383,6 +384,28 @@ pub struct Session {
     /// The chat's title, when known (set with [`Model::set_session_title`], e.g. from the
     /// transcript's `custom-title` line).
     pub title: Option<String>,
+    /// The coding agent of a hook-shaped session (`SessionStart.provider`; Claude Code for a
+    /// [`Origin::ClaudeCode`] session that did not say); `None` for MCP clients, proxied servers
+    /// and telemetry.
+    pub provider: Option<Provider>,
+    /// The model backend the agent runs on when it is not its own (`SessionStart.backend`).
+    pub backend: Option<String>,
+}
+
+impl Session {
+    /// The agent of a live agent chat (one that came through hooks, not the demo): such a chat
+    /// is shown once turned on, and its agent says what it has (turn ends, a history log).
+    pub fn hook_agent(&self) -> Option<Provider> {
+        (self.origin == Origin::ClaudeCode).then(|| self.provider.unwrap_or_default())
+    }
+
+    /// Whether the cost Claude Code reports for this session (priced at Anthropic's rates) is
+    /// right: true unless it runs in another agent or on another backend (see
+    /// [`provider::anthropic_priced`]).
+    pub fn anthropic_priced(&self) -> bool {
+        self.provider
+            .is_none_or(|p| provider::anthropic_priced(p, self.backend.as_deref()))
+    }
 }
 
 /// A tool call, correlated from start to end.
@@ -390,6 +413,8 @@ pub struct Session {
 pub struct ToolCall {
     pub id: String,
     pub tool: String,
+    /// What the tool does ([`ToolKind::of`] its name, computed once).
+    pub kind: ToolKind,
     pub summary: String,
     pub input: Value,
     pub session: SessionKey,
@@ -593,6 +618,10 @@ pub struct Model {
     orphan_tool_ends: HashSet<(SessionKey, String)>,
     /// (session, id) of terminal entries created by an early `CommandOutput`.
     orphan_outputs: HashSet<(SessionKey, String)>,
+    /// The agents (provider, backend) of hook sessions whose `SessionStart` this model no longer
+    /// has (dropped by [`Model::clear`], or before a replay's first event): a session that comes
+    /// back without a new one keeps its agent. At most [`MAX_SESSIONS`].
+    remembered_agents: HashMap<SessionKey, (Provider, Option<String>)>,
     sessions: BTreeMap<SessionKey, Session>,
     tool_calls: VecDeque<ToolCall>,
     files: HashMap<String, FileState>,
@@ -705,6 +734,7 @@ impl Model {
             orphan_tool_ends: HashSet::new(),
             task_creates: HashMap::new(),
             orphan_outputs: HashSet::new(),
+            remembered_agents: HashMap::new(),
             sessions: BTreeMap::new(),
             tool_calls: VecDeque::new(),
             files: HashMap::new(),
@@ -822,6 +852,41 @@ impl Model {
             .map(|t| t.chars().take(MAX_SESSION_TITLE_CHARS).collect());
         true
     }
+
+    /// The agent and backend of hook session `key`: its own, or the one remembered for it (see
+    /// [`Model::clear`]).
+    pub fn session_agent(&self, key: &SessionKey) -> Option<(Provider, Option<&str>)> {
+        match self.sessions.get(key) {
+            Some(s) => s.provider.map(|p| (p, s.backend.as_deref())),
+            None => self
+                .remembered_agents
+                .get(key)
+                .map(|(p, b)| (*p, b.as_deref())),
+        }
+    }
+
+    /// Takes `from`'s agent of hook session `key` ([`Model::session_agent`]), for a model built
+    /// from part of a chat's events (a shard): its history may not say the backend, or start
+    /// after a clear without its `SessionStart`. A later `SessionStart` that names an agent
+    /// still wins.
+    pub fn adopt_agent(&mut self, from: &Model, key: &SessionKey) {
+        let Some((provider, backend)) = from.session_agent(key) else {
+            return;
+        };
+        let backend = backend.map(str::to_string);
+        if let Some(s) = self.sessions.get_mut(key) {
+            if s.provider.is_some() {
+                s.provider = Some(provider);
+                s.backend.clone_from(&backend);
+            }
+        } else if self.remembered_agents.len() < MAX_SESSIONS
+            || self.remembered_agents.contains_key(key)
+        {
+            self.remembered_agents
+                .insert(key.clone(), (provider, backend));
+        }
+    }
+
     pub fn tool_calls(&self) -> &VecDeque<ToolCall> {
         &self.tool_calls
     }
@@ -872,9 +937,7 @@ impl Model {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                t.session == *session
-                    && t.agent.is_none()
-                    && matches!(t.tool.as_str(), "Agent" | "Task")
+                t.session == *session && t.agent.is_none() && t.kind == ToolKind::Agent
             })
             .map(|(i, _)| i)
             .collect();
@@ -995,6 +1058,40 @@ impl Model {
         &self.usage_series
     }
 
+    /// Whether the cost reported for session `key` is right to show (see
+    /// [`Session::anthropic_priced`]); true for a session the model does not know.
+    pub fn anthropic_priced(&self, key: &SessionKey) -> bool {
+        self.sessions.get(key).is_none_or(Session::anthropic_priced)
+    }
+
+    /// The cost reported with timestamps in `[from_ms, to_ms]`, for one session or all, of the
+    /// sessions whose cost is right to show ([`Model::anthropic_priced`]); `None` when none of
+    /// them reported in the span.
+    pub fn priced_cost_between(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        filter: Option<&SessionKey>,
+    ) -> Option<f64> {
+        let mut cost = None;
+        // Reports come in runs of one session: look each run's session up once.
+        let mut last: Option<(&SessionKey, bool)> = None;
+        for p in &self.usage_series {
+            if p.ts_ms < from_ms || p.ts_ms > to_ms || filter.is_some_and(|f| *f != p.session) {
+                continue;
+            }
+            let priced = match last {
+                Some((k, priced)) if *k == p.session => priced,
+                _ => self.anthropic_priced(&p.session),
+            };
+            last = Some((&p.session, priced));
+            if priced {
+                *cost.get_or_insert(0.0) += p.cost_usd;
+            }
+        }
+        cost
+    }
+
     /// Usage reported with timestamps in `[from_ms, to_ms]`, for one session or all.
     pub fn usage_between(
         &self,
@@ -1096,7 +1193,7 @@ impl Model {
         // nothing runs for a while.
         // A request left unanswered for SPIN_LIMIT_MS probably lost its end: it does not hold the
         // turn open (the scan only runs once all else says settled).
-        let settled = s.origin != Origin::ClaudeCode
+        let settled = !s.hook_agent().is_some_and(Provider::ends_turns)
             && idle_for >= IMPLICIT_SETTLE_MS
             && turn.is_some_and(|t| t.implicit && t.end_ms.is_none())
             && (s.open_tools == 0 || !self.has_running_tool(&s.key, now_ms));
@@ -1187,6 +1284,7 @@ impl Model {
             source: self.log_id,
             pending_diffs: HashMap::new(),
         });
+        m.remembered_agents = self.known_agents();
         let end = self.events.partition_point(|e| e.seq <= seq);
         for e in self.events.range(..end) {
             m.push_with_seq(e.clone());
@@ -1269,8 +1367,29 @@ impl Model {
     /// Drops all events and derived state. Sequence numbers keep increasing.
     pub fn clear(&mut self) {
         let next_seq = self.next_seq;
+        // The normaliser announced these sessions already: their next events come without a
+        // `SessionStart`, and they keep their agent all the same.
+        let agents = self.known_agents();
         *self = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         self.next_seq = next_seq;
+        self.remembered_agents = agents;
+    }
+
+    /// The agents of the hook sessions known (see [`Model::remembered_agents`]): those of the
+    /// sessions, then those remembered, at most [`MAX_SESSIONS`].
+    fn known_agents(&self) -> HashMap<SessionKey, (Provider, Option<String>)> {
+        let mut out: HashMap<SessionKey, (Provider, Option<String>)> = self
+            .sessions
+            .values()
+            .filter_map(|s| Some((s.key.clone(), (s.provider?, s.backend.clone()))))
+            .collect();
+        for (k, v) in &self.remembered_agents {
+            if out.len() >= MAX_SESSIONS {
+                break;
+            }
+            out.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        out
     }
 
     /// Clears derived state but keeps the event log (the `Reset` event).
@@ -1331,9 +1450,15 @@ impl Model {
                 cwd,
                 label,
                 transcript_path,
+                provider,
+                backend,
             } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.label.clone_from(label);
+                    if provider.is_some() {
+                        s.provider = *provider;
+                        s.backend.clone_from(backend);
+                    }
                     if cwd.is_some() {
                         s.cwd.clone_from(cwd);
                     }
@@ -1403,7 +1528,7 @@ impl Model {
                         s.open_tools = s.open_tools.saturating_add(1);
                     }
                 }
-                if matches!(tool.as_str(), "Bash" | "PowerShell")
+                if ToolKind::of(tool) == ToolKind::Shell
                     && let Some(t) = self.turn_mut(&ev.session)
                 {
                     t.last_bash = Some(summary.clone());
@@ -1416,6 +1541,7 @@ impl Model {
                         .find(|t| t.id == *id && t.session == ev.session)
                 {
                     t.tool.clone_from(tool);
+                    t.kind = ToolKind::of(tool);
                     t.summary = summary;
                     t.input = truncate_value(input, MAX_TOOL_INPUT_BYTES);
                     t.target_key = file_tool_target(tool, input);
@@ -1441,6 +1567,7 @@ impl Model {
                 self.tool_calls.push_back(ToolCall {
                     id: id.clone(),
                     tool: tool.clone(),
+                    kind: ToolKind::of(tool),
                     summary,
                     input: truncate_value(input, MAX_TOOL_INPUT_BYTES),
                     session: ev.session.clone(),
@@ -2075,6 +2202,17 @@ impl Model {
             Origin::Telemetry => "telemetry",
             Origin::Demo => "demo",
         };
+        let (provider, backend) = match self.remembered_agents.get(&ev.session) {
+            Some((p, b)) => (Some(*p), b.clone()),
+            None => (
+                (ev.origin == Origin::ClaudeCode).then_some(Provider::ClaudeCode),
+                None,
+            ),
+        };
+        let label = match provider {
+            Some(p) if ev.origin == Origin::ClaudeCode => p.name(),
+            _ => label,
+        };
         self.sessions.insert(
             ev.session.clone(),
             Session {
@@ -2094,6 +2232,8 @@ impl Model {
                 shell_commands: 0,
                 transcript_path: None,
                 title: None,
+                provider,
+                backend,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -2168,6 +2308,7 @@ impl Model {
                 self.tool_calls.push_back(ToolCall {
                     id: id.to_string(),
                     tool: tool.to_string(),
+                    kind: ToolKind::of(tool),
                     summary: String::new(),
                     input: Value::Null,
                     session: ev.session.clone(),
@@ -2749,7 +2890,7 @@ struct ToolEndArgs<'a> {
 /// [`file_key`] of the file a file tool call (`Edit`, `MultiEdit`, `Write`) targets, from its
 /// full `file_path` input (at most [`MAX_TARGET_PATH_BYTES`]).
 fn file_tool_target(tool: &str, input: &Value) -> Option<String> {
-    if !matches!(tool, "Edit" | "MultiEdit" | "Write") {
+    if !ToolKind::of(tool).changes_files() {
         return None;
     }
     let path = input.get("file_path").and_then(Value::as_str)?;
@@ -2898,7 +3039,14 @@ fn event_weight(ev: &Event) -> usize {
             cwd,
             label,
             transcript_path,
-        } => opt_len(cwd.as_ref()) + label.len() + opt_len(transcript_path.as_ref()),
+            backend,
+            ..
+        } => {
+            opt_len(cwd.as_ref())
+                + label.len()
+                + opt_len(transcript_path.as_ref())
+                + opt_len(backend.as_ref())
+        }
         EventKind::SessionEnd { reason } => opt_len(reason.as_ref()),
         EventKind::UserPrompt { text } => text.len(),
         EventKind::AssistantText {
@@ -3323,6 +3471,164 @@ mod tests {
         Event::new(ts, Origin::ClaudeCode, SessionKey::new(session), kind)
     }
 
+    #[test]
+    fn sessions_know_their_agent_and_backend() {
+        let mut m = Model::new(100);
+        // A hook session that never said: Claude Code.
+        m.push(ev(1, "a", EventKind::UserPrompt { text: "hi".into() }));
+        let a = &m.sessions()[&SessionKey::new("a")];
+        assert_eq!(
+            (a.provider, a.hook_agent()),
+            (Some(Provider::ClaudeCode), Some(Provider::ClaudeCode))
+        );
+        assert!(a.anthropic_priced());
+        m.push(ev(
+            2,
+            "b",
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Codex".into(),
+                transcript_path: None,
+                provider: Some(Provider::Codex),
+                backend: Some("DeepSeek".into()),
+            },
+        ));
+        let b = &m.sessions()[&SessionKey::new("b")];
+        assert_eq!(b.provider, Some(Provider::Codex));
+        assert_eq!(b.backend.as_deref(), Some("DeepSeek"));
+        assert_eq!(b.hook_agent(), Some(Provider::Codex));
+        assert!(!b.anthropic_priced());
+        // MCP clients and the demo have no agent of their own.
+        m.push(Event::new(
+            3,
+            Origin::McpClient,
+            SessionKey::new("mcp:1"),
+            EventKind::UserPrompt { text: "x".into() },
+        ));
+        let c = &m.sessions()[&SessionKey::new("mcp:1")];
+        assert_eq!((c.provider, c.hook_agent()), (None, None));
+        assert!(c.anthropic_priced());
+    }
+
+    #[test]
+    fn sessions_keep_their_agent_through_a_clear_and_into_shards() {
+        let start = |provider, backend: Option<&str>| EventKind::SessionStart {
+            cwd: None,
+            label: "Codex".into(),
+            transcript_path: None,
+            provider: Some(provider),
+            backend: backend.map(str::to_string),
+        };
+        let prompt = || EventKind::UserPrompt { text: "hi".into() };
+        let key = SessionKey::new("x");
+        let mut m = Model::new(100);
+        m.push(ev(1, "x", start(Provider::Codex, Some("DeepSeek"))));
+        m.push(ev(2, "plain", prompt()));
+        assert!(!m.anthropic_priced(&key));
+        // The normaliser announced the session before the clear: its next event comes alone.
+        m.clear();
+        assert_eq!(
+            m.session_agent(&key),
+            Some((Provider::Codex, Some("DeepSeek")))
+        );
+        m.push(ev(3, "x", prompt()));
+        let x = &m.sessions()[&key];
+        assert_eq!(
+            (x.provider, x.backend.as_deref(), x.label.as_str()),
+            (Some(Provider::Codex), Some("DeepSeek"), "Codex")
+        );
+        assert!(!m.anthropic_priced(&key));
+        // And through a second clear, before it came back.
+        m.clear();
+        m.clear();
+        m.push(ev(4, "x", prompt()));
+        assert!(!m.anthropic_priced(&key));
+        assert_eq!(
+            m.sessions()[&SessionKey::new("x")].provider,
+            Some(Provider::Codex)
+        );
+
+        // A shard whose history says Claude Code on Anthropic takes the live model's agent;
+        // a later SessionStart that names one still wins.
+        let mut shard = Model::new(100);
+        shard.push(ev(1, "x", start(Provider::ClaudeCode, None)));
+        shard.adopt_agent(&m, &key);
+        assert!(!shard.anthropic_priced(&key));
+        shard.push(ev(5, "x", start(Provider::ClaudeCode, None)));
+        assert!(shard.anthropic_priced(&key));
+        // A shard with no event of the chat yet gets it on its first.
+        let mut empty = Model::new(100);
+        empty.adopt_agent(&m, &key);
+        empty.push(ev(6, "x", prompt()));
+        assert_eq!(empty.sessions()[&key].provider, Some(Provider::Codex));
+        // Unknown sessions and non-agent ones change nothing.
+        empty.adopt_agent(&m, &SessionKey::new("nobody"));
+        assert_eq!(empty.session_agent(&SessionKey::new("nobody")), None);
+    }
+
+    #[test]
+    fn priced_cost_leaves_out_chats_on_another_backend() {
+        let usage = |cost_usd| EventKind::Usage {
+            model: None,
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cost_usd,
+        };
+        let mut m = Model::new(100);
+        m.push(ev(
+            1,
+            "ds",
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Claude Code".into(),
+                transcript_path: None,
+                provider: Some(Provider::ClaudeCode),
+                backend: Some("DeepSeek".into()),
+            },
+        ));
+        m.push(ev(2, "a", usage(0.25)));
+        m.push(ev(3, "ds", usage(2.0)));
+        m.push(ev(4, "ds", usage(1.0)));
+        let all = m.priced_cost_between(0, u64::MAX, None).unwrap();
+        assert!((all - 0.25).abs() < 1e-9);
+        let ds = SessionKey::new("ds");
+        assert_eq!(m.priced_cost_between(0, u64::MAX, Some(&ds)), None);
+        assert_eq!(m.priced_cost_between(3, 4, None), None);
+        let a = m.priced_cost_between(0, 2, Some(&SessionKey::new("a")));
+        assert!(a.is_some_and(|c| (c - 0.25).abs() < 1e-9));
+    }
+
+    #[test]
+    fn tool_calls_get_their_kind_once() {
+        let mut m = Model::new(100);
+        for (i, tool) in ["Bash", "Edit", "mcp__github__x", "Frobnicate"]
+            .iter()
+            .enumerate()
+        {
+            m.push(ev(
+                10 + i as u64,
+                "s",
+                EventKind::ToolStart {
+                    id: format!("t{i}"),
+                    tool: (*tool).into(),
+                    summary: String::new(),
+                    input: json!({}),
+                },
+            ));
+        }
+        let kinds: Vec<ToolKind> = m.tool_calls().iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ToolKind::Shell,
+                ToolKind::Edit,
+                ToolKind::Mcp,
+                ToolKind::Other
+            ]
+        );
+    }
+
     fn write(path: &str, content: &str) -> EventKind {
         EventKind::FileWrite {
             path: path.into(),
@@ -3403,6 +3709,8 @@ mod tests {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
                 transcript_path: Some("/home/u/.claude/projects/w/s.jsonl".into()),
+                provider: None,
+                backend: None,
             },
         ));
         // A later SessionStart without a path keeps the known one.
@@ -3413,6 +3721,8 @@ mod tests {
                 cwd: None,
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         let key = SessionKey::new("s");
@@ -3444,6 +3754,8 @@ mod tests {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         m.push(ev(
@@ -3838,6 +4150,8 @@ mod tests {
                     cwd: Some("/w".into()),
                     label: "Claude Code".into(),
                     transcript_path: None,
+                    provider: None,
+                    backend: None,
                 },
             ),
             ev(
@@ -4461,6 +4775,8 @@ mod tests {
                 cwd: None,
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         assert_eq!(m.sessions()[&key("s")].state, RunState::Idle);
