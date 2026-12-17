@@ -112,6 +112,7 @@ fn chips_keep_their_order_and_move_by_drag() {
     let saved: Vec<&str> = h
         .state()
         .test_ui_state()
+        .state()
         .strip
         .order
         .iter()

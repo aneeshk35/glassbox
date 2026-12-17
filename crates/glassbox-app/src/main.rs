@@ -18,6 +18,7 @@ mod chats_ui;
 mod chrome;
 mod code_panel;
 mod config;
+mod dock_ui;
 mod glance;
 mod header;
 mod hlcache;
@@ -31,6 +32,7 @@ mod onboarding;
 mod otel;
 mod overview;
 mod panels;
+mod place;
 mod plan;
 mod popout;
 mod preview;
@@ -115,7 +117,19 @@ fn main() -> ExitCode {
         log::error!("{e}");
     }
 
-    let options = native_options(quality, pinned, hud, use_gl);
+    let mut options = native_options(quality, pinned, hud, use_gl);
+    // The window opens at the size it had (placed on a monitor on its first frame, see
+    // `place`), with `layout.restore_last`.
+    if settings.restore_layout
+        && !hud
+        && let Some(w) = crate::ui_state::load(&glassbox_core::paths::app_state_file())
+            .windows
+            .main
+    {
+        options.viewport = options
+            .viewport
+            .with_inner_size(egui::vec2(w.size_pt[0], w.size_pt[1]).max(app::MIN_INNER_SIZE));
+    }
     let start = StartOptions {
         settings,
         settings_path,

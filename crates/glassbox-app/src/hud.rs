@@ -97,7 +97,7 @@ const ROW_MAX_H: f32 = 26.0;
 /// Width of the capsule's drag grip.
 const GRIP_W: f32 = 18.0;
 /// Most recent tool calls searched for the shown session's rows.
-const ROW_SEARCH: usize = 400;
+pub(crate) const ROW_SEARCH: usize = 400;
 
 /// The tier for a window `w`×`h` points large. `prev` is the tier shown last: near a threshold it
 /// is kept (see [`TIER_HYSTERESIS`]). HUD mode always shows the capsule (or, `hud_expanded`, the

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod chips;
+mod layout;
 mod light;
 
 /// One window shape to render: `w`×`h` physical pixels at `ppp` pixels per point.
