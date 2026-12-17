@@ -350,3 +350,77 @@ fn glassbox_off_with_no_app_takes_the_chat_off_the_saved_list() {
     assert!(!left.contains("chat-off"), "the chat turned off is gone");
     assert!(left.contains("chat-kept"));
 }
+
+#[test]
+fn codex_events_are_stamped_and_its_command_is_blocked() {
+    sink();
+    // An ordinary Codex event: stamped with its agent, nothing on stdout.
+    let payload = json!({
+        "session_id": "codex-1",
+        "transcript_path": "/c/rollout.jsonl",
+        "cwd": "/w",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"},
+        "tool_use_id": "call_1"
+    });
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (pid, out, _) = run_hook(raw, &[], &["--client", "codex"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload["glassbox_provider"], "codex");
+    assert_eq!(got[0].payload["tool_use_id"], "call_1");
+
+    // `$glassbox on` reaches the app and is blocked with a reason Codex shows.
+    let payload = json!({
+        "session_id": "codex-2",
+        "cwd": "/w",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "$glassbox on"
+    });
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (pid, out, _) = run_hook(raw, &[], &["--client=codex"]);
+    assert_eq!(out.status.code(), Some(0));
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
+    assert_eq!(
+        reply,
+        json!({"decision": "block", "reason": "GlassBox: watching this chat"})
+    );
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload["prompt"], "$glassbox on");
+
+    // No app (and launching off): still blocked, never a model call, and fast.
+    let payload = json!({
+        "session_id": "codex-3",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "$glassbox off"
+    });
+    let nowhere = unique_endpoint("hook-codex-no-app");
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (_, out, took) = run_hook(
+        raw,
+        &[
+            (ENV_SOCKET, nowhere.as_str()),
+            ("GLASSBOX_HOOK_TIMEOUT_MS", "100"),
+            (glassbox_core::paths::ENV_DATA_DIR, &std::env::temp_dir().join(nowhere.as_str()).to_string_lossy()),
+        ],
+        &["--client", "codex"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
+    assert_eq!(reply["reason"], "GlassBox: stopped watching this chat");
+    assert!(took < Duration::from_secs(30), "hung: {took:?}");
+
+    // Claude Code's hook (no `--client`) never writes stdout, even for a Codex-looking prompt.
+    let raw = serde_json::to_vec(&json!({
+        "session_id": "claude-1",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "$glassbox on"
+    }))
+    .expect("encode");
+    let (_, out, _) = run_hook(raw, &[], &[]);
+    assert!(out.stdout.is_empty());
+}
