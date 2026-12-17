@@ -5,7 +5,8 @@
 //! "live/now", a distinct hue per panel and state colours that are always paired with a shape;
 //! and a light twin with the same hues. The colour tokens read the current palette at runtime:
 //! it follows the OS light/dark setting (or a fixed [`Mode`]) and the user's [`Overrides`].
-//! Every text token reaches WCAG AA (4.5:1) on every surface in every palette (see the tests).
+//! Every text token reaches WCAG AA (4.5:1) on every surface, and on its own chip tint over every
+//! surface, in every palette (see the tests).
 //!
 //! Type: the system UI font (Segoe UI Variable, SF, Inter/Cantarell/Noto) in three weights and
 //! the system monospace font, read once at startup; egui's bundled fonts are the fallback.
@@ -68,7 +69,8 @@ pub struct Palette {
     pub text_strong: Color32,
     /// Secondary text.
     pub dim: Color32,
-    /// Tertiary text (captions, meta, inactive tabs). Still AA on every surface.
+    /// Tertiary text (captions, meta, inactive tabs). Still AA on every surface, but not on a
+    /// chip fill (chips use DIM or a hue).
     pub faint: Color32,
     /// Decoration only (strokes, grids, idle dots, inactive glyphs). Never text.
     pub faint_decor: Color32,
@@ -202,15 +204,15 @@ pub static DARK: Palette = Palette {
     highlight_top: Color32::from_rgba_premultiplied(10, 10, 10, 10),
     text: rgb(0xe7eaf0),
     text_strong: Color32::WHITE,
-    dim: rgb(0x98a1ae),
-    faint: rgb(0x868e9b),
+    dim: rgb(0x9ea7b3),
+    faint: rgb(0x8d95a1),
     faint_decor: rgb(0x676f7c),
     accent: rgb(0xff8f40),
     ok: rgb(0x3fcf8e),
-    err: rgb(0xff6b8b),
+    err: rgb(0xff7895),
     warn: rgb(0xe8c547),
     info: rgb(0x5caaff),
-    agent: rgb(0xa78bfa),
+    agent: rgb(0xb097fa),
     scene: rgb(0x2dd4bf),
     file: rgb(0xd4a373),
     state_working: Color32::PLACEHOLDER,
@@ -258,14 +260,14 @@ pub static LIGHT: Palette = Palette {
     dim: rgb(0x4a525f),
     faint: rgb(0x5c6471),
     faint_decor: rgb(0xa2a9b4),
-    accent: rgb(0xb44d00),
-    ok: rgb(0x137a4b),
-    err: rgb(0xc4234f),
-    warn: rgb(0x856400),
-    info: rgb(0x1f66c2),
-    agent: rgb(0x6a46d0),
-    scene: rgb(0x0b7468),
-    file: rgb(0x8a5a26),
+    accent: rgb(0x9c3f00),
+    ok: rgb(0x116a41),
+    err: rgb(0xae1f46),
+    warn: rgb(0x765800),
+    info: rgb(0x1c5bad),
+    agent: rgb(0x6542c6),
+    scene: rgb(0x0a685e),
+    file: rgb(0x7f5323),
     state_working: Color32::PLACEHOLDER,
     state_needs: Color32::PLACEHOLDER,
     state_done: Color32::PLACEHOLDER,
@@ -374,7 +376,8 @@ pub const HIGHLIGHT_TOP: Token = Token(|p| &p.highlight_top);
 pub const TEXT: Token = Token(|p| &p.text);
 /// Secondary text.
 pub const DIM: Token = Token(|p| &p.dim);
-/// Tertiary text (captions, meta, inactive tabs). Still AA on every surface.
+/// Tertiary text (captions, meta, inactive tabs). Still AA on every surface, but not on a chip
+/// fill (chips use [`DIM`] or a hue).
 pub const FAINT: Token = Token(|p| &p.faint);
 /// Decoration only (strokes, grids, idle dots, inactive glyphs). Never use it for text.
 pub const FAINT_DECOR: Token = Token(|p| &p.faint_decor);
@@ -661,12 +664,19 @@ const COMMENT_MIN: f32 = 2.8;
 
 impl Palette {
     /// The surfaces text is drawn on.
-    fn text_surfaces(&self) -> [Color32; 4] {
-        [self.bg, self.panel, self.surface_2, self.well]
+    fn text_surfaces(&self) -> [Color32; 5] {
+        [
+            self.bg,
+            self.panel,
+            self.surface_2,
+            self.surface_3,
+            self.well,
+        ]
     }
 
     /// This palette with `o` applied. Every text colour (including the overrides) still reaches
-    /// AA on every surface: one that would not is moved toward the text colour until it does.
+    /// AA on every surface, and on its own chip fill over every surface (FAINT never sits on a
+    /// chip): one that would not is moved toward the text colour until it does.
     pub fn with_overrides(&self, o: &Overrides) -> Palette {
         let mut p = *self;
         if let Some(tint) = o.background_tint {
@@ -688,9 +698,9 @@ impl Palette {
         }
         let surfaces = p.text_surfaces();
         let toward = p.text;
+        p.faint = readable(p.faint, toward, &surfaces, false, AA);
         for c in [
             &mut p.dim,
-            &mut p.faint,
             &mut p.accent,
             &mut p.ok,
             &mut p.err,
@@ -705,7 +715,7 @@ impl Palette {
             &mut p.state_error,
             &mut p.state_quiet,
         ] {
-            *c = readable(*c, toward, &surfaces, AA);
+            *c = readable(*c, toward, &surfaces, true, AA);
         }
         p.state_quiet = p.state_needs;
         let code = [p.panel, p.surface_2];
@@ -722,9 +732,9 @@ impl Palette {
             &mut s.attribute,
             &mut s.macro_,
         ] {
-            *c = readable(*c, toward, &code, AA);
+            *c = readable(*c, toward, &code, false, AA);
         }
-        s.comment = readable(s.comment, toward, &code, COMMENT_MIN);
+        s.comment = readable(s.comment, toward, &code, false, COMMENT_MIN);
         p
     }
 
@@ -782,9 +792,13 @@ impl Palette {
 }
 
 /// `c`, moved toward `toward` (the palette's text colour) just far enough to reach `min`
-/// contrast on every surface in `surfaces`.
-fn readable(c: Color32, toward: Color32, surfaces: &[Color32], min: f32) -> Color32 {
-    let ok = |c: Color32| surfaces.iter().all(|s| contrast_ratio(c, *s) >= min);
+/// contrast on every surface in `surfaces` and, with `chips`, on its own chip fill over each.
+fn readable(c: Color32, toward: Color32, surfaces: &[Color32], chips: bool, min: f32) -> Color32 {
+    let ok = |c: Color32| {
+        surfaces.iter().all(|s| {
+            contrast_ratio(c, *s) >= min && (!chips || contrast_ratio(c, chip_fill(c, *s)) >= min)
+        })
+    };
     if ok(c) {
         return c;
     }
@@ -792,6 +806,12 @@ fn readable(c: Color32, toward: Color32, surfaces: &[Color32], min: f32) -> Colo
         .map(|i: u8| lerp_color(c, toward, 0.05 * f32::from(i)))
         .find(|c| ok(*c))
         .unwrap_or(toward)
+}
+
+/// What a chip of text colour `c` looks like over `surface`: its [`TINT_CHIP`] tint blended
+/// onto the surface (the chip's text is drawn on this).
+fn chip_fill(c: Color32, surface: Color32) -> Color32 {
+    lerp_color(surface, c, TINT_CHIP)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1925,12 +1945,19 @@ mod tests {
                 ("BG", p.bg),
                 ("PANEL", p.panel),
                 ("SURFACE_2", p.surface_2),
+                ("SURFACE_3", p.surface_3),
                 ("WELL", p.well),
             ];
             for (name, fg) in text_colors(&p) {
                 for (surface, bg) in surfaces {
                     let r = contrast_ratio(fg, bg);
                     assert!(r >= 4.5, "{pal}: {name} on {surface}: {r:.2}:1");
+                    // Chips: the text colour on its own tint over the surface (FAINT is never
+                    // a chip's text).
+                    if name != "FAINT" {
+                        let r = contrast_ratio(fg, over(fg, TINT_CHIP, bg));
+                        assert!(r >= 4.5, "{pal}: {name} chip on {surface}: {r:.2}:1");
+                    }
                 }
             }
             // Text on the accent and error fills (buttons) uses the background colour.
@@ -2163,9 +2190,9 @@ mod tests {
     /// colours that would be unreadable are adjusted; setting the same again builds nothing.
     #[test]
     fn overrides_reach_both_palettes() {
-        let accent = Color32::from_rgb(0xe8, 0x83, 0x3a);
+        let accent = Color32::from_rgb(0xf0, 0x94, 0x45);
         let tint = Color32::from_rgb(0x0e, 0x11, 0x16);
-        let done = Color32::from_rgb(0x3d, 0xba, 0x7a);
+        let done = Color32::from_rgb(0x45, 0xc7, 0x85);
         let o = Overrides {
             accent: Some(accent),
             background_tint: Some(tint),
@@ -2189,7 +2216,7 @@ mod tests {
         assert!(relative_luminance(light.bg) > 0.6);
         assert!(light.bg.b() >= light.bg.r(), "a cool tint stays cool");
         // A state colour of its own wins over the accent.
-        let working = Color32::from_rgb(0x40, 0x90, 0xff);
+        let working = Color32::from_rgb(0x6a, 0xb4, 0xff);
         let p = DARK.with_overrides(&Overrides {
             accent: Some(accent),
             working: Some(working),

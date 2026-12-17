@@ -1399,7 +1399,7 @@ fn exit_row(
         panels::BlockResult::Ok => ("exit 0".to_owned(), *theme::OK),
         panels::BlockResult::Failed(text) if interrupted => (text, *theme::WARN),
         panels::BlockResult::Failed(text) => (text, *theme::ERR),
-        panels::BlockResult::Lost => ("no result".to_owned(), *theme::FAINT),
+        panels::BlockResult::Lost => ("no result".to_owned(), *theme::DIM),
     };
     let chip = theme::chip(
         &p,
