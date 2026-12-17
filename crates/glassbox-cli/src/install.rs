@@ -153,9 +153,9 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
             println!("  - hooks: skipped (--no-hooks)");
             println!("  - /glassbox command: skipped (--no-hooks; it needs the hooks)");
         } else {
-            if let Err(e) = install_skill_report(opts.dry_run) {
-                failures.push(format!("Claude Code /glassbox command: {e:#}"));
-            }
+            // The /glassbox command only works through the hooks, so it is written only once
+            // they are (or, in a dry run, would be).
+            let mut hooks_ok = false;
             match binary(&bin_dir, bins::HOOK, opts.dry_run) {
                 Err(e) => failures.push(format!("Claude Code hooks: {e}")),
                 Ok(hook) => match glassbox_core::paths::claude_code_settings_file() {
@@ -168,6 +168,7 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                             hooks::install_hooks(v, &hook, opts.stream_text)
                         }) {
                             Ok((outcome, _)) => {
+                                hooks_ok = true;
                                 report_edit(
                                     &format!("{} hooks", hooks::wanted_count(opts.stream_text)),
                                     &settings,
@@ -186,6 +187,11 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                         }
                     }
                 },
+            }
+            if !hooks_ok {
+                println!("  - /glassbox command: skipped (it needs the hooks)");
+            } else if let Err(e) = install_skill_report(opts.dry_run) {
+                failures.push(format!("Claude Code /glassbox command: {e:#}"));
             }
         }
     }

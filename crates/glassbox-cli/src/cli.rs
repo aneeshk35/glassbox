@@ -184,8 +184,8 @@ pub struct ChatArgs {
     /// `on` shows the chat, `off` stops showing it.
     #[arg(value_enum)]
     pub state: OnOff,
-    /// The chat's Claude Code session id (default: the most recent Claude Code chat the app has
-    /// seen).
+    /// The chat's Claude Code session id (default: for `on`, the most recently active Claude Code
+    /// chat; for `off`, the most recently active chat GlassBox shows).
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
     /// Do not start the app if it is not running (fail instead).
@@ -272,9 +272,10 @@ fn chat_control(a: &ChatArgs) -> Result<glassbox_core::protocol::ControlPayload>
 
 fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
     let cmd = chat_control(a)?;
-    let which = match &a.session {
-        Some(s) => format!("chat {}", s.trim()),
-        None => "the most recent Claude Code chat".to_string(),
+    let which = match (&a.session, a.state) {
+        (Some(s), _) => format!("chat {}", s.trim()),
+        (None, OnOff::On) => "the most recently active Claude Code chat".to_string(),
+        (None, OnOff::Off) => "the most recently active chat it was showing".to_string(),
     };
     if a.state == OnOff::Off && !glassbox_core::ipc::is_app_running() {
         println!("GlassBox is not running; nothing to stop showing.");
@@ -288,6 +289,8 @@ fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
         OnOff::On => println!("GlassBox is now showing {which}."),
         OnOff::Off => println!("GlassBox stopped showing {which}."),
     }
+    // An app older than this CLI ignores the request without a word (see ControlPayload).
+    println!("If nothing changes, update the GlassBox app.");
     Ok(())
 }
 

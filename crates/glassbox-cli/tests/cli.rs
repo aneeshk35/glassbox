@@ -745,6 +745,17 @@ fn glassbox_skill_is_installed_reported_and_removed() {
         .join("SKILL.md");
     sb.run_ok(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
     assert!(!skill.exists());
+
+    // Nor does a failed hooks install (no glassbox-hook next to the CLI).
+    fs::remove_file(sb.bin.join(exe("glassbox-hook"))).unwrap();
+    let o = sb.run(&["install", "--code", "--bin-dir", &sb.bin_arg()]);
+    assert!(!o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("/glassbox command: skipped (it needs the hooks)"),
+        "{out}"
+    );
+    assert!(!skill.exists());
 }
 
 #[test]
@@ -788,8 +799,15 @@ fn chat_sends_a_watch_request() {
     });
     let out = sb.run_ok(&["chat", "on", "--session", "chat-42", "--no-launch"]);
     assert!(out.contains("now showing chat chat-42"), "{out}");
+    assert!(
+        out.contains("If nothing changes, update the GlassBox app."),
+        "{out}"
+    );
     let out = sb.run_ok(&["chat", "off", "--no-launch"]);
-    assert!(out.contains("stopped showing the most recent"), "{out}");
+    assert!(
+        out.contains("stopped showing the most recently active chat it was showing"),
+        "{out}"
+    );
     let mut got = Vec::new();
     while let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) {
         let env = glassbox_core::protocol::Envelope::decode_line(line.as_bytes()).unwrap();

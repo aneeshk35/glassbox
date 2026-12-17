@@ -82,9 +82,9 @@ pub struct McpToolPayload {
 ///
 /// Compatibility: the kind is the `cmd` tag. A receiver that does not know a kind fails to
 /// decode the payload and ignores the envelope (the app logs it at debug level, the normaliser
-/// produces nothing), so a new kind never breaks an older app; producers that need the new
-/// behaviour must say so when it does not happen (`glassbox chat` cannot tell, and says to update
-/// the app if nothing changes).
+/// produces nothing), so a new kind never breaks an older app. A producer cannot tell that it was
+/// ignored, so one that needs the new behaviour says what to do if nothing happens (`glassbox
+/// chat` says to update the app).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlPayload {
@@ -97,8 +97,9 @@ pub enum ControlPayload {
     /// Turn showing a Claude Code chat on or off (`glassbox chat on|off`), like typing
     /// `/glassbox on|off` in it.
     Watch {
-        /// The chat's Claude Code session id. `None`: the most recent Claude Code chat the app
-        /// has seen.
+        /// The chat's Claude Code session id. `None`: for `on`, the most recently active Claude
+        /// Code chat the app has seen, shown or not; for `off`, the most recently active chat it
+        /// shows. [`crate::watch::watch_target`] resolves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
         /// `true` to show the chat, `false` to stop showing it.

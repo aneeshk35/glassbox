@@ -334,10 +334,11 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   event. It never starts the app for any other event or for `off`; for every other event the
   hook does one string comparison more than before. Set `GLASSBOX_HOOK_NO_LAUNCH=1` in the
   environment Claude Code runs hooks with to turn this off.
-- **From a terminal.** `glassbox chat on` shows the most recent Claude Code chat the app has seen,
-  and `glassbox chat on --session <id>` a specific one; `glassbox chat off [--session <id>]` stops
-  showing it. `chat on` starts the app if needed (`--no-launch` to fail instead). An app older
-  than this CLI ignores the request.
+- **From a terminal.** `glassbox chat on` shows the most recently active Claude Code chat, and
+  `glassbox chat on --session <id>` a specific one. `glassbox chat off` stops showing the most
+  recently active chat GlassBox shows (or the one given with `--session <id>`). `chat on` starts
+  the app if needed (`--no-launch` to fail instead). An app older than this CLI ignores the
+  request; if nothing changes, update the app.
 - **What is always shown.** Only Claude Code hook sessions wait for `/glassbox on`. GlassBox's
   own MCP tools (Claude Desktop), wrapped MCP servers, the usage meter, `glassbox demo` and
   `glassbox replay` are shown as before. The **chats** setting switches between *Only chats

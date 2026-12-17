@@ -18,9 +18,9 @@ All notable changes to GlassBox are documented here. The format follows
 - **`glassbox-hook` starts the app on `/glassbox on`** when it is not running (the sibling
   `glassbox-app`, detached), waits up to 3 s and then sends the event. No other event starts
   anything or costs more than a string comparison. `GLASSBOX_HOOK_NO_LAUNCH=1` turns it off.
-- **`glassbox chat on|off [--session ID]`**: the same from a terminal (without `--session`, the
-  most recent Claude Code chat the app has seen). It sends the new `watch` control message; an
-  older app ignores it.
+- **`glassbox chat on|off [--session ID]`**: the same from a terminal (without `--session`, `on`
+  takes the most recently active Claude Code chat and `off` the most recently active chat shown).
+  It sends the new `watch` control message; an older app ignores it.
 - **`glassbox demo --scenario chats`** (also part of `all`): three Claude Code chats, each turned
   on with `/glassbox on`, working at once; one waits on a permission prompt, one searches the web.
 - Core pieces for showing several chats (`glassbox-core`): `chat_cmd` (recognises the command

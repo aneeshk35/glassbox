@@ -66,7 +66,9 @@
 //! at once:
 //!
 //! * One line, at most [`ReplayOptions::max_line_bytes`] (default: the wire's
-//!   [`MAX_FRAME_BYTES`]). A longer line is never held whole: its first bytes are kept to recover
+//!   [`MAX_FRAME_BYTES`]; [`MAX_BACKFILL_LINE_BYTES`] for [`backfill`]), plus one line read ahead
+//!   per merged subagent file, at most [`MAX_SUBAGENT_AHEAD_BYTES`] together
+//!   ([`subagent_line_cap`]). A longer line is never held whole: its first bytes are kept to recover
 //!   the tool call ids it opens or closes, and the rest is read and discarded. Its salvage opens
 //!   at most [`MAX_SALVAGED_CALLS`] calls, and only calls whose id and name it can pair and whose
 //!   id was not seen before.
@@ -175,8 +177,12 @@ pub const MAX_SALVAGED_CALLS: usize = 1024;
 pub const MAX_SUBAGENT_FILES: usize = 32;
 
 /// Longest line of a subagent transcript held while it waits to be merged; longer lines are
-/// salvaged like oversized ones. Each merged file holds one line ahead, so this bounds them all.
+/// salvaged like oversized ones.
 pub const MAX_SUBAGENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most bytes the merged subagent files hold ahead together: each file holds one line ahead, so
+/// with many files each line is capped at this share of it (see [`subagent_line_cap`]).
+pub const MAX_SUBAGENT_AHEAD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Largest `agent-<id>.meta.json` read for the subagent's type.
 const MAX_META_BYTES: u64 = 64 * 1024;
@@ -187,11 +193,19 @@ pub const MAX_TITLE_CHARS: usize = 200;
 /// Events [`backfill`] keeps by default (the newest).
 pub const DEFAULT_BACKFILL_EVENTS: usize = 1500;
 
-/// Most payload bytes [`backfill`] keeps in all; the oldest events go first beyond it.
-pub const MAX_BACKFILL_BYTES: usize = 64 * 1024 * 1024;
+/// Most payload bytes [`backfill`] keeps in all (about one chat's share of the app's memory); the
+/// oldest events go first beyond it.
+pub const MAX_BACKFILL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Largest single payload [`backfill`] keeps as is; larger ones are summarised.
-pub const MAX_BACKFILL_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BACKFILL_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// Longest line of the session's own transcript [`backfill`] reads whole; longer ones are
+/// salvaged (their calls still open and close, their contents are summarised).
+pub const MAX_BACKFILL_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most bytes of tool inputs [`backfill`] keeps for calls waiting for their result.
+pub const MAX_BACKFILL_PENDING_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A live prompt within this many ms of the same prompt in a backfill is the same prompt.
 pub const BACKFILL_PROMPT_WINDOW_MS: u64 = 60_000;
@@ -523,6 +537,9 @@ pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfil
     let mut opts = ReplayOptions::new(transcript_path.to_string_lossy());
     opts.close_at_end = false;
     opts.max_payload_bytes = MAX_BACKFILL_PAYLOAD_BYTES;
+    // It runs in the app, next to the live chats: keep its transient buffers small too.
+    opts.max_line_bytes = MAX_BACKFILL_LINE_BYTES;
+    opts.max_pending_input_bytes = MAX_BACKFILL_PENDING_INPUT_BYTES;
     // Pauses do not matter here.
     opts.max_gap = Duration::ZERO;
     let mut replay = open_file(transcript_path, &opts)?;
@@ -748,17 +765,12 @@ impl MergeSource {
         }
     }
 
-    /// Reads the next line ahead if there is none yet. A subagent file's read error ends that
-    /// file; the session's own is returned.
+    /// Reads the next line ahead (at most `cap` bytes of it) if there is none yet. A subagent
+    /// file's read error ends that file; the session's own is returned.
     fn fill(&mut self, cap: usize) -> io::Result<()> {
         if self.ahead.is_some() || self.done {
             return Ok(());
         }
-        let cap = if self.agent.is_some() {
-            cap.min(MAX_SUBAGENT_LINE_BYTES)
-        } else {
-            cap
-        };
         let mut buf = Vec::new();
         match read_line_capped(&mut self.reader, cap, &mut buf) {
             Ok(None) => self.done = true,
@@ -794,8 +806,9 @@ impl LineSource for SessionFiles {
             let main = &mut self.sources[0];
             return read_line_capped(&mut main.reader, cap, buf);
         }
+        let sub_cap = subagent_line_cap(cap, self.sources.len() - 1);
         for s in &mut self.sources {
-            s.fill(cap)?;
+            s.fill(if s.agent.is_some() { sub_cap } else { cap })?;
         }
         // The earliest line next; the session's own first on a tie (a call precedes its
         // subagent's work).
@@ -822,6 +835,14 @@ impl LineSource for SessionFiles {
             .and_then(|s| s.agent.as_ref())
             .map(|(id, kind)| (id.as_str(), kind.as_deref()))
     }
+}
+
+/// The longest line each of `files` merged subagent transcripts holds ahead, given the line cap
+/// `cap` of the session's own: at most [`MAX_SUBAGENT_LINE_BYTES`], and together at most
+/// [`MAX_SUBAGENT_AHEAD_BYTES`] (but never under 64 KiB, so ordinary lines stay whole).
+pub fn subagent_line_cap(cap: usize, files: usize) -> usize {
+    let share = (MAX_SUBAGENT_AHEAD_BYTES / files.max(1)).max(64 * 1024);
+    cap.min(MAX_SUBAGENT_LINE_BYTES).min(share)
 }
 
 /// The subagent transcripts of the session transcript `path`: `(file, agent id)` for each
@@ -2867,9 +2888,10 @@ mod tests {
 
     #[test]
     fn backfill_is_bounded_by_bytes() {
-        let big = "z".repeat(1024 * 1024);
+        // Each payload just under the per-payload cap, so they are kept as they are.
+        let big = "z".repeat(MAX_BACKFILL_PAYLOAD_BYTES - 4096);
         let mut main = vec![prompt(1, "write files")];
-        for i in 0..80u32 {
+        for i in 0..24u32 {
             main.push(tool_use(
                 2 + i / 10,
                 &format!("m{i}"),
@@ -2882,12 +2904,29 @@ mod tests {
         let b = backfill(&path, DEFAULT_BACKFILL_EVENTS).unwrap();
         let total: usize = b.envelopes.iter().map(|e| json_len(&e.payload)).sum();
         assert!(total <= MAX_BACKFILL_BYTES, "{total}");
+        // 24 payloads of almost 1 MiB do not fit: the oldest went.
         assert!(b.dropped > 0);
         assert_eq!(
             b.envelopes.last().unwrap().payload["tool_use_id"],
-            "t79",
+            "t23",
             "the newest are kept"
         );
+    }
+
+    #[test]
+    fn subagent_read_ahead_is_bounded_in_all() {
+        let main_cap = MAX_FRAME_BYTES;
+        // Few files: each may hold a 4 MiB line.
+        assert_eq!(subagent_line_cap(main_cap, 1), MAX_SUBAGENT_LINE_BYTES);
+        assert_eq!(subagent_line_cap(main_cap, 4), MAX_SUBAGENT_LINE_BYTES);
+        // Many: they share the budget.
+        let cap = subagent_line_cap(main_cap, MAX_SUBAGENT_FILES);
+        assert_eq!(cap, MAX_SUBAGENT_AHEAD_BYTES / MAX_SUBAGENT_FILES);
+        assert!(cap * MAX_SUBAGENT_FILES <= MAX_SUBAGENT_AHEAD_BYTES);
+        // Never more than the session's own cap, never absurdly small.
+        assert_eq!(subagent_line_cap(1024, 2), 1024);
+        assert_eq!(subagent_line_cap(main_cap, 100_000), 64 * 1024);
+        assert_eq!(subagent_line_cap(main_cap, 0), MAX_SUBAGENT_LINE_BYTES);
     }
 
     #[test]

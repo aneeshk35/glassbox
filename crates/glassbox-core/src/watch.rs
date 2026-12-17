@@ -14,6 +14,8 @@
 //!   dropped after [`WATCH_EXPIRY_MS`] without activity), so they survive app restarts.
 //! * [`SeenChats`]: a small map (at most [`MAX_SEEN`]) of chats seen but not shown, so the app can
 //!   offer to show them.
+//! * [`watch_target`]: the chat a `watch` control without a session (`glassbox chat on|off`)
+//!   means, from both of the above.
 //! * [`chat_title`]: the title a chat is shown under.
 //!
 //! The app decides per envelope, before normalising: an event's [`crate::event::Origin`] cannot
@@ -113,13 +115,14 @@ pub fn chat_info(env: &Envelope) -> Option<ChatInfo<'_>> {
 }
 
 /// The `/glassbox on|off` command `env` carries: a `UserPromptSubmit` from a live hook or the
-/// demo whose prompt [`chat_cmd::parse`] accepts. Replayed prompts are history, not commands.
+/// demo whose prompt [`chat_cmd::parse_in_session`] accepts for its session (a marker line must
+/// name this chat). Replayed prompts are history, not commands.
 pub fn chat_command(env: &Envelope) -> Option<(ChatCmd, &str)> {
     if is_replay(env) {
         return None;
     }
     let info = chat_info(env)?;
-    let cmd = chat_cmd::parse(info.prompt?)?;
+    let cmd = chat_cmd::parse_in_session(info.prompt?, info.session)?;
     Some((cmd, info.session))
 }
 
@@ -554,6 +557,31 @@ impl SeenChats {
     }
 }
 
+/// The chat a [`crate::protocol::ControlPayload::Watch`] without a session means.
+///
+/// * `on`: the most recently active Claude Code chat the app has seen, shown or not: the newer of
+///   the most recently active watched chat and [`SeenChats::latest`] (a tie goes to the watched
+///   one, so nothing changes). Turning on a chat that is already shown just makes it the
+///   active one.
+/// * off: the most recently active watched chat (a chat not shown cannot be turned off).
+///
+/// For this to pick the chat the user is in, the app keeps both up to date with every hook event:
+/// [`WatchList::touch`] for a watched chat and [`SeenChats::note`] for any other.
+pub fn watch_target<'a>(on: bool, watched: &'a WatchList, seen: &'a SeenChats) -> Option<&'a str> {
+    let shown = watched
+        .entries()
+        .iter()
+        .max_by_key(|e| (e.last_seen_ms, e.since_ms));
+    if !on {
+        return shown.map(|e| e.session.as_str());
+    }
+    match (shown, seen.latest()) {
+        (Some(w), Some(s)) if s.last_ms > w.last_seen_ms => Some(s.session.as_str()),
+        (Some(w), _) => Some(w.session.as_str()),
+        (None, s) => s.map(|s| s.session.as_str()),
+    }
+}
+
 fn empty_seen(session: &str) -> SeenChat {
     SeenChat {
         session: session.to_string(),
@@ -631,6 +659,15 @@ mod tests {
         let plain =
             hook(json!({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"fix it"}));
         assert_eq!(chat_command(&plain), None);
+        // The skill's marker line counts only for the chat it names.
+        let marker = |session: &str| {
+            hook(
+                json!({"hook_event_name":"UserPromptSubmit","session_id":session,
+                "prompt":"Done.\nglassbox-chat: on session=s7\nReply with one line."}),
+            )
+        };
+        assert_eq!(chat_command(&marker("s7")), Some((ChatCmd::On, "s7")));
+        assert_eq!(chat_command(&marker("s8")), None);
 
         // No session, a non-hook source or an absurd id: no chat.
         assert!(chat_info(&hook(json!({"hook_event_name":"Stop"}))).is_none());
@@ -880,5 +917,37 @@ mod tests {
         assert_eq!(seen.len(), MAX_SEEN - 1);
         seen.clear();
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn watch_without_a_session_targets_the_latest_chat() {
+        let mut watched = WatchList::new();
+        let mut seen = SeenChats::new();
+        assert_eq!(watch_target(true, &watched, &seen), None);
+        assert_eq!(watch_target(false, &watched, &seen), None);
+
+        // Only chats not shown yet: `on` takes the latest, `off` has nothing to stop.
+        seen.note(&info("old", None), 10);
+        seen.note(&info("new", None), 20);
+        assert_eq!(watch_target(true, &watched, &seen), Some("new"));
+        assert_eq!(watch_target(false, &watched, &seen), None);
+
+        // The latest chat is already shown: `on` keeps it (it does not turn on an older one) and
+        // `off` stops it.
+        seen.remove("new");
+        watched.watch("new", 20);
+        watched.touch("new", 30);
+        assert_eq!(watch_target(true, &watched, &seen), Some("new"));
+        assert_eq!(watch_target(false, &watched, &seen), Some("new"));
+
+        // A shown chat older than an unshown one: `on` takes the newer, `off` the shown one.
+        watched.watch("shown-earlier", 5);
+        seen.note(&info("old", None), 40);
+        assert_eq!(watch_target(true, &watched, &seen), Some("old"));
+        assert_eq!(watch_target(false, &watched, &seen), Some("new"));
+
+        // A tie goes to the shown chat.
+        watched.touch("new", 40);
+        assert_eq!(watch_target(true, &watched, &seen), Some("new"));
     }
 }

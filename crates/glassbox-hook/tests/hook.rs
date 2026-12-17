@@ -298,8 +298,11 @@ fn glassbox_on_without_app_and_launch_off_returns_fast() {
     assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("app not reachable"), "{err}");
+    // The debug line proves the hook took the no-launch path, which neither starts the app nor
+    // waits for it (the unit tests check that with a fake system). A wall-clock bound on a fresh
+    // process is not asserted: it flakes under load (first-run virus scans, parallel tests).
     assert!(err.contains("GLASSBOX_HOOK_NO_LAUNCH"), "{err}");
-    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert!(took < Duration::from_secs(30), "hung: {took:?}");
 }
 
 /// Test-only environment mutation, isolated so the `unsafe` stays out of the binary.

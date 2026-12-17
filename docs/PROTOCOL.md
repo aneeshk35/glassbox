@@ -56,7 +56,7 @@ to run two instances side by side or in tests.
 | `proxy` | `glassbox-proxy` | One raw JSON-RPC message exchanged with the wrapped server, or a synthetic lifecycle message (contract 1). |
 | `otel` | the app's OTLP receiver | One OTLP/HTTP JSON `ExportLogsServiceRequest` body. |
 | `demo` | `glassbox demo` | A Claude Code hook payload or a `McpToolPayload` (contract 5). |
-| `control` | CLI / second app instance | `{"cmd": "focus"}`, `{"cmd": "reset"}`, `{"cmd": "ping"}` or `{"cmd": "watch", "session": "<id>", "on": true}` (`glassbox chat on\|off`; without `session`, the most recent Claude Code chat). A receiver ignores a `cmd` it does not know, so an older app ignores `watch`. |
+| `control` | CLI / second app instance | `{"cmd": "focus"}`, `{"cmd": "reset"}`, `{"cmd": "ping"}` or `{"cmd": "watch", "session": "<id>", "on": true}` (`glassbox chat on\|off`; without `session`, `on` means the most recently active Claude Code chat, shown or not, and `off` the most recently active chat shown: `glassbox_core::watch::watch_target`). A receiver ignores a `cmd` it does not know, so an older app ignores `watch`. |
 
 ## Cross-crate contracts
 

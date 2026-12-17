@@ -15,6 +15,11 @@
 //!
 //! A bare `/glassbox` means on. Anything else is not a command: `/glassbox foo`, `/glassboxes`,
 //! a prompt that only mentions GlassBox, or a command followed by more text.
+//!
+//! The marker line may sit anywhere in a longer prompt (the expanded skill text around it), so
+//! the same line pasted into an ordinary prompt would match too. A live prompt is therefore
+//! checked with [`parse_in_session`], which accepts the marker form only when its session is the
+//! chat's own: Claude Code fills it in, a pasted line almost never carries it.
 
 /// What a chat command asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +71,18 @@ pub fn parse(prompt: &str) -> Option<ChatCmd> {
         return tagged(p);
     }
     marker(p)
+}
+
+/// [`parse`] for a prompt of the chat `session`: the typed and tag forms as they are, the marker
+/// form only when its `session=` is `session` (so a marker line pasted from a log, another chat or
+/// the skill file is not a command).
+pub fn parse_in_session(prompt: &str, session: &str) -> Option<ChatCmd> {
+    let cmd = parse(prompt)?;
+    let p = prompt.trim();
+    if p.starts_with('/') || p.starts_with("<command-") {
+        return Some(cmd);
+    }
+    (marker_session(prompt)? == session).then_some(cmd)
 }
 
 /// `/glassbox [on|off]` or `/glassbox:glassbox [on|off]`.
@@ -233,6 +250,28 @@ mod tests {
         // `$ARGUMENTS` empty: a bare command means on.
         assert_eq!(parse("glassbox-chat:  session=x"), Some(ChatCmd::On));
         assert_eq!(parse("GlassBox-Chat: ON Session=x"), Some(ChatCmd::On));
+    }
+
+    #[test]
+    fn in_a_session_the_marker_must_name_it() {
+        let expanded = "GlassBox handled this command.\n\nglassbox-chat: off session=abc-123\n";
+        assert_eq!(parse_in_session(expanded, "abc-123"), Some(ChatCmd::Off));
+        // Pasted from another chat, a log, or the unexpanded skill file: not a command here.
+        assert_eq!(parse_in_session(expanded, "other"), None);
+        let pasted = "Why does this line not work?\nglassbox-chat: on session=abc-123\nthanks";
+        assert_eq!(parse_in_session(pasted, "mine"), None);
+        let source = "glassbox-chat: $ARGUMENTS session=${CLAUDE_SESSION_ID}";
+        assert_eq!(parse_in_session(source, "mine"), None);
+        // The typed and tag forms carry no session and need none.
+        assert_eq!(parse_in_session("/glassbox on", "mine"), Some(ChatCmd::On));
+        assert_eq!(
+            parse_in_session(
+                "<command-name>/glassbox</command-name><command-args>off</command-args>",
+                "mine"
+            ),
+            Some(ChatCmd::Off)
+        );
+        assert_eq!(parse_in_session("fix the tests", "mine"), None);
     }
 
     #[test]
