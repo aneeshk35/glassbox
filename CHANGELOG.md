@@ -75,10 +75,15 @@ All notable changes to GlassBox are documented here. The format follows
   for every long turn. The migration therefore writes `done = false` (the 0.3 default) whatever
   `settings.json` said, since 0.2 saved its default as if chosen. Turn it back on in Settings >
   Notifications or `config.toml`.
-- **Processes GlassBox starts no longer inherit the agent's environment.** The hook, the MCP
-  server and the app drop the agent's variables and credentials (`ANTHROPIC_*`, `CLAUDE*`
-  except `CLAUDE_CONFIG_DIR`, `OPENAI_*`, `CODEX_*` except `CODEX_HOME`, `DEEPSEEK_*`, `*_API_KEY`, `*_TOKEN`, AWS and
-  Google credentials) before starting the app, VS Code, Codex or a browser.
+- **An app started from inside an agent no longer inherits the agent's environment.** When the
+  hook (`/glassbox on`), the MCP server, or the CLI run from an agent's shell tool starts the
+  app, it drops the agent's variables and credentials (`ANTHROPIC_*`, `CLAUDE*` except
+  `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_GIT_BASH_PATH`, `OPENAI_*`, `CODEX_*` except
+  `CODEX_HOME`, `DEEPSEEK_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, AWS and Google credentials),
+  so the VS Code, Codex or browser that Jump to chat starts does not get them either. These
+  names cannot be told apart from the user's own, so such an app also drops a `GITHUB_TOKEN` or
+  `OPENAI_API_KEY` you set yourself. An app you start yourself (Explorer, a desktop entry,
+  autostart, `glassbox launch` in your own terminal) keeps its environment as it is.
 - **A plain `glassbox uninstall` also disconnects DeepSeek Harness and Codewhale** when
   GlassBox's files or hook entries are there (only GlassBox's own; nothing else is touched), so
   the uninstall scripts remove everything 0.3 adds.

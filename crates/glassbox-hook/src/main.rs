@@ -277,8 +277,16 @@ impl System for RealSystem {
     }
 
     fn start_app(&mut self) -> bool {
-        glassbox_core::launch::sibling_app()
-            .is_some_and(|exe| glassbox_core::launch::spawn_detached(&exe, &[]).is_ok())
+        glassbox_core::launch::sibling_app().is_some_and(|exe| {
+            // The hook runs inside the agent: the app gets none of its variables or
+            // credentials.
+            glassbox_core::launch::spawn_detached(
+                &exe,
+                &[],
+                glassbox_core::launch::ChildEnv::WithoutAgentSecrets,
+            )
+            .is_ok()
+        })
     }
 
     fn wait_for_app(&mut self, timeout: Duration) -> bool {

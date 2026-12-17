@@ -16,9 +16,29 @@ pub const APP_START_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often [`wait_for_app`] probes the endpoint.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Variables kept even though they match [`is_agent_secret`]'s patterns: where an agent keeps
-/// its files, which GlassBox itself reads (Codex's and Claude Code's homes).
-const KEEP_VARS: [&str; 2] = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"];
+/// Variables kept even though they match [`is_agent_secret`]'s patterns: paths, not secrets.
+/// Where an agent keeps its files, which GlassBox itself reads (Codex's and Claude Code's
+/// homes), and the Git Bash that Claude Code on Windows is told to use (a VS Code or terminal
+/// started without it could not run `claude`).
+const KEEP_VARS: [&str; 3] = [
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_GIT_BASH_PATH",
+];
+
+/// Variables an agent sets in the commands and hooks it runs, and that nobody sets by hand:
+/// their presence means this process was started by an agent ([`names_show_agent`]). Claude
+/// Code sets `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT`; Codex sets `CODEX_THREAD_ID`, and
+/// `CODEX_SANDBOX` / `CODEX_SANDBOX_NETWORK_DISABLED` in sandboxed commands. Each also matches
+/// [`is_agent_secret`], so a child started with [`ChildEnv::WithoutAgentSecrets`] no longer
+/// looks like it runs inside an agent.
+const AGENT_MARKERS: [&str; 5] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+];
 
 /// Name prefixes of agent and cloud-credential variables (compared without case, as Windows
 /// does).
@@ -52,17 +72,19 @@ const SECRET_NAMES: [&str; 6] = [
 ];
 
 /// Whether the environment variable `name` belongs to an agent or holds a credential, so that
-/// no process GlassBox starts may inherit it.
+/// an app started from inside an agent does not inherit it ([`ChildEnv::WithoutAgentSecrets`]).
 ///
 /// The hook runs inside the agent (Claude Code, Codex, a DeepSeek agent) and, on `/glassbox on`,
 /// starts the app; the app in turn starts VS Code, Codex or a browser for Jump to chat. Without
 /// this, the agent's `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`, API keys and `CLAUDECODE`
 /// would travel down that chain (a VS Code started that way would hand them to every terminal
-/// it opens). Matched: `ANTHROPIC_*`, `CLAUDE*` (`CLAUDECODE`, `CLAUDE_CODE_*`), `OPENAI_*`,
+/// it opens). The filter cannot tell the agent's variables from the user's own (a `GITHUB_TOKEN`
+/// set for the whole account looks the same), so it is applied only where the environment is
+/// the agent's: never to an app the user starts. Matched: `ANTHROPIC_*`, `CLAUDE*` (`CLAUDECODE`, `CLAUDE_CODE_*`), `OPENAI_*`,
 /// `CODEX_*`, `DEEPSEEK_*`, `AZURE_OPENAI_*`, any `*_API_KEY`, `*_TOKEN`, `*_SECRET` or
 /// `*_ACCESS_KEY`, and the AWS / Google credential variables. Kept: GlassBox's own `GLASSBOX_*`
-/// (test overrides) and the agents' home folders ([`KEEP_VARS`]: `CODEX_HOME`,
-/// `CLAUDE_CONFIG_DIR`).
+/// (test overrides) and the paths in [`KEEP_VARS`] (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+/// `CLAUDE_CODE_GIT_BASH_PATH`).
 pub fn is_agent_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     if upper.starts_with("GLASSBOX_") || KEEP_VARS.contains(&upper.as_str()) {
@@ -87,9 +109,51 @@ pub fn own_agent_secret_vars() -> Vec<OsString> {
     agent_secret_vars(std::env::vars_os().map(|(k, _)| k))
 }
 
+/// Whether `names` (an environment's variable names) include one only an agent sets
+/// ([`AGENT_MARKERS`], compared without case).
+pub fn names_show_agent(names: impl IntoIterator<Item = OsString>) -> bool {
+    names.into_iter().any(|n| {
+        n.to_str()
+            .is_some_and(|n| AGENT_MARKERS.iter().any(|m| m.eq_ignore_ascii_case(n)))
+    })
+}
+
+/// Whether this process was started by an agent: its environment carries a variable only an
+/// agent sets ([`names_show_agent`]). The CLI run from an agent's shell tool (`glassbox chat on`
+/// typed by Claude Code, say) or an app started by hand from there; not an app or CLI the user
+/// starts from Explorer, a desktop entry, autostart or their own terminal, and not an app the
+/// hook started (the hook removes the markers with the rest).
+pub fn inside_agent() -> bool {
+    names_show_agent(std::env::vars_os().map(|(k, _)| k))
+}
+
+/// The environment a detached child gets ([`spawn_detached`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildEnv {
+    /// This process's environment as it is: the user's own, when the user started GlassBox.
+    Inherit,
+    /// This process's environment without the agent's variables and credentials
+    /// ([`scrub_agent_env`]): for a caller whose environment is an agent's (the hook, or the CLI
+    /// run from an agent's shell).
+    WithoutAgentSecrets,
+}
+
+impl ChildEnv {
+    /// [`ChildEnv::WithoutAgentSecrets`] when this process runs inside an agent
+    /// ([`inside_agent`]), else [`ChildEnv::Inherit`].
+    pub fn for_this_process() -> Self {
+        if inside_agent() {
+            Self::WithoutAgentSecrets
+        } else {
+            Self::Inherit
+        }
+    }
+}
+
 /// Takes this process's agent and credential variables ([`is_agent_secret`]) out of `cmd`'s
-/// environment. Every process GlassBox starts goes through this (or, in the app, starts after
-/// they were removed from the app's own environment).
+/// environment. Only for a process whose environment is an agent's: the hook, the MCP server,
+/// the CLI when [`inside_agent`]. In a process the user started these are the user's own
+/// variables, which the programs GlassBox starts (VS Code, a browser) need.
 pub fn scrub_agent_env(cmd: &mut Command) -> &mut Command {
     for name in own_agent_secret_vars() {
         cmd.env_remove(name);
@@ -100,8 +164,9 @@ pub fn scrub_agent_env(cmd: &mut Command) -> &mut Command {
 /// Spawns `exe args...` fully detached: null stdio, its own process group (Unix) or no console
 /// window and its own process group (Windows), and not waited for. Returns the child's pid.
 ///
-/// The child does not inherit the agent's variables or credentials ([`scrub_agent_env`]): the
-/// hook that starts the app runs inside the agent.
+/// `env` says whether the child gets this process's environment as it is or without the agent's
+/// variables and credentials ([`ChildEnv`]); the hook, which runs inside the agent, passes
+/// [`ChildEnv::WithoutAgentSecrets`].
 ///
 /// On Windows the child is also taken out of the caller's job object when the job allows it, so
 /// a hook runner that kills its job when the hook exits does not take the app down with it.
@@ -114,27 +179,29 @@ pub fn scrub_agent_env(cmd: &mut Command) -> &mut Command {
 /// output until the app exits. The standard handles are marked not inheritable for the spawn (see
 /// [`std_handles::NotInherited`]). On Unix the null stdio replaces them and std opens every other
 /// descriptor close-on-exec.
-pub fn spawn_detached(exe: &Path, args: &[&str]) -> io::Result<u32> {
+pub fn spawn_detached(exe: &Path, args: &[&str], env: ChildEnv) -> io::Result<u32> {
     #[cfg(windows)]
     {
         /// CREATE_BREAKAWAY_FROM_JOB: leave the caller's job object (refused when the job does
         /// not allow it, hence the retry without it).
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         let _guard = std_handles::NotInherited::new();
-        match spawn_with(exe, args, CREATE_BREAKAWAY_FROM_JOB) {
+        match spawn_with(exe, args, env, CREATE_BREAKAWAY_FROM_JOB) {
             Ok(pid) => Ok(pid),
-            Err(_) => spawn_with(exe, args, 0),
+            Err(_) => spawn_with(exe, args, env, 0),
         }
     }
     #[cfg(not(windows))]
     {
-        spawn_with(exe, args, 0)
+        spawn_with(exe, args, env, 0)
     }
 }
 
-fn spawn_with(exe: &Path, args: &[&str], extra_flags: u32) -> io::Result<u32> {
+fn spawn_with(exe: &Path, args: &[&str], env: ChildEnv, extra_flags: u32) -> io::Result<u32> {
     let mut cmd = Command::new(exe);
-    scrub_agent_env(&mut cmd);
+    if env == ChildEnv::WithoutAgentSecrets {
+        scrub_agent_env(&mut cmd);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -292,7 +359,7 @@ mod tests {
             "launch::tests::detached_helper_sleeper",
             "--ignored",
         ];
-        spawn_detached(&exe, &args).expect("spawn the sleeper");
+        spawn_detached(&exe, &args, ChildEnv::Inherit).expect("spawn the sleeper");
     }
 
     /// Grandchild role: lives until the stop file appears (at most 30 s). A no-op in a normal run.
@@ -408,6 +475,8 @@ mod tests {
             "CODEX_HOME",
             "codex_home",
             "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_GIT_BASH_PATH",
+            "claude_code_git_bash_path",
             "GLASSBOX_DATA_DIR",
             "GLASSBOX_SOCKET",
             "GLASSBOX_HOOK_NO_LAUNCH",
@@ -433,34 +502,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agent_markers_are_recognised_and_scrubbed() {
+        let names = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for marker in AGENT_MARKERS {
+            assert!(names_show_agent(names(&["PATH", marker])), "{marker}");
+            // A child started without the agent's secrets no longer looks like an agent's.
+            assert!(is_agent_secret(marker), "{marker}");
+        }
+        assert!(names_show_agent(names(&["claudecode"])));
+        // A user's own environment, credentials included, is not an agent's.
+        assert!(!names_show_agent(names(&[
+            "PATH",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_GIT_BASH_PATH",
+            "CODEX_HOME",
+        ])));
+        assert!(!names_show_agent(Vec::<OsString>::new()));
+    }
+
     /// Set (to an output file) in the processes the environment test starts.
     const ENV_OUT: &str = "GLASSBOX_TEST_ENV_OUT";
-    /// The variables the environment test sets in the "hook" and looks for in the app.
-    const PROBED: [&str; 6] = [
+    /// Set in the "hook" to the [`ChildEnv`] it starts the "app" with: `scrub`, `inherit`, or
+    /// `auto` ([`ChildEnv::for_this_process`]).
+    const ENV_MODE: &str = "GLASSBOX_TEST_ENV_MODE";
+    /// The variables the environment tests set in the "hook" and look for in the app.
+    const PROBED: [&str; 8] = [
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDECODE",
         "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_GIT_BASH_PATH",
         ENV_OUT,
     ];
 
-    /// "Hook" role of [`a_detached_child_gets_no_agent_secrets`]: starts the "app" with
-    /// [`spawn_detached`]. A no-op in a normal run.
+    /// "Hook" role of the environment tests: starts the "app" with [`spawn_detached`] and the
+    /// [`ChildEnv`] [`ENV_MODE`] names. A no-op in a normal run.
     #[test]
-    #[ignore = "helper process of a_detached_child_gets_no_agent_secrets"]
+    #[ignore = "helper process of the detached-environment tests"]
     fn env_helper_hook() {
         if std::env::var_os(ENV_OUT).is_none() {
             return;
         }
+        let env = match std::env::var(ENV_MODE).as_deref() {
+            Ok("inherit") => ChildEnv::Inherit,
+            Ok("auto") => ChildEnv::for_this_process(),
+            _ => ChildEnv::WithoutAgentSecrets,
+        };
         let exe = std::env::current_exe().expect("test binary");
         let args = ["--exact", "launch::tests::env_helper_app", "--ignored"];
-        spawn_detached(&exe, &args).expect("spawn the app helper");
+        spawn_detached(&exe, &args, env).expect("spawn the app helper");
     }
 
     /// "App" role: writes which of [`PROBED`] it was given. A no-op in a normal run.
     #[test]
-    #[ignore = "helper process of a_detached_child_gets_no_agent_secrets"]
+    #[ignore = "helper process of the detached-environment tests"]
     fn env_helper_app() {
         let Some(out) = std::env::var_os(ENV_OUT) else {
             return;
@@ -475,21 +575,35 @@ mod tests {
         std::fs::rename(&tmp, &out).expect("rename");
     }
 
-    /// The hook runs inside the agent; the app it starts must not inherit the agent's
-    /// credentials (it would hand them to VS Code, Codex or a browser on Jump to chat).
-    #[test]
-    fn a_detached_child_gets_no_agent_secrets() {
+    /// Runs the "hook" helper with `mode` ([`ENV_MODE`]) and every variable of [`PROBED`] set
+    /// (plus `extra`, minus the agent markers this test run may itself carry), and returns the
+    /// names the "app" it started saw, sorted.
+    fn probe_detached_env(mode: &str, extra: &[(&str, &str)]) -> Vec<String> {
         let dir = tempfile::tempdir().expect("temp dir");
         let out = dir.path().join("seen");
         let exe = std::env::current_exe().expect("test binary");
-        let status = Command::new(&exe)
-            .args(["--exact", "launch::tests::env_helper_hook", "--ignored"])
-            .env(ENV_OUT, &out)
+        let mut hook = Command::new(&exe);
+        hook.args(["--exact", "launch::tests::env_helper_hook", "--ignored"]);
+        for marker in AGENT_MARKERS {
+            hook.env_remove(marker);
+        }
+        hook.env(ENV_OUT, &out)
+            .env(ENV_MODE, mode)
             .env("ANTHROPIC_AUTH_TOKEN", "sk-test")
             .env("CLAUDECODE", "1")
             .env("OPENAI_API_KEY", "sk-test")
+            .env("GITHUB_TOKEN", "gh-test")
             .env("CODEX_HOME", dir.path())
             .env("CLAUDE_CONFIG_DIR", dir.path())
+            .env("CLAUDE_CODE_GIT_BASH_PATH", dir.path());
+        if mode == "auto" {
+            // Only `extra` decides whether the "hook" looks like it runs inside an agent.
+            hook.env_remove("CLAUDECODE");
+        }
+        for (k, v) in extra {
+            hook.env(k, v);
+        }
+        let status = hook
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -501,15 +615,62 @@ mod tests {
             "the app helper did not run"
         );
         let seen = std::fs::read_to_string(&out).expect("read");
-        let mut seen: Vec<&str> = seen.lines().collect();
+        let mut seen: Vec<String> = seen.lines().map(str::to_owned).collect();
         seen.sort_unstable();
-        assert_eq!(seen, ["CLAUDE_CONFIG_DIR", "CODEX_HOME", ENV_OUT]);
+        seen
+    }
+
+    /// The hook runs inside the agent; the app it starts must not inherit the agent's
+    /// credentials (it would hand them to VS Code, Codex or a browser on Jump to chat). Paths
+    /// such as the agents' homes and Claude Code's Git Bash stay.
+    #[test]
+    fn a_detached_child_from_an_agent_gets_no_agent_secrets() {
+        assert_eq!(
+            probe_detached_env("scrub", &[]),
+            [
+                "CLAUDE_CODE_GIT_BASH_PATH",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                ENV_OUT
+            ]
+        );
+    }
+
+    /// An app the user starts (`glassbox launch` from their own terminal) keeps the user's
+    /// environment, credentials included: the VS Code or browser it starts needs them.
+    #[test]
+    fn a_detached_child_from_a_user_keeps_the_users_environment() {
+        let mut all: Vec<String> = PROBED.iter().map(|s| (*s).to_owned()).collect();
+        all.sort_unstable();
+        assert_eq!(probe_detached_env("inherit", &[]), all);
+        // `auto` without an agent marker is the same.
+        all.retain(|n| n != "CLAUDECODE");
+        assert_eq!(probe_detached_env("auto", &[]), all);
+    }
+
+    /// `auto` ([`ChildEnv::for_this_process`]) scrubs when the caller carries an agent marker
+    /// (the CLI run from Codex's shell tool, say).
+    #[test]
+    fn a_detached_child_from_an_agent_shell_is_scrubbed() {
+        assert_eq!(
+            probe_detached_env("auto", &[("CODEX_THREAD_ID", "t-1")]),
+            [
+                "CLAUDE_CODE_GIT_BASH_PATH",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                ENV_OUT
+            ]
+        );
     }
 
     #[test]
     fn spawning_a_missing_binary_fails_with_its_name() {
-        let err = spawn_detached(Path::new("definitely-not-a-glassbox-binary-xyz"), &[])
-            .expect_err("missing binary");
+        let err = spawn_detached(
+            Path::new("definitely-not-a-glassbox-binary-xyz"),
+            &[],
+            ChildEnv::Inherit,
+        )
+        .expect_err("missing binary");
         assert!(
             err.to_string()
                 .contains("definitely-not-a-glassbox-binary-xyz")
