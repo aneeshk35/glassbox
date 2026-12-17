@@ -786,6 +786,14 @@ impl Pipeline {
                     g.watched_mut().set_info(session, None, Some(&found), None);
                     path = Some(found);
                 }
+                // Its rollout is followed from now (history is the backfill's).
+                if codex {
+                    self.live.follow(
+                        session,
+                        path.as_deref().map(Path::new),
+                        glassbox_core::now_ms(),
+                    );
+                }
             } else {
                 g.note_auto(session);
             }

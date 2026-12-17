@@ -132,6 +132,25 @@ impl LiveTail {
         let hinted = str_of("transcript_path")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
+        self.follow(session, hinted.as_deref(), now_ms);
+        if let Some(t) = self.tails.get_mut(session) {
+            match event {
+                "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+                | "SubagentStart" | "SubagentStop" | "PreCompact" => t.busy = true,
+                "Stop" | "SessionEnd" => t.busy = false,
+                _ => {}
+            }
+        }
+        let mut before = Vec::new();
+        self.read(session, now_ms, &mut before);
+        let drop_hook = !self.merge.admit(payload, now_ms, Side::Hook);
+        HookMerge { before, drop_hook }
+    }
+
+    /// Follows the turned-on Codex chat `session` from its rollout's current end (the rollout at
+    /// `path`, else the one named for it), if not yet; a rollout named now replaces the one
+    /// followed. Nothing is read yet, and nothing polled until a turn starts.
+    pub fn follow(&mut self, session: &str, path: Option<&Path>, now_ms: u64) {
         if !self.tails.contains_key(session) {
             while self.tails.len() >= MAX_TAILED_LOGS {
                 let Some(oldest) = self
@@ -144,7 +163,9 @@ impl LiveTail {
                 };
                 self.forget(&oldest);
             }
-            let path = hinted.clone().or_else(|| self.logs.find(session));
+            let path = path
+                .map(Path::to_path_buf)
+                .or_else(|| self.logs.find(session));
             let offset = path.as_deref().map_or(0, file_len);
             if let Some(p) = &path {
                 self.logs.start_at_end(p);
@@ -160,30 +181,21 @@ impl LiveTail {
                     last_news_ms: now_ms,
                 },
             );
+            return;
         }
         if let Some(t) = self.tails.get_mut(session) {
             t.last_news_ms = now_ms;
-            if let Some(h) = hinted
-                && t.path.as_ref() != Some(&h)
+            if let Some(h) = path
+                && t.path.as_deref() != Some(h)
             {
                 // A rollout named now (or a new one): follow it from its current end.
-                t.offset = file_len(&h);
-                self.logs.start_at_end(&h);
-                t.path = Some(h);
+                t.offset = file_len(h);
+                self.logs.start_at_end(h);
+                t.path = Some(h.to_path_buf());
                 t.partial.clear();
                 t.skipping = false;
             }
-            match event {
-                "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
-                | "SubagentStart" | "SubagentStop" | "PreCompact" => t.busy = true,
-                "Stop" | "SessionEnd" => t.busy = false,
-                _ => {}
-            }
         }
-        let mut before = Vec::new();
-        self.read(session, now_ms, &mut before);
-        let drop_hook = !self.merge.admit(payload, now_ms, Side::Hook);
-        HookMerge { before, drop_hook }
     }
 
     /// Reads the followed chats that are mid-turn: their rollouts' new payloads.
@@ -536,6 +548,22 @@ mod tests {
         let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 5);
         assert!(m.before.is_empty());
         assert!(live.poll_interval().is_none(), "idle: no polling");
+    }
+
+    #[test]
+    fn a_chat_followed_when_turned_on_misses_nothing_before_its_next_hook() {
+        let dir = home();
+        let p = rollout(dir.path());
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.follow(ID, Some(&p), 1);
+        assert!(live.follows(ID));
+        assert!(live.poll_interval().is_none(), "following is not polling");
+        append(&p, &search_line("ws_1", "written before the next hook"));
+        let m = live.on_hook(ID, &hook("PostToolUse", Some(&p), json!({})), 2);
+        assert_eq!(
+            events(&m.before),
+            ["PreToolUse:web_search", "PostToolUse:web_search"]
+        );
     }
 
     #[test]
