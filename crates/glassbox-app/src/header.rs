@@ -568,15 +568,14 @@ fn cost_tier(c: &CostWidths, width: f32, compact: bool, room: f32) -> Option<(Co
 /// Usage of the shown sessions, as the meter draws it.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct CostSummary {
-    /// Totals: everything reported for all sessions (with sessions retired, the retained reports
-    /// of the others: see [`Model::usage_shown`]), else the session's retained reports.
+    /// Totals: everything reported for all sessions not retired ([`Model::usage_shown`]), else
+    /// the session's retained reports.
     totals: UsageTotals,
     /// Spend per minute (USD), oldest first; the last is the current minute.
     per_minute: Vec<f64>,
     /// When the newest report was made.
     last_ts: Option<u64>,
-    /// The totals count only the retained reports (of a session, or of the sessions not
-    /// retired), and some may have been dropped.
+    /// A session's totals count only the retained reports, and some may have been dropped.
     capped: bool,
 }
 
@@ -596,7 +595,7 @@ impl CostSummary {
             totals,
             per_minute: minute_buckets(counted, None, now_ms, SPARK_MINUTES),
             last_ts,
-            capped: (filter.is_some() || view.has_retired()) && series.len() >= MAX_USAGE_POINTS,
+            capped: filter.is_some() && series.len() >= MAX_USAGE_POINTS,
         }
     }
 

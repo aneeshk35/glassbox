@@ -5785,6 +5785,38 @@ fn turned_off_chats_clear_at_once() {
     assert!(h.query_by_label("Failed tool calls").is_some());
 }
 
+/// A chat turned on from the app has its history in its shard alone (a backfill), so the global
+/// model never retires it: its loop alert still goes the frame it is turned off. Runs without a
+/// graphics device.
+#[test]
+fn a_chat_unknown_to_the_global_model_takes_its_loop_alert_back() {
+    use crate::actions::UiAction;
+    use glassbox_core::event::SessionKey;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    let ctx = h.ctx.clone();
+    let x = SessionKey::new("chat-x");
+    h.state_mut()
+        .test_apply(&ctx, UiAction::WatchChat(x.clone()));
+    step_once_answered(&mut h);
+    assert!(!h.state().test_model().sessions().contains_key(&x));
+    let text = "npm test failed 3 times in a row";
+    h.state_mut().test_loop_alert(x.clone(), text);
+    h.state_mut()
+        .test_loop_alert(SessionKey::new("chat-y"), "cargo build failed 3 times");
+    h.step();
+    assert!(h.state().test_toast_texts().contains(&text));
+
+    h.state_mut().test_apply(&ctx, UiAction::UnwatchChat(x));
+    step_once_answered(&mut h);
+    let up = h.state().test_toast_texts();
+    assert!(!up.contains(&text), "{up:?}");
+    assert!(
+        up.contains(&"cargo build failed 3 times"),
+        "another chat's alert stays: {up:?}"
+    );
+}
+
 /// Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9 and Alt+arrows switch the main view through the strip's
 /// chats; a dialog keeps them.
 #[test]

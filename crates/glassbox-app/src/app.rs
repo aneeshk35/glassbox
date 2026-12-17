@@ -1179,9 +1179,16 @@ impl GlassBoxApp {
         }
         let label = truncate_chars(&alert.label, 80);
         let text = crate::activity::loop_message(alert.kind, &label, alert.count);
-        if let Some(session) = self.main.problems.loop_session(alert.key) {
+        let session = self.main.problems.loop_session(alert.key).cloned();
+        self.post_loop_alert(session, text);
+    }
+
+    /// Shows a loop alert, remembered with its chat (`session`) so that turning the chat off
+    /// takes it back.
+    fn post_loop_alert(&mut self, session: Option<SessionKey>, text: String) {
+        if let Some(session) = session {
             self.loop_toasts.retain(|(_, t)| *t != text);
-            self.loop_toasts.push_back((session.clone(), text.clone()));
+            self.loop_toasts.push_back((session, text.clone()));
             while self.loop_toasts.len() > MAX_LOOP_TOASTS {
                 self.loop_toasts.pop_front();
             }
@@ -1193,9 +1200,24 @@ impl GlassBoxApp {
     /// [`Chats::sync_retired`]): their toasts fade out and the glance tiers drop their mark.
     fn retire_alerts(&mut self, now: Instant) {
         let model = &self.model;
+        let gone: Vec<SessionKey> = self
+            .loop_toasts
+            .iter()
+            .filter(|(s, _)| model.is_retired(s))
+            .map(|(s, _)| s.clone())
+            .collect();
+        for s in gone {
+            self.take_back_loop_alerts(&s, now);
+        }
+    }
+
+    /// Takes back the loop alerts of `session` (a chat turned off, even one the global model
+    /// never saw, whose history came from a backfill into its shard alone): their toasts fade
+    /// out and the glance tiers drop their mark.
+    fn take_back_loop_alerts(&mut self, session: &SessionKey, now: Instant) {
         let (gone, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.loop_toasts)
             .into_iter()
-            .partition(|(s, _)| model.is_retired(s));
+            .partition(|(s, _)| s == session);
         self.loop_toasts = kept;
         for (_, text) in gone {
             self.toasts.dismiss_text(&text, now);
@@ -1860,6 +1882,7 @@ impl GlassBoxApp {
                     // Its events stay until a clear, but it no longer counts anywhere: the
                     // status bar, the header's cost and the loop alerts drop it this frame.
                     self.model.retire_session(&session);
+                    self.take_back_loop_alerts(&session, now);
                     self.chats.turned_off(&session, &self.model, now_ms);
                 }
                 UiMsg::Chat(ChatMsg::Moved { from, to, loading }) => {
@@ -3033,6 +3056,11 @@ impl GlassBoxApp {
     /// Test hook: the glance of every chat shown (the title, badge and alerts follow it).
     pub(crate) fn test_glance_all(&self) -> &Glance {
         &self.glance_all
+    }
+
+    /// Test hook: shows a loop alert of `session`, as [`Self::alert_loops`] does.
+    pub(crate) fn test_loop_alert(&mut self, session: SessionKey, text: &str) {
+        self.post_loop_alert(Some(session), text.to_owned());
     }
 
     /// Test hook: the texts of the toasts up.

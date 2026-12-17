@@ -2556,7 +2556,7 @@ impl Timeline {
                     crate::activity::format_duration(t1.saturating_sub(head_ts))
                 )
             } else if has_events {
-                let cost = (!model.usage_series().is_empty()).then(|| model.usage_shown().cost_usd);
+                let cost = (!model.usage_series().is_empty()).then(|| model.cost_shown());
                 live_label(t1 - t0, events.len(), cost)
             } else {
                 String::new()

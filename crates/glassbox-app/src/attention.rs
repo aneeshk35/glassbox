@@ -71,6 +71,14 @@ struct Episode {
     critical: bool,
 }
 
+impl Episode {
+    /// A wait that flashed the taskbar while the window was never seen: the flash still runs
+    /// (it lasts until the window comes forward).
+    fn still_flashing(&self) -> bool {
+        self.alert == Some(Alert::Needs) && self.informed && !self.saw_focus
+    }
+}
+
 /// The attention ladder (see the module docs).
 #[derive(Debug, Default)]
 pub struct Ladder {
@@ -81,10 +89,13 @@ pub struct Ladder {
 
 impl Ladder {
     /// Advances the ladder to `now_ms` for the state in `g`. `focused`: the window has keyboard
-    /// focus.
+    /// focus. A wait that flashed the taskbar and ends unseen (answered in the terminal, or its
+    /// chat turned off) stops the flash, which otherwise lasts until the window comes forward.
     pub fn step(&mut self, g: &Glance, now_ms: u64, focused: bool, s: &Settings) -> LadderOut {
         let key = (g.view.session.clone(), g.view.since_ms, g.view.kind);
+        let mut stop_flash = false;
         if self.episode.as_ref().is_none_or(|e| e.key != key) {
+            stop_flash = !focused && self.episode.as_ref().is_some_and(Episode::still_flashing);
             self.episode = Some(Episode {
                 alert: alert_for(g, now_ms, s),
                 key,
@@ -95,6 +106,15 @@ impl Ladder {
                 critical: false,
             });
         }
+        let mut out = self.advance(now_ms, focused, s);
+        if stop_flash && out.attention.is_none() {
+            out.attention = Some(UserAttentionType::Reset);
+        }
+        out
+    }
+
+    /// The current episode's step at `now_ms` (see [`Ladder::step`]).
+    fn advance(&mut self, now_ms: u64, focused: bool, s: &Settings) -> LadderOut {
         let reduce = self.reduce_motion;
         let Some(e) = self.episode.as_mut() else {
             return LadderOut::default();
@@ -646,6 +666,53 @@ mod tests {
         );
         let again = l.step(&permission(T0 + 26_000), T0 + 26_000, false, &s);
         assert_eq!(again.attention, Some(UserAttentionType::Informational));
+    }
+
+    /// A wait that flashed the taskbar and ends unseen (its chat turned off, or answered in the
+    /// terminal) stops the flash, which would otherwise last until the window comes forward.
+    #[test]
+    fn a_wait_ended_unseen_stops_its_flash() {
+        let s = Settings::default();
+        let idle = |at| glance(RunKind::Idle, None, at);
+        let mut l = Ladder::default();
+        let _ = l.step(&permission(T0), T0, false, &s);
+        let critical = l.step(&permission(T0), T0 + CRITICAL_AFTER_MS, false, &s);
+        assert_eq!(critical.attention, Some(UserAttentionType::Critical));
+        let gone = l.step(&idle(T0 + 25_000), T0 + 25_000, false, &s);
+        assert_eq!(gone.attention, Some(UserAttentionType::Reset));
+        assert_eq!(
+            l.step(&idle(T0 + 25_000), T0 + 26_000, false, &s),
+            LadderOut::default(),
+            "stopped once"
+        );
+
+        // Ended into another wait: the new flash replaces it.
+        let mut l = Ladder::default();
+        let _ = l.step(&permission(T0), T0, false, &s);
+        let next = l.step(&permission(T0 + 5_000), T0 + 5_000, false, &s);
+        assert_eq!(next.attention, Some(UserAttentionType::Informational));
+
+        // Seen (the window came forward, which stops the flash) or never flashed: nothing to stop.
+        let mut l = Ladder::default();
+        let _ = l.step(&permission(T0), T0, false, &s);
+        let _ = l.step(&permission(T0), T0 + 1_000, true, &s);
+        assert_eq!(
+            l.step(&idle(T0 + 2_000), T0 + 2_000, false, &s).attention,
+            None
+        );
+        let mut l = Ladder::default();
+        let _ = l.step(&permission(T0), T0, false, &s);
+        assert_eq!(
+            l.step(&idle(T0 + 2_000), T0 + 2_000, true, &s).attention,
+            None
+        );
+        let mut l = Ladder::default();
+        let _ = l.step(&done(T0, 90_000), T0, false, &s);
+        assert_eq!(
+            l.step(&idle(T0 + 2_000), T0 + 2_000, false, &s).attention,
+            None,
+            "a finished turn's flash stays until seen"
+        );
     }
 
     #[test]

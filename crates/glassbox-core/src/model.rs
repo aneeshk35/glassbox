@@ -86,9 +86,9 @@
 //!   with a tool still open (that tool's end was probably lost).
 //! * A session can be retired ([`Model::retire_session`], say a chat the user turned off): its
 //!   events and derived state stay (until a clear), but [`Model::active_session`],
-//!   [`Model::global_run_state`] without a filter, [`Model::usage_shown`] and
-//!   [`Model::counts_session`] (which the app's aggregates and loop alerts use) leave it out until
-//!   [`Model::restore_session`].
+//!   [`Model::global_run_state`] and [`Model::usage_between`] without a filter,
+//!   [`Model::usage_shown`], [`Model::cost_shown`] and [`Model::counts_session`] (which the app's
+//!   aggregates and loop alerts use) leave it out until [`Model::restore_session`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -627,6 +627,32 @@ pub struct Model {
     retired: HashSet<SessionKey>,
     /// Bumped whenever `retired` changes (caches of the aggregates key on it).
     retired_rev: u64,
+    /// All-time usage per known session (what [`Model::usage`] adds up), so the usage of the
+    /// sessions not retired is exact ([`Model::usage_shown`]).
+    session_usage: HashMap<SessionKey, UsageSums>,
+}
+
+/// One session's all-time usage (see `Model::session_usage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UsageSums {
+    requests: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cost_usd: f64,
+}
+
+impl UsageSums {
+    /// Adds `other` (saturating).
+    fn add(&mut self, other: &UsageSums) {
+        self.requests = self.requests.saturating_add(other.requests);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cost_usd += other.cost_usd;
+    }
 }
 
 /// Replay bookkeeping.
@@ -732,6 +758,7 @@ impl Model {
             file_undos: VecDeque::new(),
             retired: HashSet::new(),
             retired_rev: 0,
+            session_usage: HashMap::new(),
         }
     }
 
@@ -826,8 +853,8 @@ impl Model {
 
     /// Retires `key` from the aggregates, say a chat the user turned off: its events and derived
     /// state stay (until a clear), but [`Model::active_session`], [`Model::global_run_state`]
-    /// without a filter, [`Model::usage_shown`] and [`Model::counts_session`] leave it out until
-    /// [`Model::restore_session`]. Returns whether anything changed (an unknown session is not
+    /// and [`Model::usage_between`] without a filter, [`Model::usage_shown`] and
+    /// [`Model::counts_session`] leave it out until [`Model::restore_session`]. Returns whether anything changed (an unknown session is not
     /// retired: it has nothing to count).
     pub fn retire_session(&mut self, key: &SessionKey) -> bool {
         if !self.sessions.contains_key(key) || !self.retired.insert(key.clone()) {
@@ -870,13 +897,47 @@ impl Model {
         }
     }
 
-    /// Usage of the sessions not retired: [`Model::usage`] when none is, else the sum of the
-    /// others' retained reports ([`Model::usage_series`], so at most [`MAX_USAGE_POINTS`]).
+    /// Usage of the sessions not retired: [`Model::usage`] less what the retired ones reported
+    /// (exact: per-session totals are kept whole), with the newest model a retained report of
+    /// theirs names. Borrowed when no retired session reported any usage.
     pub fn usage_shown(&self) -> std::borrow::Cow<'_, UsageTotals> {
-        if self.retired.is_empty() {
+        let gone = self.retired_usage();
+        if gone.requests == 0 {
             return std::borrow::Cow::Borrowed(&self.usage);
         }
-        std::borrow::Cow::Owned(self.usage_among(0, u64::MAX, &|k| !self.retired.contains(k)))
+        let u = &self.usage;
+        let last_model = self
+            .usage_series
+            .iter()
+            .rev()
+            .filter(|p| !self.retired.contains(&p.session))
+            .find_map(|p| p.model.as_deref())
+            .map(str::to_owned);
+        std::borrow::Cow::Owned(UsageTotals {
+            requests: u.requests.saturating_sub(gone.requests),
+            input_tokens: u.input_tokens.saturating_sub(gone.input_tokens),
+            output_tokens: u.output_tokens.saturating_sub(gone.output_tokens),
+            cache_read_tokens: u.cache_read_tokens.saturating_sub(gone.cache_read_tokens),
+            cost_usd: (u.cost_usd - gone.cost_usd).max(0.0),
+            last_model,
+        })
+    }
+
+    /// The cost (USD) of [`Model::usage_shown`], without building it: cheap enough for every
+    /// frame (a lookup per retired session).
+    pub fn cost_shown(&self) -> f64 {
+        (self.usage.cost_usd - self.retired_usage().cost_usd).max(0.0)
+    }
+
+    /// The all-time usage of the retired sessions.
+    fn retired_usage(&self) -> UsageSums {
+        let mut gone = UsageSums::default();
+        for k in &self.retired {
+            if let Some(u) = self.session_usage.get(k) {
+                gone.add(u);
+            }
+        }
+        gone
     }
 
     /// Sets (or clears) the title of a session the model knows, e.g. the chat title read from
@@ -1066,14 +1127,15 @@ impl Model {
         &self.usage_series
     }
 
-    /// Usage reported with timestamps in `[from_ms, to_ms]`, for one session or all.
+    /// Usage reported with timestamps in `[from_ms, to_ms]`, for one session or all not retired
+    /// (see [`Model::counts_session`]).
     pub fn usage_between(
         &self,
         from_ms: u64,
         to_ms: u64,
         filter: Option<&SessionKey>,
     ) -> UsageTotals {
-        self.usage_among(from_ms, to_ms, &|k| filter.is_none_or(|f| f == k))
+        self.usage_among(from_ms, to_ms, &|k| self.counts_session(filter, k))
     }
 
     /// Usage reported with timestamps in `[from_ms, to_ms]` by the sessions `keep` accepts.
@@ -1084,6 +1146,7 @@ impl Model {
         keep: &dyn Fn(&SessionKey) -> bool,
     ) -> UsageTotals {
         let mut u = UsageTotals::default();
+        let mut last_model: Option<&str> = None;
         for p in &self.usage_series {
             if p.ts_ms < from_ms || p.ts_ms > to_ms || !keep(&p.session) {
                 continue;
@@ -1094,9 +1157,10 @@ impl Model {
             u.cache_read_tokens = u.cache_read_tokens.saturating_add(p.cache_read);
             u.cost_usd += p.cost_usd;
             if let Some(m) = &p.model {
-                u.last_model = Some(m.to_string());
+                last_model = Some(m);
             }
         }
+        u.last_model = last_model.map(str::to_owned);
         u
     }
 
@@ -1383,6 +1447,7 @@ impl Model {
         self.plans.clear();
         self.task_creates.clear();
         self.usage_series.clear();
+        self.session_usage.clear();
         self.orphan_tool_ends.clear();
         self.orphan_outputs.clear();
         self.file_undos.clear();
@@ -1720,6 +1785,21 @@ impl Model {
                 if model.is_some() {
                     u.last_model.clone_from(model);
                 }
+                let cost = if cost_usd.is_finite() && *cost_usd > 0.0 {
+                    *cost_usd
+                } else {
+                    0.0
+                };
+                self.session_usage
+                    .entry(ev.session.clone())
+                    .or_default()
+                    .add(&UsageSums {
+                        requests: 1,
+                        input_tokens: *input_tokens,
+                        output_tokens: *output_tokens,
+                        cache_read_tokens: *cache_read_tokens,
+                        cost_usd: cost,
+                    });
                 // Share the model name with the previous point when it is the same.
                 let model = model.as_deref().map(|m| {
                     match self.usage_series.back().and_then(|p| p.model.as_ref()) {
@@ -2202,6 +2282,7 @@ impl Model {
                 Some(k) => {
                     self.sessions.remove(&k);
                     self.retired.remove(&k);
+                    self.session_usage.remove(&k);
                 }
                 None => break,
             }
@@ -5462,6 +5543,59 @@ mod tests {
         assert_eq!(u.last_model.as_deref(), Some("haiku"));
         assert_eq!(m.usage_between(301, 399, None).requests, 0);
         assert_eq!(m.usage_between(0, u64::MAX, Some(&key("b"))).requests, 1);
+    }
+
+    /// The usage of the sessions shown stays exact past [`MAX_USAGE_POINTS`] reports: a retired
+    /// session with no usage changes nothing, and one with usage takes away all it reported,
+    /// dropped reports included.
+    #[test]
+    fn usage_shown_is_exact_past_the_retained_reports() {
+        let mut m = Model::default();
+        m.push(ev(1, "idle", prompt("hi")));
+        m.push(ev(2, "early", usage(1.0, "haiku")));
+        let n = MAX_USAGE_POINTS as u64 + 10;
+        for i in 0..n {
+            m.push(ev(10 + i, "busy", usage(0.25, "opus")));
+        }
+        assert_eq!(
+            m.usage_series().len(),
+            MAX_USAGE_POINTS,
+            "some reports dropped"
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let all = 1.0 + 0.25 * n as f64;
+        assert!((m.cost_shown() - all).abs() < 1e-6);
+
+        assert!(m.retire_session(&key("idle")));
+        assert!(matches!(m.usage_shown(), std::borrow::Cow::Borrowed(_)));
+        assert!((m.cost_shown() - all).abs() < 1e-6, "nothing counted left");
+
+        assert!(m.retire_session(&key("early")));
+        let shown = m.usage_shown();
+        assert_eq!(shown.requests, n);
+        assert!(
+            (shown.cost_usd - (all - 1.0)).abs() < 1e-6,
+            "its dropped report too"
+        );
+        assert_eq!(shown.last_model.as_deref(), Some("opus"));
+        assert!((m.cost_shown() - (all - 1.0)).abs() < 1e-6);
+        assert_eq!(m.usage().requests, n + 1, "the running total stays whole");
+
+        // Without a filter, a window of the usage leaves the retired sessions out too.
+        m.push(ev(5_000, "early", usage(3.0, "haiku")));
+        m.push(ev(5_001, "busy", usage(0.5, "opus")));
+        let window = m.usage_between(5_000, 5_001, None);
+        assert_eq!(window.requests, 1);
+        assert!((window.cost_usd - 0.5).abs() < 1e-9);
+        assert_eq!(
+            m.usage_between(5_000, 5_001, Some(&key("early"))).requests,
+            1
+        );
+        assert!((m.cost_shown() - (all + 0.5 - 1.0)).abs() < 1e-6);
+
+        assert!(m.restore_session(&key("early")));
+        assert!((m.cost_shown() - (all + 3.5)).abs() < 1e-6);
+        assert_eq!(m.usage_between(5_000, 5_001, None).requests, 2);
     }
 
     #[test]
