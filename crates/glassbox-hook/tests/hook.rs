@@ -394,7 +394,7 @@ fn codex_events_are_stamped_and_its_command_is_blocked() {
     let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
     assert_eq!(
         reply,
-        json!({"decision": "block", "reason": "GlassBox: watching this chat"})
+        json!({"decision": "block", "reason": "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"})
     );
     let got = wait_for(pid, 1, Duration::from_secs(5));
     assert_eq!(got.len(), 1);

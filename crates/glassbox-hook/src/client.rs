@@ -89,7 +89,10 @@ impl Client {
     pub fn command_reply(&self, cmd: ChatCmd, sent: bool) -> String {
         if *self == Client::Codex {
             let reason = match (cmd, sent) {
-                (ChatCmd::On, true) => "GlassBox: watching this chat",
+                // The app drops a Codex chat's hooks while `[providers] codex = false`.
+                (ChatCmd::On, true) => {
+                    "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"
+                }
                 (ChatCmd::On, false) => {
                     "GlassBox: the app is not running (open GlassBox, then try again)"
                 }

@@ -403,7 +403,9 @@ pub fn from_changes(changes: &serde_json::Map<String, Value>) -> String {
                 let mut in_hunks = false;
                 for l in field("unified_diff").unwrap_or("").lines() {
                     if !in_hunks
-                        && (l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("diff "))
+                        && (l.starts_with("--- ")
+                            || l.starts_with("+++ ")
+                            || l.starts_with("diff "))
                     {
                         continue;
                     }

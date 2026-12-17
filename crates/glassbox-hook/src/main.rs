@@ -32,9 +32,10 @@
 //! stdin. The hook stamps them `glassbox_provider: "codex"` (so the app knows the chat's agent)
 //! and reads Codex's chat command, `$glassbox on` / `$glassbox off` (also `/glassbox …` and a bare
 //! `glassbox on|off`, see [`glassbox_core::chat_cmd::parse_codex`]). For that one prompt it does
-//! write to stdout: `{"decision":"block","reason":"GlassBox: watching this chat"}` (or `stopped
-//! watching`), which Codex shows instead of sending the prompt to the model. Launching follows
-//! the rules above.
+//! write to stdout: `{"decision":"block","reason":"GlassBox: watching this chat (…)"}` (or
+//! `stopped watching`; the `on` reason adds that Codex must be turned on under `[providers]` if
+//! the chat does not appear), which Codex shows instead of sending the prompt to the model.
+//! Launching follows the rules above.
 //!
 //! # Other agents
 //!
@@ -458,7 +459,7 @@ mod tests {
         let v: Value = serde_json::from_str(&block_reply(ChatCmd::On, true)).unwrap();
         assert_eq!(
             v,
-            json!({"decision": "block", "reason": "GlassBox: watching this chat"})
+            json!({"decision": "block", "reason": "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"})
         );
         let v: Value = serde_json::from_str(&block_reply(ChatCmd::Off, false)).unwrap();
         assert_eq!(v["reason"], "GlassBox: stopped watching this chat");

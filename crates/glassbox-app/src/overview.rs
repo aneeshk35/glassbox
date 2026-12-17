@@ -84,7 +84,8 @@ const EMPTY: &str = "No chats shown";
 /// A tile being dragged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TileDrag {
-    /// Its place in the order.
+    /// Its place in the order, looked up again each frame by its chat
+    /// ([`OverviewState::held`]).
     from: usize,
     /// Where the pointer took hold of it, from its top-left.
     grab: Vec2,
@@ -95,7 +96,8 @@ struct TileDrag {
 /// A tile being resized by its grip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TileResize {
-    /// Its place in the order.
+    /// Its place in the order, looked up again each frame by its chat
+    /// ([`OverviewState::held`]).
     at: usize,
     /// The size it snaps to now.
     size: TileSize,
@@ -223,6 +225,9 @@ pub struct OverviewState {
     cells: Vec<Cell>,
     drag: Option<TileDrag>,
     resize: Option<TileResize>,
+    /// The chat of the tile being dragged or resized: the rows' order (the chip bar's) can
+    /// change under the pointer, so its place is found again by it ([`OverviewState::arrange`]).
+    held: Option<SessionKey>,
     settle: Option<Settle>,
     /// The tiles' new order and sizes, for `state.json`.
     commit: Option<Vec<ui_state::Tile>>,
@@ -393,6 +398,36 @@ impl OverviewState {
                         .find(|t| t.chat == row.key.as_str())
                         .map_or_else(TileSize::default, |t| t.size.into()),
                 );
+            }
+        }
+        self.follow_held(cx);
+    }
+
+    /// Keeps a drag or a resize on its chat's tile: its place in the new order, or nothing to
+    /// hold when the chat is no longer shown.
+    fn follow_held(&mut self, cx: &OverviewCx<'_>) {
+        if !self.busy() {
+            self.held = None;
+            return;
+        }
+        let at = self.held.as_ref().and_then(|key| {
+            self.order
+                .iter()
+                .position(|i| cx.rows.get(*i).is_some_and(|r| r.key == *key))
+        });
+        match at {
+            Some(k) => {
+                if let Some(d) = &mut self.drag {
+                    d.from = k;
+                }
+                if let Some(r) = &mut self.resize {
+                    r.at = k;
+                }
+            }
+            None => {
+                self.drag = None;
+                self.resize = None;
+                self.held = None;
             }
         }
     }
@@ -570,6 +605,7 @@ pub fn overview_ui(
                         grab: pointer.map_or(Vec2::ZERO, |p| p - tr.min),
                         cancelled: false,
                     });
+                    st.held = Some(row.key.clone());
                 }
                 if out.grip_started {
                     st.drag = None;
@@ -577,6 +613,7 @@ pub fn overview_ui(
                         at: k,
                         size: st.sizes[k],
                     });
+                    st.held = Some(row.key.clone());
                 }
                 if let Some(r) = st.resize.filter(|r| r.at == k)
                     && let Some(p) = pointer
@@ -1187,6 +1224,58 @@ mod tests {
             st.sizes,
             [TileSize::Large, TileSize::Small, TileSize::Medium]
         );
+    }
+
+    /// A drag or a resize stays on its chat's tile when the rows' order changes under it (a
+    /// chat's activity under `order = recent`, one turned on or off), and lets go when the chat
+    /// is no longer shown.
+    #[test]
+    fn a_held_tile_follows_its_chat() {
+        let model = Model::new(10);
+        let mut rows = vec![row("a"), row("b"), row("c")];
+        let saved: Vec<ui_state::Tile> = Vec::new();
+        macro_rules! cx {
+            () => {
+                &OverviewCx {
+                    rows: &rows,
+                    model_for: &|_: &SessionKey| &model,
+                    popped: &[],
+                    saved: &saved,
+                    dense: false,
+                }
+            };
+        }
+        let mut st = OverviewState::default();
+        st.arrange(cx!());
+        st.drag = Some(TileDrag {
+            from: 2,
+            grab: Vec2::ZERO,
+            cancelled: false,
+        });
+        st.held = Some(SessionKey::new("c"));
+        // c (now the most recent) goes first in the chip bar's order.
+        rows.rotate_right(1);
+        st.arrange(cx!());
+        let from = st.drag.expect("still dragged").from;
+        assert_eq!(rows[st.order[from]].title, "c");
+
+        st.drag = None;
+        st.resize = Some(TileResize {
+            at: 0,
+            size: TileSize::Large,
+        });
+        rows.rotate_left(1);
+        st.arrange(cx!());
+        let at = st.resize.expect("still resized").at;
+        assert_eq!(rows[st.order[at]].title, "c");
+        st.commit_size(cx!(), at, TileSize::Large);
+        let saved_now = st.take_commit().expect("a commit");
+        assert_eq!(saved_now[0].chat, "c", "the size is c's");
+
+        // c turned off: nothing is held any more.
+        rows.retain(|r| r.title != "c");
+        st.arrange(cx!());
+        assert!(!st.busy() && st.held.is_none());
     }
 
     /// A tile drawn again at once finds its glance, research line, footer and preview cached;

@@ -601,15 +601,14 @@ impl CostSummary {
             None => view.usage_shown().into_owned(),
             Some(f) => view.usage_between(0, u64::MAX, Some(f)),
         };
-        // All chats: the cost of those on another backend is left out (their tokens count).
+        // All chats: the cost of those on another backend is left out (their tokens count),
+        // all of it, reports dropped from the series included.
         let priced = |p: &&UsagePoint| filter.is_some() || view.anthropic_priced(&p.session);
         let mut unpriced_requests = 0u64;
-        for p in series
-            .iter()
-            .filter(|p| view.counts_session(filter, &p.session) && !priced(p))
-        {
-            totals.cost_usd = (totals.cost_usd - p.cost_usd).max(0.0);
-            unpriced_requests = unpriced_requests.saturating_add(1);
+        if filter.is_none() {
+            let (requests, cost) = view.unpriced_usage_shown();
+            totals.cost_usd = (totals.cost_usd - cost).max(0.0);
+            unpriced_requests = requests;
         }
         let counted = series
             .iter()
@@ -2476,6 +2475,47 @@ mod tests {
             ..all.totals.clone()
         };
         assert_eq!(unattributed(&priced, &turns), None);
+    }
+
+    /// The cost of a chat on another backend stays out of every chat's total once its reports
+    /// are dropped from the usage series.
+    #[test]
+    fn another_backends_cost_stays_out_past_the_retained_reports() {
+        let mut m = Model::new(10_000);
+        m.push(Event::new(
+            at(0, 0),
+            Origin::ClaudeCode,
+            SessionKey::new("ds"),
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Claude Code".into(),
+                transcript_path: None,
+                provider: Some(glassbox_core::provider::Provider::ClaudeCode),
+                backend: Some("DeepSeek".into()),
+            },
+        ));
+        for i in 0..10u64 {
+            m.push(usage_ev(at(1, 0) + i, "ds", 2.0, "deepseek-chat"));
+        }
+        let n = MAX_USAGE_POINTS as u64;
+        for i in 0..n {
+            m.push(usage_ev(at(2, 0) + i, "a", 0.01, "opus"));
+        }
+        assert!(
+            m.usage_series().iter().all(|p| p.session.as_str() == "a"),
+            "its reports are dropped"
+        );
+        let all = CostSummary::build(&m, None, at(3, 0));
+        #[allow(clippy::cast_precision_loss)]
+        let priced = 0.01 * n as f64;
+        assert!((all.totals.cost_usd - priced).abs() < 1e-6);
+        assert_eq!(all.unpriced_requests, 10);
+        assert_eq!(all.totals.requests, n + 10);
+        // Retired, it counts neither way.
+        assert!(m.retire_session(&SessionKey::new("ds")));
+        let all = CostSummary::build(&m, None, at(3, 0));
+        assert_eq!(all.unpriced_requests, 0);
+        assert!((all.totals.cost_usd - priced).abs() < 1e-6);
     }
 
     #[test]

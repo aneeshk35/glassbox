@@ -963,6 +963,21 @@ impl Model {
         (self.usage.cost_usd - self.retired_usage().cost_usd).max(0.0)
     }
 
+    /// The all-time requests and cost (USD) of the sessions not retired whose cost is not right
+    /// to show ([`Model::anthropic_priced`]: a chat on another backend), exact past
+    /// [`MAX_USAGE_POINTS`] reports: what [`Model::usage_shown`] holds of theirs.
+    pub fn unpriced_usage_shown(&self) -> (u64, f64) {
+        let mut requests = 0u64;
+        let mut cost = 0.0;
+        for (k, u) in &self.session_usage {
+            if !self.retired.contains(k) && !self.anthropic_priced(k) {
+                requests = requests.saturating_add(u.requests);
+                cost += u.cost_usd;
+            }
+        }
+        (requests, cost)
+    }
+
     /// The all-time usage of the retired sessions, evicted ones included.
     fn retired_usage(&self) -> UsageSums {
         let mut gone = self.evicted_retired;
