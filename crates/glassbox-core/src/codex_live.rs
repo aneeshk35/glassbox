@@ -1,0 +1,847 @@
+//! Following a turned-on Codex chat live: its hooks, merged with what only its rollout records.
+//!
+//! Codex's hooks report prompts, tool calls (`Bash` for shell commands, `apply_patch`, MCP
+//! tools) and the end of each turn, but not its hosted web searches, its messages as they come,
+//! nor its token usage. Those are in its rollout file. For a chat the user turned on (and only
+//! such a chat), [`LiveTail`] reads the rollout's new lines from where it last stopped and turns
+//! them into payloads with [`CodexLogs`] (marked [`crate::watch::LOG_KEY`]):
+//!
+//! * it is woken by the chat's own hook events ([`LiveTail::on_hook`]): the rollout is read
+//!   before each is handled, so a turn's last message comes before its `Stop`;
+//! * while a turn is under way (from a prompt or tool event until its `Stop`, or
+//!   [`QUIET_MS`] without news) the app polls it every [`POLL_MS`] ([`LiveTail::poll`],
+//!   [`LiveTail::poll_interval`]), so a long web search shows as it happens;
+//! * at idle nothing is polled, and no file watcher runs.
+//!
+//! Of the rollout's payloads only tool calls, messages and usage go on: prompts, turn ends and
+//! session starts come from the hooks. A tool call both report is shown once ([`Merger`]): by
+//! its call id (Codex's hooks pass the call id as `tool_use_id`), and for a shell command named
+//! differently by each (`Bash` / `exec_command`) by its command within [`PAIR_MS`].
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::codex::{self, CodexLogs};
+use crate::logs::{LogAdapter, MAX_TAILED_LOGS};
+use crate::normalize::USAGE_EVENT;
+use crate::protocol::Envelope;
+use crate::provider::{self, Provider, ToolKind};
+use crate::watch::LOG_KEY;
+
+/// How often a chat mid-turn is read, in milliseconds.
+pub const POLL_MS: u64 = 1000;
+
+/// A turn with no hook event and no new rollout line for this long stops being polled (its next
+/// hook event wakes it again).
+pub const QUIET_MS: u64 = 60_000;
+
+/// Most bytes read from a rollout per wake (the rest on the next).
+pub const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A shell command both report is the same call when started (or ended) this close in time.
+pub const PAIR_MS: u64 = 2000;
+
+/// Tool events remembered for merging.
+const MAX_MERGE_ENTRIES: usize = 512;
+
+/// One turned-on chat's rollout being followed.
+struct Tail {
+    path: Option<PathBuf>,
+    offset: u64,
+    /// A line not yet ended by `\n`.
+    partial: Vec<u8>,
+    /// The partial line went over the line cap: drop it up to its end.
+    skipping: bool,
+    /// Mid-turn: polled.
+    busy: bool,
+    /// When the last hook event or new line came.
+    last_news_ms: u64,
+    /// This chat's tool events, for showing each once (one per chat: another chat's calls are
+    /// never merged into its own).
+    merge: Merger,
+}
+
+/// What [`LiveTail::on_hook`] says of a hook event.
+#[derive(Debug, Default)]
+pub struct HookMerge {
+    /// Rollout payloads to handle before the hook event.
+    pub before: Vec<Envelope>,
+    /// The hook event repeats a tool event already shown: skip it.
+    pub drop_hook: bool,
+}
+
+/// The turned-on Codex chats being followed (see the module docs).
+pub struct LiveTail {
+    logs: CodexLogs,
+    tails: HashMap<String, Tail>,
+}
+
+impl Default for LiveTail {
+    fn default() -> Self {
+        Self::new(CodexLogs::from_env())
+    }
+}
+
+impl LiveTail {
+    /// Follows rollouts converted (and found by id) with `logs`.
+    pub fn new(logs: CodexLogs) -> Self {
+        Self {
+            logs,
+            tails: HashMap::new(),
+        }
+    }
+
+    /// The rollout of the Codex chat `session`, found by its file name.
+    pub fn find(&self, session: &str) -> Option<PathBuf> {
+        self.logs.find(session)
+    }
+
+    /// Whether `session` is being followed.
+    pub fn follows(&self, session: &str) -> bool {
+        self.tails.contains_key(session)
+    }
+
+    /// Stops following `session` (its chat was turned off).
+    pub fn forget(&mut self, session: &str) {
+        if let Some(t) = self.tails.remove(session)
+            && let Some(p) = t.path
+        {
+            let mut sink = Vec::new();
+            self.logs.finish(&p, &mut sink);
+        }
+    }
+
+    /// How long to wait before [`Self::poll`]: `None` when no followed chat is mid-turn (nothing
+    /// to poll).
+    pub fn poll_interval(&self) -> Option<std::time::Duration> {
+        self.tails
+            .values()
+            .any(|t| t.busy)
+            .then(|| std::time::Duration::from_millis(POLL_MS))
+    }
+
+    /// A hook event of the turned-on Codex chat `session` (`payload` its payload, `now_ms` the
+    /// time): starts following its rollout (from its current end) if not yet, reads what the
+    /// rollout added, and merges the two (see the module docs).
+    pub fn on_hook(&mut self, session: &str, payload: &Value, now_ms: u64) -> HookMerge {
+        let str_of = |k: &str| payload.get(k).and_then(Value::as_str);
+        let event = str_of("hook_event_name").unwrap_or("");
+        let hinted = str_of("transcript_path")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        self.follow(session, hinted.as_deref(), now_ms);
+        if let Some(t) = self.tails.get_mut(session) {
+            match event {
+                "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+                | "SubagentStart" | "SubagentStop" | "PreCompact" => t.busy = true,
+                "Stop" | "SessionEnd" => t.busy = false,
+                _ => {}
+            }
+        }
+        let mut before = Vec::new();
+        self.read(session, now_ms, &mut before);
+        let drop_hook = self
+            .tails
+            .get_mut(session)
+            .is_some_and(|t| !t.merge.admit(payload, now_ms, Side::Hook));
+        HookMerge { before, drop_hook }
+    }
+
+    /// Follows the turned-on Codex chat `session` from its rollout's current end (the rollout at
+    /// `path`, else the one named for it), if not yet; a rollout named now replaces the one
+    /// followed. Nothing is read yet, and nothing polled until a turn starts.
+    pub fn follow(&mut self, session: &str, path: Option<&Path>, now_ms: u64) {
+        if !self.tails.contains_key(session) {
+            while self.tails.len() >= MAX_TAILED_LOGS {
+                let Some(oldest) = self
+                    .tails
+                    .iter()
+                    .min_by_key(|(_, t)| t.last_news_ms)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.forget(&oldest);
+            }
+            let path = path
+                .map(Path::to_path_buf)
+                .or_else(|| self.logs.find(session));
+            let offset = path.as_deref().map_or(0, file_len);
+            if let Some(p) = &path {
+                self.logs.start_at(p, offset);
+            }
+            self.tails.insert(
+                session.to_string(),
+                Tail {
+                    path,
+                    offset,
+                    partial: Vec::new(),
+                    skipping: false,
+                    busy: false,
+                    last_news_ms: now_ms,
+                    merge: Merger::default(),
+                },
+            );
+            return;
+        }
+        if let Some(t) = self.tails.get_mut(session) {
+            t.last_news_ms = now_ms;
+            if let Some(h) = path
+                && t.path.as_deref() != Some(h)
+            {
+                // A rollout named now (or a new one): follow it from its current end.
+                if let Some(old) = t.path.take() {
+                    let mut sink = Vec::new();
+                    self.logs.finish(&old, &mut sink);
+                }
+                t.offset = file_len(h);
+                self.logs.start_at(h, t.offset);
+                t.path = Some(h.to_path_buf());
+                t.partial.clear();
+                t.skipping = false;
+            }
+        }
+    }
+
+    /// Reads the followed chats that are mid-turn: their rollouts' new payloads.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<Envelope> {
+        let busy: Vec<String> = self
+            .tails
+            .iter()
+            .filter(|(_, t)| t.busy)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::new();
+        for s in busy {
+            self.read(&s, now_ms, &mut out);
+            if let Some(t) = self.tails.get_mut(&s)
+                && now_ms.saturating_sub(t.last_news_ms) >= QUIET_MS
+            {
+                t.busy = false;
+            }
+        }
+        out
+    }
+
+    /// Reads `session`'s rollout from where it stopped, appending the payloads that go on.
+    fn read(&mut self, session: &str, now_ms: u64, out: &mut Vec<Envelope>) {
+        let Some(t) = self.tails.get_mut(session) else {
+            return;
+        };
+        let Some(path) = t.path.clone() else {
+            return;
+        };
+        if path.extension().is_some_and(|e| e == "zst") {
+            // Compressed: an old chat's, not written to any more.
+            return;
+        }
+        let from = t.offset;
+        let Some(bytes) = read_from(&path, &mut t.offset) else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        t.last_news_ms = now_ms;
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut rest = bytes.as_slice();
+        while let Some(i) = rest.iter().position(|b| *b == b'\n') {
+            let (line, tail) = rest.split_at(i);
+            rest = &tail[1..];
+            if t.skipping {
+                t.skipping = false;
+                t.partial.clear();
+                continue;
+            }
+            let mut full = std::mem::take(&mut t.partial);
+            full.extend_from_slice(line);
+            lines.push(full);
+        }
+        if !rest.is_empty() && !t.skipping {
+            t.partial.extend_from_slice(rest);
+            if t.partial.len() > codex::MAX_LINE_BYTES {
+                t.partial = Vec::new();
+                t.skipping = true;
+            }
+        }
+        if !self.logs.is_tailing(&path) {
+            // Its converter was forgotten: start again where this read began.
+            self.logs.start_at(&path, from);
+        }
+        let mut converted = Vec::new();
+        for line in lines {
+            self.logs.convert_line(&path, &line, &mut converted);
+        }
+        let Some(t) = self.tails.get_mut(session) else {
+            return;
+        };
+        for env in converted {
+            if !forwarded(&env.payload) {
+                continue;
+            }
+            let mut env = env;
+            // The chat as the hooks name it (a resumed chat's rollout may name another).
+            if let Some(o) = env.payload.as_object_mut() {
+                o.insert("session_id".into(), Value::String(session.to_string()));
+            }
+            if t.merge.admit_log(&mut env.payload, now_ms) {
+                out.push(env);
+            }
+        }
+    }
+}
+
+/// The length of the file at `path` (0 when it cannot be read).
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// What the file at `path` has from `offset` on (at most [`MAX_READ_BYTES`]), moving `offset`
+/// past it. A file now shorter than `offset` was replaced: it is read from its current end.
+fn read_from(path: &Path, offset: &mut u64) -> Option<Vec<u8>> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < *offset {
+        *offset = len;
+        return Some(Vec::new());
+    }
+    if len == *offset {
+        return Some(Vec::new());
+    }
+    f.seek(SeekFrom::Start(*offset)).ok()?;
+    let want = (len - *offset).min(MAX_READ_BYTES);
+    let mut buf = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
+    f.take(want).read_to_end(&mut buf).ok()?;
+    *offset = offset.saturating_add(buf.len() as u64);
+    Some(buf)
+}
+
+/// Whether a rollout payload goes on live (tool calls, messages, usage; see the module docs).
+fn forwarded(payload: &Value) -> bool {
+    matches!(
+        payload.get("hook_event_name").and_then(Value::as_str),
+        Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "MessageDisplay")
+    ) || payload.get("hook_event_name").and_then(Value::as_str) == Some(USAGE_EVENT)
+}
+
+/// Which side reported a tool event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Hook,
+    Log,
+}
+
+/// A tool event shown.
+struct Shown {
+    /// Started (`false`: ended).
+    start: bool,
+    id: String,
+    side: Side,
+    ts_ms: u64,
+    /// A shell command's command line.
+    command: Option<String>,
+    /// Another side's event was merged into it.
+    paired: bool,
+}
+
+/// Shows each tool event both sides report once (see the module docs); one per chat.
+#[derive(Default)]
+pub struct Merger {
+    shown: VecDeque<Shown>,
+    /// Another side's id of a call, to the id it is shown under.
+    alias: HashMap<String, String>,
+}
+
+impl Merger {
+    /// Whether a hook payload's tool event is new (else it is skipped). Other events always are.
+    fn admit(&mut self, payload: &Value, now_ms: u64, side: Side) -> bool {
+        let Some((start, id, command)) = tool_event(payload) else {
+            return true;
+        };
+        self.decide(start, &id, command, now_ms, side).is_some()
+    }
+
+    /// Whether a rollout payload is new; a tool event of a call the hooks named differently is
+    /// renamed to their id.
+    fn admit_log(&mut self, payload: &mut Value, now_ms: u64) -> bool {
+        let Some((start, id, command)) = tool_event(payload) else {
+            return true;
+        };
+        match self.decide(start, &id, command, now_ms, Side::Log) {
+            None => false,
+            Some(canon) => {
+                if canon != id
+                    && let Some(o) = payload.as_object_mut()
+                {
+                    o.insert("tool_use_id".into(), Value::String(canon));
+                }
+                true
+            }
+        }
+    }
+
+    /// The id a new tool event is shown under, or `None` when it was shown already.
+    fn decide(
+        &mut self,
+        start: bool,
+        id: &str,
+        command: Option<String>,
+        now_ms: u64,
+        side: Side,
+    ) -> Option<String> {
+        let canon = self
+            .alias
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string());
+        if self.shown.iter().any(|s| s.start == start && s.id == canon) {
+            return None;
+        }
+        if canon == id
+            && let Some(cmd) = command.as_deref().filter(|c| !c.trim().is_empty())
+            && let Some(other) = self.shown.iter_mut().find(|s| {
+                s.start == start
+                    && s.side != side
+                    && !s.paired
+                    && s.ts_ms.abs_diff(now_ms) <= PAIR_MS
+                    && s.command.as_deref() == Some(cmd)
+            })
+        {
+            other.paired = true;
+            let to = other.id.clone();
+            if self.alias.len() >= MAX_MERGE_ENTRIES * 2 {
+                self.alias.clear();
+            }
+            self.alias.insert(id.to_string(), to);
+            return None;
+        }
+        while self.shown.len() >= MAX_MERGE_ENTRIES {
+            self.shown.pop_front();
+        }
+        self.shown.push_back(Shown {
+            start,
+            id: canon.clone(),
+            side,
+            ts_ms: now_ms,
+            command,
+            paired: false,
+        });
+        Some(canon)
+    }
+}
+
+/// A payload's tool event: started or ended, its id, and a shell command's command line.
+fn tool_event(payload: &Value) -> Option<(bool, String, Option<String>)> {
+    let start = match payload.get("hook_event_name").and_then(Value::as_str)? {
+        "PreToolUse" => true,
+        "PostToolUse" | "PostToolUseFailure" => false,
+        _ => return None,
+    };
+    let id = payload.get("tool_use_id").and_then(Value::as_str)?;
+    let tool = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let command = (ToolKind::of(tool) == ToolKind::Shell)
+        .then(|| {
+            payload
+                .get("tool_input")
+                .and_then(|i| i.get("command"))
+                .and_then(Value::as_str)
+                .map(|c| c.trim().to_string())
+        })
+        .flatten();
+    Some((start, id.to_string(), command))
+}
+
+/// Whether `payload` is a Codex hook event (not one read from a log or history).
+pub fn is_codex_hook(payload: &Value) -> bool {
+    provider::of_payload(payload).0 == Provider::Codex
+        && payload.get(LOG_KEY).and_then(Value::as_bool) != Some(true)
+        && payload.get("glassbox_replay").and_then(Value::as_bool) != Some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    fn home() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    const ID: &str = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+
+    fn rollout(dir: &Path) -> PathBuf {
+        let day = dir.join("sessions/2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let p = day.join(format!("rollout-2026-12-17T10-00-00-{ID}.jsonl"));
+        let meta = json!({"timestamp":"2026-12-17T10:00:00.000Z","type":"session_meta",
+            "payload":{"id":ID,"session_id":ID,"timestamp":"2026-12-17T10:00:00Z","cwd":"/w",
+            "originator":"codex_cli_rs","cli_version":"1","source":"cli","model_provider":"openai"}});
+        std::fs::write(&p, format!("{meta}\n")).unwrap();
+        p
+    }
+
+    fn append(p: &Path, line: &Value) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    fn hook(event: &str, path: Option<&Path>, extra: Value) -> Value {
+        let mut v = json!({"session_id": ID, "hook_event_name": event, "cwd": "/w",
+            "glassbox_provider": "codex"});
+        if let Some(p) = path {
+            v["transcript_path"] = json!(p.to_string_lossy());
+        }
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    fn search_line(id: &str, query: &str) -> Value {
+        json!({"timestamp":"2026-12-17T10:00:05.000Z","type":"response_item",
+            "payload":{"type":"web_search_call","id":id,"status":"completed",
+                "action":{"type":"search","query":query}}})
+    }
+
+    fn events(envs: &[Envelope]) -> Vec<String> {
+        envs.iter()
+            .map(|e| {
+                format!(
+                    "{}:{}",
+                    e.payload["hook_event_name"].as_str().unwrap_or(""),
+                    e.payload["tool_name"].as_str().unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tail_starts_at_the_end_and_reads_only_what_follows() {
+        let dir = home();
+        let p = rollout(dir.path());
+        append(&p, &search_line("ws_old", "before turn-on"));
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        let m = live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"hi"})),
+            1,
+        );
+        assert!(m.before.is_empty(), "history is the backfill's");
+        assert!(!m.drop_hook);
+        assert!(live.poll_interval().is_some(), "mid-turn: polled");
+
+        append(&p, &search_line("ws_1", "rust zstd"));
+        // Half a line: held until its end comes.
+        let half = search_line("ws_2", "second").to_string();
+        let (a, b) = half.split_at(40);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "{a}").unwrap();
+        drop(f);
+        let out = live.poll(2);
+        assert_eq!(
+            events(&out),
+            ["PreToolUse:web_search", "PostToolUse:web_search"]
+        );
+        assert_eq!(out[0].payload["tool_input"]["query"], "rust zstd");
+        assert_eq!(out[0].payload[LOG_KEY], true);
+        assert_eq!(out[0].payload["session_id"], ID);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        writeln!(f, "{b}").unwrap();
+        drop(f);
+        let out = live.poll(3);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].payload["tool_input"]["query"], "second");
+        assert!(live.poll(4).is_empty(), "nothing new");
+
+        // The turn ends: no more polling.
+        let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 5);
+        assert!(m.before.is_empty());
+        assert!(live.poll_interval().is_none(), "idle: no polling");
+    }
+
+    #[test]
+    fn a_chat_followed_when_turned_on_misses_nothing_before_its_next_hook() {
+        let dir = home();
+        let p = rollout(dir.path());
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.follow(ID, Some(&p), 1);
+        assert!(live.follows(ID));
+        assert!(live.poll_interval().is_none(), "following is not polling");
+        append(&p, &search_line("ws_1", "written before the next hook"));
+        let m = live.on_hook(ID, &hook("PostToolUse", Some(&p), json!({})), 2);
+        assert_eq!(
+            events(&m.before),
+            ["PreToolUse:web_search", "PostToolUse:web_search"]
+        );
+    }
+
+    #[test]
+    fn nothing_is_polled_without_a_turned_on_chat_mid_turn() {
+        let dir = home();
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        assert!(live.poll_interval().is_none());
+        assert!(live.poll(1).is_empty());
+        let p = rollout(dir.path());
+        live.on_hook(ID, &hook("SessionStart", Some(&p), json!({})), 1);
+        assert!(live.poll_interval().is_none(), "a session start is no turn");
+        live.on_hook(ID, &hook("PreToolUse", Some(&p), json!({})), 2);
+        assert!(live.poll_interval().is_some());
+        // Quiet for long: polling stops until the next hook event.
+        live.poll(2 + QUIET_MS);
+        assert!(live.poll_interval().is_none());
+        live.on_hook(ID, &hook("PostToolUse", Some(&p), json!({})), 3 + QUIET_MS);
+        assert!(live.poll_interval().is_some());
+        live.forget(ID);
+        assert!(live.poll_interval().is_none());
+        assert!(!live.follows(ID));
+    }
+
+    #[test]
+    fn the_rollout_is_found_by_id_without_a_transcript_path() {
+        let dir = home();
+        let p = rollout(dir.path());
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", None, json!({"prompt":"x"})),
+            1,
+        );
+        append(&p, &search_line("ws_1", "found"));
+        assert_eq!(live.poll(2).len(), 2);
+    }
+
+    #[test]
+    fn hook_and_log_tool_events_are_shown_once() {
+        let dir = home();
+        let p = rollout(dir.path());
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})),
+            1000,
+        );
+
+        // Same call id on both sides: the hook's PreToolUse first, the log's is dropped.
+        let pre = hook(
+            "PreToolUse",
+            Some(&p),
+            json!({"tool_name":"Bash","tool_use_id":"call_1","tool_input":{"command":"ls"}}),
+        );
+        assert!(!live.on_hook(ID, &pre, 1100).drop_hook);
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+            "payload":{"type":"function_call","name":"exec_command","call_id":"call_1",
+                "arguments":"{\"cmd\":\"ls\"}"}}),
+        );
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+            "payload":{"type":"function_call_output","call_id":"call_1",
+                "output":"Process exited with code 0\nOutput:\na\n"}}),
+        );
+        let out = live.poll(1200);
+        assert_eq!(
+            events(&out),
+            ["PostToolUse:exec_command"],
+            "the log's end came first"
+        );
+        // The hook's own PostToolUse is then a repeat.
+        let post = hook(
+            "PostToolUse",
+            Some(&p),
+            json!({"tool_name":"Bash","tool_use_id":"call_1","tool_input":{"command":"ls"},
+                "tool_response":"a"}),
+        );
+        assert!(live.on_hook(ID, &post, 1300).drop_hook);
+
+        // Different ids for one shell command: paired by command and time, the log's renamed.
+        let pre = hook(
+            "PreToolUse",
+            Some(&p),
+            json!({"tool_name":"Bash","tool_use_id":"hook_9","tool_input":{"command":"cargo test"}}),
+        );
+        assert!(!live.on_hook(ID, &pre, 5000).drop_hook);
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:07.000Z","type":"response_item",
+            "payload":{"type":"function_call","name":"exec_command","call_id":"call_9",
+                "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        );
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:08.000Z","type":"response_item",
+            "payload":{"type":"function_call_output","call_id":"call_9",
+                "output":"Process exited with code 0\nOutput:\nok\n"}}),
+        );
+        let out = live.poll(5500);
+        assert_eq!(events(&out), ["PostToolUse:exec_command"]);
+        assert_eq!(out[0].payload["tool_use_id"], "hook_9");
+        let post = hook(
+            "PostToolUse",
+            Some(&p),
+            json!({"tool_name":"Bash","tool_use_id":"hook_9","tool_input":{"command":"cargo test"}}),
+        );
+        assert!(live.on_hook(ID, &post, 5600).drop_hook);
+
+        // The same command again much later is a new call.
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:01:00.000Z","type":"response_item",
+            "payload":{"type":"function_call","name":"exec_command","call_id":"call_10",
+                "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        );
+        assert_eq!(events(&live.poll(60_000)), ["PreToolUse:exec_command"]);
+    }
+
+    #[test]
+    fn prompts_and_turn_ends_come_from_the_hooks_only() {
+        let dir = home();
+        let p = rollout(dir.path());
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})),
+            1,
+        );
+        for line in [
+            json!({"timestamp":"2026-12-17T10:00:01.000Z","type":"event_msg",
+                "payload":{"type":"user_message","message":"x"}}),
+            json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+                "payload":{"type":"agent_message","message":"All done."}}),
+            json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+                "payload":{"type":"token_count","info":{"total_token_usage":
+                    {"input_tokens":100,"cached_input_tokens":40,"output_tokens":7}}}}),
+            json!({"timestamp":"2026-12-17T10:00:03.000Z","type":"event_msg",
+                "payload":{"type":"turn_complete","last_agent_message":"All done."}}),
+        ] {
+            append(&p, &line);
+        }
+        let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 2);
+        assert_eq!(events(&m.before), ["MessageDisplay:", "GlassboxUsage:"]);
+        assert_eq!(m.before[1].payload["input_tokens"], 60);
+        assert_eq!(m.before[1].payload["cache_read_tokens"], 40);
+        assert!(!m.drop_hook);
+    }
+
+    fn usage_line(input: u64, output: u64) -> Value {
+        json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":
+                {"input_tokens":input,"cached_input_tokens":0,"output_tokens":output}}}})
+    }
+
+    fn usage_of(envs: &[Envelope]) -> Vec<(u64, u64)> {
+        envs.iter()
+            .filter(|e| e.payload["hook_event_name"] == USAGE_EVENT)
+            .map(|e| {
+                (
+                    e.payload["input_tokens"].as_u64().unwrap_or(0),
+                    e.payload["output_tokens"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn usage_after_turn_on_counts_only_what_was_used_since() {
+        let dir = home();
+        let p = rollout(dir.path());
+        // History (the backfill's): 1000 tokens in, 10 out.
+        append(&p, &usage_line(400, 4));
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"token_usage_record",
+                "payload":{"thread_token_usage":
+                    {"input_tokens":1000,"cached_input_tokens":0,"output_tokens":10}}}),
+        );
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.follow(ID, Some(&p), 1);
+        append(&p, &usage_line(1050, 12));
+        let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 2);
+        assert_eq!(usage_of(&m.before), [(50, 2)]);
+
+        // A rollout named anew is counted from its own last total.
+        let q = p.with_file_name(format!("rollout-2026-12-17T11-00-00-{ID}.jsonl"));
+        std::fs::copy(&p, &q).unwrap();
+        live.on_hook(ID, &hook("UserPromptSubmit", Some(&q), json!({})), 3);
+        append(&q, &usage_line(1100, 20));
+        assert_eq!(usage_of(&live.poll(4)), [(50, 8)]);
+    }
+
+    #[test]
+    fn the_usage_baseline_is_found_beyond_the_scan_window() {
+        let dir = home();
+        let p = rollout(dir.path());
+        append(&p, &usage_line(700, 7));
+        // More than the window of lines without a total after it.
+        let filler = json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+            "payload":{"type":"agent_message","message":"x".repeat(64 * 1024)}});
+        for _ in 0..20 {
+            append(&p, &filler);
+        }
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.follow(ID, Some(&p), 1);
+        append(&p, &usage_line(750, 9));
+        let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 2);
+        assert_eq!(usage_of(&m.before), [(50, 2)]);
+    }
+
+    #[test]
+    fn a_tool_event_of_one_chat_is_never_merged_into_another_chats() {
+        const OTHER: &str = "0199a213-81c0-7800-8aa1-bbab2a035a54";
+        let dir = home();
+        let pa = rollout(dir.path());
+        let pb = pa.with_file_name(format!("rollout-2026-12-17T10-00-00-{OTHER}.jsonl"));
+        let meta = std::fs::read_to_string(&pa).unwrap().replace(ID, OTHER);
+        std::fs::write(&pb, meta).unwrap();
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        let in_b = |event: &str, extra: Value| {
+            let mut v = hook(event, Some(&pb), extra);
+            v["session_id"] = json!(OTHER);
+            v
+        };
+        live.on_hook(OTHER, &in_b("UserPromptSubmit", json!({})), 1000);
+        live.on_hook(ID, &hook("UserPromptSubmit", Some(&pa), json!({})), 1000);
+        // Chat B's rollout records "cargo test" first.
+        append(
+            &pb,
+            &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+            "payload":{"type":"function_call","name":"exec_command","call_id":"call_b",
+                "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        );
+        assert_eq!(events(&live.poll(1100)), ["PreToolUse:exec_command"]);
+        // Chat A's own "cargo test" is its own call.
+        let pre_a = hook(
+            "PreToolUse",
+            Some(&pa),
+            json!({"tool_name":"Bash","tool_use_id":"call_a","tool_input":{"command":"cargo test"}}),
+        );
+        assert!(!live.on_hook(ID, &pre_a, 1200).drop_hook);
+        // Chat B's hook repeats its logged call.
+        let pre_b = in_b(
+            "PreToolUse",
+            json!({"tool_name":"Bash","tool_use_id":"call_b","tool_input":{"command":"cargo test"}}),
+        );
+        assert!(live.on_hook(OTHER, &pre_b, 1300).drop_hook);
+    }
+
+    #[test]
+    fn only_codex_hook_payloads_are_hooks() {
+        assert!(is_codex_hook(&json!({"glassbox_provider":"codex"})));
+        assert!(!is_codex_hook(&json!({})));
+        assert!(!is_codex_hook(
+            &json!({"glassbox_provider":"codex","glassbox_log":true})
+        ));
+        assert!(!is_codex_hook(
+            &json!({"glassbox_provider":"codex","glassbox_replay":true})
+        ));
+    }
+}

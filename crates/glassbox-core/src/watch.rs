@@ -125,14 +125,27 @@ pub fn chat_info(env: &Envelope) -> Option<ChatInfo<'_>> {
 /// The `/glassbox on|off` command `env` carries: a `UserPromptSubmit` from a live hook or the
 /// demo whose prompt [`chat_cmd::parse_in_session`] accepts for its session (a marker line must
 /// name this chat). Replayed prompts are history, not commands.
+///
+/// A Codex chat's prompt (its payload names the agent, see [`provider::of_payload`]) is read with
+/// [`chat_cmd::parse_codex`] (`$glassbox on`). A prompt read from an agent's session log
+/// ([`LOG_KEY`]) is history too, never a command.
 pub fn chat_command(env: &Envelope) -> Option<(ChatCmd, &str)> {
-    if is_replay(env) {
+    if is_replay(env) || env.payload.get(LOG_KEY).and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let info = chat_info(env)?;
-    let cmd = chat_cmd::parse_in_session(info.prompt?, info.session)?;
+    let prompt = info.prompt?;
+    let cmd = if info.provider == Provider::Codex {
+        chat_cmd::parse_codex(prompt)?
+    } else {
+        chat_cmd::parse_in_session(prompt, info.session)?
+    };
     Some((cmd, info.session))
 }
+
+/// Payload field marking a hook-shaped payload read live from an agent's session log (a tail of
+/// a turned-on chat's log, see [`crate::codex_live`]) rather than sent by its hooks.
+pub const LOG_KEY: &str = "glassbox_log";
 
 // -------------------------------------------------------------------------------------------------
 // Titles
@@ -153,7 +166,7 @@ pub fn chat_title(
         return Some(clip_chars(t, MAX_TITLE_CHARS));
     }
     if let Some(p) = first_prompt
-        .filter(|p| chat_cmd::parse(p).is_none())
+        .filter(|p| chat_cmd::parse_any(p).is_none())
         .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
     {
         let mut t = clip_chars(p, PROMPT_TITLE_CHARS);

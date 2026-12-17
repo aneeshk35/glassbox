@@ -62,6 +62,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::apply_patch;
 use crate::event::{
     AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
     language_for_path,
@@ -91,6 +92,11 @@ pub const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Most in-flight JSON-RPC requests remembered per normaliser (oldest evicted first).
 pub const MAX_PENDING_RPC: usize = 4096;
+
+/// A hook-shaped event GlassBox's log readers make for token usage an agent's log records
+/// (fields `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cost_usd`; a missing
+/// cost is 0, as for Codex, which reports none). It becomes a `Usage` event.
+pub const USAGE_EVENT: &str = "GlassboxUsage";
 
 /// Tool-name prefix GlassBox uses for its own MCP tools on [`Source::Mcp`] events.
 pub const GLASSBOX_TOOL_PREFIX: &str = "mcp__glassbox__";
@@ -386,6 +392,17 @@ impl Normalizer {
                         .remove(&(session_id.clone(), agent_id.to_string()));
                 }
             }
+            USAGE_EVENT => out.push(EventKind::Usage {
+                model: str_field(obj, "model").map(str::to_string),
+                input_tokens: u64_field(obj, "input_tokens").unwrap_or(0),
+                output_tokens: u64_field(obj, "output_tokens").unwrap_or(0),
+                cache_read_tokens: u64_field(obj, "cache_read_tokens").unwrap_or(0),
+                cost_usd: obj
+                    .get("cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .unwrap_or(0.0),
+            }),
             // SessionStart and SubagentStart were handled by the first-sight logic above; every
             // other hook event (PreCompact, ...) produces nothing.
             _ => {}
@@ -417,6 +434,10 @@ impl Normalizer {
             input: truncate_value(input, MAX_INLINE_INPUT_BYTES),
         });
         if is_glassbox_tool(&tool) {
+            return;
+        }
+        if tool == apply_patch::TOOL {
+            patch_events(input, str_field(obj, "cwd"), out);
             return;
         }
         let Some(input) = input.as_object() else {
@@ -549,6 +570,10 @@ impl Normalizer {
         response: &Value,
         out: &mut Out,
     ) {
+        if tool == apply_patch::TOOL {
+            self.reread_patched_files(obj, out);
+            return;
+        }
         if !matches!(tool, "Write" | "Edit" | "MultiEdit") {
             return;
         }
@@ -580,6 +605,36 @@ impl Normalizer {
                 language: language_for_path(path).to_string(),
                 preview_root: None,
             });
+        }
+    }
+
+    /// After an `apply_patch` call, live, emits each file it added or changed as it is on disk
+    /// now (see [`Self::reread_edited_file`]); a replayed one is left as its `PreToolUse` showed
+    /// it.
+    fn reread_patched_files(&self, obj: &Map<String, Value>, out: &mut Out) {
+        if obj.get("glassbox_replay").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let (Some(reader), Some(text)) = (
+            &self.file_reader,
+            obj.get("tool_input").and_then(apply_patch::patch_text),
+        ) else {
+            return;
+        };
+        let cwd = str_field(obj, "cwd");
+        for change in apply_patch::parse(text) {
+            if matches!(change, apply_patch::FileChange::Delete { .. }) {
+                continue;
+            }
+            let path = apply_patch::resolve(cwd, change.path());
+            if let Some(content) = reader(&path) {
+                out.push(EventKind::FileWrite {
+                    language: language_for_path(&path).to_string(),
+                    path,
+                    content,
+                    preview_root: None,
+                });
+            }
         }
     }
 
@@ -1212,6 +1267,46 @@ fn recorded_edit_result(
     Some((path.to_string(), content))
 }
 
+/// The file events of an `apply_patch` call whose input is `input` (see [`apply_patch`]): an
+/// added file's content as `FileWrite`, an updated file's hunks as one `FileEdit` (on its new
+/// name when moved). Relative paths are resolved against `cwd`. Deleted files and hunks that
+/// insert without context (nothing to anchor them to) show nothing.
+fn patch_events(input: &Value, cwd: Option<&str>, out: &mut Out) {
+    let Some(text) = apply_patch::patch_text(input) else {
+        return;
+    };
+    for change in apply_patch::parse(text) {
+        let path = apply_patch::resolve(cwd, change.path());
+        match change {
+            apply_patch::FileChange::Add { content, .. } => out.push(EventKind::FileWrite {
+                language: language_for_path(&path).to_string(),
+                path,
+                content,
+                preview_root: None,
+            }),
+            apply_patch::FileChange::Update { hunks, .. } => {
+                let edits: Vec<TextEdit> = hunks
+                    .into_iter()
+                    .filter(|h| !h.old.is_empty())
+                    .map(|h| TextEdit {
+                        old: h.old,
+                        new: h.new,
+                        replace_all: false,
+                    })
+                    .collect();
+                if !edits.is_empty() {
+                    out.push(EventKind::FileEdit {
+                        language: language_for_path(&path).to_string(),
+                        path,
+                        edits,
+                    });
+                }
+            }
+            apply_patch::FileChange::Delete { .. } => {}
+        }
+    }
+}
+
 /// Whether `tool` runs a shell command (its result is the command's output).
 fn is_shell_tool(tool: &str) -> bool {
     ToolKind::of(tool) == ToolKind::Shell
@@ -1729,6 +1824,30 @@ pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
             // whole run of calls, the command is what tells them apart.
             return clip(strip_cd_prefix(first), 80);
         }
+        // Codex (hooks name its shell commands `Bash`; its logs `exec_command` and the rest).
+        "exec_command" | "shell" | "shell_command" | "local_shell_call" => {
+            let cmd = if s("command").is_empty() {
+                s("cmd")
+            } else {
+                s("command")
+            };
+            let first = cmd
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            return clip(strip_cd_prefix(first), 80);
+        }
+        "apply_patch" => apply_patch::summary(input),
+        "web_search" => s("query").to_string(),
+        "open_page" => s("url").to_string(),
+        "find_in_page" => s("prompt").to_string(),
+        "view_image" => short_path(s("path")),
+        "update_plan" => match input.get("plan").and_then(Value::as_array) {
+            Some(p) => format!("{} step{}", p.len(), plural(p.len())),
+            None => String::new(),
+        },
+        "spawn_agent" => first_short_string(input),
         "Grep" | "Glob" => s("pattern").to_string(),
         "WebFetch" => s("url").to_string(),
         "WebSearch" => s("query").to_string(),
@@ -2586,6 +2705,95 @@ mod tests {
         assert!(
             matches!(&ev[1].kind, EventKind::SessionEnd { reason: Some(r) } if r == "exit code 1")
         );
+    }
+
+    #[test]
+    fn codex_apply_patch_becomes_file_events_and_is_reread_live() {
+        let patch = "*** Begin Patch\n*** Add File: src/new.rs\n+fn n() {}\n*** Update File: src/lib.rs\n@@\n a\n-b\n+c\n*** Delete File: old.rs\n*** End Patch\n";
+        let mut n = Normalizer::new().with_file_reader(Box::new(|p| {
+            (p == "/w/src/lib.rs").then(|| "a\nc\n".to_string())
+        }));
+        let pre = json!({"session_id":"s","hook_event_name":"PreToolUse","tool_name":"apply_patch",
+            "cwd":"/w","tool_input":{"command":patch},"tool_use_id":"call_p",
+            "glassbox_provider":"codex"});
+        let ev = n.normalize(&env(Source::Hook, pre));
+        let k = kinds(&ev);
+        assert!(
+            k.iter()
+                .any(|e| matches!(e, EventKind::FileWrite { path, content, .. }
+                if path == "/w/src/new.rs" && content == "fn n() {}\n")),
+            "{ev:?}"
+        );
+        assert!(
+            k.iter().any(|e| matches!(e, EventKind::FileEdit { path, edits, .. }
+                if path == "/w/src/lib.rs" && edits.len() == 1 && edits[0].old == "a\nb" && edits[0].new == "a\nc")),
+            "{ev:?}"
+        );
+        assert!(k.iter().any(
+            |e| matches!(e, EventKind::ToolStart { summary, .. } if summary == "new.rs +2 more")
+        ));
+        // After it ran, live: each changed file as it is on disk (unreadable ones are skipped).
+        let post = json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"apply_patch",
+            "cwd":"/w","tool_input":patch,"tool_use_id":"call_p","tool_response":"Success."});
+        let ev = n.normalize(&env(Source::Hook, post.clone()));
+        let writes: Vec<&str> = ev
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::FileWrite { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, ["/w/src/lib.rs"]);
+        // Replayed: not reread.
+        let mut replay = post;
+        replay["glassbox_replay"] = json!(true);
+        let ev = n.normalize(&env(Source::Hook, replay));
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::FileWrite { .. }))
+        );
+    }
+
+    #[test]
+    fn usage_read_from_a_log_has_no_cost_unless_given() {
+        let mut n = Normalizer::new();
+        let u = json!({"session_id":"s","hook_event_name":USAGE_EVENT,"model":"gpt-5.5",
+            "input_tokens":10,"output_tokens":2,"cache_read_tokens":30});
+        let ev = n.normalize(&env(Source::Hook, u));
+        assert!(
+            ev.iter().any(|e| matches!(&e.kind, EventKind::Usage { model: Some(m), input_tokens: 10,
+                output_tokens: 2, cache_read_tokens: 30, cost_usd } if m == "gpt-5.5" && *cost_usd == 0.0)),
+            "{ev:?}"
+        );
+        let u = json!({"session_id":"s","hook_event_name":USAGE_EVENT,"cost_usd":-1.0});
+        let ev = n.normalize(&env(Source::Hook, u));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(&e.kind, EventKind::Usage { cost_usd, .. } if *cost_usd == 0.0))
+        );
+    }
+
+    #[test]
+    fn codex_tool_summaries() {
+        let s = |tool: &str, input: Value| summarize_tool_input(tool, &input);
+        assert_eq!(
+            s("exec_command", json!({"cmd": "cargo test"})),
+            "cargo test"
+        );
+        assert_eq!(
+            s("exec_command", json!({"command": "ls -la\nmore"})),
+            "ls -la"
+        );
+        assert_eq!(s("web_search", json!({"query": "rust zstd"})), "rust zstd");
+        assert_eq!(
+            s("open_page", json!({"url": "https://x.dev"})),
+            "https://x.dev"
+        );
+        assert_eq!(
+            s("find_in_page", json!({"url": "u", "prompt": "needle"})),
+            "needle"
+        );
+        assert_eq!(s("update_plan", json!({"plan": [{}, {}]})), "2 steps");
     }
 
     #[test]

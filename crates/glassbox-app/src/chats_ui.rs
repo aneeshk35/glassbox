@@ -3,6 +3,7 @@
 
 use egui::{Align, CornerRadius, Layout, Rect, RichText, Sense, Stroke, UiBuilder, vec2};
 use glassbox_core::event::SessionKey;
+use glassbox_core::provider::Provider;
 use glassbox_core::watch::{self, SeenChat};
 
 use crate::actions::UiAction;
@@ -47,8 +48,19 @@ pub const SKILL_FOREIGN: &str =
 
 /// The title a seen chat is listed under.
 pub fn seen_title(c: &SeenChat) -> String {
-    watch::chat_title(None, c.last_prompt.as_deref(), c.cwd.as_deref())
-        .unwrap_or_else(|| "Claude Code chat".to_string())
+    watch::chat_title(None, c.last_prompt.as_deref(), c.cwd.as_deref()).unwrap_or_else(|| {
+        match c.provider {
+            Provider::ClaudeCode => "Claude Code chat".to_string(),
+            other => format!("{} chat", other.badge()),
+        }
+    })
+}
+
+/// The agent tag a seen chat is listed with: none for Claude Code (the default), else its
+/// provider badge ("Codex", "Codex · DeepSeek").
+pub fn seen_tag(c: &SeenChat) -> Option<std::borrow::Cow<'static, str>> {
+    (c.provider != Provider::ClaudeCode)
+        .then(|| glassbox_core::provider::badge_text(c.provider, c.backend.as_deref()))
 }
 
 /// "just now", "4m ago", "2h ago", "3d ago".
@@ -279,9 +291,12 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click());
     let title = seen_title(c);
     let folder = c.cwd.as_deref().and_then(folder_name);
-    let label = match &folder {
-        Some(f) => format!("Show {title} ({f})"),
-        None => format!("Show {title}"),
+    let tag = seen_tag(c);
+    let label = match (&folder, &tag) {
+        (Some(f), Some(t)) => format!("Show {title} ({f}, {t})"),
+        (Some(f), None) => format!("Show {title} ({f})"),
+        (None, Some(t)) => format!("Show {title} ({t})"),
+        (None, None) => format!("Show {title}"),
     };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     if !ui.is_rect_visible(rect) {
@@ -355,16 +370,16 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
             .x;
         text_w - title_w >= stub_w
     });
+    let faint = egui::TextFormat {
+        font_id: theme::small(),
+        color: theme::with_opacity(theme::FAINT, opacity),
+        ..Default::default()
+    };
+    if let Some(t) = &tag {
+        job.append(&format!("  {t}"), 0.0, faint.clone());
+    }
     if let Some(f) = &folder {
-        job.append(
-            &format!("  {f}"),
-            0.0,
-            egui::TextFormat {
-                font_id: theme::small(),
-                color: theme::with_opacity(theme::FAINT, opacity),
-                ..Default::default()
-            },
-        );
+        job.append(&format!("  {f}"), 0.0, faint);
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(text_w.max(1.0));
     let g = painter.layout_job(job);
@@ -408,5 +423,17 @@ mod tests {
         assert_eq!(seen_title(&c), "shop-api");
         let c = SeenChat { cwd: None, ..c };
         assert_eq!(seen_title(&c), "Claude Code chat");
+        assert_eq!(seen_tag(&c), None);
+        let c = SeenChat {
+            provider: glassbox_core::provider::Provider::Codex,
+            ..c
+        };
+        assert_eq!(seen_title(&c), "Codex chat");
+        assert_eq!(seen_tag(&c).as_deref(), Some("Codex"));
+        let c = SeenChat {
+            backend: Some("DeepSeek".into()),
+            ..c
+        };
+        assert_eq!(seen_tag(&c).as_deref(), Some("Codex \u{b7} DeepSeek"));
     }
 }

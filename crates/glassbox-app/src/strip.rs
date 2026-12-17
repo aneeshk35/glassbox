@@ -697,7 +697,19 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) ->
                         egui::TextFormat::simple(theme::caption(), *theme::FAINT),
                     );
                 }
-                let name = format!("Show {title}");
+                // A chat of another agent says which ("Codex · DeepSeek").
+                let tag = crate::chats_ui::seen_tag(s);
+                if let Some(t) = &tag {
+                    job.append(
+                        t,
+                        8.0,
+                        egui::TextFormat::simple(theme::caption(), *theme::FAINT),
+                    );
+                }
+                let name = match &tag {
+                    Some(t) => format!("Show {title} ({t})"),
+                    None => format!("Show {title}"),
+                };
                 let resp = ui.add(egui::Button::new(job).frame(false).truncate());
                 // Named for its chat (screen readers).
                 resp.widget_info(|| {

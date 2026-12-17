@@ -8,6 +8,7 @@
 pub mod bins;
 pub mod claude_cli;
 pub mod cli;
+pub mod codex;
 pub mod demo;
 pub mod desktop;
 pub mod doctor;

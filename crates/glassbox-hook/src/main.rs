@@ -6,7 +6,8 @@
 //!
 //! * it always exits with status 0 (any other code could be read as a hook failure, and 2 would
 //!   block the action),
-//! * it never writes to stdout (Claude Code parses hook stdout and some events feed it to Claude),
+//! * it never writes to stdout (Claude Code parses hook stdout and some events feed it to Claude;
+//!   the one exception is the reply to Codex's chat command, see below),
 //! * it gives up on the app after `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms),
 //! * it starts fast: no argument parser, no logging framework, one read of stdin.
 //!
@@ -22,6 +23,16 @@
 //! Manual use: `glassbox-hook --version` and `glassbox-hook --check` (the latter prints whether
 //! the app is reachable to stdout and exits 0 if it is, 1 otherwise; it is meant for `glassbox
 //! doctor`, never for a hook configuration).
+//!
+//! # Codex
+//!
+//! Codex runs the same binary as `glassbox-hook --client codex`, with the same hook payloads on
+//! stdin. The hook stamps them `glassbox_provider: "codex"` (so the app knows the chat's agent)
+//! and reads Codex's chat command, `$glassbox on` / `$glassbox off` (also `/glassbox …` and a bare
+//! `glassbox on|off`, see [`glassbox_core::chat_cmd::parse_codex`]). For that one prompt it does
+//! write to stdout: `{"decision":"block","reason":"GlassBox: watching this chat"}` (or `stopped
+//! watching`), which Codex shows instead of sending the prompt to the model. Launching follows
+//! the rules above.
 
 mod json_repair;
 mod payload;
@@ -40,9 +51,24 @@ const ENV_DEBUG: &str = "GLASSBOX_HOOK_DEBUG";
 /// Environment variable that stops `/glassbox on` from starting the app when set to `1`.
 const ENV_NO_LAUNCH: &str = "GLASSBOX_HOOK_NO_LAUNCH";
 
+/// The `--client` value of Codex's hook configuration.
+const CLIENT_CODEX: &str = "codex";
+
 fn main() {
+    let mut client = None;
     let mut args = std::env::args_os().skip(1);
-    if let Some(first) = args.next() {
+    while let Some(first) = args.next() {
+        match first.to_str() {
+            Some("--client") => {
+                client = args.next().and_then(|v| v.into_string().ok());
+                continue;
+            }
+            Some(a) if a.starts_with("--client=") => {
+                client = Some(a["--client=".len()..].to_string());
+                continue;
+            }
+            _ => {}
+        }
         match first.to_str() {
             Some("--version" | "-V") => {
                 print_stdout(&format!("glassbox-hook {}\n", env!("CARGO_PKG_VERSION")));
@@ -77,7 +103,13 @@ fn main() {
         // Nothing to forward (closed or empty stdin).
         return;
     }
-    let env = payload::build_envelope(&input);
+    let mut env = payload::build_envelope(&input);
+    let codex = client
+        .as_deref()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case(CLIENT_CODEX));
+    if codex {
+        stamp_provider(&mut env, glassbox_core::provider::Provider::Codex);
+    }
     let bytes = input.data.len();
     let truncated = input.truncated;
     // Free the input buffer before the send: it can be tens of MiB for a large `Write`.
@@ -85,7 +117,12 @@ fn main() {
 
     let deadline = payload::deadline_from(std::env::var(ENV_TIMEOUT).ok().as_deref());
     let want = launch_wanted(&env, std::env::var(ENV_NO_LAUNCH).ok().as_deref());
+    // Codex's chat command is answered on stdout (see the module docs).
+    let block = codex.then(|| glassbox_core::watch::chat_command(&env).map(|(c, _)| c));
     let (sent, launch) = deliver(env, deadline, want, &mut RealSystem);
+    if let Some(Some(cmd)) = block {
+        print_stdout(&block_reply(cmd, sent || launch == LaunchOutcome::OffSaved));
+    }
 
     if std::env::var_os(ENV_DEBUG).is_some_and(|v| v == "1") {
         let _ = writeln!(
@@ -97,6 +134,29 @@ fn main() {
         );
     }
     // Returning from `main` ends the process even if the sender thread is still trying to connect.
+}
+
+/// Names `provider` as the agent of `env`'s payload (when it is a JSON object).
+fn stamp_provider(env: &mut Envelope, provider: glassbox_core::provider::Provider) {
+    if let Some(o) = env.payload.as_object_mut() {
+        o.insert(
+            glassbox_core::provider::PROVIDER_KEY.to_string(),
+            serde_json::Value::String(provider.wire().to_string()),
+        );
+    }
+}
+
+/// Codex's hook output for a `$glassbox on|off` prompt: block it (no model call) with a reason
+/// the user sees. `done`: the app took the command (or, for `off`, the saved list did).
+fn block_reply(cmd: ChatCmd, done: bool) -> String {
+    let reason = match (cmd, done) {
+        (ChatCmd::On, true) => "GlassBox: watching this chat",
+        (ChatCmd::On, false) => "GlassBox: the app is not running (open GlassBox, then try again)",
+        (ChatCmd::Off, _) => "GlassBox: stopped watching this chat",
+    };
+    let mut out = serde_json::json!({ "decision": "block", "reason": reason }).to_string();
+    out.push('\n');
+    out
 }
 
 /// Whether an envelope asks for the app to be started when it is not running.
@@ -253,7 +313,7 @@ fn usage() {
     let _ = writeln!(
         std::io::stderr(),
         "glassbox-hook {}: Claude Code hook for GlassBox. Claude Code pipes hook JSON to stdin; \
-         flags: --version, --check",
+         flags: --version, --check, --client codex",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -314,6 +374,65 @@ mod tests {
             launch_wanted(&hook(json!("not json")), None),
             LaunchWant::No
         );
+    }
+
+    fn codex_prompt(text: &str) -> Envelope {
+        let mut env = prompt(text);
+        stamp_provider(&mut env, glassbox_core::provider::Provider::Codex);
+        env
+    }
+
+    #[test]
+    fn codex_prompts_are_stamped_and_read_with_codex_commands() {
+        let env = codex_prompt("$glassbox on");
+        assert_eq!(env.payload["glassbox_provider"], "codex");
+        assert_eq!(launch_wanted(&env, None), LaunchWant::Yes);
+        assert_eq!(launch_wanted(&env, Some("1")), LaunchWant::Disabled);
+        for p in ["  $GlassBox   OFF ", "/glassbox off", "glassbox off"] {
+            assert_eq!(
+                launch_wanted(&codex_prompt(p), None),
+                LaunchWant::Off,
+                "{p}"
+            );
+        }
+        assert_eq!(
+            launch_wanted(&codex_prompt("glassbox on"), None),
+            LaunchWant::Yes
+        );
+        // Claude Code reads a bare `glassbox on` as an ordinary prompt.
+        assert_eq!(launch_wanted(&prompt("glassbox on"), None), LaunchWant::No);
+        assert_eq!(launch_wanted(&prompt("$glassbox on"), None), LaunchWant::No);
+        // `$glassbox` alone turns the chat on, as `/glassbox` does in Claude Code.
+        assert_eq!(
+            launch_wanted(&codex_prompt("$glassbox"), None),
+            LaunchWant::Yes
+        );
+        for p in [
+            "glassbox",
+            "what does glassbox on do?",
+            "$glassbox on\nmore",
+        ] {
+            assert_eq!(launch_wanted(&codex_prompt(p), None), LaunchWant::No, "{p}");
+        }
+        // A payload that is no object is left alone.
+        let mut raw = hook(json!("not json"));
+        stamp_provider(&mut raw, glassbox_core::provider::Provider::Codex);
+        assert_eq!(raw.payload, json!("not json"));
+    }
+
+    #[test]
+    fn codex_commands_are_blocked_with_a_reason() {
+        let v: Value = serde_json::from_str(&block_reply(ChatCmd::On, true)).unwrap();
+        assert_eq!(
+            v,
+            json!({"decision": "block", "reason": "GlassBox: watching this chat"})
+        );
+        let v: Value = serde_json::from_str(&block_reply(ChatCmd::Off, false)).unwrap();
+        assert_eq!(v["reason"], "GlassBox: stopped watching this chat");
+        let v: Value = serde_json::from_str(&block_reply(ChatCmd::On, false)).unwrap();
+        assert_eq!(v["decision"], "block");
+        assert!(v["reason"].as_str().unwrap().contains("not running"));
+        assert!(block_reply(ChatCmd::On, true).ends_with('\n'));
     }
 
     /// A scripted stand-in for the IPC endpoint and the app binary.

@@ -6,32 +6,47 @@ use anyhow::{Result, bail};
 
 use crate::bins::{self, BinDir, path_string};
 use crate::claude_cli;
+use crate::codex;
 use crate::desktop;
 use crate::hooks;
 use crate::jsonfile::{EditOutcome, edit_json_file};
 use crate::skill::{self, SkillInstall, SkillUninstall};
 
-/// Which integrations a command applies to. Neither flag means both.
+/// Which integrations a command applies to. No flag means Claude Desktop, Claude Code, and
+/// Codex when it is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Targets {
     /// Claude Desktop.
     pub desktop: bool,
     /// Claude Code.
     pub code: bool,
+    /// Codex.
+    pub codex: bool,
 }
 
 impl Targets {
-    /// Resolves the `--desktop` / `--code` flags (none = both).
-    pub fn from_flags(desktop: bool, code: bool) -> Self {
-        if !desktop && !code {
+    /// Resolves the `--desktop` / `--code` / `--codex` flags. None: both Claude apps, and Codex
+    /// when `codex_found` (its home directory exists).
+    pub fn from_flags(desktop: bool, code: bool, codex: bool, codex_found: bool) -> Self {
+        if !desktop && !code && !codex {
             Self {
                 desktop: true,
                 code: true,
+                codex: codex_found,
             }
         } else {
-            Self { desktop, code }
+            Self {
+                desktop,
+                code,
+                codex,
+            }
         }
     }
+}
+
+/// Whether Codex is there: its home directory (`$CODEX_HOME` or `~/.codex`) exists.
+pub fn codex_found() -> bool {
+    glassbox_core::paths::codex_home().is_some_and(|d| d.is_dir())
 }
 
 /// Options of `glassbox install`.
@@ -196,6 +211,10 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
         }
     }
 
+    if opts.targets.codex {
+        install_codex(&bin_dir, opts, &mut failures);
+    }
+
     println!();
     if opts.dry_run {
         println!("Dry run: nothing was changed.");
@@ -227,11 +246,125 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                 );
             }
         }
+        if opts.targets.codex && !opts.no_hooks {
+            println!(
+                "  * In Codex, trust GlassBox's hooks once: Settings -> Hooks (or type /hooks). Then type $glassbox on in a chat ($glassbox off stops)."
+            );
+        }
         println!(
             "  * `glassbox demo` shows what GlassBox looks like; `glassbox doctor` checks the setup."
         );
     }
     Ok(())
+}
+
+/// Adds GlassBox's hooks to Codex's `hooks.json` and its `$glassbox` skill, printing what
+/// happened (see [`crate::codex`]).
+fn install_codex(bin_dir: &BinDir, opts: &InstallOptions, failures: &mut Vec<String>) {
+    println!("\nCodex");
+    if opts.no_hooks {
+        println!("  - hooks: skipped (--no-hooks)");
+        return;
+    }
+    let hook = match binary(bin_dir, bins::HOOK, opts.dry_run) {
+        Ok(h) => h,
+        Err(e) => {
+            failures.push(format!("Codex hooks: {e}"));
+            return;
+        }
+    };
+    let Some(file) = glassbox_core::paths::codex_hooks_file() else {
+        failures
+            .push("Codex hooks: cannot determine the Codex home directory (set CODEX_HOME)".into());
+        return;
+    };
+    match edit_json_file(&file, opts.dry_run, |v| codex::install_hooks(v, &hook)) {
+        Ok((outcome, _)) => {
+            report_edit(&format!("{} hooks", codex::EVENTS.len()), &file, &outcome);
+        }
+        Err(e) => {
+            println!("  x {}: {e:#}", file.display());
+            failures.push(format!("{}: {e:#}", file.display()));
+            println!("  - $glassbox skill: skipped (it needs the hooks)");
+            return;
+        }
+    }
+    let Some(path) = glassbox_core::paths::agents_skill_file() else {
+        failures.push("Codex $glassbox skill: cannot determine the home directory".into());
+        return;
+    };
+    match skill::install_skill_text(&path, &codex::skill_text(), opts.dry_run) {
+        Ok(r) => report_skill("$glassbox skill", &path, &r, "glassbox install --codex"),
+        Err(e) => failures.push(format!("Codex $glassbox skill: {e:#}")),
+    }
+}
+
+/// Prints what installing a skill did.
+fn report_skill(what: &str, path: &Path, result: &SkillInstall, rerun: &str) {
+    match result {
+        SkillInstall::Unchanged => {
+            println!("  = {what}: already up to date ({})", path.display());
+        }
+        SkillInstall::WouldWrite { diff } => {
+            println!("  ~ {what}: would write {}", path.display());
+            for line in diff.lines() {
+                println!("    {line}");
+            }
+        }
+        SkillInstall::Written { backup: Some(b) } => println!(
+            "  + {what}: updated {} (backup: {})",
+            path.display(),
+            b.display()
+        ),
+        SkillInstall::Written { backup: None } => {
+            println!("  + {what}: created {}", path.display());
+        }
+        SkillInstall::Foreign => {
+            println!(
+                "  ! {what}: {} is not GlassBox's; left as it is.",
+                path.display()
+            );
+            println!("    Rename or remove it, then re-run `{rerun}`.");
+        }
+    }
+}
+
+/// Removes GlassBox's hooks from Codex's `hooks.json` and its `$glassbox` skill.
+fn uninstall_codex(dry_run: bool, failures: &mut Vec<String>) {
+    println!("\nCodex");
+    match glassbox_core::paths::codex_hooks_file() {
+        Some(file) if file.is_file() => {
+            match edit_json_file(&file, dry_run, |v| Ok(codex::remove_hooks(v))) {
+                Ok((outcome, n)) => {
+                    report_edit(&format!("{n} GlassBox hook(s)"), &file, &outcome);
+                }
+                Err(e) => {
+                    println!("  x {}: {e:#}", file.display());
+                    failures.push(format!("{}: {e:#}", file.display()));
+                }
+            }
+        }
+        _ => println!("  - no Codex hooks file; no hooks to remove."),
+    }
+    if let Some(path) = glassbox_core::paths::agents_skill_file() {
+        match skill::uninstall_skill(&path, dry_run) {
+            Ok(SkillUninstall::Missing) => {}
+            Ok(SkillUninstall::Removed) if dry_run => {
+                println!("  ~ $glassbox skill: would remove {}", path.display());
+            }
+            Ok(SkillUninstall::Removed) => {
+                println!("  + $glassbox skill: removed {}", path.display());
+            }
+            Ok(SkillUninstall::Foreign) => println!(
+                "  = $glassbox skill: {} is not GlassBox's; left as it is",
+                path.display()
+            ),
+            Err(e) => {
+                println!("  x {}: {e:#}", path.display());
+                failures.push(format!("{}: {e:#}", path.display()));
+            }
+        }
+    }
 }
 
 /// Installs the `/glassbox` skill and prints what happened.
@@ -431,6 +564,9 @@ pub fn uninstall(opts: &UninstallOptions) -> Result<()> {
             },
         }
     }
+    if opts.targets.codex {
+        uninstall_codex(opts.dry_run, &mut failures);
+    }
     println!();
     if opts.dry_run {
         println!("Dry run: nothing was changed.");
@@ -457,19 +593,28 @@ mod tests {
 
     #[test]
     fn target_flags() {
+        let t = |desktop, code, codex| Targets {
+            desktop,
+            code,
+            codex,
+        };
         assert_eq!(
-            Targets::from_flags(false, false),
-            Targets {
-                desktop: true,
-                code: true
-            }
+            Targets::from_flags(false, false, false, false),
+            t(true, true, false)
         );
         assert_eq!(
-            Targets::from_flags(true, false),
-            Targets {
-                desktop: true,
-                code: false
-            }
+            Targets::from_flags(false, false, false, true),
+            t(true, true, true),
+            "Codex is set up when it is there"
+        );
+        assert_eq!(
+            Targets::from_flags(true, false, false, true),
+            t(true, false, false)
+        );
+        assert_eq!(
+            Targets::from_flags(false, false, true, false),
+            t(false, false, true),
+            "--codex alone, even before Codex made its folder"
         );
     }
 }

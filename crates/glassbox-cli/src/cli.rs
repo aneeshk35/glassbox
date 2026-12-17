@@ -61,6 +61,10 @@ pub struct InstallArgs {
     /// Claude Code only.
     #[arg(long)]
     pub code: bool,
+    /// Codex (CLI and app): its hooks and the `$glassbox` skill. Without any of these flags
+    /// Codex is set up when its folder (`$CODEX_HOME`, default `~/.codex`) exists.
+    #[arg(long)]
+    pub codex: bool,
     /// Print the changes as a unified diff without writing anything.
     #[arg(long)]
     pub dry_run: bool,
@@ -83,6 +87,9 @@ pub struct UninstallArgs {
     /// Claude Code only.
     #[arg(long)]
     pub code: bool,
+    /// Codex only.
+    #[arg(long)]
+    pub codex: bool,
     /// Print the changes without writing anything.
     #[arg(long)]
     pub dry_run: bool,
@@ -199,7 +206,7 @@ pub fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Install(a) => {
             install::install(&InstallOptions {
-                targets: Targets::from_flags(a.desktop, a.code),
+                targets: Targets::from_flags(a.desktop, a.code, a.codex, install::codex_found()),
                 bin_dir,
                 dry_run: a.dry_run,
                 no_hooks: a.no_hooks,
@@ -209,7 +216,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Command::Uninstall(a) => {
             install::uninstall(&UninstallOptions {
-                targets: Targets::from_flags(a.desktop, a.code),
+                targets: Targets::from_flags(a.desktop, a.code, a.codex, true),
                 dry_run: a.dry_run,
             })?;
             Ok(0)

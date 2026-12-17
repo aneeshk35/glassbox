@@ -16,6 +16,12 @@
 //! A bare `/glassbox` means on. Anything else is not a command: `/glassbox foo`, `/glassboxes`,
 //! a prompt that only mentions GlassBox, or a command followed by more text.
 //!
+//! Codex has no custom slash commands; its chats are turned on with the `glassbox` skill
+//! (`$glassbox on`), which `glassbox-hook --client codex` sees in `UserPromptSubmit` and blocks
+//! before any model call. [`parse_codex`] accepts `$glassbox on|off`, `/glassbox on|off` and the
+//! bare `glassbox on|off` (case-insensitive, surrounding whitespace ignored, one line); a bare
+//! `glassbox` alone is not a command.
+//!
 //! The marker line may sit anywhere in a longer prompt (the expanded skill text around it), so
 //! the same line pasted into an ordinary prompt would match too. A live prompt is therefore
 //! checked with [`parse_in_session`], which accepts the marker form only when its session is the
@@ -157,6 +163,34 @@ fn marker_parts(p: &str) -> Option<(&str, &str)> {
         }
         Some((&rest[..at], session))
     })
+}
+
+/// The chat command in a Codex prompt, if it is one (see the module docs): `$glassbox [on|off]`,
+/// `/glassbox [on|off]`, or `glassbox on|off`.
+pub fn parse_codex(prompt: &str) -> Option<ChatCmd> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return None;
+    }
+    let p = prompt.trim();
+    if p.contains(['\n', '\r']) {
+        return None;
+    }
+    let (bare, rest) = match p.strip_prefix(['$', '/']) {
+        Some(rest) => (false, rest),
+        None => (true, p),
+    };
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (name, args) = rest.split_at(end);
+    if !name.eq_ignore_ascii_case(COMMAND) || (bare && args.trim().is_empty()) {
+        return None;
+    }
+    args_cmd(args)
+}
+
+/// [`parse`] or [`parse_codex`]: whether `prompt` is a chat command in any agent's form (for
+/// leaving commands out of chat titles).
+pub fn parse_any(prompt: &str) -> Option<ChatCmd> {
+    parse(prompt).or_else(|| parse_codex(prompt))
 }
 
 fn is_command_name(name: &str) -> bool {
@@ -307,6 +341,41 @@ mod tests {
         ] {
             assert_eq!(parse(p), None, "{p:?}");
         }
+    }
+
+    #[test]
+    fn codex_forms() {
+        for (p, want) in [
+            ("$glassbox on", Some(ChatCmd::On)),
+            ("$glassbox off", Some(ChatCmd::Off)),
+            ("$glassbox", Some(ChatCmd::On)),
+            ("  $GlassBox   ON \n", Some(ChatCmd::On)),
+            ("/glassbox off", Some(ChatCmd::Off)),
+            ("/glassbox", Some(ChatCmd::On)),
+            ("glassbox on", Some(ChatCmd::On)),
+            ("GLASSBOX Off", Some(ChatCmd::Off)),
+            ("\tglassbox on\t", Some(ChatCmd::On)),
+            // Not commands.
+            ("glassbox", None),
+            ("glassbox please", None),
+            ("$glassbox on please", None),
+            ("$glassbox on\nthen fix the tests", None),
+            ("$glassboxes on", None),
+            ("turn glassbox on", None),
+            ("$other on", None),
+            ("", None),
+            ("$", None),
+            ("$glassbox ön", None),
+        ] {
+            assert_eq!(parse_codex(p), want, "{p:?}");
+        }
+        let mut long = "glassbox on ".to_string();
+        long.push_str(&" ".repeat(MAX_PROMPT_BYTES));
+        assert_eq!(parse_codex(&long), None);
+        // Either agent's form.
+        assert_eq!(parse_any("$glassbox off"), Some(ChatCmd::Off));
+        assert_eq!(parse_any("/glassbox:glassbox"), Some(ChatCmd::On));
+        assert_eq!(parse_any("fix it"), None);
     }
 
     #[test]

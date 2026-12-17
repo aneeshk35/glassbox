@@ -70,6 +70,19 @@ impl Sandbox {
         self.claude_dir.join("settings.json")
     }
 
+    /// Codex's home in the sandbox (not created: Codex is not "installed" until a test makes it).
+    fn codex_home(&self) -> PathBuf {
+        self.root.join(".codex")
+    }
+
+    fn codex_skill(&self) -> PathBuf {
+        self.root
+            .join(".agents")
+            .join("skills")
+            .join("glassbox")
+            .join("SKILL.md")
+    }
+
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_glassbox"));
         c.args(args)
@@ -83,6 +96,10 @@ impl Sandbox {
             .env("APPDATA", self.root.join("appdata"))
             .env("LOCALAPPDATA", self.root.join("localappdata"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg"))
+            // Never the real `~/.codex` or `~/.agents` (on Windows the home directory does not
+            // follow `USERPROFILE`).
+            .env("CODEX_HOME", self.codex_home())
+            .env("GLASSBOX_AGENTS_DIR", self.root.join(".agents"))
             .env("GLASSBOX_AUTOLAUNCH", "0");
         c
     }
@@ -827,4 +844,110 @@ fn chat_sends_a_watch_request() {
         json!({"cmd": "watch", "session": "chat-42", "on": true})
     );
     assert_eq!(got[1].payload, json!({"cmd": "watch", "on": false}));
+}
+
+#[test]
+fn codex_hooks_and_skill_round_trip() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    let hooks_file = sb.codex_home().join("hooks.json");
+    // No Codex folder: a plain install leaves Codex alone.
+    let out = sb.run_ok(&["install", "--bin-dir", &bin]);
+    assert!(!out.contains("\nCodex\n"), "{out}");
+    assert!(!sb.codex_home().exists());
+
+    // Codex is there, with a hook and a config of the user's own.
+    fs::create_dir_all(sb.codex_home()).unwrap();
+    let mine = json!({"hooks": {"PreToolUse": [{"matcher": "Bash",
+        "hooks": [{"type": "command", "command": "my-check"}]}]}});
+    fs::write(&hooks_file, pretty(&mine)).unwrap();
+    let config = "model = \"gpt-5.5\"\n";
+    fs::write(sb.codex_home().join("config.toml"), config).unwrap();
+
+    let out = sb.run_ok(&["install", "--bin-dir", &bin]);
+    assert!(out.contains("\nCodex\n"), "{out}");
+    assert!(out.contains("trust GlassBox's hooks once"), "{out}");
+    let doc = read_json(&hooks_file);
+    let command = format!("\"{}\" --client codex", sb.hook_path());
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "SessionEnd",
+    ] {
+        let groups = doc["hooks"][event].as_array().unwrap();
+        let ours = groups.last().unwrap();
+        assert_eq!(ours["hooks"][0]["command"], command, "{event}");
+    }
+    assert_eq!(
+        doc["hooks"]["PreToolUse"][0],
+        mine["hooks"]["PreToolUse"][0]
+    );
+    assert_eq!(sb.backups(&hooks_file), 1);
+    let skill = fs::read_to_string(sb.codex_skill()).unwrap();
+    assert!(skill.contains("$glassbox on"));
+    // Codex's own config and trust are never written.
+    assert_eq!(
+        fs::read_to_string(sb.codex_home().join("config.toml")).unwrap(),
+        config
+    );
+
+    // Idempotent, so Codex's trust holds.
+    let text = fs::read_to_string(&hooks_file).unwrap();
+    let out = sb.run_ok(&["install", "--codex", "--bin-dir", &bin]);
+    assert!(out.contains("already up to date"), "{out}");
+    assert!(!out.contains("Claude Desktop"), "--codex alone: {out}");
+    assert_eq!(fs::read_to_string(&hooks_file).unwrap(), text);
+
+    // Doctor: installed, not trusted yet, with the hint.
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("9 GlassBox hooks in"), "{out}");
+    assert!(
+        out.contains("has not trusted GlassBox's hooks yet (0/9 trusted)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Settings -> Hooks (or type /hooks) and trust GlassBox once"),
+        "{out}"
+    );
+    assert!(out.contains("$glassbox skill installed"), "{out}");
+
+    // The user trusts them in Codex (Codex writes this, never GlassBox).
+    let mut trusted = String::from(config);
+    for (label, gi) in [
+        ("session_start", 0),
+        ("user_prompt_submit", 0),
+        ("pre_tool_use", 1),
+        ("post_tool_use", 0),
+        ("stop", 0),
+        ("subagent_start", 0),
+        ("subagent_stop", 0),
+        ("pre_compact", 0),
+        ("session_end", 0),
+    ] {
+        let key = format!("{}:{label}:{gi}:0", hooks_file.display()).replace('\\', "\\\\");
+        trusted.push_str(&format!(
+            "\n[hooks.state.\"{key}\"]\ntrusted_hash = \"sha256:x\"\n"
+        ));
+    }
+    fs::write(sb.codex_home().join("config.toml"), &trusted).unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("Codex trusts GlassBox's hooks"), "{out}");
+
+    // Uninstall takes exactly GlassBox's out.
+    let out = sb.run_ok(&["uninstall", "--codex"]);
+    assert!(out.contains("9 GlassBox hook(s)"), "{out}");
+    assert_eq!(read_json(&hooks_file), mine);
+    assert!(!sb.codex_skill().exists());
+    assert_eq!(
+        fs::read_to_string(sb.codex_home().join("config.toml")).unwrap(),
+        trusted
+    );
 }

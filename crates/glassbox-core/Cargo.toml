@@ -17,6 +17,8 @@ similar.workspace = true
 thiserror.workspace = true
 log.workspace = true
 directories.workspace = true
+# Codex rollouts older than a week are `.jsonl.zst`: a pure-Rust zstd decoder, streamed.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1.2.1"

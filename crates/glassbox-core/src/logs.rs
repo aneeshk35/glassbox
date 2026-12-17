@@ -77,7 +77,8 @@ pub fn adapter(provider: Provider) -> Option<Box<dyn LogAdapter>> {
         Provider::ClaudeCode => Some(Box::new(ClaudeLogs::new(
             crate::paths::claude_code_dir().map(|d| d.join("projects")),
         ))),
-        Provider::Codex | Provider::DeepSeekHarness | Provider::Codewhale => None,
+        Provider::Codex => Some(Box::new(crate::codex::CodexLogs::from_env())),
+        Provider::DeepSeekHarness | Provider::Codewhale => None,
     }
 }
 
@@ -448,11 +449,14 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_code_has_an_adapter_yet() {
+    fn claude_code_and_codex_have_adapters() {
         assert_eq!(
             adapter(Provider::ClaudeCode).map(|a| a.provider()),
             Some(Provider::ClaudeCode)
         );
-        assert!(adapter(Provider::Codex).is_none());
+        assert_eq!(
+            adapter(Provider::Codex).map(|a| a.provider()),
+            Some(Provider::Codex)
+        );
     }
 }

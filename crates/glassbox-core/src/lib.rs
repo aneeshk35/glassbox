@@ -32,11 +32,17 @@
 //!   and what each tool does ([`provider::ToolKind`]).
 //! * [`logs`]: the [`logs::LogAdapter`] contract every agent's session log reader follows, and
 //!   its Claude Code transcript implementation.
+//! * [`codex`]: Codex's session logs (rollouts) as hook-shaped payloads ([`codex::CodexLogs`]).
+//! * [`codex_live`]: following a turned-on Codex chat's rollout live, merged with its hooks.
+//! * [`apply_patch`]: reads Codex's `apply_patch` format into per-file changes.
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
 
+pub mod apply_patch;
 pub mod chat_cmd;
+pub mod codex;
+pub mod codex_live;
 pub mod event;
 pub mod highlight;
 pub mod ipc;
