@@ -622,8 +622,8 @@ impl Normalizer {
 
     /// After an `apply_patch` call (Codex's or DeepSeek Harness's), live, emits each file it
     /// added or changed as it is on disk now (see [`Self::reread_edited_file`] and
-    /// [`apply_patch::changed_paths`]; relative paths are the call's folder's); a replayed one is
-    /// left as its `PreToolUse` showed it.
+    /// [`apply_patch::changed_paths`]; relative paths are the call's folder's, and are skipped
+    /// when the call has none); a replayed one is left as its `PreToolUse` showed it.
     fn reread_patched_files(&self, obj: &Map<String, Value>, out: &mut Out) {
         if obj.get("glassbox_replay").and_then(Value::as_bool) == Some(true) {
             return;
@@ -637,6 +637,11 @@ impl Normalizer {
         let cwd = str_field(obj, "cwd");
         for changed in apply_patch::changed_paths(text) {
             let path = apply_patch::resolve(cwd, &changed);
+            // A relative path with no folder to resolve it in would be read from GlassBox's
+            // own working directory: some other project's file, never this call's.
+            if !apply_patch::is_absolute(&path) {
+                continue;
+            }
             if let Some(content) = reader(&path) {
                 out.push(EventKind::FileWrite {
                     language: language_for_path(&path).to_string(),
@@ -2610,6 +2615,33 @@ mod tests {
             written(&post),
             [("C:/x/c.rs".to_string(), "now C:/x/c.rs".to_string())]
         );
+    }
+
+    #[test]
+    fn a_patch_without_a_folder_reads_back_only_its_absolute_paths() {
+        // Codewhale sends no `cwd` unless a workspace is set: a relative path then has no folder
+        // to resolve in, and reading it from GlassBox's own working directory would show some
+        // other project's file.
+        let mut n = Normalizer::new().with_file_reader(Box::new(|p| Some(format!("now {p}"))));
+        let patch = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n\
+                     *** Update File: /w/abs.rs\n@@\n-a\n+b\n*** End Patch\n";
+        for provider in ["codewhale", "deepseek_harness", "codex"] {
+            let written = n
+                .normalize(&env(
+                    Source::Hook,
+                    json!({"hook_event_name": "PostToolUse", "session_id": provider,
+                           "tool_name": "apply_patch", "tool_input": {"patch": patch},
+                           "tool_use_id": "c1", "tool_response": "done",
+                           "glassbox_provider": provider}),
+                ))
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::FileWrite { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(written, ["/w/abs.rs"], "{provider}");
+        }
     }
 
     #[test]

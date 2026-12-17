@@ -15,7 +15,10 @@
 //! of is outlined; Esc cancels), drag its corner grip to make it Small, Medium or Large, or pick a
 //! size from its right-click menu. Tiles slide to their new places after a drop (on the app's
 //! clock, [`crate::motion::BASE`]; snapped with Reduce Motion). The order and sizes are kept in
-//! `state.json` (`overview.tiles`): the app takes them from [`OverviewState::take_commit`].
+//! `state.json` (`overview.tiles`): the app takes them from [`OverviewState::take_commit`]. Until
+//! a tile is dropped the tiles follow the chip bar's order (pinned first); a drop places every
+//! tile shown, and placed tiles keep their order ahead of chats turned on later. A size chosen
+//! for a tile not placed is kept without placing it.
 //!
 //! Up to three rows share the height, and more scroll. Drawing allocates no buffers per frame
 //! (the order, sizes and packing are reused), each tile's glance, research line, footer and
@@ -364,13 +367,15 @@ impl OverviewState {
         self.drag.is_some() || self.resize.is_some()
     }
 
-    /// Puts the rows of `cx` in tile order with their sizes (into the reused buffers).
+    /// Puts the rows of `cx` in tile order with their sizes (into the reused buffers): the tiles
+    /// placed by dragging in their kept order, then the rest in the rows' own order (the chip
+    /// bar's), each at its kept size.
     fn arrange(&mut self, cx: &OverviewCx<'_>) {
         self.order.clear();
         self.sizes.clear();
         self.taken.clear();
         self.taken.resize(cx.rows.len(), false);
-        for t in cx.saved {
+        for t in cx.saved.iter().filter(|t| !t.unplaced) {
             if let Some(i) = cx.rows.iter().position(|r| r.key.as_str() == t.chat)
                 && !self.taken[i]
             {
@@ -379,28 +384,30 @@ impl OverviewState {
                 self.sizes.push(t.size.into());
             }
         }
-        for i in 0..cx.rows.len() {
+        for (i, row) in cx.rows.iter().enumerate() {
             if !self.taken[i] {
                 self.order.push(i);
-                self.sizes.push(TileSize::default());
+                self.sizes.push(
+                    cx.saved
+                        .iter()
+                        .find(|t| t.chat == row.key.as_str())
+                        .map_or_else(TileSize::default, |t| t.size.into()),
+                );
             }
         }
     }
 
-    /// Asks the app to keep the tiles in their order now, with `size` for the one at `at`, and
-    /// the remembered tiles of chats not shown after them.
-    fn commit_order(&mut self, cx: &OverviewCx<'_>, resized: Option<(usize, TileSize)>) {
+    /// Asks the app to keep the tiles in their order now (a tile was dropped: every tile shown
+    /// is placed), with the remembered tiles of chats not shown after them.
+    fn commit_order(&mut self, cx: &OverviewCx<'_>) {
         let mut tiles: Vec<ui_state::Tile> = self
             .order
             .iter()
             .zip(&self.sizes)
-            .enumerate()
-            .map(|(k, (i, s))| ui_state::Tile {
+            .map(|(i, s)| ui_state::Tile {
                 chat: cx.rows[*i].key.as_str().to_owned(),
-                size: resized
-                    .filter(|(at, _)| *at == k)
-                    .map_or(*s, |(_, s)| s)
-                    .into(),
+                size: (*s).into(),
+                unplaced: false,
             })
             .collect();
         tiles.extend(
@@ -409,6 +416,26 @@ impl OverviewState {
                 .filter(|t| !cx.rows.iter().any(|r| r.key.as_str() == t.chat))
                 .cloned(),
         );
+        self.commit = Some(tiles);
+    }
+
+    /// Asks the app to keep `size` for the tile at `at` in the order. Only its size: a tile not
+    /// placed by dragging stays unplaced (it keeps following the chip bar), and no other tile
+    /// becomes placed.
+    fn commit_size(&mut self, cx: &OverviewCx<'_>, at: usize, size: TileSize) {
+        let Some(row) = self.order.get(at).and_then(|i| cx.rows.get(*i)) else {
+            return;
+        };
+        let chat = row.key.as_str();
+        let mut tiles = cx.saved.to_vec();
+        match tiles.iter_mut().find(|t| t.chat == chat) {
+            Some(t) => t.size = size.into(),
+            None => tiles.push(ui_state::Tile {
+                chat: chat.to_owned(),
+                size: size.into(),
+                unplaced: true,
+            }),
+        }
         self.commit = Some(tiles);
     }
 }
@@ -579,7 +606,7 @@ pub fn overview_ui(
                     );
                 }
                 if let Some(size) = out.picked {
-                    st.commit_order(cx, Some((k, size)));
+                    st.commit_size(cx, k, size);
                 }
             }
             // The ghost of a dragged tile follows the pointer.
@@ -609,7 +636,7 @@ pub fn overview_ui(
                         .collect();
                     tiles::move_item(&mut st.order, d.from, to);
                     tiles::move_item(&mut st.sizes, d.from, to);
-                    st.commit_order(cx, None);
+                    st.commit_order(cx);
                     if !fx.reduce_motion {
                         st.settle = Some(Settle { start: None, from });
                     }
@@ -617,7 +644,7 @@ pub fn overview_ui(
                 if let Some(r) = st.resize.take()
                     && st.sizes.get(r.at).is_some_and(|s| *s != r.size)
                 {
-                    st.commit_order(cx, Some((r.at, r.size)));
+                    st.commit_size(cx, r.at, r.size);
                 }
             }
         });
@@ -1084,6 +1111,64 @@ mod tests {
             pinned: false,
             turned_on_ms: 0,
         }
+    }
+
+    /// Resizing a tile keeps its size without placing it (or any other tile): the overview still
+    /// follows the chip bar's order. A drop places every tile shown, in the order dropped.
+    #[test]
+    fn a_size_alone_does_not_place_a_tile() {
+        let model = Model::new(10);
+        let ids = |st: &OverviewState, rows: &[ChatRow]| {
+            st.order
+                .iter()
+                .map(|i| rows[*i].title.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut st = OverviewState::default();
+        let mut rows = vec![row("a"), row("b"), row("c")];
+        let mut saved: Vec<ui_state::Tile> = Vec::new();
+        // The overview of `rows` with `saved` tiles (for one statement).
+        macro_rules! cx {
+            () => {
+                &OverviewCx {
+                    rows: &rows,
+                    model_for: &|_: &SessionKey| &model,
+                    popped: &[],
+                    saved: &saved,
+                    dense: false,
+                }
+            };
+        }
+        st.arrange(cx!());
+        // Tile c made Large: kept, but not placed.
+        st.commit_size(cx!(), 2, TileSize::Large);
+        saved = st.take_commit().expect("a commit");
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].chat == "c" && saved[0].unplaced);
+        // c pinned: the chip bar (the rows' order) puts it first, and so does the overview, at
+        // its size.
+        rows.rotate_right(1);
+        st.arrange(cx!());
+        assert_eq!(ids(&st, &rows), ["c", "a", "b"]);
+        assert_eq!(
+            st.sizes,
+            [TileSize::Large, TileSize::Medium, TileSize::Medium]
+        );
+        // Resizing a placed tile keeps it placed.
+        st.commit_order(cx!());
+        saved = st.take_commit().expect("a commit");
+        assert!(saved.iter().all(|t| !t.unplaced));
+        st.commit_size(cx!(), 1, TileSize::Small);
+        saved = st.take_commit().expect("a commit");
+        assert!(saved.iter().all(|t| !t.unplaced));
+        // Placed: the chip bar's order no longer moves them.
+        rows.rotate_left(1);
+        st.arrange(cx!());
+        assert_eq!(ids(&st, &rows), ["c", "a", "b"]);
+        assert_eq!(
+            st.sizes,
+            [TileSize::Large, TileSize::Small, TileSize::Medium]
+        );
     }
 
     /// A tile drawn again at once finds its glance, research line, footer and preview cached;

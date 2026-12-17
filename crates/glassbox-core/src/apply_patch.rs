@@ -300,12 +300,19 @@ impl Section {
     }
 }
 
+/// Whether `path` is absolute (a Unix root, a Windows drive or a UNC / rooted path), so it
+/// names the same file whatever the reader's working directory.
+pub fn is_absolute(path: &str) -> bool {
+    let p = path.trim();
+    p.starts_with(['/', '\\']) || p.as_bytes().get(1) == Some(&b':')
+}
+
 /// `path` made absolute against `cwd` when it is relative (patch paths are relative to the
 /// call's working directory), with `cwd`'s separator. An absolute path, or one without a `cwd`,
 /// is kept as it is.
 pub fn resolve(cwd: Option<&str>, path: &str) -> String {
     let p = path.trim();
-    let absolute = p.starts_with(['/', '\\']) || p.as_bytes().get(1) == Some(&b':');
+    let absolute = is_absolute(p);
     let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty() && !absolute) else {
         return p.to_string();
     };

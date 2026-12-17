@@ -2042,8 +2042,10 @@ impl GlassBoxApp {
                     self.chats.turned_off(&session, &self.model, now_ms);
                 }
                 UiMsg::Chat(ChatMsg::Moved { from, to, loading }) => {
-                    // Its chip keeps its place.
+                    // Its chip keeps its place, and so does its overview tile (with its size).
                     self.strip.moved(&from, &to);
+                    self.ui_state
+                        .update(now, |s| s.tile_moved(from.as_str(), to.as_str()));
                     self.chats.moved(&from, to, loading, &self.model, now_ms);
                 }
                 UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.model),

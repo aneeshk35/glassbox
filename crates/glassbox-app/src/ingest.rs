@@ -581,8 +581,11 @@ impl Pipeline {
                 self.live.forget(&session);
                 continue;
             }
-            // Codex turned off under `[providers]` while a turn was under way.
+            // Codex turned off under `[providers]` while a turn was under way: its hooks are
+            // dropped now, `Stop` included, so stop polling its rollout (a hook after it is
+            // turned back on follows the rollout again).
             if !provider_allowed(&self.gate, &env) {
+                self.live.forget(&session);
                 continue;
             }
             self.pass(Some(&session), &env, &mut out);
@@ -1399,7 +1402,6 @@ mod tests {
         p
     }
 
-    /// A Claude Code hook envelope of `session`, in the folder `/work/<session>`.
     #[test]
     fn the_thread_wakes_for_the_earlier_of_the_codex_poll_and_the_dsh_deadline() {
         let ms = Duration::from_millis;
@@ -1422,6 +1424,7 @@ mod tests {
         assert_eq!(next_wake(None, ms(0), Some(5), 10), Some(ms(0)));
     }
 
+    /// A Claude Code hook envelope of `session`, in the folder `/work/<session>`.
     fn hook(session: &str, event: &str, extra: Value) -> Envelope {
         let mut payload = json!({
             "hook_event_name": event,
@@ -2267,6 +2270,36 @@ mod tests {
             json!({"tool_name": "Bash", "tool_use_id": "c9"}),
         ));
         assert_eq!(p.live_wait(), None);
+    }
+
+    #[test]
+    fn a_codex_chat_turned_off_under_providers_mid_turn_is_no_longer_polled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rollout = codex_home(dir.path());
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.set_codex_logs(glassbox_core::codex::CodexLogs::new(Some(
+            dir.path().to_path_buf(),
+        )));
+        p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox on"}),
+        ));
+        p.handle(&codex("UserPromptSubmit", json!({"prompt": "Work"})));
+        assert!(p.live_wait().is_some(), "mid-turn: polled");
+        // Codex is turned off: its `Stop` will never be seen, so the next poll lets it go.
+        g.set_provider_enabled(Provider::Codex, false);
+        append(
+            &rollout,
+            &json!({"timestamp": "2026-12-17T10:01:00.000Z", "type": "event_msg",
+            "payload": {"type": "agent_message", "message": "Still working."}}),
+        );
+        assert!(p.poll_live().is_empty());
+        assert_eq!(p.live_wait(), None, "an agent turned off is not polled");
+        // Turned back on: its next hook follows the rollout again.
+        g.set_provider_enabled(Provider::Codex, true);
+        p.handle(&codex("UserPromptSubmit", json!({"prompt": "More"})));
+        assert!(p.live_wait().is_some());
     }
 
     // ---------------------------------------------------------------------------------------------

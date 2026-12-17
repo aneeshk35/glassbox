@@ -81,6 +81,7 @@ fn overview_tiles_sized_dragged_and_kept() {
             .map(|(i, size)| Tile {
                 chat: chat_id(*i),
                 size: *size,
+                unplaced: false,
             })
             .collect();
     });

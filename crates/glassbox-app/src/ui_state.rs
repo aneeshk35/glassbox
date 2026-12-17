@@ -93,6 +93,10 @@ pub struct Tile {
     /// Its size.
     #[serde(default)]
     pub size: Size,
+    /// Only its size was chosen (by its grip or its menu), never its place: it goes where the
+    /// chip bar's order puts it, after the tiles placed by dragging.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unplaced: bool,
 }
 
 /// The overview grid.
@@ -356,6 +360,19 @@ impl UiState {
         self.overview = Overview::default();
         self.panels.clear();
         self.windows = Windows::default();
+    }
+
+    /// `/clear` moved a chat from session `from` to `to`: its tile keeps its place and size
+    /// under the new id (as its chip keeps its place).
+    pub fn tile_moved(&mut self, from: &str, to: &str) {
+        let tiles = &mut self.overview.tiles;
+        if from == to || !tiles.iter().any(|t| t.chat == from) {
+            return;
+        }
+        tiles.retain(|t| t.chat != to);
+        if let Some(t) = tiles.iter_mut().find(|t| t.chat == from) {
+            to.clone_into(&mut t.chat);
+        }
     }
 
     /// The size of `chat`'s tile (Medium when it has none).
@@ -624,6 +641,46 @@ mod tests {
         assert_eq!(load(&path), UiState::default(), "oversized");
     }
 
+    /// A tile whose size alone was chosen says so in the file (others as before); `/clear`
+    /// moves a tile to the chat's new session in its place, with its size.
+    #[test]
+    fn unplaced_tiles_and_tiles_moved_by_clear() {
+        let tile = |chat: &str, size, unplaced| Tile {
+            chat: chat.into(),
+            size,
+            unplaced,
+        };
+        let mut s = UiState::default();
+        s.overview.tiles = vec![
+            tile("a", Size::Large, false),
+            tile("b", Size::Medium, false),
+            tile("c", Size::Small, true),
+        ];
+        let out = serde_json::to_string(&s.overview).unwrap();
+        assert!(out.contains(r#"{"chat":"a","size":"l"}"#), "{out}");
+        assert!(
+            out.contains(r#"{"chat":"c","size":"s","unplaced":true}"#),
+            "{out}"
+        );
+        assert_eq!(UiState::from_json(&serde_json::to_value(&s).unwrap()), s);
+
+        s.tile_moved("a", "a2");
+        assert_eq!(s.overview.tiles[0], tile("a2", Size::Large, false));
+        assert_eq!(s.tile_size("a"), Size::Medium, "the old id is gone");
+        s.tile_moved("c", "c2");
+        assert_eq!(s.overview.tiles[2], tile("c2", Size::Small, true));
+        // A new id that had a tile: the moved one wins, in its own place.
+        s.tile_moved("a2", "b");
+        assert_eq!(
+            s.overview.tiles,
+            [tile("b", Size::Large, false), tile("c2", Size::Small, true)]
+        );
+        // No tile to move: nothing changes.
+        let before = s.clone();
+        s.tile_moved("zz", "yy");
+        assert_eq!(s, before);
+    }
+
     #[test]
     fn caps() {
         let mut s = UiState::default();
@@ -631,6 +688,7 @@ mod tests {
             .map(|i| Tile {
                 chat: format!("c{i}"),
                 size: Size::Small,
+                unplaced: false,
             })
             .collect();
         s.strip.order = (0..100).map(|i| format!("c{i}")).collect();
@@ -689,10 +747,12 @@ mod tests {
                 Tile {
                     chat: "a".into(),
                     size: Size::Large,
+                    unplaced: false,
                 },
                 Tile {
                     chat: "b".into(),
                     size: Size::Small,
+                    unplaced: false,
                 },
             ];
             s.panels.insert(
