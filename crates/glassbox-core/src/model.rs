@@ -662,6 +662,10 @@ pub struct Model {
     /// All-time usage of retired sessions evicted past [`MAX_SESSIONS`]: still part of
     /// [`Model::usage`], so it stays subtracted from what is shown ([`Model::usage_shown`]).
     evicted_retired: UsageSums,
+    /// All-time usage of sessions not retired, evicted past [`MAX_SESSIONS`], whose cost was not
+    /// right to show ([`Session::anthropic_priced`]): still part of [`Model::usage`], so it stays
+    /// in [`Model::unpriced_usage_shown`].
+    evicted_unpriced: UsageSums,
 }
 
 /// One session's all-time usage (see `Model::session_usage`).
@@ -793,6 +797,7 @@ impl Model {
             retired_rev: 0,
             session_usage: HashMap::new(),
             evicted_retired: UsageSums::default(),
+            evicted_unpriced: UsageSums::default(),
         }
     }
 
@@ -965,10 +970,11 @@ impl Model {
 
     /// The all-time requests and cost (USD) of the sessions not retired whose cost is not right
     /// to show ([`Model::anthropic_priced`]: a chat on another backend), exact past
-    /// [`MAX_USAGE_POINTS`] reports: what [`Model::usage_shown`] holds of theirs.
+    /// [`MAX_USAGE_POINTS`] reports and past [`MAX_SESSIONS`] sessions (evicted ones included):
+    /// what [`Model::usage_shown`] holds of theirs.
     pub fn unpriced_usage_shown(&self) -> (u64, f64) {
-        let mut requests = 0u64;
-        let mut cost = 0.0;
+        let mut requests = self.evicted_unpriced.requests;
+        let mut cost = self.evicted_unpriced.cost_usd;
         for (k, u) in &self.session_usage {
             if !self.retired.contains(k) && !self.anthropic_priced(k) {
                 requests = requests.saturating_add(u.requests);
@@ -1605,6 +1611,7 @@ impl Model {
         self.usage_series.clear();
         self.session_usage.clear();
         self.evicted_retired = UsageSums::default();
+        self.evicted_unpriced = UsageSums::default();
         self.orphan_tool_ends.clear();
         self.orphan_outputs.clear();
         self.file_undos.clear();
@@ -2463,7 +2470,10 @@ impl Model {
                 .map(|s| s.key.clone());
             match victim {
                 Some(k) => {
-                    self.sessions.remove(&k);
+                    let priced = self
+                        .sessions
+                        .remove(&k)
+                        .is_none_or(|s| s.anthropic_priced());
                     let usage = self.session_usage.remove(&k);
                     if self.retired.remove(&k) {
                         // Its reports stay in the all-time total: keep them out of what is
@@ -2473,6 +2483,9 @@ impl Model {
                         }
                         self.usage_series.retain(|p| p.session != k);
                         self.retired_rev = self.retired_rev.wrapping_add(1);
+                    } else if !priced && let Some(u) = usage {
+                        // Its reports stay in what is shown: keep counting them as unpriced.
+                        self.evicted_unpriced.add(&u);
                     }
                 }
                 None => break,
@@ -6002,6 +6015,46 @@ mod tests {
         m.clear();
         m.push(ev(600, "on", usage(1.0, "opus")));
         assert!((m.cost_shown() - 1.0).abs() < 1e-9, "a clear forgets it");
+    }
+
+    /// A chat on another backend evicted past [`MAX_SESSIONS`] still counts as unpriced: its
+    /// usage stays in what is shown, so it stays in [`Model::unpriced_usage_shown`].
+    #[test]
+    fn an_evicted_unpriced_session_stays_unpriced() {
+        let start = EventKind::SessionStart {
+            cwd: None,
+            label: "Claude Code".into(),
+            transcript_path: None,
+            provider: Some(Provider::ClaudeCode),
+            backend: Some("DeepSeek".into()),
+        };
+        let mut m = Model::default();
+        m.push(ev(1, "ds", start));
+        m.push(ev(2, "ds", usage(5.0, "deepseek-chat")));
+        m.push(ev(3, "ds", EventKind::SessionEnd { reason: None }));
+        m.push(ev(4, "on", usage(1.0, "opus")));
+        assert!(!m.anthropic_priced(&key("ds")));
+        let (requests, cost) = m.unpriced_usage_shown();
+        assert_eq!(requests, 1);
+        assert!((cost - 5.0).abs() < 1e-9);
+        // Enough newer sessions to evict "ds" (ended, so the first to go).
+        for k in 0..MAX_SESSIONS as u64 {
+            m.push(ev(10 + k, &format!("n{k}"), prompt("x")));
+        }
+        assert!(!m.sessions().contains_key(&key("ds")), "evicted");
+        assert!((m.cost_shown() - 6.0).abs() < 1e-9, "still in the total");
+        let (requests, cost) = m.unpriced_usage_shown();
+        assert_eq!(requests, 1, "still unpriced");
+        assert!((cost - 5.0).abs() < 1e-9);
+
+        // An Anthropic-priced chat evicted adds nothing unpriced.
+        for k in 0..MAX_SESSIONS as u64 {
+            m.push(ev(1_000 + k, &format!("m{k}"), prompt("x")));
+        }
+        assert!(!m.sessions().contains_key(&key("on")), "evicted");
+        assert_eq!(m.unpriced_usage_shown().0, 1);
+        m.clear();
+        assert_eq!(m.unpriced_usage_shown(), (0, 0.0), "a clear forgets it");
     }
 
     #[test]
