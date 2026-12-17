@@ -152,11 +152,23 @@ fn out_dir() -> Option<PathBuf> {
 }
 
 /// GPU device creation is not reliably thread-safe across parallel harnesses on every driver.
+///
+/// WARP (the software rasterizer the harnesses prefer on Windows) crashes the whole test binary
+/// with an access violation on one of its pool threads when two tests make and use devices at
+/// once. Every harness that renders, and so makes a device, does it holding this lock.
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+thread_local! {
+    /// Set on a test's thread once it has taken [`gpu_lock`]: [`save`] checks it.
+    static HOLDS_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
-    GPU.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let guard = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HOLDS_GPU.set(true);
+    guard
 }
 
 /// True when wgpu finds an adapter (a GPU or a software rasterizer such as WARP or lavapipe).
@@ -325,11 +337,24 @@ fn resize(h: &mut Harness<'static, GlassBoxApp>, s: &Shape) {
 }
 
 fn save<S>(h: &mut Harness<'_, S>, name: &str) {
+    // A harness built without a GPU still renders: kittest then makes a device of its own,
+    // which must not happen beside the tests that hold the lock (see `GPU`).
+    assert!(
+        HOLDS_GPU.get(),
+        "save renders on a graphics device: take gpu_lock first"
+    );
     let img = h.render().expect("render");
     assert!(img.width() > 0 && img.height() > 0);
     if let Some(dir) = out_dir() {
         std::fs::create_dir_all(&dir).expect("snapshot dir");
         img.save(dir.join(format!("{name}.png"))).expect("save png");
+    }
+}
+
+/// [`save`] where the harness has a GPU: for tests whose checks also run without one.
+fn save_if<S>(gpu: bool, h: &mut Harness<'_, S>, name: &str) {
+    if gpu {
+        save(h, name);
     }
 }
 
@@ -3651,16 +3676,19 @@ fn timeline_long_running_call() {
 
 /// The Alerts and HUD settings are editable: Do not disturb greys out the alert choices,
 /// click-through explains how to leave the HUD, and picking a dock corner docks a HUD that was
-/// dragged off its corner. Runs without a GPU (the settings window is plain egui).
+/// dragged off its corner. The checks run without a GPU (the settings window is plain egui); it
+/// renders where there is one.
 #[test]
 fn alert_and_hud_settings_are_editable() {
+    let _gpu = gpu_lock();
+    let gpu = gpu_available();
     let data = tempfile::tempdir().expect("tempdir");
     let mut h = build_harness(1000.0, 2000.0, 1.0, data.path(), Settings::default(), false);
     h.state_mut().test_open_settings();
     for _ in 0..6 {
         h.step();
     }
-    save(&mut h, "settings_alerts_hud_1000x2000");
+    save_if(gpu, &mut h, "settings_alerts_hud_1000x2000");
     let finishes = "When a long turn finishes";
     assert!(!h.get_by_label(finishes).accesskit_node().is_disabled());
     h.get_by_label("Do not disturb (no alerts at all)").click();
@@ -4980,9 +5008,12 @@ fn send_claude_hook(
 }
 
 /// With no chat turned on, the main view says how to turn one on and lists the chats seen so
-/// far; "Show" turns one on, and the view shows that chat alone.
+/// far; "Show" turns one on, and the view shows that chat alone. The checks run without a GPU;
+/// it renders where there is one.
 #[test]
 fn empty_state_lists_seen_chats_and_shows_one() {
+    let _gpu = gpu_lock();
+    let gpu = gpu_available();
     let data = tempfile::tempdir().expect("tempdir");
     let settings = Settings {
         seen_first_event: true,
@@ -4997,7 +5028,7 @@ fn empty_state_lists_seen_chats_and_shows_one() {
             .is_some(),
         "the empty state shows before any chat is seen"
     );
-    save(&mut h, "chats_empty_state_nothing_seen_1440x900");
+    save_if(gpu, &mut h, "chats_empty_state_nothing_seen_1440x900");
 
     send_claude_hook(
         &h,
@@ -5028,7 +5059,7 @@ fn empty_state_lists_seen_chats_and_shows_one() {
             .is_empty()
     );
     assert_eq!(h.state().test_chats().seen().len(), 2);
-    save(&mut h, "chats_empty_state_seen_1440x900");
+    save_if(gpu, &mut h, "chats_empty_state_seen_1440x900");
     assert!(
         h.query_by_label_contains(crate::chats_ui::SKILL_MISSING)
             .is_none(),
@@ -5043,7 +5074,7 @@ fn empty_state_lists_seen_chats_and_shows_one() {
         h.query_by_label_contains(crate::chats_ui::SKILL_MISSING)
             .is_some()
     );
-    save(&mut h, "chats_empty_state_skill_missing_1440x900");
+    save_if(gpu, &mut h, "chats_empty_state_skill_missing_1440x900");
     for name in [
         "min_window_360x260",
         "side_strip_360x900",
@@ -5051,7 +5082,7 @@ fn empty_state_lists_seen_chats_and_shows_one() {
     ] {
         let shape = SHAPES.iter().find(|sh| sh.name == name).expect("shape");
         resize(&mut h, shape);
-        save(&mut h, &format!("chats_empty_state_seen_{name}"));
+        save_if(gpu, &mut h, &format!("chats_empty_state_seen_{name}"));
         // What shows fits above the status bar: the link to the setting always, and every
         // seen chat listed whole.
         let bottom = shape.h - crate::theme::STATUS_H;
@@ -5145,7 +5176,7 @@ fn empty_state_lists_seen_chats_and_shows_one() {
             .iter()
             .any(|c| c.id == "toolu_parser_1")
     );
-    save(&mut h, "chats_parser_shown_1440x900");
+    save_if(gpu, &mut h, "chats_parser_shown_1440x900");
 }
 
 /// The demo's "chats" scenario shows its three chats under the default setting, and the main
