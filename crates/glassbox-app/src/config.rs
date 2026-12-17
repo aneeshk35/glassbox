@@ -7,7 +7,8 @@
 //! - **Writing edits the file in place.** Only the values that changed are rewritten, each
 //!   keeping its comment; every other line, unknown keys included, stays as the user left it.
 //!   Edits made to the file since the app last read it are merged, not overwritten. The write is
-//!   atomic, like every settings write.
+//!   atomic, like every settings write. While the file is not usable (mid-edit, say), the app
+//!   does not write it: its changes are kept and written once the file is fixed.
 //! - **Edits made while the app runs apply.** The file is read again only when its modification
 //!   time changed, checked when the window gains focus and, at most once a second, when the app
 //!   is awake for another reason. Nothing polls at idle.
@@ -32,8 +33,6 @@ pub const VERSION: i64 = 3;
 pub const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// What the 0.2 `settings.json` is renamed to once migrated.
 pub const LEGACY_BACKUP_NAME: &str = "settings.json.v2-backup";
-/// What a config file that is not TOML is renamed to before the app writes a fresh one.
-pub const INVALID_NAME: &str = "config.toml.invalid";
 
 /// The file written on the first run; every key the app knows, at its default, with comments.
 /// The first sections are the 0.3 schema; `[advanced]` holds the 0.2 settings that have no
@@ -369,14 +368,20 @@ fn merge3(base: &Settings, local: &Settings, remote: &Settings) -> Settings {
 }
 
 /// Sets the value at `slot`, keeping the comment of the value it replaces (a new key takes the
-/// template's comment). Missing tables are created.
+/// template's comment, except in an inline table, where a comment cannot go). Missing tables
+/// are created.
 fn set(doc: &mut DocumentMut, slot: &Slot, mut new: Toml) {
+    let mut inline = false;
     let mut t: &mut dyn TableLike = doc.as_table_mut();
     for name in slot.table {
         if !t.get(name).is_some_and(Item::is_table_like) {
             t.insert(name, Item::Table(Table::new()));
         }
-        let Some(next) = t.get_mut(name).and_then(Item::as_table_like_mut) else {
+        let Some(item) = t.get_mut(name) else {
+            return;
+        };
+        inline |= item.is_inline_table();
+        let Some(next) = item.as_table_like_mut() else {
             return;
         };
         t = next;
@@ -388,7 +393,7 @@ fn set(doc: &mut DocumentMut, slot: &Slot, mut new: Toml) {
         }
         Some(other) => *other = Item::Value(new),
         None => {
-            if let Some(v) = lookup(&template(), slot).and_then(Item::as_value) {
+            if !inline && let Some(v) = lookup(&template(), slot).and_then(Item::as_value) {
                 *new.decor_mut() = v.decor().clone();
             }
             t.insert(slot.key, Item::Value(new));
@@ -489,6 +494,10 @@ pub struct ConfigFile {
     base: Settings,
     stamp: Option<Stamp>,
     checked_at: Option<Instant>,
+    /// A save was held back because the file was not usable.
+    held: bool,
+    /// The file became usable after a held save: the app saves again.
+    retry: bool,
 }
 
 impl ConfigFile {
@@ -500,7 +509,15 @@ impl ConfigFile {
             base,
             stamp,
             checked_at: None,
+            held: false,
+            retry: false,
         }
+    }
+
+    /// Whether a save held back while the file was not usable can now be made (once: this
+    /// clears it). Set by [`Self::poll`] when it finds the file usable again.
+    pub fn take_retry(&mut self) -> bool {
+        std::mem::take(&mut self.retry)
     }
 
     /// Where the file is.
@@ -534,6 +551,7 @@ impl ConfigFile {
             Read::Doc(doc) => settings_from_doc(&doc, Some(&self.path)),
             Read::Missing => {
                 self.stamp = stamp;
+                self.retry |= std::mem::take(&mut self.held);
                 return None;
             }
             Read::Invalid(why) => {
@@ -548,6 +566,7 @@ impl ConfigFile {
             Read::Unreadable(_) => return None,
         };
         self.stamp = stamp;
+        self.retry |= std::mem::take(&mut self.held);
         let merged = merge3(&self.base, current, &remote);
         self.base = remote;
         (merged != *current).then_some(merged)
@@ -555,7 +574,11 @@ impl ConfigFile {
 
     /// Writes `current` to the file, keeping its comments, its unknown keys and any edit made to
     /// it since the app last read it. Returns the settings now in the file: `current` with those
-    /// edits merged in. A file that is not TOML is first renamed to `config.toml.invalid`.
+    /// edits merged in.
+    ///
+    /// A file that is not usable (not TOML, too big) is left as it is, never replaced: the save
+    /// is held back, `current` is returned, and once [`Self::poll`] finds the file usable again
+    /// [`Self::take_retry`] says to save.
     pub fn save(&mut self, current: &Settings) -> io::Result<Settings> {
         let (mut doc, remote) = match read_doc(&self.path) {
             Read::Doc(doc) => {
@@ -564,22 +587,33 @@ impl ConfigFile {
             }
             Read::Missing => (template(), self.base.clone()),
             Read::Invalid(why) => {
-                let aside = self.path.with_file_name(INVALID_NAME);
-                std::fs::rename(&self.path, &aside)?;
-                log::warn!(
-                    "config file {} was not usable ({why}): kept as {}, writing a new one",
-                    self.path.display(),
-                    aside.display()
-                );
-                (template(), self.base.clone())
+                if !self.held {
+                    log::warn!(
+                        "config file {} is not usable ({why}): settings changed in GlassBox are \
+                         written to it once it is fixed",
+                        self.path.display()
+                    );
+                }
+                self.held = true;
+                self.stamp = stamp(&self.path);
+                return Ok(current.clone());
             }
             Read::Unreadable(e) => return Err(e),
         };
         let merged = merge3(&self.base, current, &remote);
         write_settings(&mut doc, &merged);
-        atomic_write(&self.path, doc.to_string().as_bytes())?;
+        let text = doc.to_string();
+        // Never replace a file the app can read with one it cannot.
+        if let Err(e) = text.parse::<DocumentMut>() {
+            return Err(io::Error::other(format!(
+                "not writing an invalid config file: {}",
+                e.to_string().trim().replace('\n', " ")
+            )));
+        }
+        atomic_write(&self.path, text.as_bytes())?;
         self.stamp = stamp(&self.path);
         self.base = merged.clone();
+        self.held = false;
         Ok(merged)
     }
 }
@@ -949,7 +983,7 @@ quality = { tier = "high" }
     }
 
     #[test]
-    fn oversized_files_are_ignored_and_set_aside_on_save() {
+    fn oversized_files_are_ignored_and_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut big = String::from("[advanced]\npinned = true\n");
@@ -968,13 +1002,86 @@ quality = { tier = "high" }
             zen: true,
             ..Settings::default()
         };
-        assert_eq!(file.save(&want).unwrap(), want);
-        assert_eq!(load(&path), Some(want));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(INVALID_NAME)).unwrap(),
-            big,
-            "the unusable file is kept aside"
+        assert_eq!(file.save(&want).unwrap(), want, "kept in memory");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), big, "left alone");
+        assert!(!file.take_retry());
+    }
+
+    #[test]
+    fn a_broken_file_holds_saves_until_it_is_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let base = load_or_migrate(&path, &dir.path().join("settings.json"));
+        let mut file = ConfigFile::new(path.clone(), base.clone());
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+
+        // The user saves the file mid-edit; the app then saves a change of its own.
+        let broken = "# my notes\n[appearance]\naccent = \"#112233\n";
+        std::fs::write(&path, broken).unwrap();
+        touch(&path, 30);
+        let mine = Settings {
+            pinned: true,
+            ..base.clone()
+        };
+        assert_eq!(file.save(&mine).unwrap(), mine, "kept in memory");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "untouched");
+        assert_eq!(file.poll(t0, true, &mine), None, "already seen");
+        assert!(!file.take_retry(), "still broken");
+        // A second save while broken: still untouched, nothing else on disk.
+        let mine = Settings {
+            lock_layout: true,
+            ..mine
+        };
+        assert_eq!(file.save(&mine).unwrap(), mine);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // The user fixes it: their file is adopted with the app's changes on top, and saved.
+        let fixed = "# my notes\n[appearance]\naccent = \"#112233\" # mine\n";
+        std::fs::write(&path, fixed).unwrap();
+        touch(&path, 31);
+        let merged = file.poll(t0 + s(1), true, &mine).expect("changed");
+        assert_eq!(merged.accent, HexColor([0x11, 0x22, 0x33]));
+        assert!(
+            merged.pinned && merged.lock_layout,
+            "the app's changes are kept"
         );
+        assert!(file.take_retry(), "save now");
+        assert!(!file.take_retry(), "once");
+        assert_eq!(file.save(&merged).unwrap(), merged);
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(out.contains(fixed), "{out}");
+        assert_eq!(load(&path), Some(merged));
+    }
+
+    #[test]
+    fn writes_into_inline_and_dotted_tables_stay_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for text in [
+            "version = 3\nappearance = { theme = \"dark\" }\n",
+            "version = 3\nnotifications = { needs_you = false }\n",
+            "version = 3\nappearance = { theme = \"dark\", state_colors = { done = \"#000000\" } }\n",
+            "version = 3\nappearance.theme = \"dark\"\nadvanced.pinned = true # on top\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let loaded = load(&path).unwrap();
+            let mut file = ConfigFile::new(path.clone(), loaded.clone());
+            let changed = Settings {
+                translucency: 0.5,
+                alert_sound: true,
+                zen: true,
+                ..loaded
+            };
+            assert_eq!(file.save(&changed).unwrap(), changed, "{text}");
+            let out = std::fs::read_to_string(&path).unwrap();
+            let doc = out
+                .parse::<DocumentMut>()
+                .unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert_eq!(settings_from_doc(&doc, None), changed, "{out}");
+            assert!(out.contains("theme = \"dark\"") || out.contains("needs_you = false"));
+        }
     }
 
     /// Gives the file a new modification time (file systems can store two writes in a row

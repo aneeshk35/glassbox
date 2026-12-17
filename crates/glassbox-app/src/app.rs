@@ -704,6 +704,11 @@ impl GlassBoxApp {
         if let Some(new) = self.config.poll(now, gained, &self.settings) {
             self.adopt_settings(ctx, new);
         }
+        // A save held back while the file was broken is made now that it is usable again.
+        if self.config.take_retry() {
+            self.mark_settings_dirty();
+            self.clock.want(now + SAVE_DEBOUNCE, Class::Indicator);
+        }
     }
 
     /// Sends a window command (recorded in tests, which have no window).

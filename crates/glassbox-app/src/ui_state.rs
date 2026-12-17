@@ -411,14 +411,20 @@ impl StateStore {
         self.pending_since.map(|t| t + SAVE_AFTER)
     }
 
-    /// Writes the state if its save is due at `now`. Returns `None` when nothing was due.
+    /// Writes the state if its save is due at `now`. Returns `None` when nothing was due. A write
+    /// that fails stays pending and is tried again [`SAVE_AFTER`] later (and at exit).
     pub fn tick(&mut self, now: Instant) -> Option<io::Result<()>> {
-        self.due()
-            .is_some_and(|due| now >= due)
-            .then(|| self.write())
+        if !self.due().is_some_and(|due| now >= due) {
+            return None;
+        }
+        let result = self.write();
+        if result.is_err() {
+            self.pending_since = Some(now);
+        }
+        Some(result)
     }
 
-    /// Writes a pending save now (at exit).
+    /// Writes a pending save now (at exit). One that fails stays pending.
     pub fn flush(&mut self) -> io::Result<()> {
         if self.pending_since.is_some() {
             self.write()
@@ -427,13 +433,14 @@ impl StateStore {
         }
     }
 
+    /// Writes the state; only a write that succeeds clears the pending save.
     fn write(&mut self) -> io::Result<()> {
+        if let Some(path) = &self.path {
+            let json = serde_json::to_vec_pretty(&self.state).map_err(io::Error::other)?;
+            atomic_write(path, &json)?;
+        }
         self.pending_since = None;
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let json = serde_json::to_vec_pretty(&self.state).map_err(io::Error::other)?;
-        atomic_write(path, &json)
+        Ok(())
     }
 }
 
@@ -638,6 +645,31 @@ mod tests {
         assert!(load(&path).overview.dense);
         assert_eq!(store.due(), None);
         store.flush().unwrap();
+
+        // A write that fails stays pending: tried again SAVE_AFTER later, and at exit.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap(); // a directory in the way: the rename fails
+        store.update(t0 + s(10), |st| st.strip.order.clear());
+        assert!(store.tick(t0 + s(12)).unwrap().is_err());
+        assert_eq!(
+            store.due(),
+            Some(t0 + s(14)),
+            "retried later, not every frame"
+        );
+        assert!(store.tick(t0 + s(13)).is_none());
+        assert!(store.flush().is_err());
+        assert_eq!(
+            store.due(),
+            Some(t0 + s(14)),
+            "still pending after a failed flush"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        store.flush().unwrap();
+        assert!(
+            load(&path).strip.order.is_empty(),
+            "written once the way is clear"
+        );
+        assert_eq!(store.due(), None);
 
         // A store without a file never writes.
         let mut headless = StateStore::load(None);
