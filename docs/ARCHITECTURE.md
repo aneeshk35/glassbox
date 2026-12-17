@@ -4,9 +4,14 @@ GlassBox is one GUI process (`glassbox-app`) fed by small, short-lived or stdio-
 processes. Producers forward **raw** payloads; all interpretation happens in the app, so a change
 in Claude Code's hook format needs an app update, not a reinstall of the hook.
 
+Since 0.3 the same hook binary also serves Codex (CLI and desktop app), DeepSeek Harness (`dsh`)
+and Codewhale, each run as `glassbox-hook --client <name>` and stamped with its provider. For
+Codex chats turned on, the app also reads Codex's own session log (its "rollout") for what the
+hooks do not carry (web searches, messages, token use).
+
 ```
- Claude Code                       Claude Desktop                      other MCP server
- (hooks, async)                    (MCP client)                        (stdio)
+ Claude Code, Codex,               Claude Desktop                      other MCP server
+ dsh, Codewhale (hooks)            (MCP client)                        (stdio)
       |                              |            \                        ^
       | stdin JSON                   | stdio       \ stdio                 | stdio (byte-exact)
       v                              v              v                      |
@@ -30,7 +35,9 @@ in Claude Code's hook format needs an app update, not a reinstall of the hook.
  |  ipc accept thread --> reader thread per connection (<= 64)                        |
  |         | decode + validate (<= 32 MiB/frame)                                      |
  |         v try_send (bounded; full = drop + count)                                  |
- |  ingest thread: Normalizer (stateful: sessions, subagents, JSON-RPC ids)           |
+ |  ingest thread: provider filter, chat gate, Normalizer (stateful: sessions,        |
+ |    subagents, JSON-RPC ids); tails a turned-on Codex chat's rollout mid-turn       |
+ |  backfill threads (<= 2): a chat's history from its transcript / rollout          |
  |         | Vec<Event>                                                               |
  |         v bounded channel, request_repaint()                                       |
  |  UI thread (eframe): Model::push (ring buffer) -> derived state -> panels           |
@@ -40,6 +47,7 @@ in Claude Code's hook format needs an app update, not a reinstall of the hook.
  |                                                                                    |
  |  preview server thread (tiny_http, 127.0.0.1 only) serves <data>/preview/<project> |
  |  optional OTLP/HTTP JSON receiver thread (127.0.0.1 only) -> Envelope{src:otel}     |
+ |  tray icon; notification thread (toasts / D-Bus); opt-in site-icon fetch thread    |
  +------------------------------------------------------------------------------------+
 ```
 
@@ -47,11 +55,24 @@ in Claude Code's hook format needs an app update, not a reinstall of the hook.
 
 | Component | Lifetime | Threads |
 |---|---|---|
-| `glassbox-hook` | One process per Claude Code hook event | main + one sender thread bounded by a deadline (`GLASSBOX_HOOK_TIMEOUT_MS`, default 150 ms). Always exits 0. On a `/glassbox on` prompt with no app running, it first starts the sibling `glassbox-app` detached and waits up to 3 s for it (`GLASSBOX_HOOK_NO_LAUNCH=1` turns that off). |
+| `glassbox-hook` | One process per hook event of Claude Code, Codex (`--client codex`), DeepSeek Harness (`--client dsh`) or Codewhale (`--client codewhale --event <name>`) | main + one sender thread bounded by a deadline (`GLASSBOX_HOOK_TIMEOUT_MS`, default 150 ms). On a `/glassbox on` prompt with no app running, it first starts the sibling `glassbox-app` detached and waits up to 3 s for it (`GLASSBOX_HOOK_NO_LAUNCH=1` turns that off). Exit code and output: see below. |
 | `glassbox-mcp` | Lives as long as the MCP client keeps it | stdio JSON-RPC loop + a `BackgroundSender` worker that owns the IPC connection |
 | `glassbox-proxy` | Lives as long as the wrapped server | stdin pump, stdout pump, stderr pass-through, child waiter, `BackgroundSender` worker |
-| `glassbox-app` | Until the user quits | UI thread, IPC accept thread + one reader per connection, ingest thread, preview server, optional OTLP receiver, hotkey listener |
+| `glassbox-app` | Until the user quits | UI thread, IPC accept thread + one reader per connection, ingest thread, backfill threads (at most 2, while a chat's history loads), preview server, optional OTLP receiver, hotkey listener, tray icon; started on demand: the notification thread (Windows toasts; short-lived D-Bus senders on Linux), the opt-in site-icon fetch thread (one batch at a time, Windows only), and a reaper for deep-link openers (macOS, Linux) |
 | `glassbox` CLI | One command | main (+ bounded output readers when it runs `claude`) |
+
+### The hook's contract per agent
+
+| Client | Registered as | Chat command (`/glassbox on\|off`, `$glassbox on\|off`) | Exit code |
+|---|---|---|---|
+| Claude Code | exec form, every event `async: true`, 5 s timeout | forwarded only; the `/glassbox` skill makes Claude answer with one line. Nothing is printed. | always 0 |
+| Codex | shell form (`cmd /C` / `sh -c`), `async` except `UserPromptSubmit` (synchronous, 10 s timeout, so the hook can start the app) and `SessionEnd` (always synchronous in Codex, 1 s) | the hook prints `{"decision":"block","reason":"GlassBox: ..."}` on stdout; Codex shows the reason and does not send the prompt to the model | always 0 |
+| DeepSeek Harness (`dsh`) | Claude Code-style hooks file read by dsh's hook bridge, 10 s timeout | a one-line reply on stderr, then exit 2: dsh drops the prompt | 2 on the chat command, else 0 |
+| Codewhale | `[[hooks.hooks]]` in `~/.codewhale/config.toml`, 10 s timeout; `message_submit` in the foreground, the rest in the background | a one-line reply on stdout, then exit 2: Codewhale drops the prompt | 2 on the chat command, else 0 |
+
+So the hook can hold up exactly one thing: a prompt under Codex, dsh or Codewhale, for as long
+as it takes to answer (it never blocks any other event, and never blocks Claude Code). Codex
+runs none of GlassBox's hooks until the user trusts them; GlassBox never writes that trust.
 
 ## Data flow
 
@@ -82,7 +103,7 @@ GlassBox must never slow Claude down. Every stage prefers dropping to waiting:
 
 | Stage | Policy |
 |---|---|
-| Hook | Sends on a helper thread and exits after its deadline whether or not the send finished. Configured `async: true`, so Claude Code does not wait for it at all. |
+| Hook | Sends on a helper thread and exits after its deadline whether or not the send finished. Configured `async: true` for Claude Code, so Claude Code does not wait for it at all; the same for Codex's events except its synchronous `UserPromptSubmit` and `SessionEnd`. Under Codex, dsh and Codewhale the prompt-submit hook is waited for (see "The hook's contract per agent"). |
 | MCP server / proxy | `BackgroundSender::send` only enqueues into a bounded queue; when full, the envelope is dropped and counted. The worker reconnects at most every 750 ms. The proxy's stdio pass-through never waits on GlassBox. |
 | App IPC | At most 64 concurrent connections; frames over 32 MiB are skipped; decoded envelopes go to the ingest channel with `try_send` (dropped and counted when full). |
 | Model | Ring buffer of 5,000 events; at most 2,000 tool calls, 200 terminal entries, 400 transcript entries, 500 files (2 MiB of content each). Oldest entries are evicted. |
@@ -107,11 +128,11 @@ Full details, payload shapes and the cross-crate contracts are in [PROTOCOL.md](
 
 | Crate | Role |
 |---|---|
-| `glassbox-core` | Everything shared: protocol, IPC, events, normaliser, scene schema and state, MCP tool schemas, model, layout, highlighter, paths. No GUI dependencies. |
+| `glassbox-core` | Everything shared: protocol, IPC, events, normaliser, scene schema and state, MCP tool schemas, model, layout, highlighter, paths. No GUI dependencies. New in 0.3: `provider` (which agent and backend a chat runs on, tool kinds), `logs` (the session-log adapter contract, Claude Code's transcripts), `codex` (Codex rollouts as hook-shaped payloads), `codex_live` (following a turned-on Codex chat's rollout), `apply_patch` (Codex's patch format as per-file edits), `deepseek` (dsh sessions, Codewhale's environment-variable hooks), `jump` (where a chat runs and how to bring it forward), `friendly` (plain-English research failures), `sites` and `favicon` (site names and the pure parts of site icons), `tiles`, `layout::dock` and `winplace` (tile packing, panel docks, window positions). |
 | `glassbox-viewport` | The wgpu renderer for `SceneState`, used through an egui paint callback. Runs on whichever backend the app picked: OpenGL by default on Windows (lowest memory), Direct3D 12 / Metal / Vulkan otherwise; see the README's "Settings and graphics backend". |
-| `glassbox-app` | The eframe application. |
+| `glassbox-app` | The eframe application. New in 0.3: `config` (`config.toml`, edited in place) and `ui_state` (`state.json`), `place` (window positions, reopening pop-outs), `dock_ui` (dragging and sizing panels), `notify` (when to alert) over `desktop` (what each OS can do: notifications, chime, Do Not Disturb, deep links, raising windows), `tray`, `favicons` (the opt-in site-icon fetcher and cache), `badge` (provider badges). |
 | `glassbox-hook`, `glassbox-mcp`, `glassbox-proxy` | Producers. Small dependency trees, fast start-up. |
-| `glassbox-cli` | Installer, wrapper, doctor, demo, launcher. Pure JSON-editing functions plus thin command handlers. |
+| `glassbox-cli` | Installer, wrapper, doctor, demo, launcher. Pure JSON-editing functions plus thin command handlers. New in 0.3: `codex` (Codex's `hooks.json` and `$glassbox` skill; doctor reads its trust state) and `deepseek` (`install --dsh` / `--codewhale`). |
 
 ## Installed layout
 

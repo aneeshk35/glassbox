@@ -75,7 +75,7 @@ not exact positions.)
   layout goes back to the automatic layout.
 - **Customization.** A light theme and a System setting that follows the OS; accent and state
   colours; UI zoom; reduce motion; compact density. Chips can be pinned, renamed and dragged
-  into order. Zen mode (Ctrl+Shift+Z) drops the 3D scene entirely.
+  into order. Zen mode (Ctrl+Shift+Z; Cmd+Shift+Z on macOS) drops the 3D scene entirely.
 - **Settings in `config.toml`.** A commented file you can edit by hand while GlassBox runs; the
   0.2 `settings.json` is migrated on the first start. Every key is listed in
   [docs/CONFIG.md](docs/CONFIG.md).
@@ -87,11 +87,15 @@ not exact positions.)
   Sites show as the same pill (letter badge and domain) on cards, in the sources list and on
   the HUD's research line, and sources are grouped by site (`github.com/owner` on code hosts).
   Site icons are opt-in (`[research] site_icons`, Windows only): see [Privacy](#privacy).
-- **Tray and notifications.** Alerts can raise an OS notification and play a short chime, and
-  respect Do Not Disturb; the tray icon offers Auto-watch new chats, Show GlassBox, Zen mode
-  and Quit. A **Jump** button on a chat that needs you brings its terminal, editor or
-  app to the front. The keys are under `[notifications]` and `[chats]` in `config.toml` (see
-  [docs/CONFIG.md](docs/CONFIG.md#notifications)).
+- **Tray and notifications.** Alerts can raise an OS notification (Windows toast, Linux D-Bus;
+  none on macOS yet) and play a short chime; the tray icon offers Auto-watch new chats, Show
+  GlassBox, Zen mode and Quit. A **Jump** button on a chat that needs you brings its terminal,
+  editor or app to the front. Platform limits in 0.3: the system's Do Not Disturb is respected
+  on Windows only; on macOS the chime is the system's "Tink" (or "Glass") sound; on Linux the
+  only sound is the notification's own (so none with `native = false`), and Jump opens Codex
+  and VS Code chats through their links but cannot raise other windows (those chats are shown
+  in GlassBox instead). The keys are under `[notifications]` and `[chats]` in `config.toml`
+  (see [docs/CONFIG.md](docs/CONFIG.md#notifications)).
 
 ## What you can see
 
@@ -434,8 +438,9 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   size it last had) with a compact header: the chat's state, its title, a pin that keeps the
   window on top of other windows, and **Pop back in**, which closes it and shows the chat in the
   main window. A small pop-out shows the HUD's compact card or ticker; right-click it for the
-  pin and **Pop back in**. At most 6 chats can pop out at once; turning a chat off closes its window. Pop-outs are not reopened after a restart
-  (in this version).
+  pin and **Pop back in**. At most 6 chats can pop out at once; turning a chat off closes its window. Pop-outs open
+  at exit reopen where they were (and pinned as they were) after a restart, as their chats
+  show up in the first 15 seconds, with `[layout] restore_last` on (at most 6).
 - **Remembered.** Chats you turned on stay on across app restarts: the app keeps up to 50 of
   them in `watched-chats.json` in its data folder and forgets a chat after 14 days without
   activity. When a chat is turned on, its history so far is read from its transcript (subagents
@@ -515,13 +520,14 @@ also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are n
 | Ctrl+Alt+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
 | Ctrl+Alt+R | Reset (clear sessions and the scene) |
 | F11 | Fullscreen on / off (only while GlassBox has focus; Esc also leaves fullscreen) |
-| Ctrl+Shift+Z | Zen mode on / off: no 3D scene (only while GlassBox has focus; also the header's cube button and `appearance.zen`) |
+| Ctrl+Shift+Z (Cmd+Shift+Z on macOS) | Zen mode on / off: no 3D scene (only while GlassBox has focus; also the header's cube button and `appearance.zen`) |
 
 In the main window (when it has focus): Ctrl+Tab / Ctrl+Shift+Tab, Alt+Right / Alt+Left and
 Ctrl+1..9 switch chats (see [Watching a chat](#watching-a-chat-glassbox-on)).
 
-The hotkeys are global, so they work while Claude Desktop or your editor has focus. On macOS use
-the same keys with Ctrl and Option. On Linux they need X11. If another app already owns a
+The Ctrl+Alt hotkeys are global, so they work while Claude Desktop or your editor has focus. On
+macOS use the same keys with Ctrl and Option. Zen mode is not global: on macOS it is
+Cmd+Shift+Z. On Linux they need X11. If another app already owns a
 combination, that hotkey is skipped and the status bar says so.
 
 ## Settings and graphics backend

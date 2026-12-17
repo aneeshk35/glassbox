@@ -177,6 +177,31 @@ fn version_flag() {
     assert!(out.contains(env!("CARGO_PKG_VERSION")));
 }
 
+/// The release's version is the same everywhere a user sees it: the binaries (the workspace
+/// version), the plugin and `.mcpb` manifests, and the newest CHANGELOG entry.
+#[test]
+fn versions_agree_with_the_workspace() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let version = env!("CARGO_PKG_VERSION");
+    for manifest in [
+        "packaging/claude-code-plugin/.claude-plugin/plugin.json",
+        "packaging/mcpb/manifest.json",
+    ] {
+        let text = fs::read_to_string(root.join(manifest)).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["version"], version, "{manifest}");
+    }
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    let newest = changelog
+        .lines()
+        .find(|l| l.starts_with("## ["))
+        .expect("a release heading");
+    assert!(
+        newest.starts_with(&format!("## [{version}]")),
+        "newest CHANGELOG entry {newest:?} is not {version}"
+    );
+}
+
 #[test]
 fn install_fresh_creates_configs_and_is_idempotent() {
     let sb = Sandbox::new();

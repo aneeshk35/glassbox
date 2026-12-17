@@ -33,19 +33,25 @@ All notable changes to GlassBox are documented here. The format follows
   is in [docs/CONFIG.md](docs/CONFIG.md).
 - **Customization:** light theme and a System theme that follows the OS; accent, background
   tint and state colours; UI zoom; reduce motion; density. Chips can be pinned, renamed and
-  dragged into order (`[chats] order`). Zen mode (Ctrl+Shift+Z, `appearance.zen`) does not
-  create the 3D scene at all.
-- **Notifications and tray.** "Needs you" (and, opt-in, long turns finishing or failing) can
-  raise a native notification (Windows toast, Linux D-Bus) and play a short chime (`[notifications]
-  chime`: off, subtle or system), coalesced per chat and never for the chat already in front;
-  Do Not Disturb is respected. A tray icon offers Auto-watch new chats (`[chats] auto_watch_new`,
-  which turns new chats on as if `/glassbox on` had been typed, and never brings back a chat you
-  turned off), Zen mode, Show GlassBox and Quit. `glassbox uninstall` removes the notification
-  registration.
+  dragged into order (`[chats] order`). Zen mode (Ctrl+Shift+Z, Cmd+Shift+Z on macOS,
+  `appearance.zen`) does not create the 3D scene at all.
+- **Notifications and tray.** "Needs you" (and, opt-in, long turns finishing) can raise a
+  native notification (Windows toast, Linux D-Bus; none on macOS yet) and play a short chime
+  (`[notifications] chime`: off, subtle or system), coalesced per chat and never for the chat
+  already in front. A turn that fails (opt-in, `[notifications] failed`) only glows the window
+  edge (and flashes the taskbar on Windows): no notification, no chime. The system's Do Not
+  Disturb is respected on Windows only. On macOS the chime is a built-in system sound ("Tink"
+  for subtle, "Glass" for system); on Linux it is the notification's sound hint, so there is no
+  sound with `native = false`, and subtle and system sound the same. A tray icon offers
+  Auto-watch new chats (`[chats] auto_watch_new`, which turns new chats on as if
+  `/glassbox on` had been typed, and never brings back a chat you turned off), Zen mode, Show
+  GlassBox and Quit. `glassbox uninstall` removes the notification registration.
 - **Jump to chat.** A chat that needs you gets a Jump button (chip hover, tile, pop-out header
   and the alert menu) that brings its terminal, VS Code window, Codex thread or Claude Desktop to
-  the front, falling back to flashing it on the taskbar. The hook records where a chat runs (the
-  process chain, kept in memory only).
+  the front, falling back to flashing it on the taskbar. On Linux it opens Codex and VS Code
+  chats through their links only; windows are not raised there, and other chats are shown in
+  GlassBox instead. The hook records where a chat runs (the process chain, kept in memory
+  only).
 - **Research: plain-English failures** (`[research] friendly_errors`, on by default). A failed
   search or page read is named Blocked, Not found, Timed out, Rate limited, Site error,
   Couldn't reach, Redirected or Failed, from a pure classifier in `glassbox-core`
@@ -68,6 +74,9 @@ All notable changes to GlassBox are documented here. The format follows
 
 ### Changed
 
+- **Version 0.3.0 everywhere:** `--version`, the `glassbox doctor` header, Settings' About
+  line, the MCP server's `serverInfo` and the plugin and `.mcpb` manifests (0.2 builds still
+  said 0.1.0), so a stale `glassbox-hook` on `PATH` can be told apart.
 - **Turned-off chats clear at once** from the title, taskbar badge, status bar, header cost and
   loop alerts.
 - The Research rollup counts distinct sites rather than distinct host names.

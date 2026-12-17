@@ -93,13 +93,41 @@ body cap and a loopback `Host` header, and only extracts usage counters from the
 
 ## What the installer changes
 
-`glassbox install` / `uninstall` / `wrap` / `unwrap` edit at most these files:
+`glassbox install` / `uninstall` / `wrap` / `unwrap` edit at most these files (and, for
+`uninstall`, one registry key):
 
-| File | Change |
+| File | When | Change |
+|---|---|---|
+| `claude_desktop_config.json` (every location that exists, including the MSIX one) | `install`, `uninstall` (plain or `--desktop`), `wrap`, `unwrap` | adds / removes `mcpServers.glassbox`; `wrap` rewrites chosen server entries to run through `glassbox-proxy` (keeping `env` and other fields), `unwrap` restores them |
+| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | `install`, `uninstall` (plain or `--code`) | adds / removes GlassBox hook handlers (identified by a command containing `glassbox-hook`) |
+| `~/.claude/skills/glassbox/SKILL.md` (or under `$CLAUDE_CONFIG_DIR`) | `install`, `uninstall` (plain or `--code`) | writes / removes the `/glassbox` skill; a `glassbox` skill that is not GlassBox's is left alone |
+| `~/.claude.json` | `install`, `uninstall` (plain or `--code`) | **never edited directly**; GlassBox runs `claude mcp add/remove --scope user glassbox` |
+| `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) | `install --codex`, and a **plain `install` whenever the Codex home directory exists**; `uninstall` (plain or `--codex`) | adds / removes GlassBox's handlers (`glassbox-hook --client codex`), one matcher group per event; other hooks are kept |
+| `~/.agents/skills/glassbox/SKILL.md` | as `$CODEX_HOME/hooks.json` | writes / removes the `$glassbox` skill for Codex; a `glassbox` skill that is not GlassBox's is left alone |
+| `$DSH_HOME/glassbox/hooks.json` and `$DSH_HOME/glassbox/glassbox.patch.yml` (default `~/.dsh`) | only `install --dsh` / `uninstall --dsh` | writes / removes GlassBox's hooks file and profile patch for DeepSeek Harness (removed only when they are GlassBox's); GlassBox never runs `dsh` itself, it prints the commands |
+| `~/.codewhale/config.toml` | only `install --codewhale` / `uninstall --codewhale` | appends / removes GlassBox's `[[hooks.hooks]]` entries (named `glassbox:<event>`); comments and other entries are kept |
+| `HKCU\Software\Classes\AppUserModelId\GlassBox.App` (Windows registry) | plain `uninstall` | removed, only when the app's `notifications-registered` marker says the app created it (see below); the marker and the app's `glassbox.ico` go with it |
+
+Codex asks you to trust new or changed hooks once (Settings > Hooks, or `/hooks`). GlassBox
+**never writes that trust**: it does not touch Codex's `config.toml`, it only reads its
+`[hooks.state]` so that `glassbox doctor` can say whether the hooks were trusted.
+
+### What the app writes
+
+The app writes only to its data folder (`%LOCALAPPDATA%\GlassBox\GlassBox\data` on Windows,
+`~/Library/Application Support/dev.GlassBox.GlassBox` on macOS,
+`${XDG_DATA_HOME:-~/.local/share}/glassbox` on Linux, or `GLASSBOX_DATA_DIR`), plus one
+registry key on Windows:
+
+| Item | What it is |
 |---|---|
-| `claude_desktop_config.json` (every location that exists, including the MSIX one) | adds / removes `mcpServers.glassbox`; `wrap` rewrites chosen server entries to run through `glassbox-proxy` (keeping `env` and other fields), `unwrap` restores them |
-| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | adds / removes GlassBox hook handlers (identified by a command containing `glassbox-hook`) |
-| `~/.claude.json` | **never edited directly**; GlassBox runs `claude mcp add/remove --scope user glassbox` |
+| `config.toml` | Your preferences ([docs/CONFIG.md](CONFIG.md)); a 0.2 `settings.json` is migrated and kept as `settings.json.v2-backup` |
+| `state.json` | The remembered layout and window positions |
+| `watched-chats.json` | The chats turned on (id, folder, title, provider, nickname, pin) |
+| `favicons/` | Site icons, only when `[research] site_icons` is on (at most 200) |
+| `preview/` | `preview_write` projects (see above) |
+| `glassbox.ico`, `notifications-registered` | Windows only, written the first time a notification is shown: the icon and the marker `glassbox uninstall` reads |
+| `HKCU\Software\Classes\AppUserModelId\GlassBox.App` | Windows only, same time: a display name and the icon path, so Windows attributes the notifications to GlassBox |
 
 Safeguards:
 
@@ -134,6 +162,31 @@ The Claude Code hook is registered with `async: true` and a 5 s timeout, runs in
 shell, no quoting of the path), reads its input with a size cap, gives up after
 `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms), and always exits 0 without printing anything, so it
 can never block, alter or deny a Claude Code action.
+
+The other agents run the same binary with `--client <name>`, and there it **does block one
+kind of prompt by design**: the chat command (`$glassbox on|off`, `/glassbox on|off`), which is
+for GlassBox and not for the model. Every other event is only forwarded.
+
+- **Codex** runs hook commands through its shell (`cmd /C` on Windows, `sh -c` elsewhere); the
+  command is the quoted absolute path of `glassbox-hook` plus `--client codex`. Most events are
+  registered `async`. `UserPromptSubmit` is synchronous with a 10 s timeout (long enough to
+  start the app and hand it the command): for a chat command the hook prints
+  `{"decision":"block","reason":"GlassBox: ..."}` on stdout and exits 0, and Codex shows the
+  reason instead of sending the prompt to the model. `SessionEnd`, which Codex always runs
+  synchronously, has a 1 s timeout. Codex runs none of these until you trust them.
+- **DeepSeek Harness** (`--client dsh`) and **Codewhale** (`--client codewhale`) get a 10 s
+  timeout; for a chat command the hook exits 2 (the agent drops the prompt) with a one-line
+  reply on stderr (dsh) or stdout (Codewhale). Codewhale's `message_submit` hook runs in the
+  foreground; its other hooks run in the background.
+
+## Outbound network requests
+
+GlassBox makes no network requests of its own except one opt-in: with `[research] site_icons`
+on (off by default; Windows only in 0.3), the app asks each site shown in the Research panel for
+`https://<site>/favicon.ico`, so those sites see a request from your computer. Only public host
+names are contacted (never an IP address, `localhost` or a local name), redirects are followed
+by GlassBox itself and checked the same way, at most 16 KB per icon, no cookies or credentials.
+Details: [docs/CONFIG.md](CONFIG.md#research).
 
 ## Reporting a vulnerability
 

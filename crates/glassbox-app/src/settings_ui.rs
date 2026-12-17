@@ -165,6 +165,85 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+/// The OS a platform caveat is written for (a parameter, so every OS's text is tested on any).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Os {
+    Windows,
+    Mac,
+    Linux,
+    /// Anything else: no notifications, sounds or Jump (see [`crate::desktop`]).
+    Other,
+}
+
+impl Os {
+    /// The OS this build runs on.
+    const CURRENT: Os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Mac
+    } else if cfg!(target_os = "linux") {
+        Os::Linux
+    } else {
+        Os::Other
+    };
+}
+
+/// What the Sound menu really plays on `os`, under it; `None` where it means what it says.
+fn sound_hint(os: Os) -> Option<&'static str> {
+    match os {
+        Os::Windows => None,
+        Os::Mac => {
+            Some("On macOS, Subtle chime plays the system's \"Tink\" and System sound \"Glass\".")
+        }
+        Os::Linux => Some(
+            "On Linux the sound comes with the system notification (the notification server \
+             picks it): Subtle and System sound the same, and nothing plays without a \
+             notification.",
+        ),
+        Os::Other => Some("No sounds on this system."),
+    }
+}
+
+/// Why "Stay quiet while the system's Do Not Disturb is on" may not hold on `os`; `None` where
+/// it does (only Windows' Do Not Disturb is read).
+fn os_dnd_hint(os: Os) -> Option<&'static str> {
+    match os {
+        Os::Windows => None,
+        _ => Some(
+            "Read on Windows only for now: here the system's Do Not Disturb is not detected, so \
+             alerts still sound.",
+        ),
+    }
+}
+
+/// What a chat's Jump button can do on `os`; `None` where it raises the chat's window.
+fn jump_hint(os: Os) -> Option<&'static str> {
+    match os {
+        Os::Windows | Os::Mac => None,
+        Os::Linux => Some(
+            "On Linux, Jump opens Codex and VS Code chats through their links; other chats are \
+             shown here in GlassBox instead of raising their window.",
+        ),
+        Os::Other => Some("Jump shows the chat here in GlassBox."),
+    }
+}
+
+/// The Zen mode key on `os` (egui's Command modifier: Cmd on macOS, Ctrl elsewhere).
+fn zen_key(os: Os) -> &'static str {
+    match os {
+        Os::Mac => "Cmd+Shift+Z",
+        _ => "Ctrl+Shift+Z",
+    }
+}
+
+/// The Zen mode checkbox's label on `os`, naming its key.
+fn zen_label(os: Os) -> &'static str {
+    match os {
+        Os::Mac => "Zen mode: no 3D scene (Cmd+Shift+Z)",
+        _ => "Zen mode: no 3D scene (Ctrl+Shift+Z)",
+    }
+}
+
 /// What the `chats` setting means, under its menu.
 pub fn chats_hint(c: ChatsSetting) -> &'static str {
     match c {
@@ -893,7 +972,7 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
         "A colour left at its default follows the theme. Text stays readable on any choice.",
     );
     changed |= ui
-        .checkbox(&mut settings.zen, "Zen mode: no 3D scene (Ctrl+Shift+Z)")
+        .checkbox(&mut settings.zen, zen_label(Os::CURRENT))
         .changed();
     changed |= ui
         .add(
@@ -962,12 +1041,18 @@ fn notifications(
                         .changed();
                 }
             });
+        if let Some(h) = sound_hint(Os::CURRENT) {
+            hint(ui, h);
+        }
         changed |= ui
             .checkbox(
                 &mut settings.respect_os_dnd,
                 "Stay quiet while the system's Do Not Disturb is on",
             )
             .changed();
+        if let Some(h) = os_dnd_hint(Os::CURRENT) {
+            hint(ui, h);
+        }
         if ui
             .button("Test notification")
             .on_hover_text("Shows a notification and plays the sound as an alert would")
@@ -983,6 +1068,9 @@ fn notifications(
          comes for a turn shorter than \"long\" above, or for the chat you are looking at in \
          GlassBox.",
     );
+    if let Some(h) = jump_hint(Os::CURRENT) {
+        hint(ui, h);
+    }
     changed
 }
 
@@ -1066,7 +1154,7 @@ fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
             key(ui, "Ctrl+= / Ctrl+- / Ctrl+0");
             ui.label("Zoom in, out, reset");
             ui.end_row();
-            key(ui, "Ctrl+Shift+Z");
+            key(ui, zen_key(Os::CURRENT));
             ui.label("Zen mode (no 3D scene)");
             ui.end_row();
         });
@@ -1079,6 +1167,43 @@ fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_caveats_name_what_each_os_lacks() {
+        // Windows does what the rows say: no caveat.
+        assert_eq!(sound_hint(Os::Windows), None);
+        assert_eq!(os_dnd_hint(Os::Windows), None);
+        assert_eq!(jump_hint(Os::Windows), None);
+        // macOS plays built-in sounds and does not read Focus; Jump raises apps there.
+        assert!(sound_hint(Os::Mac).is_some_and(|h| h.contains("Tink")));
+        assert!(os_dnd_hint(Os::Mac).is_some_and(|h| h.contains("Windows only")));
+        assert_eq!(jump_hint(Os::Mac), None);
+        // Linux: the notification's sound only, no Do Not Disturb, Jump through links only.
+        assert!(sound_hint(Os::Linux).is_some_and(|h| h.contains("notification")));
+        assert!(os_dnd_hint(Os::Linux).is_some_and(|h| h.contains("Windows only")));
+        assert!(jump_hint(Os::Linux).is_some_and(|h| h.contains("links")));
+        // Elsewhere nothing reaches the OS.
+        assert!(sound_hint(Os::Other).is_some());
+        assert!(os_dnd_hint(Os::Other).is_some());
+        assert!(jump_hint(Os::Other).is_some());
+    }
+
+    #[test]
+    fn zen_key_is_command_shift_z() {
+        // `app::ZEN_KEY` uses egui's Command modifier: Cmd on macOS, Ctrl elsewhere.
+        assert_eq!(
+            crate::app::ZEN_KEY.0,
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT)
+        );
+        assert_eq!(crate::app::ZEN_KEY.1, egui::Key::Z);
+        assert_eq!(zen_key(Os::Mac), "Cmd+Shift+Z");
+        for os in [Os::Windows, Os::Linux, Os::Other] {
+            assert_eq!(zen_key(os), "Ctrl+Shift+Z");
+        }
+        for os in [Os::Windows, Os::Mac, Os::Linux, Os::Other] {
+            assert!(zen_label(os).contains(zen_key(os)), "{os:?}");
+        }
+    }
 
     #[test]
     fn durations_read_naturally() {
