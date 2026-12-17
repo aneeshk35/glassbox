@@ -43,6 +43,7 @@ pub mod apply_patch;
 pub mod chat_cmd;
 pub mod codex;
 pub mod codex_live;
+pub mod deepseek;
 pub mod event;
 pub mod highlight;
 pub mod ipc;

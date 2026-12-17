@@ -441,6 +441,24 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether chats of `provider` are shown (`[providers]` in `config.toml`).
+    pub fn provider_enabled(&self, provider: glassbox_core::provider::Provider) -> bool {
+        use glassbox_core::provider::Provider;
+        match provider {
+            Provider::ClaudeCode => self.provider_claude_code,
+            Provider::Codex => self.provider_codex,
+            Provider::DeepSeekHarness => self.provider_deepseek_harness,
+            Provider::Codewhale => self.provider_codewhale,
+        }
+    }
+
+    /// Tells `gate` which agents' events to take ([`Settings::provider_enabled`]).
+    pub fn apply_providers(&self, gate: &crate::chats::Gate) {
+        for p in glassbox_core::provider::Provider::ALL {
+            gate.set_provider_enabled(p, self.provider_enabled(p));
+        }
+    }
+
     /// Minimum HUD resting opacity (below this text becomes unreadable): the floor the window
     /// alpha and the panels share.
     pub const MIN_HUD_OPACITY: f32 = crate::window_alpha::MIN_OPACITY;

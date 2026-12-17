@@ -82,8 +82,8 @@ impl Provider {
     /// Whether the agent says when a turn ends (a `Stop` hook). A chat of an agent that does not
     /// would have its turns settled after a quiet spell, as MCP clients' are.
     pub fn ends_turns(self) -> bool {
-        // Claude Code, Codex and DeepSeek Harness send `Stop`. Codewhale's turn end is not
-        // checked yet: assumed until its adapter is built.
+        // Claude Code, Codex and DeepSeek Harness send `Stop`; `glassbox-hook --client
+        // codewhale` turns Codewhale's `turn_end` hook into one.
         true
     }
 
@@ -178,6 +178,79 @@ pub fn anthropic_priced(provider: Provider, backend: Option<&str>) -> bool {
     provider == Provider::ClaudeCode && backend.is_none_or(|b| is_own_backend(provider, b))
 }
 
+/// Environment variable naming the Anthropic-compatible API Claude Code talks to (set to use
+/// another backend, e.g. `https://api.deepseek.com/anthropic`).
+pub const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
+
+/// Anthropic-compatible API hosts and the backend each stands for. Only hosts the v0.3 research
+/// confirmed are listed; any other host (a proxy, a gateway, a local relay) names no backend
+/// ([`backend_from_host`]).
+const KNOWN_HOSTS: &[(&str, &str)] = &[("api.deepseek.com", "DeepSeek")];
+
+/// The host of an API base URL (`https://user:key@api.deepseek.com:443/anthropic` gives
+/// `api.deepseek.com`), lowercased: never the scheme, credentials, port, path or query. `None`
+/// for a blank value or a host with characters no host has.
+pub fn host_of_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        let inner = v6.split(']').next().unwrap_or("");
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return None;
+        }
+        format!("[{}]", inner.to_ascii_lowercase())
+    } else {
+        let h = host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        if h.is_empty()
+            || h.len() > 253
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
+        {
+            return None;
+        }
+        h.to_ascii_lowercase()
+    };
+    Some(host)
+}
+
+/// The backend Claude Code runs on when its API host is `host` (see [`host_of_url`]): the
+/// backend's name for a host in [`KNOWN_HOSTS`] (`api.deepseek.com`: "DeepSeek"), else `None`.
+///
+/// `None` covers Anthropic's own API, no host, and every unknown host: a proxy or gateway in
+/// front of Anthropic's API is common (`ANTHROPIC_BASE_URL` set for logging, caching or a company
+/// gateway), and naming it as a backend would badge every Claude chat as foreign and hide its
+/// cost. A chat on an unknown host can still be named by its model
+/// ([`backend_from_model`]).
+pub fn backend_from_host(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    KNOWN_HOSTS
+        .iter()
+        .find(|(h, _)| *h == host)
+        .map(|(_, name)| (*name).to_string())
+}
+
+/// The backend a model name says it runs on: "DeepSeek" for `deepseek-*` (DeepSeek's own model
+/// names, e.g. `deepseek-flash[1m]`); `None` otherwise (a `claude-*` name may still be served by
+/// another backend, which only the API host tells).
+pub fn backend_from_model(model: &str) -> Option<String> {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("deepseek-")
+        .then(|| "DeepSeek".to_string())
+}
+
 /// What a tool does, whatever the agent calls it (see [`ToolKind::of`]).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -252,6 +325,16 @@ pub const TOOL_KINDS: &[(&str, ToolKind)] = &[
     ("interrupt_agent", ToolKind::Agent),
     ("list_agents", ToolKind::Agent),
     ("tool_search", ToolKind::Other),
+    // DeepSeek Harness (lowercase; its file tools name the file `path`, see the normaliser).
+    // Its `apply_patch` is Codex's row above.
+    ("bash", ToolKind::Shell),
+    ("read", ToolKind::Read),
+    ("read_image", ToolKind::Read),
+    ("glob", ToolKind::Read),
+    ("grep", ToolKind::Read),
+    ("write", ToolKind::Write),
+    ("edit", ToolKind::Edit),
+    ("str_replace_editor", ToolKind::Edit),
 ];
 
 impl ToolKind {
@@ -313,7 +396,7 @@ mod tests {
             ("ToolSearch", ToolKind::Other),
             ("", ToolKind::Other),
             // Names are exact: other agents' spellings get their own rows.
-            ("bash", ToolKind::Other),
+            ("BASH", ToolKind::Other),
             ("mcp_", ToolKind::Other),
         ];
         for (name, kind) in cases {
@@ -343,6 +426,105 @@ mod tests {
         ];
         for (name, kind) in cases {
             assert_eq!(ToolKind::of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn deepseek_harness_tool_names_map_to_their_kinds() {
+        let cases = [
+            ("bash", ToolKind::Shell),
+            ("read", ToolKind::Read),
+            ("read_image", ToolKind::Read),
+            ("glob", ToolKind::Read),
+            ("grep", ToolKind::Read),
+            ("write", ToolKind::Write),
+            ("edit", ToolKind::Edit),
+            ("str_replace_editor", ToolKind::Edit),
+            ("apply_patch", ToolKind::Edit),
+            ("Read_Image", ToolKind::Other),
+        ];
+        for (name, kind) in cases {
+            assert_eq!(ToolKind::of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn hosts_come_from_base_urls_without_credentials() {
+        let cases = [
+            (
+                "https://api.deepseek.com/anthropic",
+                Some("api.deepseek.com"),
+            ),
+            (
+                "https://API.DeepSeek.com.:443/anthropic?x=1",
+                Some("api.deepseek.com"),
+            ),
+            (
+                "https://user:sk-secret@api.deepseek.com/v1",
+                Some("api.deepseek.com"),
+            ),
+            ("api.deepseek.com", Some("api.deepseek.com")),
+            ("http://localhost:8080", Some("localhost")),
+            ("http://127.0.0.1:4000/", Some("127.0.0.1")),
+            ("http://[::1]:4000/x", Some("[::1]")),
+            ("  ", None),
+            ("https:///path", None),
+            ("https://bad host/", None),
+            ("https://[zz]/", None),
+        ];
+        for (url, host) in cases {
+            assert_eq!(host_of_url(url).as_deref(), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn backends_from_hosts() {
+        let cases = [
+            ("api.deepseek.com", Some("DeepSeek")),
+            ("API.DEEPSEEK.COM.", Some("DeepSeek")),
+            ("api.anthropic.com", None),
+            ("", None),
+            ("  ", None),
+            // Unknown hosts (proxies, gateways, local relays) name no backend, so a Claude chat
+            // behind one keeps its plain badge and its cost.
+            ("llm-gateway.example.org", None),
+            ("127.0.0.1", None),
+            ("localhost", None),
+            ("[::1]", None),
+            ("deepseek.com", None),
+            ("api.deepseek.com.evil.example", None),
+        ];
+        for (host, backend) in cases {
+            assert_eq!(backend_from_host(host).as_deref(), backend, "{host}");
+        }
+        let long = format!("{}.example.com", "a".repeat(80));
+        assert_eq!(backend_from_host(&long), None);
+        assert!(anthropic_priced(
+            Provider::ClaudeCode,
+            backend_from_host("llm-gateway.example.org").as_deref()
+        ));
+        assert!(!anthropic_priced(
+            Provider::ClaudeCode,
+            backend_from_host("api.deepseek.com").as_deref()
+        ));
+        assert!(anthropic_priced(
+            Provider::ClaudeCode,
+            backend_from_host("api.anthropic.com").as_deref()
+        ));
+    }
+
+    #[test]
+    fn backends_from_models() {
+        let cases = [
+            ("deepseek-flash[1m]", Some("DeepSeek")),
+            ("deepseek-v4-pro", Some("DeepSeek")),
+            (" DeepSeek-Chat ", Some("DeepSeek")),
+            ("claude-opus-5", None),
+            ("deepseek", None),
+            ("", None),
+        ];
+        for (model, backend) in cases {
+            assert_eq!(backend_from_model(model).as_deref(), backend, "{model}");
         }
     }
 

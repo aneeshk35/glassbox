@@ -68,7 +68,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -260,6 +260,9 @@ impl GateState {
 pub struct Gate {
     state: Mutex<GateState>,
     revision: AtomicU64,
+    /// One bit per [`Provider::ALL`] entry whose events are dropped (`[providers]` in
+    /// `config.toml`); none by default.
+    providers_off: AtomicU8,
 }
 
 impl Gate {
@@ -272,7 +275,24 @@ impl Gate {
                 ..GateState::default()
             }),
             revision: AtomicU64::new(1),
+            providers_off: AtomicU8::new(0),
         }
+    }
+
+    /// Takes the events of `provider` (`on`) or drops them as they arrive (`[providers]` in
+    /// `config.toml`).
+    pub fn set_provider_enabled(&self, provider: Provider, on: bool) {
+        let bit = provider_bit(provider);
+        if on {
+            self.providers_off.fetch_and(!bit, Ordering::AcqRel);
+        } else {
+            self.providers_off.fetch_or(bit, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether the events of `provider` are taken (no lock: checked for every envelope).
+    pub fn provider_enabled(&self, provider: Provider) -> bool {
+        self.providers_off.load(Ordering::Acquire) & provider_bit(provider) == 0
     }
 
     /// The state (a panicked holder leaves usable data behind).
@@ -290,6 +310,15 @@ impl Gate {
     pub fn bump(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
     }
+}
+
+/// The [`Gate::providers_off`] bit of `provider`.
+fn provider_bit(provider: Provider) -> u8 {
+    let i = Provider::ALL
+        .iter()
+        .position(|p| *p == provider)
+        .unwrap_or(0);
+    1 << i
 }
 
 // -------------------------------------------------------------------------------------------------

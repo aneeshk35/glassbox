@@ -27,6 +27,10 @@
 //! prefix (read as context, or as content in an added file), `*** End of File` markers and
 //! unknown `***` lines are taken in stride, and text before the first file header is ignored.
 //! At most [`MAX_PATCH_FILES`] files are read.
+//!
+//! DeepSeek Harness has an `apply_patch` tool too, which takes this format or a unified diff.
+//! A unified diff is not parsed into changes, but [`changed_paths`] and [`summary`] name its
+//! files from its `+++` lines, so its files are read back after the call like Codex's.
 
 use serde_json::Value;
 
@@ -79,15 +83,23 @@ pub struct Hunk {
 
 /// The patch text of an `apply_patch` call's input: the input itself when it is a string (Codex
 /// logs the freeform tool's input as text), else the first string field of an object that holds
-/// a patch (`command`, `patch`, `input`, then any other).
+/// a patch or a unified diff (`command`, `patch`, `input`, DeepSeek Harness's `patchText`,
+/// `patch_text` and `diff`, then any other).
 pub fn patch_text(input: &Value) -> Option<&str> {
     match input {
         Value::String(s) => Some(s.as_str()),
-        Value::Object(o) => ["command", "patch", "input"]
-            .iter()
-            .filter_map(|k| o.get(*k).and_then(Value::as_str))
-            .chain(o.values().filter_map(Value::as_str))
-            .find(|s| s.contains(BEGIN) || is_header(s.trim_start())),
+        Value::Object(o) => [
+            "command",
+            "patch",
+            "input",
+            "patchText",
+            "patch_text",
+            "diff",
+        ]
+        .iter()
+        .filter_map(|k| o.get(*k).and_then(Value::as_str))
+        .chain(o.values().filter_map(Value::as_str))
+        .find(|s| s.contains(BEGIN) || is_header(s.trim_start()) || is_unified_diff(s)),
         Value::Array(items) => items
             .iter()
             .filter_map(Value::as_str)
@@ -99,6 +111,55 @@ pub fn patch_text(input: &Value) -> Option<&str> {
 /// Whether `line` starts a file section.
 fn is_header(line: &str) -> bool {
     line.starts_with(ADD) || line.starts_with(DELETE) || line.starts_with(UPDATE)
+}
+
+/// Whether `text` is a unified diff (it has a `--- ` line followed by a `+++ ` line).
+fn is_unified_diff(text: &str) -> bool {
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if l.starts_with("--- ") {
+            return lines.next().is_some_and(|n| n.starts_with("+++ "));
+        }
+    }
+    false
+}
+
+/// The files a unified diff adds or changes, from its `+++` lines (without the `b/` prefix;
+/// `/dev/null`, a deleted file, is skipped).
+fn diff_paths(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|l| {
+        let p = l
+            .trim_end()
+            .strip_prefix("+++ ")?
+            .split('\t')
+            .next()?
+            .trim();
+        let p = p.strip_prefix("b/").unwrap_or(p);
+        (!p.is_empty() && p != "/dev/null").then_some(p)
+    })
+}
+
+/// The files a patch adds or changes, as named after it (a moved file by its new name; deleted
+/// files are left out), each once, in order, at most [`MAX_PATCH_FILES`]: from its file headers
+/// (see [`parse`]), else, for a unified diff, from its `+++` lines. These are the files to read
+/// back from disk after the call.
+pub fn changed_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: &str| {
+        if out.len() < MAX_PATCH_FILES && !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    };
+    let changes = parse(text);
+    if changes.is_empty() {
+        diff_paths(text).for_each(&mut push);
+    } else {
+        changes
+            .iter()
+            .filter(|c| !matches!(c, FileChange::Delete { .. }))
+            .for_each(|c| push(c.path()));
+    }
+    out
 }
 
 /// The files `text` changes, in order (see the module docs).
@@ -290,6 +351,13 @@ pub fn summary(input: &Value) -> String {
             }
         }
     }
+    if first.is_none() {
+        // A unified diff (DeepSeek Harness): its `+++` files.
+        for p in diff_paths(text) {
+            n += 1;
+            first.get_or_insert(p);
+        }
+    }
     let Some(first) = first else {
         return String::new();
     };
@@ -479,6 +547,11 @@ mod tests {
         assert_eq!(patch_text(&json!({"other": PATCH})), Some(PATCH));
         assert_eq!(patch_text(&json!(["apply_patch", PATCH])), Some(PATCH));
         assert_eq!(patch_text(&json!({"command": "ls"})), None);
+        // DeepSeek Harness: a unified diff, in any of its field names.
+        let diff = "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(patch_text(&json!({"diff": diff})), Some(diff));
+        assert_eq!(patch_text(&json!({"patchText": diff})), Some(diff));
+        assert_eq!(patch_text(&json!({"note": "--- not a diff"})), None);
         assert_eq!(patch_text(&json!(3)), None);
     }
 
@@ -509,6 +582,21 @@ mod tests {
         // Deleted files and inserts without context show nothing: the next file is the target.
         let p = "*** Delete File: a\n*** Update File: b\n@@\n+only added\n*** Update File: c\n*** Move to: d\n@@\n x\n-y\n";
         assert_eq!(first_path(&json!(p)).as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn changed_paths_of_patches_and_diffs() {
+        // Added and updated files, a moved one by its new name, each once; deletions left out.
+        let p = "*** Begin Patch\n*** Update File: src/b.rs\n@@\n-a\n+b\n\
+                 *** Add File: new.md\n+hi\n*** Delete File: old.rs\n\
+                 *** Update File: C:/x/c.rs\n*** Move to: src/b.rs\n*** End Patch\n";
+        assert_eq!(changed_paths(p), ["src/b.rs", "new.md"]);
+        // A unified diff names its files on `+++` lines.
+        let diff = "--- a/a.rs\n+++ b/a.rs\t2026-01-01\n@@ -1 +1 @@\n-x\n+y\n\
+                    --- a/gone\n+++ /dev/null\n--- /dev/null\n+++ b/n/c.rs\n";
+        assert_eq!(changed_paths(diff), ["a.rs", "n/c.rs"]);
+        assert_eq!(summary(&json!(diff)), "a.rs +1 more");
+        assert!(changed_paths("nothing").is_empty());
     }
 
     #[test]

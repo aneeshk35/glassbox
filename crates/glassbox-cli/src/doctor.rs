@@ -510,6 +510,25 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
 
     let codex_ok = check_codex(&mut r);
 
+    // DeepSeek's agents.
+    let dsh_ok = {
+        let (checks, advice, ok) =
+            crate::deepseek::dsh_checks(crate::deepseek::dsh_home().as_deref());
+        r.section("DeepSeek Harness (experimental)").extend(checks);
+        for a in advice {
+            r.advise(a);
+        }
+        if let Some((checks, advice)) =
+            crate::deepseek::codewhale_checks(crate::deepseek::codewhale_config().as_deref())
+        {
+            r.section("Codewhale").extend(checks);
+            for a in advice {
+                r.advise(a);
+            }
+        }
+        ok
+    };
+
     // Data.
     {
         let data = glassbox_core::paths::data_dir();
@@ -533,8 +552,13 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         ));
     }
 
-    r.connected =
-        desktop_registered || desktop_extension || hooks_ok || plugin || code_mcp || codex_ok;
+    r.connected = desktop_registered
+        || desktop_extension
+        || hooks_ok
+        || plugin
+        || code_mcp
+        || codex_ok
+        || dsh_ok;
     if !r.connected {
         let s = r.section("Summary");
         s.push(check(

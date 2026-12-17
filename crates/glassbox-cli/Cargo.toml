@@ -25,6 +25,8 @@ clap.workspace = true
 anyhow.workspace = true
 similar.workspace = true
 tempfile.workspace = true
+# Codewhale's config.toml: GlassBox's hooks are added and removed in place, comments kept.
+toml_edit = "0.25.21"
 
 [dev-dependencies]
 interprocess.workspace = true
