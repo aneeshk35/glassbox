@@ -8,7 +8,8 @@
 //! Nothing here ever takes focus. [`badge_icon`] renders the taskbar icon with a state dot, and
 //! [`WindowIcon`] puts it on the window.
 
-use std::sync::{Arc, LazyLock};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use egui::{Color32, IconData, UserAttentionType, ViewportCommand};
 use glassbox_core::event::{AttentionKind, SessionKey};
@@ -219,22 +220,28 @@ pub fn beep() {
 }
 
 /// The window's icon (title bar and taskbar): the badge of the state shown, set only when it
-/// changes.
+/// or the palette changes.
 #[derive(Debug, Default)]
 pub struct WindowIcon {
-    shown: Option<RunKind>,
+    /// The state and palette of the badge on the window.
+    shown: Option<(RunKind, &'static theme::Palette)>,
     native: imp::NativeIcons,
 }
 
 impl WindowIcon {
-    /// Shows the badge of `kind` unless it already shows (the first call always sets it, so the
-    /// window never keeps the generic icon). On Windows the title-bar (16 px) and taskbar (32 px)
-    /// icons are set on the window itself; elsewhere, or without a native window, through egui.
+    /// Shows the badge of `kind` in the current palette unless it already shows (the first call
+    /// always sets it, so the window never keeps the generic icon). On Windows the title-bar
+    /// (16 px) and taskbar (32 px) icons are set on the window itself; elsewhere, or without a
+    /// native window, through egui.
     pub fn update(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>, kind: RunKind) {
-        if self.shown == Some(kind) {
+        let palette = theme::palette();
+        if self
+            .shown
+            .is_some_and(|(k, p)| k == kind && std::ptr::eq(p, palette))
+        {
             return;
         }
-        self.shown = Some(kind);
+        self.shown = Some((kind, palette));
         if frame.is_some_and(|f| self.native.set(f, kind)) {
             return;
         }
@@ -389,15 +396,29 @@ const BADGE_KINDS: [RunKind; 6] = [
     RunKind::Quiet,
 ];
 
-/// The six badges, rendered on first use.
-static BADGES: LazyLock<[Arc<IconData>; 6]> =
-    LazyLock::new(|| BADGE_KINDS.map(|k| Arc::new(render_badge(k, BADGE))));
+/// The six badges and the palette they were rendered in (rendered again when it changes).
+type Badges = (&'static theme::Palette, [Arc<IconData>; 6]);
+
+thread_local! {
+    /// The badges of this thread's palette (the palette is per thread, see [`theme::palette`]).
+    static BADGES: RefCell<Option<Badges>> = const { RefCell::new(None) };
+}
 
 /// The window icon for a state: the GlassBox cube on a panel square, with a state mark at the
-/// bottom right (none when idle). Rendered once per kind and shared.
+/// bottom right (none when idle), in the current palette. Rendered once per kind and palette,
+/// and shared.
 pub fn badge_icon(kind: RunKind) -> Arc<IconData> {
     let i = BADGE_KINDS.iter().position(|k| *k == kind).unwrap_or(0);
-    Arc::clone(&BADGES[i])
+    let palette = theme::palette();
+    BADGES.with_borrow_mut(|badges| match badges {
+        Some((p, icons)) if std::ptr::eq(*p, palette) => Arc::clone(&icons[i]),
+        _ => {
+            let icons = BADGE_KINDS.map(|k| Arc::new(render_badge(k, BADGE)));
+            let icon = Arc::clone(&icons[i]);
+            *badges = Some((palette, icons));
+            icon
+        }
+    })
 }
 
 /// The state mark of a badge: its shape pairs with the colour (Quiet and NeedsYou share amber).
@@ -773,5 +794,37 @@ mod tests {
         assert_eq!((small.width, small.height), (16, 16));
         assert_eq!(small.rgba.len(), 16 * 16 * 4);
         assert_ne!(small.rgba, render_badge(RunKind::Idle, SMALL_BADGE).rgba);
+    }
+
+    /// A light/dark switch renders the badges again in the new palette, and the window icon
+    /// is set again even though the state did not change.
+    #[test]
+    fn badges_follow_the_palette() {
+        let tile = |icon: &IconData| icon.rgba[(4 * 32 + 28) * 4..(4 * 32 + 28) * 4 + 3].to_vec();
+        theme::set_appearance(theme::Mode::Dark, &theme::Overrides::default());
+        let dark = badge_icon(RunKind::Working);
+        assert_eq!(tile(&dark), theme::DARK.panel.to_array()[..3]);
+        let ctx = egui::Context::default();
+        let mut icon = WindowIcon::default();
+        icon.update(&ctx, None, RunKind::Working);
+        let shown = |i: &WindowIcon| i.shown.map(|(k, p)| (k, std::ptr::from_ref(p).addr()));
+        let before = shown(&icon);
+        icon.update(&ctx, None, RunKind::Working);
+        assert_eq!(
+            shown(&icon),
+            before,
+            "same state and palette: nothing to do"
+        );
+
+        theme::set_appearance(theme::Mode::Light, &theme::Overrides::default());
+        let light = badge_icon(RunKind::Working);
+        assert_eq!(tile(&light), theme::LIGHT.panel.to_array()[..3]);
+        assert!(Arc::ptr_eq(&light, &badge_icon(RunKind::Working)));
+        icon.update(&ctx, None, RunKind::Working);
+        assert_eq!(
+            shown(&icon),
+            Some((RunKind::Working, std::ptr::from_ref(&theme::LIGHT).addr()))
+        );
+        theme::set_appearance(theme::Mode::System, &theme::Overrides::default());
     }
 }
