@@ -17,6 +17,7 @@ mod chats;
 mod chats_ui;
 mod chrome;
 mod code_panel;
+mod config;
 mod glance;
 mod header;
 mod hlcache;
@@ -43,6 +44,7 @@ mod switcher;
 mod theme;
 mod toasts;
 mod typing;
+mod ui_state;
 mod view;
 mod window_alpha;
 
@@ -60,7 +62,7 @@ use glassbox_core::protocol::{ControlPayload, Envelope};
 
 use crate::app::{EarlyIpc, GlassBoxApp, StartOptions};
 use crate::args::{Args, USAGE};
-use crate::settings::{QualitySetting, Settings};
+use crate::settings::QualitySetting;
 
 fn main() -> ExitCode {
     let args = Args::parse(std::env::args().skip(1));
@@ -85,8 +87,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let settings_path = glassbox_core::paths::app_settings_file();
-    let settings = Settings::load(&settings_path);
+    // config.toml (on the first 0.3 run, migrated from settings.json).
+    let settings_path = glassbox_core::paths::app_config_file();
+    let settings =
+        crate::config::load_or_migrate(&settings_path, &glassbox_core::paths::app_settings_file());
     let quality = args.quality.unwrap_or(settings.quality);
     let hud = args.hud || settings.start_in_hud;
     let pinned = args.pinned || settings.pinned;

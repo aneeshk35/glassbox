@@ -119,7 +119,7 @@ struct HudArea {
 pub struct StartOptions {
     /// Loaded settings (with command-line overrides applied where they persist).
     pub settings: Settings,
-    /// Where settings are saved.
+    /// Where settings are saved (`config.toml`; read again when edited outside the app).
     pub settings_path: PathBuf,
     /// Start in HUD mode.
     pub hud: bool,
@@ -270,8 +270,13 @@ pub struct GlassBoxApp {
     ingest: Ingest,
     ipc: IpcStatus,
     settings: Settings,
-    settings_path: PathBuf,
+    /// `config.toml`, where the settings are kept.
+    config: crate::config::ConfigFile,
     settings_dirty: Option<Instant>,
+    /// The window had focus last frame (focus gain looks for edits to `config.toml`).
+    was_focused: bool,
+    /// `state.json`: the remembered layout.
+    ui_state: crate::ui_state::StateStore,
     read_files: Arc<AtomicBool>,
     hud: bool,
     pinned: bool,
@@ -488,6 +493,11 @@ impl GlassBoxApp {
             toasts.push(text, Level::Warning, Some(NoticeAction::ChangeShortcut));
         }
 
+        let config = crate::config::ConfigFile::new(opts.settings_path, opts.settings.clone());
+        // Headless renders never write it.
+        let ui_state = crate::ui_state::StateStore::load(
+            (!opts.headless).then(glassbox_core::paths::app_state_file),
+        );
         let mut app = GlassBoxApp {
             model: Model::new(DEFAULT_CAPACITY),
             chats,
@@ -505,8 +515,10 @@ impl GlassBoxApp {
             swipe_block: Vec::new(),
             key_focus: KeyFocus::default(),
             settings: opts.settings,
-            settings_path: opts.settings_path,
+            config,
             settings_dirty: None,
+            was_focused: false,
+            ui_state,
             read_files,
             hud: false,
             pinned: opts.pinned,
@@ -639,13 +651,72 @@ impl GlassBoxApp {
         self.settings_dirty = Some(Instant::now());
     }
 
-    fn save_settings_now(&mut self) {
+    /// Writes the settings to `config.toml`. Returns the settings now in the file when edits
+    /// made to it outside the app were merged in (the app then adopts them).
+    fn save_settings_now(&mut self) -> Option<Settings> {
         self.settings_dirty = None;
         if self.headless {
-            return;
+            return None;
         }
-        if let Err(e) = self.settings.save(&self.settings_path) {
-            self.notice(format!("cannot save settings: {e}"), Level::Warning, None);
+        match self.config.save(&self.settings) {
+            Ok(merged) => (merged != self.settings).then_some(merged),
+            Err(e) => {
+                self.notice(format!("cannot save settings: {e}"), Level::Warning, None);
+                None
+            }
+        }
+    }
+
+    /// Takes settings read from `config.toml` (edited outside the app) and applies what changed.
+    /// Most settings are read where they are used; these need a hand.
+    fn adopt_settings(&mut self, ctx: &egui::Context, new: Settings) {
+        let old = std::mem::replace(&mut self.settings, new);
+        let new = &self.settings;
+        self.read_files
+            .store(new.read_files_from_disk, Ordering::Relaxed);
+        if new.chats != old.chats {
+            self.chats.set_mode(new.chats);
+        }
+        if new.quality != old.quality {
+            self.quality = new.quality;
+        }
+        if new.hud_corner != old.hud_corner {
+            self.hud_free = false;
+        }
+        if new.follow_newest_file != old.follow_newest_file {
+            let follow = new.follow_newest_file;
+            for view in self.views_mut() {
+                view.code.follow = follow;
+            }
+        }
+        if self.settings.usage_receiver_enabled != old.usage_receiver_enabled {
+            self.set_usage_receiver(self.settings.usage_receiver_enabled);
+        }
+        if self.settings.pinned != old.pinned {
+            // As `set_pinned`, without marking a save: the file already says so.
+            self.pinned = self.settings.pinned;
+            let level = if self.pinned || self.hud {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            };
+            self.send(ctx, ViewportCommand::WindowLevel(level));
+        }
+    }
+
+    /// Picks up edits to `config.toml`: on focus gain, else at most once a second while the app
+    /// is awake anyway (never on a timer), and only when the file's modification time changed.
+    fn reload_settings(&mut self, ctx: &egui::Context, now: Instant) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        let gained = focused && !self.was_focused;
+        self.was_focused = focused;
+        if let Some(new) = self.config.poll(now, gained, &self.settings) {
+            self.adopt_settings(ctx, new);
+        }
+        // A save held back while the file was broken is made now that it is usable again.
+        if self.config.take_retry() {
+            self.mark_settings_dirty();
+            self.clock.want(now + SAVE_DEBOUNCE, Class::Indicator);
         }
     }
 
@@ -1934,9 +2005,19 @@ impl GlassBoxApp {
 
         if let Some(t) = self.settings_dirty {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
-                self.save_settings_now();
+                if let Some(merged) = self.save_settings_now() {
+                    self.adopt_settings(ctx, merged);
+                }
             } else {
                 self.clock.want(t + SAVE_DEBOUNCE, Class::Indicator);
+            }
+        }
+        self.reload_settings(ctx, now);
+        if let Some(due) = self.ui_state.due() {
+            match self.ui_state.tick(now) {
+                Some(Err(e)) => log::warn!("cannot save the layout state: {e}"),
+                Some(Ok(())) => {}
+                None => self.clock.want(due, Class::Indicator),
             }
         }
         self.toasts.expire(now);
@@ -2185,7 +2266,7 @@ impl GlassBoxApp {
             endpoint: &self.ipc.endpoint,
             gpu_name: &self.gpu_name,
             fps: self.stats.fps(),
-            settings_path: &self.settings_path,
+            settings_path: self.config.path(),
             notices: &self.toasts,
             usage: match &self.otel {
                 Some(o) => UsageReceiver::Listening {
@@ -2841,6 +2922,9 @@ impl eframe::App for GlassBoxApp {
     fn on_exit(&mut self) {
         if self.settings_dirty.is_some() {
             self.save_settings_now();
+        }
+        if let Err(e) = self.ui_state.flush() {
+            log::warn!("cannot save the layout state: {e}");
         }
         // Whatever changed in the watch list since its last save.
         self.chats.persist(Instant::now());

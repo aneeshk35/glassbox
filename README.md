@@ -480,7 +480,11 @@ combination, that hotkey is skipped and the status bar says so.
 The app's settings are: 3D quality (Low, Medium, High), always-on-top, start in HUD mode, HUD
 opacity, reading edited files from disk to show them in full (up to 2 MiB), following the newest
 file in the code panel, the optional usage receiver, and **Graphics (next start)**. They are
-saved to `settings.json` in the data directory (see [Privacy](#privacy)).
+saved to `config.toml` in the data directory (see [Privacy](#privacy)): a commented file you can
+also edit by hand. Edits apply while GlassBox runs (it looks when its window gains focus), and the
+app keeps your comments and any keys it does not know when it writes the file. A 0.2
+`settings.json` is converted on the first start and kept as `settings.json.v2-backup`. The
+remembered layout goes to `state.json` next to it.
 
 `glassbox-app` also accepts command-line flags, which override the saved settings for that run:
 `--hud`, `--pinned`, `--quality low|medium|high` and `--graphics auto|gl|native`.
@@ -589,7 +593,7 @@ macOS and Linux have not been measured yet (see [Platform status](#platform-stat
   sandbox until you delete them (`uninstall.ps1 -RemoveData` / `uninstall.sh --remove-data`).
 - With "Read edited files from disk" on (the default), the app reads a file Claude Code edited
   (up to 2 MiB) to show it in full. It never writes to your project.
-- The data directory (preview sandbox and `settings.json`) is
+- The data directory (preview sandbox, `config.toml` and `state.json`) is
   `%LOCALAPPDATA%\GlassBox\GlassBox\data` on Windows,
   `~/Library/Application Support/dev.GlassBox.GlassBox` on macOS and
   `${XDG_DATA_HOME:-~/.local/share}/glassbox` on Linux (override with `GLASSBOX_DATA_DIR`).
