@@ -1142,9 +1142,10 @@ fn is_idle(h: &Harness<'static, GlassBoxApp>) -> bool {
     }
 }
 
-/// Runs the app's clock past the status bar's minute-long sparkline, then steps until the app is
-/// idle ([`is_idle`]), failing with `what` if it still wants frames once the live window has
-/// passed in real time too.
+/// Runs the app's clock a minute ahead (past the short animations and the one-off changes events
+/// schedule, such as a card folding or a notice expiring), then steps until the app is idle
+/// ([`is_idle`]), failing with `what` if it still wants frames once the live window has passed in
+/// real time too.
 fn settle_idle(h: &mut Harness<'static, GlassBoxApp>, what: &str) {
     h.state_mut().test_skip_time(Duration::from_secs(61));
     let deadline = Instant::now() + crate::app::LIVE_WINDOW + Duration::from_secs(2);
@@ -1187,10 +1188,9 @@ fn assert_idle_model(mut h: Harness<'static, GlassBoxApp>) {
     assert_eq!(delay, Some(Duration::MAX), "no repaint was requested");
 }
 
-/// After the demo finishes, every animation (typing, build-out, pulses, the live dot) winds down,
-/// and 61 s after the last event (on a simulated clock) the status bar's activity sparkline has
-/// emptied too, so the app stops asking for frames. Checked without a graphics device and, when
-/// there is one, with the 3D build-out.
+/// After the demo finishes, every animation (typing, build-out, pulses, the live dot, the status
+/// bar's sparkline) winds down, so the app stops asking for frames. Checked without a graphics
+/// device and, when there is one, with the 3D build-out.
 #[test]
 fn demo_goes_idle_after_live_window() {
     let data = tempfile::tempdir().expect("tempdir");
@@ -1206,9 +1206,82 @@ fn assert_demo_goes_idle(mut h: Harness<'static, GlassBoxApp>) {
     h.step();
     assert!(
         h.state().test_pending_frame().is_some(),
-        "the sparkline ticks while it holds events"
+        "the live dot and the sparkline move right after events"
     );
     settle_idle(&mut h, "still wants frames after the live window");
+}
+
+/// Follows the app's own wake-ups through `span` of simulated time: each frame it asks for is
+/// jumped to on its clock and drawn. Returns how long each wait was (`None` past `limit` frames:
+/// something animates without end).
+fn wakes_over(
+    h: &mut Harness<'static, GlassBoxApp>,
+    span: Duration,
+    limit: usize,
+) -> Option<Vec<Duration>> {
+    let mut skipped = Duration::ZERO;
+    let mut waits = Vec::new();
+    while waits.len() <= limit {
+        h.step();
+        let Some((after, _)) = h.state().test_next_frame_in() else {
+            return Some(waits);
+        };
+        if skipped + after > span {
+            return Some(waits);
+        }
+        h.state_mut().test_skip_time(after);
+        skipped += after;
+        waits.push(after);
+    }
+    None
+}
+
+/// Quiet means no frames: a few seconds after the last event (the live dot's window, the
+/// sparkline's accent) nothing keeps drawing. The status bar's sparkline once ticked every second
+/// for the minute its ring held events, a frame a second in every pause. Plays what
+/// `scripts/measure-ram.ps1 -Demos chats,research -PopOuts 2` does, without a graphics device.
+/// One-off changes the events scheduled (a finished card folding 10 s after the next turn began,
+/// a turn fading to idle) may still draw once each, briefly; nothing recurs.
+#[test]
+fn quiet_after_chats_and_research_wants_no_frames() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Chats, 1);
+    let ctx = h.ctx.clone();
+    let st = h.state();
+    let keys: Vec<_> = st
+        .test_chats()
+        .list(st.test_model(), st.test_now_ms())
+        .into_iter()
+        .map(|r| r.key)
+        .take(2)
+        .collect();
+    assert_eq!(keys.len(), 2, "the chats demo shows its chats");
+    for key in keys {
+        h.state_mut()
+            .test_apply(&ctx, crate::actions::UiAction::PopOut(key));
+    }
+    play_demo(&mut h, Scenario::Research, 1);
+    assert_eq!(h.state().test_popouts().list.len(), 2);
+    // Events just arrived: the live dot and the sparkline move.
+    h.step();
+    assert!(!is_idle(&h), "nothing moves right after events");
+    // The short animations end within a few seconds...
+    let settle = Duration::from_secs(10);
+    assert!(
+        wakes_over(&mut h, settle, 2_000).is_some(),
+        "still animating {settle:?} after the last event: {:?}",
+        h.state().test_next_frame_in()
+    );
+    // ...and then nothing wakes the app again and again for the rest of the minute (the
+    // measurement's "after" phases), while the sparkline's ring still holds the events: an
+    // episode is a wake after a pause of half a second or more.
+    let waits = wakes_over(&mut h, Duration::from_secs(50), 200).expect("animates without end");
+    let episodes = waits
+        .iter()
+        .filter(|w| **w >= Duration::from_millis(500))
+        .count();
+    assert!(episodes <= 3, "quiet but woken {episodes} times: {waits:?}");
 }
 
 /// An expanded plan whose step started an hour ago (Claude exited mid-step) neither spins nor
@@ -1243,7 +1316,6 @@ fn stale_expanded_plan_requests_no_frames() {
     );
     wait_ingest(&mut h);
     h.get_by_role_and_label(egui::Role::Button, "Plan").click();
-    // The status bar's events-per-second sparkline ticks for a minute after events arrive.
     settle_idle(&mut h, "a stale plan keeps asking for frames");
     assert!(
         h.query_by_role_and_label(egui::Role::Button, "Write the parser")
@@ -3053,7 +3125,7 @@ fn cost_meter_off_without_telemetry() {
 }
 
 /// Usage reported more than 20 minutes ago still shows its total, but the meter's sparkline is
-/// empty, so it asks for no frames: once the status bar's sparkline empties too, the app is idle.
+/// empty, so it asks for no frames: once the live window has passed, the app is idle.
 /// Runs without a graphics device.
 #[test]
 fn cost_meter_without_recent_spend_requests_no_frames() {
@@ -3074,7 +3146,6 @@ fn cost_meter_without_recent_spend_requests_no_frames() {
         h.query_by_label_contains("Cost ~$0.50").is_some(),
         "the meter shows the total"
     );
-    // The status bar's events-per-second sparkline ticks for a minute after events arrive.
     settle_idle(&mut h, "old spend keeps asking for frames");
     for _ in 0..3 {
         h.step();
@@ -3442,8 +3513,8 @@ fn live_code_renders() {
     resize(&mut h, &SHAPES[4]);
     save(&mut h, "code_diff_after_demo");
 
-    // Then nothing asks for frames: once the live window (the status bar's sparkline) has
-    // passed, the app, the code panel's pinned ghost rows included, is idle.
+    // Then nothing asks for frames: once the live window has passed, the app, the code panel's
+    // pinned ghost rows included, is idle.
     settle_idle(&mut h, "still wants frames after the demo");
 }
 

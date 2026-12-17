@@ -4,8 +4,9 @@
 //! the Ctrl+Shift+D frame-budget debug overlay.
 //!
 //! The sparkline is fed by [`StatusBar::observe`] once per frame. It asks for a once-a-second
-//! tick only while one of its 60 buckets holds events, so a minute after the last event the bar
-//! costs no frames at all.
+//! tick only while events are arriving (until [`LIVE_MS`] after the last one, when its newest bar
+//! loses the accent), so a quiet bar costs no frames at all: it holds still until the next event
+//! or input brings a frame, which rolls it up to the current second.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -103,6 +104,11 @@ impl ActivityRing {
             self.buckets[self.head] = self.buckets[self.head].saturating_add(n);
             self.last_event_ms = Some(now_ms);
         }
+    }
+
+    /// When the newest events stop counting as live (Unix ms): [`LIVE_MS`] after the last one.
+    fn live_until(&self) -> Option<u64> {
+        self.last_event_ms.map(|t| t.saturating_add(LIVE_MS))
     }
 
     /// No events in the last minute.
@@ -327,8 +333,9 @@ impl StatusBar {
 
     /// Takes in this frame's state: counts the events that arrived since the last frame into the
     /// sparkline, refreshes the vitals when the model or the session filter changed, and asks for
-    /// a tick on the next whole second while the sparkline has events. Call once per frame with
-    /// the live model (not a replay) before [`StatusBar::ui`].
+    /// a tick on the next whole second while events are arriving (the last frame lands
+    /// [`LIVE_MS`] after the last event, to drop the newest bar's accent). Call once per frame
+    /// with the live model (not a replay) before [`StatusBar::ui`].
     pub fn observe(
         &mut self,
         model: &Model,
@@ -350,8 +357,14 @@ impl StatusBar {
         };
         self.last_seq = newest;
         self.ring.add(now_ms, arrived);
-        if !self.ring.is_empty() {
+        // Not for the whole minute the ring holds events: a frame a second after activity ended
+        // is what an idle window must not cost.
+        if let Some(quiet_at) = self.ring.live_until()
+            && now_ms < quiet_at
+        {
             clock.want_in(Duration::ZERO, Class::Ticker);
+            let left = Duration::from_millis(quiet_at - now_ms);
+            clock.want_in(left, Class::Afterglow);
         }
         let last = newest.unwrap_or(0);
         let retired = model.retired_rev();
@@ -587,10 +600,7 @@ impl StatusBar {
             [pos2(r.min.x, base + 0.5), pos2(r.max.x, base + 0.5)],
             Stroke::new(1.0, theme::tint(theme::FAINT_DECOR, 0.35)),
         );
-        let live = self
-            .ring
-            .last_event_ms
-            .is_some_and(|t| self.now_ms.saturating_sub(t) < LIVE_MS);
+        let live = self.ring.live_until().is_some_and(|t| self.now_ms < t);
         #[allow(clippy::cast_precision_loss)]
         let step = SPARK_W / RING_SECS as f32;
         for (i, h) in heights.iter().enumerate() {
@@ -829,7 +839,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ticks_only_while_the_ring_holds_events() {
+    fn ticks_only_while_events_arrive() {
         let now = Instant::now();
         let model = busy_model(T0);
         let mut bar = StatusBar::default();
@@ -845,11 +855,26 @@ pub(crate) mod tests {
             clock.pending(),
             Some((now + Duration::from_millis(750), Class::Ticker))
         );
-        // 61 s after the last event (simulated clock): no frames at all.
-        let quiet = at + 61_000;
+        // The last tick before the accent goes: the frame that drops it, LIVE_MS after the event.
+        let late = at + LIVE_MS - 250;
+        let mut clock = AnimClock::new(now, late);
+        bar.observe(&model, None, 60, late, &mut clock);
+        assert_eq!(
+            clock.pending(),
+            Some((now + Duration::from_millis(250), Class::Afterglow))
+        );
+        // Quiet: the ring still holds the events, but the bar holds still and wants no frames.
+        let quiet = at + LIVE_MS;
         let mut clock = AnimClock::new(now, quiet);
         bar.observe(&model, None, 60, quiet, &mut clock);
+        assert_eq!(clock.pending(), None, "no frames once events stopped");
+        assert!(!bar.ring.is_empty(), "the sparkline still shows them");
+        // The next frame (input, say) rolls it on; a minute later it is empty.
+        let later = at + 61_000;
+        let mut clock = AnimClock::new(now, later);
+        bar.observe(&model, None, 60, later, &mut clock);
         assert_eq!(clock.pending(), None, "idle after a minute");
+        assert!(bar.ring.is_empty());
         assert_eq!(bar.ring.last_event_ms, Some(at));
     }
 
