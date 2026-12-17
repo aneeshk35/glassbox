@@ -72,6 +72,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use glassbox_core::event::{Event, EventKind, Origin, SessionKey};
 use glassbox_core::model::{Model, RunKind, Session};
+use glassbox_core::provider::Provider;
 use glassbox_core::transcript;
 use glassbox_core::watch::{self, ChatInfo, SeenChat, SeenChats, WatchList};
 
@@ -318,6 +319,18 @@ pub struct ChatRow {
     pub loading: bool,
     /// It is on the watch list (turned on with `/glassbox on`); false for chats shown without it.
     pub watched: bool,
+    /// The coding agent it runs in; `None` for MCP clients and proxied servers.
+    pub provider: Option<Provider>,
+    /// The model backend it runs on, when not its agent's own (e.g. "DeepSeek").
+    pub backend: Option<String>,
+}
+
+impl ChatRow {
+    /// The text of its provider badge ("Claude", "Claude · DeepSeek"); `None` without an agent.
+    pub fn badge(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.provider
+            .map(|p| glassbox_core::provider::badge_text(p, self.backend.as_deref()))
+    }
 }
 
 /// One chat's model.
@@ -768,12 +781,12 @@ impl Chats {
                     .map(|e| SessionKey::new(e.session.clone())),
             );
         }
-        // Only Claude Code chats have a transcript to read their history from.
+        // Only agent chats whose agent keeps a log have a history to read again.
         keys.extend(
             global
                 .sessions()
                 .values()
-                .filter(|s| s.origin == Origin::ClaudeCode)
+                .filter(|s| s.hook_agent().is_some_and(Provider::has_history_log))
                 .map(|s| s.key.clone()),
         );
         for k in keys {
@@ -1058,6 +1071,12 @@ impl Chats {
             .map(|s| s.last_ms)
             .unwrap_or(0)
             .max(entry.map_or(0, |e| e.last_seen_ms));
+        let provider = session
+            .and_then(|s| s.provider)
+            .or(entry.map(|e| e.provider));
+        let backend = session
+            .and_then(|s| s.backend.clone())
+            .or_else(|| entry.and_then(|e| e.backend.clone()));
         ChatRow {
             key: key.clone(),
             title,
@@ -1070,6 +1089,8 @@ impl Chats {
             live_shard: shard.is_some(),
             loading: shard.is_some_and(|s| s.loading),
             watched: entry.is_some(),
+            provider,
+            backend,
         }
     }
 
@@ -1144,7 +1165,7 @@ fn listed_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
     if g.is_hidden(k) || s.origin == Origin::Telemetry {
         return false;
     }
-    s.origin != Origin::ClaudeCode
+    s.hook_agent().is_none()
         || g.watched().contains(k)
         || g.is_auto(k)
         || mode == ChatsSetting::Every

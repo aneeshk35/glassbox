@@ -210,6 +210,8 @@ pub struct PopCx<'a> {
     pub model: &'a Model,
     /// The chat's title.
     pub title: &'a str,
+    /// The chat's provider badge ("Claude"), when it runs in a coding agent.
+    pub badge: Option<&'a str>,
     /// The docked inspector's width.
     pub inspector_w: f32,
     /// The window's view takes the selection keys (always, in a window of its own).
@@ -306,7 +308,7 @@ pub fn popout_ui(
             }
             _ => {
                 let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
-                header_ui(ui, header, p, cx.title, &g, &mut wfx);
+                header_ui(ui, header, p, cx, &g, &mut wfx);
             }
         }
     }
@@ -372,12 +374,13 @@ pub fn popout_ui(
     out
 }
 
-/// The pop-out's header: the state pill, the title, the pin and "Pop back in".
+/// The pop-out's header: the state pill, the title, the provider badge, the pin and "Pop back
+/// in".
 fn header_ui(
     ui: &mut egui::Ui,
     rect: Rect,
     p: &PopOut,
-    title: &str,
+    cx: PopCx<'_>,
     g: &glance::Glance,
     fx: &mut FrameCtx,
 ) {
@@ -437,10 +440,16 @@ fn header_ui(
         }
     }
     let x = pill.max.x + theme::GAP + 2.0;
+    if let Some(b) = cx.badge {
+        let left = crate::badge::paint_right(&painter, x, right, cy, b, 80.0, 1.0);
+        if left < right {
+            right = left - theme::GAP;
+        }
+    }
     if right - x >= 40.0 {
         let t = crate::activity::one_line(
             &painter,
-            title.to_owned(),
+            cx.title.to_owned(),
             theme::label(),
             theme::TEXT,
             right - x,

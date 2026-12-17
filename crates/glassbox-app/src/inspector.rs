@@ -15,6 +15,7 @@ use egui::{Color32, CornerRadius, FontId, Galley, Rect, Sense, Stroke, pos2, vec
 use glassbox_core::event::EventKind;
 use glassbox_core::highlight::{self, LineState};
 use glassbox_core::model::{Model, ToolCall};
+use glassbox_core::provider::ToolKind;
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
@@ -157,7 +158,7 @@ impl DetailBody {
             });
         }
         let body = match call.tool.as_str() {
-            "Bash" | "PowerShell" => DetailBody::Bash {
+            _ if call.kind == ToolKind::Shell => DetailBody::Bash {
                 command: text("command").unwrap_or_default(),
                 stdout: if call.ok == Some(false) {
                     String::new()
@@ -189,7 +190,7 @@ impl DetailBody {
                 .unwrap_or_else(|| input_hunks(input));
                 DetailBody::Edit { path, hunks }
             }
-            "Write" => {
+            _ if call.kind == ToolKind::Write => {
                 let path = text("file_path").unwrap_or_default();
                 let bytes = following(model, start, call, |kind| match kind {
                     EventKind::FileWrite {

@@ -18,6 +18,7 @@ use glassbox_core::research::{ResearchTrail, TrailCache};
 
 use crate::actions::UiAction;
 use crate::activity::one_line;
+use crate::badge;
 use crate::chats::ChatRow;
 use crate::glance::{self, Glance};
 use crate::hud;
@@ -252,7 +253,13 @@ fn tile_ui(
         theme::with_opacity(color, opacity),
     );
     let mut x = inner.min.x + 2.0 * r + 8.0;
-    let right = btn.min.x - 6.0;
+    let mut right = btn.min.x - 6.0;
+    if let Some(b) = row.badge() {
+        let left = badge::paint_right(&painter, x, right, cy, &b, 120.0, opacity);
+        if left < right {
+            right = left - 8.0;
+        }
+    }
     let word = state_word(kind);
     let wg = painter.layout_no_wrap(
         word,

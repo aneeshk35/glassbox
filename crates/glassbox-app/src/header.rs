@@ -581,11 +581,20 @@ struct CostSummary {
 impl CostSummary {
     /// Summarises the usage of `filter` (all sessions when `None`) as of `now_ms`.
     fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> CostSummary {
+        // A chat on another backend than Anthropic's: its Anthropic-priced cost is not its cost.
+        if filter.is_some_and(|f| !view.anthropic_priced(f)) {
+            return CostSummary::default();
+        }
         let series = view.usage_series();
-        let totals = match filter {
+        let mut totals = match filter {
             None => view.usage().clone(),
             Some(f) => view.usage_between(0, u64::MAX, Some(f)),
         };
+        // All chats: the cost of those on another backend is left out (their tokens count).
+        let priced = |p: &&UsagePoint| filter.is_some() || view.anthropic_priced(&p.session);
+        for p in series.iter().filter(|p| !priced(p)) {
+            totals.cost_usd = (totals.cost_usd - p.cost_usd).max(0.0);
+        }
         let last_ts = series
             .iter()
             .rev()
@@ -593,7 +602,7 @@ impl CostSummary {
             .map(|p| p.ts_ms);
         CostSummary {
             totals,
-            per_minute: minute_buckets(series, filter, now_ms, SPARK_MINUTES),
+            per_minute: minute_buckets(series.iter().filter(priced), filter, now_ms, SPARK_MINUTES),
             last_ts,
             capped: filter.is_some() && series.len() >= MAX_USAGE_POINTS,
         }
@@ -2319,6 +2328,38 @@ mod tests {
         assert_eq!(unattributed(m.usage(), &turns), None);
         assert_eq!(requests_text(1), "1 request");
         assert_eq!(requests_text(3), "3 requests");
+    }
+
+    #[test]
+    fn chats_on_another_backend_show_no_cost() {
+        let mut m = Model::new(1_000);
+        m.push(Event::new(
+            at(0, 0),
+            Origin::ClaudeCode,
+            SessionKey::new("ds"),
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Claude Code".into(),
+                transcript_path: None,
+                provider: Some(glassbox_core::provider::Provider::ClaudeCode),
+                backend: Some("DeepSeek".into()),
+            },
+        ));
+        m.push(prompt_ev(at(0, 1), "a", "Fix it"));
+        m.push(usage_ev(at(1, 0), "a", 0.25, "opus"));
+        m.push(usage_ev(at(1, 5), "ds", 2.0, "deepseek-chat"));
+        let now = at(2, 0);
+        // The chat itself: no cost at all.
+        let ds = SessionKey::new("ds");
+        assert!(!CostSummary::build(&m, Some(&ds), now).has_data());
+        // Every chat: its spend is left out of the total and the trend; its request counts.
+        let all = CostSummary::build(&m, None, now);
+        assert!((all.totals.cost_usd - 0.25).abs() < 1e-9);
+        assert_eq!(all.totals.requests, 2);
+        assert!((all.per_minute.iter().sum::<f64>() - 0.25).abs() < 1e-9);
+        // A chat on Anthropic's API is unchanged.
+        let a = CostSummary::build(&m, Some(&SessionKey::new("a")), now);
+        assert!((a.totals.cost_usd - 0.25).abs() < 1e-9);
     }
 
     #[test]

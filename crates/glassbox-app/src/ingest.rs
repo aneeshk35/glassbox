@@ -30,8 +30,10 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use glassbox_core::event::{Event, SessionKey};
+use glassbox_core::logs;
 use glassbox_core::normalize::{FileReader, Normalizer};
 use glassbox_core::protocol::{ControlPayload, Envelope, Source};
+use glassbox_core::provider::Provider;
 use glassbox_core::transcript::{self, Backfill};
 use glassbox_core::watch::{self, ChatInfo};
 use serde_json::Value;
@@ -324,6 +326,8 @@ fn normalize_guarded(normalizer: &mut Normalizer, env: &Envelope) -> Vec<Event> 
 struct Job {
     generation: u64,
     transcript_path: String,
+    /// The chat's agent, whose log adapter reads its history.
+    provider: Provider,
     buffer: VecDeque<(Envelope, usize)>,
     bytes: usize,
     /// Buffered envelopes dropped beyond the caps.
@@ -448,6 +452,14 @@ impl Pipeline {
                     // The chat is no longer shown: not even its `/glassbox off`.
                     return out;
                 }
+                if opt_in {
+                    let mut g = self.gate.lock();
+                    if g.watched_mut()
+                        .set_provider(session, info.provider, info.backend)
+                    {
+                        g.mark_watch_dirty();
+                    }
+                }
             } else {
                 if opt_in {
                     out.extend(self.follow_clear(env, info));
@@ -496,9 +508,10 @@ impl Pipeline {
                 .is_some_and(|e| e.transcript_path.is_some());
             g.watched_mut().touch(s, ts_ms);
             g.mark_touched();
-            let changed = g
+            let mut changed = g
                 .watched_mut()
                 .set_info(s, info.cwd, info.transcript_path, None);
+            changed |= g.watched_mut().set_provider(s, info.provider, info.backend);
             if changed {
                 g.mark_watch_dirty();
             }
@@ -688,6 +701,8 @@ impl Pipeline {
                     transcript_path: e.transcript_path.as_deref(),
                     prompt: None,
                     in_subagent: false,
+                    provider: e.provider,
+                    backend: e.backend.as_deref(),
                 };
                 g.note_seen(&info, ts_ms);
             }
@@ -796,11 +811,19 @@ impl Pipeline {
         }
         let generation = self.next_gen;
         self.next_gen += 1;
+        let provider = self
+            .gate
+            .lock()
+            .watched()
+            .get(session)
+            .map(|e| e.provider)
+            .unwrap_or_default();
         self.jobs.insert(
             session.to_string(),
             Job {
                 generation,
                 transcript_path: transcript_path.to_string(),
+                provider,
                 buffer: VecDeque::new(),
                 bytes: 0,
                 overflow: 0,
@@ -825,17 +848,19 @@ impl Pipeline {
             let Some(job) = self.jobs.get(&session) else {
                 continue;
             };
-            let (generation, path) = (job.generation, job.transcript_path.clone());
+            let (generation, path, provider) =
+                (job.generation, job.transcript_path.clone(), job.provider);
             let tx = self.done_tx.clone();
             let s = session.clone();
             let spawned = std::thread::Builder::new()
                 .name("glassbox-backfill".into())
                 .spawn(move || {
-                    let result = std::panic::catch_unwind(|| read_history(&s, Path::new(&path)))
-                        .unwrap_or_else(|_| {
-                            log::error!("backfill panicked; the chat shows live events only");
-                            None
-                        });
+                    let result =
+                        std::panic::catch_unwind(|| read_history(&s, Path::new(&path), provider))
+                            .unwrap_or_else(|_| {
+                                log::error!("backfill panicked; the chat shows live events only");
+                                None
+                            });
                     let _ = tx.send(BackfillDone {
                         session: s,
                         generation,
@@ -918,12 +943,17 @@ impl Pipeline {
     }
 }
 
-/// Reads a chat's history: its transcript's newest events, all attributed to `session` (lines
-/// of a resumed chat may name the session they were first written in), normalised by a fresh
-/// normaliser that never reads files (the events are history). `None` when the transcript
-/// cannot be read.
-fn read_history(session: &str, path: &Path) -> Option<(Backfill, Vec<Event>, Normalizer)> {
-    let mut bf = transcript::backfill(path, transcript::DEFAULT_BACKFILL_EVENTS)
+/// Reads a chat's history with its agent's log adapter: its log's newest events, all attributed
+/// to `session` (lines of a resumed chat may name the session they were first written in),
+/// normalised by a fresh normaliser that never reads files (the events are history). `None`
+/// when the log cannot be read, or the agent keeps none GlassBox reads.
+fn read_history(
+    session: &str,
+    path: &Path,
+    provider: Provider,
+) -> Option<(Backfill, Vec<Event>, Normalizer)> {
+    let mut bf = logs::adapter(provider)?
+        .backfill(path, transcript::DEFAULT_BACKFILL_EVENTS)
         .map_err(|e| log::info!("no history for a chat: {e}"))
         .ok()?;
     let mut n = Normalizer::new();
