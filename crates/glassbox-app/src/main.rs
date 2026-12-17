@@ -35,6 +35,7 @@ mod status;
 mod theme;
 mod toasts;
 mod typing;
+mod view;
 mod window_alpha;
 
 #[cfg(test)]

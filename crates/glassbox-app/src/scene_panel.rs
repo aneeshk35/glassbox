@@ -129,9 +129,15 @@ impl Caption {
     }
 }
 
-/// The stage's memory in egui's temporary data.
-fn stage_id() -> egui::Id {
-    egui::Id::unique("glassbox_scene_stage")
+/// The stage's memory in egui's temporary data (one per view).
+fn stage_id(ui: &egui::Ui) -> egui::Id {
+    crate::view::scope(ui).with("glassbox_scene_stage")
+}
+
+/// Where tests read the frames the last drawn stage asked for.
+#[cfg(test)]
+fn test_wakes_id() -> egui::Id {
+    egui::Id::unique("glassbox_scene_stage_test_wakes")
 }
 
 /// Draws the scene panel into `content` and its object count (and the Fit button) into the
@@ -148,7 +154,7 @@ pub fn ui(
     animate: bool,
     fx: &mut FrameCtx,
 ) {
-    let id = stage_id();
+    let id = stage_id(ui);
     let mut st = ui
         .ctx()
         .data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<StageState>(id)));
@@ -182,7 +188,13 @@ pub fn ui(
             want(fx, &mut st, Duration::ZERO, Class::Arrival);
         }
     }
-    ui.ctx().data_mut(|d| d.insert_temp(id, st));
+    #[cfg(test)]
+    let wakes = st.wakes.clone();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(id, st);
+        #[cfg(test)]
+        d.insert_temp(test_wakes_id(), wakes);
+    });
 }
 
 /// Asks the frame clock for a frame `d` from now (and, in tests, notes it).
@@ -197,8 +209,7 @@ fn want(fx: &mut FrameCtx, st: &mut StageState, d: Duration, class: Class) {
 #[cfg(test)]
 pub(crate) fn test_stage_wakes(ctx: &egui::Context) -> Vec<(Duration, Class)> {
     ctx.data(|d| {
-        d.get_temp::<StageState>(stage_id())
-            .map(|st| st.wakes)
+        d.get_temp::<Vec<(Duration, Class)>>(test_wakes_id())
             .unwrap_or_default()
     })
 }
@@ -582,7 +593,7 @@ fn caption_chip(ui: &egui::Ui, inner: Rect, gizmo: bool, c: &Caption, alpha: f32
     );
     let resp = ui.interact(
         r,
-        egui::Id::unique("glassbox_scene_caption"),
+        crate::view::scope(ui).with("glassbox_scene_caption"),
         Sense::hover(),
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &c.text));
@@ -623,7 +634,7 @@ fn skipped_chip(ui: &egui::Ui, inner: Rect, summary: Option<&ApplySummary>, opac
     );
     let resp = ui.interact(
         r,
-        egui::Id::unique("glassbox_scene_ops_skipped"),
+        crate::view::scope(ui).with("glassbox_scene_ops_skipped"),
         Sense::hover(),
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));

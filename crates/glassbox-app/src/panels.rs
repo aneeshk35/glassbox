@@ -574,14 +574,14 @@ struct TermClock {
 
 /// Key of the selected block's id once it was scrolled into view (or clicked, which needs no
 /// scroll), so it scrolls once per selection.
-fn scrolled_key() -> egui::Id {
-    egui::Id::unique("glassbox_term_scrolled_to")
+fn scrolled_key(ui: &egui::Ui) -> egui::Id {
+    crate::view::scope(ui).with("glassbox_term_scrolled_to")
 }
 
 /// Key of a flag set while a selected block holds the terminal still (new commands do not
 /// scroll it away); when the selection ends, the terminal goes back to following the newest.
-fn held_key() -> egui::Id {
-    egui::Id::unique("glassbox_term_held")
+fn held_key(ui: &egui::Ui) -> egui::Id {
+    crate::view::scope(ui).with("glassbox_term_held")
 }
 
 /// Lays out one block (header, and the body when open) and paints it. `collapsed` is its
@@ -595,7 +595,8 @@ fn block_ui<'a>(
     spinning: &mut bool,
     fx: &mut FrameCtx,
 ) -> Placed<'a> {
-    let open_key = egui::Id::unique(("glassbox_term_open", t.id.as_str()));
+    let scope = crate::view::scope(ui);
+    let open_key = scope.with(("glassbox_term_open", t.id.as_str()));
     let open = ui
         .data(|d| d.get_temp::<bool>(open_key))
         .unwrap_or(!collapsed);
@@ -699,7 +700,7 @@ fn block_ui<'a>(
     if let Some(b) = body {
         let resp = ui.interact(
             b,
-            egui::Id::unique(("glassbox_term_body", t.id.as_str())),
+            scope.with(("glassbox_term_body", t.id.as_str())),
             Sense::click(),
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Select command"));
@@ -707,7 +708,8 @@ fn block_ui<'a>(
             fx.actions.push(UiAction::SelectTool(t.id.clone()));
             // Already in view where it was clicked: scrolling would only jump (and unstick the
             // view from new output).
-            ui.data_mut(|d| d.insert_temp(scrolled_key(), t.id.clone()));
+            let key = scrolled_key(ui);
+            ui.data_mut(|d| d.insert_temp(key, t.id.clone()));
         }
     }
     if head_resp.clicked() {
@@ -717,7 +719,7 @@ fn block_ui<'a>(
     let clip = ui.clip_rect();
     if ui.is_rect_visible(block) {
         let hovered = ui.rect_contains_pointer(block);
-        let copy_cmd = egui::Id::unique(("glassbox_term_copy_cmd", t.id.as_str()));
+        let copy_cmd = scope.with(("glassbox_term_copy_cmd", t.id.as_str()));
         let reserve = if hovered && !t.command.is_empty() {
             let (label, _) = copy_label(ui, copy_cmd, fx);
             copy_button_size(ui.painter(), &label).x + 6.0
@@ -763,7 +765,7 @@ fn block_ui<'a>(
             copy_button(
                 ui,
                 pos2(b.max.x - 6.0, y),
-                egui::Id::unique(("glassbox_term_copy_out", t.id.as_str())),
+                scope.with(("glassbox_term_copy_out", t.id.as_str())),
                 &output_text(t),
                 "Copy output",
                 fx,
@@ -796,14 +798,15 @@ fn block_ui<'a>(
         }
     }
     // The selected block scrolls into view once per selection, unless it is already in view.
+    let scrolled = scrolled_key(ui);
     if fx.selected == Some(t.id.as_str())
-        && ui.data(|d| d.get_temp::<String>(scrolled_key())).as_deref() != Some(t.id.as_str())
+        && ui.data(|d| d.get_temp::<String>(scrolled)).as_deref() != Some(t.id.as_str())
     {
         let seen = clip.intersect(block).height().max(0.0);
         if seen < 0.5 * block.height().min(clip.height()) {
             ui.scroll_to_rect(block, None);
         }
-        ui.data_mut(|d| d.insert_temp(scrolled_key(), t.id.clone()));
+        ui.data_mut(|d| d.insert_temp(scrolled, t.id.clone()));
     }
     Placed {
         entry: t,
@@ -850,7 +853,7 @@ fn sticky_header(
     let chips = block_chips(t, call, clock.now_ms);
     let resp = ui.interact(
         r,
-        egui::Id::unique(("glassbox_term_sticky", t.id.as_str())),
+        crate::view::scope(ui).with(("glassbox_term_sticky", t.id.as_str())),
         Sense::click(),
     );
     resp.widget_info(|| {
@@ -916,8 +919,9 @@ pub fn terminal_ui(
         .filter(|t| filter.is_none_or(|f| *f == t.session))
         .collect();
     // A new selection (from any panel) may scroll again.
-    if ui.data(|d| d.get_temp::<String>(scrolled_key())).as_deref() != fx.selected {
-        ui.data_mut(|d| d.remove_temp::<String>(scrolled_key()));
+    let scrolled = scrolled_key(ui);
+    if ui.data(|d| d.get_temp::<String>(scrolled)).as_deref() != fx.selected {
+        ui.data_mut(|d| d.remove_temp::<String>(scrolled));
     }
     if entries.is_empty() {
         theme::empty_state(
@@ -978,9 +982,10 @@ pub fn terminal_ui(
     // A selected command's block stays in view while newer ones arrive (it is the inspector's);
     // once the selection ends, the terminal follows the newest again.
     let hold = fx.selected.is_some_and(|id| wanted.contains(id));
-    let was_held = ui.data(|d| d.get_temp::<bool>(held_key())).unwrap_or(false);
+    let held = held_key(ui);
+    let was_held = ui.data(|d| d.get_temp::<bool>(held)).unwrap_or(false);
     if hold != was_held {
-        ui.data_mut(|d| d.insert_temp(held_key(), hold));
+        ui.data_mut(|d| d.insert_temp(held, hold));
     }
     egui::ScrollArea::vertical()
         .id_salt("terminal_scroll")

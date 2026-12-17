@@ -450,6 +450,9 @@ struct Cached {
 #[derive(Default)]
 pub struct Inspector {
     cache: Option<Cached>,
+    /// The body's scroll offset as of its last draw.
+    #[cfg(test)]
+    scroll_y: f32,
 }
 
 /// What a press of `C` copies for a call: its command, its file, else its raw input.
@@ -794,6 +797,12 @@ fn diff_view(ui: &mut egui::Ui, rows: &[DiffRow]) {
 }
 
 impl Inspector {
+    /// Test hook: the body's scroll offset as of its last draw.
+    #[cfg(test)]
+    pub(crate) fn test_scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
     /// Forgets the cached call (the model was cleared).
     pub fn reset(&mut self) {
         self.cache = None;
@@ -902,7 +911,11 @@ impl Inspector {
             pos2(rect.max.x, rect.max.y - footer_h),
         );
         if body.height() > 12.0 {
-            body_ui(ui, body, call, cached, fx);
+            let _scroll_y = body_ui(ui, body, call, cached, fx);
+            #[cfg(test)]
+            {
+                self.scroll_y = _scroll_y;
+            }
         }
         if footer_h > 0.0 {
             footer_ui(
@@ -1027,16 +1040,23 @@ fn header_ui(
     clicked
 }
 
-/// The tool-shaped body, scrollable, then the result and the raw input.
-fn body_ui(ui: &mut egui::Ui, rect: Rect, call: &ToolCall, cached: &Cached, fx: &mut FrameCtx) {
+/// The tool-shaped body, scrollable, then the result and the raw input. Returns its scroll offset.
+fn body_ui(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    call: &ToolCall,
+    cached: &Cached,
+    fx: &mut FrameCtx,
+) -> f32 {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(vec2(theme::PAD, 2.0)))
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    let id = egui::Id::unique(("glassbox_inspector", call.id.as_str()));
-    egui::ScrollArea::vertical()
+    // Keyed under the view, so two views inspecting the same call scroll on their own.
+    let id = crate::view::scope(ui).with(("glassbox_inspector", call.id.as_str()));
+    let out = egui::ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
@@ -1154,6 +1174,7 @@ fn body_ui(ui: &mut egui::Ui, rect: Rect, call: &ToolCall, cached: &Cached, fx: 
             }
             ui.add_space(6.0);
         });
+    out.state.clamped_offset().y
 }
 
 /// The actions that show `path` in the code panel.
