@@ -57,6 +57,11 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 const ZOOM_HINT_WIDTH: f32 = 2800.0;
 /// The zoom the hint suggests.
 const ZOOM_HINT_SCALE: f32 = 1.25;
+/// The zen mode key: Ctrl+Shift+Z (Cmd+Shift+Z on macOS).
+pub const ZEN_KEY: (egui::Modifiers, egui::Key) = (
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::Z,
+);
 /// One keyboard zoom step.
 const ZOOM_STEP: f32 = 0.1;
 /// How long a clear can be undone at least: as long as its toast's own timer, plus a moment so
@@ -300,6 +305,10 @@ pub struct GlassBoxApp {
     popouts: PopOuts,
     /// The chat strip under the header.
     strip: StripState,
+    /// The revision of the strip's manual order last handed to `state.json`.
+    strip_saved: u64,
+    /// The theme mode and colours last handed to the palette (see [`Self::apply_appearance`]).
+    appearance_applied: (theme::Mode, theme::Overrides),
     /// The main window shows the overview of every chat.
     overview: bool,
     overview_state: OverviewState,
@@ -411,6 +420,9 @@ impl GlassBoxApp {
     /// Builds the app inside the eframe creator (on the main thread).
     pub fn new(cc: &eframe::CreationContext<'_>, opts: StartOptions) -> GlassBoxApp {
         let ctx = cc.egui_ctx.clone();
+        // The palette the settings ask for, before the first styling.
+        let appearance = opts.settings.appearance();
+        theme::set_appearance(appearance.0, &appearance.1);
         theme::apply(&ctx);
         // Zoom shortcuts are handled (and persisted) by the app.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -473,12 +485,14 @@ impl GlassBoxApp {
             opts.watch_path.clone(),
         );
 
+        // Zen mode: no scene, so none of its GPU resources either (see `sync_zen`).
         let (viewport, gpu_name) = match cc.wgpu_render_state.as_ref() {
-            Some(rs) => {
+            Some(rs) if !opts.settings.zen => {
                 let vp = Viewport::new(rs);
                 let name = vp.gpu_name().to_string();
                 (Some(vp), name)
             }
+            Some(rs) => (None, rs.adapter.get_info().name),
             None => (None, "no GPU render state".to_string()),
         };
 
@@ -499,6 +513,12 @@ impl GlassBoxApp {
         let ui_state = crate::ui_state::StateStore::load(
             (!opts.headless).then(glassbox_core::paths::app_state_file),
         );
+        // The chips' order from last run (with the rest of the layout, when it is restored).
+        let mut strip = StripState::default();
+        if opts.settings.restore_layout {
+            strip.restore(&ui_state.state().strip.order);
+        }
+        let strip_saved = strip.manual().0;
         let mut app = GlassBoxApp {
             model: Model::new(DEFAULT_CAPACITY),
             chats,
@@ -507,7 +527,9 @@ impl GlassBoxApp {
             ipc,
             main: ViewState::new(ViewId::MAIN, opts.settings.follow_newest_file),
             popouts: PopOuts::default(),
-            strip: StripState::default(),
+            strip,
+            strip_saved,
+            appearance_applied: appearance,
             overview: false,
             overview_state: OverviewState::default(),
             swipe: Swipe::default(),
@@ -1620,6 +1642,13 @@ impl GlassBoxApp {
                 self.popouts.close(&key);
             }
             UiAction::PinPopOut(key, on) => self.popouts.set_pinned(&key, on),
+            UiAction::PinChat(key, on) => {
+                self.chats.set_pinned(&key, on);
+            }
+            UiAction::RenameChat(key, name) => {
+                self.chats.set_nickname(&key, &name);
+            }
+            UiAction::ToggleZen => self.set_zen(!self.settings.zen),
             UiAction::SetOverview(on) => {
                 if on {
                     // The overview shows every chat live: a replay in the main view ends.
@@ -1715,6 +1744,7 @@ impl GlassBoxApp {
         // A chat turned off takes its window along.
         for k in self.chats.take_closed() {
             self.popouts.close(&k);
+            self.strip.forget(&k);
         }
         // A chat `/clear` moved to a new session gets its window back.
         for k in self.chats.take_moved() {
@@ -1959,6 +1989,8 @@ impl GlassBoxApp {
                     self.chats.turned_off(&session, &self.model, now_ms);
                 }
                 UiMsg::Chat(ChatMsg::Moved { from, to, loading }) => {
+                    // Its chip keeps its place.
+                    self.strip.moved(&from, &to);
                     self.chats.moved(&from, to, loading, &self.model, now_ms);
                 }
                 UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.model),
@@ -2083,7 +2115,9 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        // Esc clears a selection first (the feed's keys); only then does it leave fullscreen.
+        // Esc clears a selection first (the feed's keys), or cancels a chip's drag or rename;
+        // only then does it leave fullscreen.
+        let esc = esc && !self.strip.owns_escape();
         if f11 || (esc && fullscreen && self.main.selected.is_none()) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
         }
@@ -2114,6 +2148,12 @@ impl GlassBoxApp {
         });
         if debug {
             self.main.status.toggle_debug();
+        }
+        // Zen mode (not while typing: Ctrl+Shift+Z is redo there).
+        let zen =
+            !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(ZEN_KEY.0, ZEN_KEY.1));
+        if zen {
+            self.set_zen(!self.settings.zen);
         }
         let pressed: Vec<HotkeyAction> = ctx.input(|i| {
             if !(i.modifiers.ctrl || i.modifiers.command) || !i.modifiers.alt {
@@ -2149,7 +2189,9 @@ impl GlassBoxApp {
             || egui::Popup::is_any_open(&ctx)
             || ctx.memory(|m| m.top_modal_layer().is_some())
             // Typing (a focused button does not keep the keys).
-            || ctx.text_edit_focused();
+            || ctx.text_edit_focused()
+            // Esc cancels the drag of a chip.
+            || self.strip.dragging();
         let t = ctx.input(|i| i.time);
         if let Some(to) = crate::switcher::keys(&ctx, blocked) {
             self.switch_chat(to, t, reduce_motion);
@@ -2183,6 +2225,53 @@ impl GlassBoxApp {
             ReduceMotionSetting::Auto => self.os_motion.reduced(now),
             ReduceMotionSetting::On => true,
             ReduceMotionSetting::Off => false,
+        }
+    }
+
+    /// Hands the theme mode and colours of the settings to the palette when they changed (from
+    /// the settings window, or `config.toml` edited outside the app). The palette switches at
+    /// once and egui's styles at the next frame, which this asks for.
+    fn apply_appearance(&mut self) {
+        let appearance = self.settings.appearance();
+        if appearance != self.appearance_applied {
+            theme::set_appearance(appearance.0, &appearance.1);
+            self.appearance_applied = appearance;
+            self.clock.want_in(Duration::ZERO, Class::Indicator);
+        }
+    }
+
+    /// Zen mode drops the 3D scene's viewport (its GPU resources go with it); leaving zen mode
+    /// makes it again (with a graphics device).
+    fn sync_zen(&mut self, frame: &eframe::Frame) {
+        if self.settings.zen {
+            self.viewport = None;
+        } else if self.viewport.is_none()
+            && let Some(rs) = frame.wgpu_render_state()
+        {
+            self.viewport = Some(Viewport::new(rs));
+        }
+    }
+
+    /// Turns zen mode on or off (saved in `config.toml`).
+    fn set_zen(&mut self, on: bool) {
+        if self.settings.zen != on {
+            self.settings.zen = on;
+            self.mark_settings_dirty();
+        }
+    }
+
+    /// Saves the strip's manual order in `state.json` when it changed.
+    fn save_strip_order(&mut self, now: Instant) {
+        let (rev, order) = self.strip.manual();
+        if rev == self.strip_saved {
+            return;
+        }
+        self.strip_saved = rev;
+        let order: Vec<String> = order.iter().map(|k| k.0.clone()).collect();
+        if self.ui_state.update(now, |s| s.strip.order = order)
+            && let Some(due) = self.ui_state.due()
+        {
+            self.clock.want(due, Class::Indicator);
         }
     }
 
@@ -2426,6 +2515,8 @@ impl eframe::App for GlassBoxApp {
         self.stats.frame(now);
         self.local_shortcuts(&ctx);
         let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
+        self.apply_appearance();
+        self.sync_zen(frame);
         // Which view of this window takes the selection keys (the main view, or a pop-out
         // embedded in this window).
         let keys_to = self.key_focus.target(&ctx, ViewId::MAIN);
@@ -2597,8 +2688,10 @@ impl eframe::App for GlassBoxApp {
             // The strip under the header (its compact form under the strip's state card).
             let strip_full = tier == Tier::Full && header_h > 0.0 && !chat_rows.is_empty();
             let strip_compact = tier == Tier::Strip && !chat_rows.is_empty();
+            let chat_order = self.settings.chat_order;
             if !strip_full && !strip_compact {
-                self.strip.follow(&chat_rows, ui.input(|i| i.time));
+                self.strip
+                    .follow(&chat_rows, ui.input(|i| i.time), chat_order);
             }
             let strip_cx = |compact: bool| StripCx {
                 rows: &chat_rows,
@@ -2607,6 +2700,7 @@ impl eframe::App for GlassBoxApp {
                 seen: &seen_chats,
                 popped: &popped,
                 compact,
+                order: chat_order,
             };
             let pick: Vec<PickChat> = chat_rows.iter().map(PickChat::from).collect();
             let info = HeaderInfo {
@@ -2628,6 +2722,7 @@ impl eframe::App for GlassBoxApp {
                 usage_listening: self.otel.is_some(),
                 chats: &pick,
                 overview: overview_on,
+                zen: self.settings.zen,
             };
             // The window's chrome asks on behalf of its view; the view's panels get the view's
             // own selection (see `view_ui`).
@@ -2733,7 +2828,8 @@ impl eframe::App for GlassBoxApp {
                             );
                             central.min.y = (r.max.y + margin).min(central.max.y);
                         } else if strip_compact {
-                            self.strip.follow(&chat_rows, ui.input(|i| i.time));
+                            self.strip
+                                .follow(&chat_rows, ui.input(|i| i.time), chat_order);
                         }
                     }
                     if picked != picked_before {
@@ -2785,9 +2881,13 @@ impl eframe::App for GlassBoxApp {
                         let skill = self.test_skill.or(skill);
                         crate::chats_ui::empty_state(ui, central, &seen_chats, skill, &mut fx);
                     } else if !onboarding && self.overview && replay_seq.is_none() {
-                        // Every chat at once, each a live mini view.
-                        let tiles: Vec<Tile<'_>> = chat_rows
+                        // Every chat at once, each a live mini view, in the chip bar's order
+                        // (`chats.order`, pinned first; arranged above this frame).
+                        let order = self.strip.order();
+                        let tiles: Vec<Tile<'_>> = order
                             .iter()
+                            .filter_map(|k| chat_rows.iter().find(|r| r.key == *k))
+                            .chain(chat_rows.iter().filter(|r| !order.contains(&r.key)))
                             .map(|r| Tile {
                                 row: r,
                                 model: self.chats.model_for(&r.key).unwrap_or(&self.model),
@@ -2815,7 +2915,8 @@ impl eframe::App for GlassBoxApp {
                             inspector_w: self.settings.inspector_w,
                             margin,
                             dialog_open: self.clear_confirm || self.settings_ui.open,
-                            scene: Some(SceneCx {
+                            // Zen mode: no scene panel at all (the layout without one applies).
+                            scene: (!self.settings.zen).then_some(SceneCx {
                                 viewport: &mut self.viewport,
                                 quality: self.quality,
                                 see_through,
@@ -2900,6 +3001,7 @@ impl eframe::App for GlassBoxApp {
         {
             paint_glow(&ctx, full, color, alpha);
         }
+        self.save_strip_order(now);
         if !routed.is_empty() {
             // Applied after drawing: show their effect in a follow-up frame.
             self.clock.want_in(Duration::ZERO, Class::Arrival);
@@ -3025,6 +3127,11 @@ impl GlassBoxApp {
     /// Test hook: index of the first tool call named `tool`.
     pub(crate) fn test_tool_index(&self, tool: &str) -> Option<usize> {
         self.model.tool_calls().iter().position(|t| t.tool == tool)
+    }
+
+    /// Test hook: selects the main view's row `id`.
+    pub(crate) fn test_select(&mut self, id: &str) {
+        self.main.selected = Some(id.to_owned());
     }
 
     /// Test hook: the selected tool call id.
@@ -3187,6 +3294,24 @@ impl GlassBoxApp {
 
     pub(crate) fn test_overview(&self) -> bool {
         self.overview
+    }
+
+    pub(crate) fn test_strip_dragging(&self) -> bool {
+        self.strip.dragging()
+    }
+
+    /// Test hook: the 3D scene's viewport exists (with its GPU resources).
+    pub(crate) fn test_has_viewport(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    /// Test hook: the layout state (`state.json`).
+    pub(crate) fn test_ui_state(&self) -> &crate::ui_state::UiState {
+        self.ui_state.state()
+    }
+
+    pub(crate) fn test_settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
     }
 
     pub(crate) fn test_strip_order(&self) -> &[SessionKey] {

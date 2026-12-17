@@ -448,10 +448,6 @@ pub const ELEV_OVERLAY: Token<Shadow> = Token(|p| &p.elev_overlay);
 // Runtime theme: mode, overrides and the current palette
 
 /// Which palette the app uses.
-#[allow(
-    dead_code,
-    reason = "theme API that the config wiring (v0.3 Phase 4) calls"
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     /// Follow the OS light/dark setting (dark when the OS does not say).
@@ -570,10 +566,6 @@ pub fn set_palette(p: &'static Palette) {
 /// switches at once; egui's visuals follow at the next [`sync`], so the caller asks for a frame.
 /// Call it on the UI thread. Palettes are rebuilt (and leaked, a few hundred bytes) only when
 /// the overrides change.
-#[allow(
-    dead_code,
-    reason = "theme API that the config wiring (v0.3 Phase 4) calls"
-)]
 pub fn set_appearance(mode: Mode, overrides: &Overrides) {
     let current = APPEARANCE.with_borrow_mut(|a| {
         if a.mode == mode && a.overrides == *overrides {

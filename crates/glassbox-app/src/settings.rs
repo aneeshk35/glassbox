@@ -237,6 +237,33 @@ pub enum ThemeSetting {
     Light,
 }
 
+impl ThemeSetting {
+    /// Every option, in menu order.
+    pub const ALL: [ThemeSetting; 3] = [
+        ThemeSetting::System,
+        ThemeSetting::Dark,
+        ThemeSetting::Light,
+    ];
+
+    /// Shown in the settings window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Follow the system",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    /// The palette mode it asks for.
+    pub fn mode(self) -> crate::theme::Mode {
+        match self {
+            Self::System => crate::theme::Mode::System,
+            Self::Dark => crate::theme::Mode::Dark,
+            Self::Light => crate::theme::Mode::Light,
+        }
+    }
+}
+
 /// How chats are ordered in the chip bar and the overview (`chats.order`).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +273,19 @@ pub enum ChatOrder {
     Manual,
     /// The most recently active chat first.
     Recent,
+}
+
+impl ChatOrder {
+    /// Every option, in menu order.
+    pub const ALL: [ChatOrder; 2] = [ChatOrder::Manual, ChatOrder::Recent];
+
+    /// Shown in the settings window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "As turned on (drag to reorder)",
+            Self::Recent => "Most recently active first",
+        }
+    }
 }
 
 /// An opaque colour, written `"#RRGGBB"` in the config file.
@@ -262,6 +302,14 @@ impl HexColor {
         }
         let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
         Some(HexColor([byte(0)?, byte(2)?, byte(4)?]))
+    }
+}
+
+impl HexColor {
+    /// As an egui colour.
+    pub fn color(self) -> egui::Color32 {
+        let [r, g, b] = self.0;
+        egui::Color32::from_rgb(r, g, b)
     }
 }
 
@@ -344,15 +392,17 @@ pub struct Settings {
     /// Which Claude Code chats are shown.
     pub chats: ChatsSetting,
 
-    // Preferences new in `config.toml` (0.3). They are read, kept and written now; what they do
-    // arrives with the feature that owns them (see `docs/proposals/v0.3.md`).
+    // Preferences new in `config.toml` (0.3). The appearance and chat order ones apply; the
+    // others are read, kept and written now, and what they do arrives with the feature that owns
+    // them (see `docs/proposals/v0.3.md`).
     /// Light, dark or follow the OS.
     pub theme: ThemeSetting,
     /// Accent colour.
     pub accent: HexColor,
     /// Window background tint.
     pub background_tint: HexColor,
-    /// 0 is solid; above 0 asks for Mica on Windows 11 (DX12 backend only), 0 ..= 1.
+    /// 0 is solid, 0 ..= 1. Not yet supported: kept, but the window stays solid (Mica needs the
+    /// DX12 backend, and GlassBox uses OpenGL on Windows by default).
     pub translucency: f32,
     /// Zen mode: no 3D scene anywhere.
     pub zen: bool,
@@ -491,6 +541,22 @@ impl Settings {
         self
     }
 
+    /// The theme mode and colour overrides these settings ask for. A colour left at its
+    /// default is no override: the built-in palettes, tuned per theme, apply.
+    pub fn appearance(&self) -> (crate::theme::Mode, crate::theme::Overrides) {
+        let d = Settings::default();
+        let pick = |c: HexColor, default: HexColor| (c != default).then(|| c.color());
+        let overrides = crate::theme::Overrides {
+            accent: pick(self.accent, d.accent),
+            background_tint: pick(self.background_tint, d.background_tint),
+            working: pick(self.state_working, d.state_working),
+            needs_you: pick(self.state_needs_you, d.state_needs_you),
+            failed: pick(self.state_failed, d.state_failed),
+            done: pick(self.state_done, d.state_done),
+        };
+        (self.theme.mode(), overrides)
+    }
+
     /// `w` clamped to the docked inspector's width range (non-finite values reset to the
     /// default).
     pub fn clamp_inspector_w(w: f32) -> f32 {
@@ -609,6 +675,36 @@ fn temp_sibling(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_overrides_only_what_differs_from_the_defaults() {
+        use crate::theme::{Mode, Overrides};
+        let d = Settings::default();
+        assert_eq!(d.appearance(), (Mode::System, Overrides::default()));
+        let s = Settings {
+            theme: ThemeSetting::Light,
+            accent: HexColor([0x12, 0x34, 0x56]),
+            state_done: HexColor([1, 2, 3]),
+            ..Settings::default()
+        };
+        let (mode, o) = s.appearance();
+        assert_eq!(mode, Mode::Light);
+        assert_eq!(o.accent, Some(egui::Color32::from_rgb(0x12, 0x34, 0x56)));
+        assert_eq!(o.done, Some(egui::Color32::from_rgb(1, 2, 3)));
+        assert_eq!(
+            (o.background_tint, o.working, o.needs_you, o.failed),
+            (None, None, None, None)
+        );
+        // Every overridden colour reaches the palette's tokens.
+        let p = crate::theme::DARK.with_overrides(&o);
+        assert_ne!(p.accent, crate::theme::DARK.accent);
+        assert_ne!(p.state_done, crate::theme::DARK.state_done);
+        assert_eq!(
+            p.state_error,
+            crate::theme::DARK.state_error,
+            "not overridden"
+        );
+    }
 
     #[test]
     fn round_trip() {

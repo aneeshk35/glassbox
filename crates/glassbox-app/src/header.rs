@@ -70,6 +70,8 @@ pub struct HeaderInfo<'a> {
     pub chats: &'a [PickChat],
     /// The main window shows the overview (every chat at once): the picker says so.
     pub overview: bool,
+    /// Zen mode: no 3D scene.
+    pub zen: bool,
 }
 
 /// A chat the session picker offers (one of [`crate::chats::Chats::list`]).
@@ -1706,7 +1708,7 @@ fn toolbar_width(painter: &egui::Painter, info: &HeaderInfo) -> f32 {
             + 16.0
     });
     let spacing = 2.0;
-    3.0 * (BTN_W + spacing) + DIVIDER_W + spacing + preview + spacing
+    4.0 * (BTN_W + spacing) + DIVIDER_W + spacing + preview + spacing
 }
 
 /// Adds the shortcut keys to a tooltip, as key caps.
@@ -1728,7 +1730,12 @@ fn keys_of(action: HotkeyAction) -> Vec<&'static str> {
     action.binding().split('+').collect()
 }
 
-/// The toolbar: [Pin][HUD] | [Preview] [⋯], right-aligned.
+/// The zen button's tooltip.
+pub const ZEN_TIP: &str = "Zen mode: no 3D scene";
+/// The zen key, as its key caps.
+const ZEN_KEYS: [&str; 3] = ["Ctrl", "Shift", "Z"];
+
+/// The toolbar: [Pin][HUD][Zen] | [Preview] [⋯], right-aligned.
 fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
     let pin = theme::icon_button(ui, icon::PUSH_PIN, info.pinned, true, "Keep on top")
         .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(HotkeyAction::TogglePin)));
@@ -1745,6 +1752,11 @@ fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
     .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(HotkeyAction::ToggleHud)));
     if hud.clicked() {
         actions.push(UiAction::Hotkey(HotkeyAction::ToggleHud));
+    }
+    let zen = theme::icon_button(ui, icon::CUBE_TRANSPARENT, info.zen, true, ZEN_TIP)
+        .on_hover_ui(|ui| shortcut_keys(ui, &ZEN_KEYS));
+    if zen.clicked() {
+        actions.push(UiAction::ToggleZen);
     }
     let (div, _) = ui.allocate_exact_size(vec2(DIVIDER_W, theme::CONTROL_H), Sense::hover());
     ui.painter().line_segment(
@@ -1855,6 +1867,16 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
             true,
         ) {
             actions.push(UiAction::Hotkey(HotkeyAction::ToggleHud));
+        }
+        if item(
+            ui,
+            icon::CUBE_TRANSPARENT,
+            *theme::DIM,
+            "Zen mode",
+            info.zen,
+            true,
+        ) {
+            actions.push(UiAction::ToggleZen);
         }
         let preview = match info.preview_port {
             Some(port) => format!("Open preview (:{port})"),

@@ -10,7 +10,8 @@ use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
 use crate::settings::{
-    ChatsSetting, Corner, Density, GraphicsSetting, ReduceMotionSetting, Settings,
+    ChatOrder, ChatsSetting, Corner, Density, GraphicsSetting, HexColor, ReduceMotionSetting,
+    Settings, ThemeSetting,
 };
 use crate::theme;
 
@@ -19,6 +20,8 @@ use crate::theme;
 pub enum SettingsSection {
     /// Display, motion, HUD and graphics.
     General,
+    /// Theme, colours, zen mode and zoom.
+    Appearance,
     /// Which Claude Code chats are shown.
     Chats,
     /// Keyboard shortcuts.
@@ -258,18 +261,15 @@ pub fn settings_window(
                                         .changed();
                                 }
                             });
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut settings.ui_scale,
-                                    Settings::MIN_UI_SCALE..=Settings::MAX_UI_SCALE,
-                                )
-                                .step_by(0.05)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                .text("Zoom (Ctrl+= / Ctrl+- / Ctrl+0)"),
-                            )
-                            .changed();
                     });
+
+                    heading(
+                        ui,
+                        theme::icon::SPARKLE,
+                        "Appearance",
+                        at(SettingsSection::Appearance),
+                    );
+                    group(ui, |ui| changed |= appearance(ui, settings));
 
                     heading(ui, theme::icon::CHAT_TEXT, "Chats", at(SettingsSection::Chats));
                     group(ui, |ui| {
@@ -283,6 +283,26 @@ pub fn settings_window(
                                 }
                             });
                         hint(ui, chats_hint(settings.chats));
+                        egui::ComboBox::from_label("Order")
+                            .selected_text(settings.chat_order.label())
+                            .show_ui(ui, |ui| {
+                                for o in ChatOrder::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut settings.chat_order, o, o.label())
+                                        .changed();
+                                }
+                            });
+                        hint(
+                            ui,
+                            "Pinned chats come first. Right-click a chip to pin, rename or turn it off.",
+                        );
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.auto_watch_new,
+                                "Turn on new Claude Code chats by themselves",
+                            )
+                            .changed();
+                        hint(ui, "Takes effect in a later version (with the tray).");
                     });
 
                     heading(ui, theme::icon::BELL, "Alerts", false);
@@ -801,6 +821,131 @@ fn setup_tab(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
     resp.clicked() && !on
 }
 
+/// The theme, colours, zen mode and zoom; true when something changed.
+fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_label("Theme")
+        .selected_text(settings.theme.label())
+        .show_ui(ui, |ui| {
+            for t in ThemeSetting::ALL {
+                changed |= ui
+                    .selectable_value(&mut settings.theme, t, t.label())
+                    .changed();
+            }
+        });
+    let d = Settings::default();
+    egui::Grid::new("appearance_colors")
+        .num_columns(3)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            for (label, slot, default, theme_color) in [
+                ("Accent", &mut settings.accent, d.accent, *theme::ACCENT),
+                (
+                    "Background tint",
+                    &mut settings.background_tint,
+                    d.background_tint,
+                    *theme::BG,
+                ),
+                (
+                    "Working",
+                    &mut settings.state_working,
+                    d.state_working,
+                    *theme::STATE_WORKING,
+                ),
+                (
+                    "Needs you",
+                    &mut settings.state_needs_you,
+                    d.state_needs_you,
+                    *theme::STATE_NEEDS,
+                ),
+                (
+                    "Failed",
+                    &mut settings.state_failed,
+                    d.state_failed,
+                    *theme::STATE_ERROR,
+                ),
+                (
+                    "Done",
+                    &mut settings.state_done,
+                    d.state_done,
+                    *theme::STATE_DONE,
+                ),
+            ] {
+                changed |= color_row(ui, label, slot, default, theme_color);
+                ui.end_row();
+            }
+        });
+    hint(
+        ui,
+        "A colour left at its default follows the theme. Text stays readable on any choice.",
+    );
+    changed |= ui
+        .checkbox(&mut settings.zen, "Zen mode: no 3D scene (Ctrl+Shift+Z)")
+        .changed();
+    changed |= ui
+        .add(
+            egui::Slider::new(
+                &mut settings.ui_scale,
+                Settings::MIN_UI_SCALE..=Settings::MAX_UI_SCALE,
+            )
+            .step_by(0.05)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .text("Zoom (Ctrl+= / Ctrl+- / Ctrl+0)"),
+        )
+        .changed();
+    changed
+}
+
+/// One colour of the appearance: its name, a picker and a reset to the default. A colour at its
+/// default shows the theme's own (`theme_color`), the colour actually in use.
+///
+/// A colour dragged in the picker is held until the pointer is released and only then set: every
+/// new colour rebuilds the palettes (which live for the rest of the process), so a drag sets one,
+/// not one per frame.
+fn color_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    slot: &mut HexColor,
+    default: HexColor,
+    theme_color: egui::Color32,
+) -> bool {
+    ui.label(label);
+    let current = if *slot == default {
+        [theme_color.r(), theme_color.g(), theme_color.b()]
+    } else {
+        slot.0
+    };
+    let held_id = ui.scope_id().with(("gb_color_held", label));
+    let held: Option<[u8; 3]> = ui.data(|d| d.get_temp(held_id));
+    let mut rgb = held.unwrap_or(current);
+    let before = rgb;
+    let mut changed = false;
+    let picked = ui.color_edit_button_srgb(&mut rgb);
+    picked.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, label));
+    let held = if picked.changed() && rgb != before {
+        Some(rgb)
+    } else {
+        held
+    };
+    if let Some(rgb) = held {
+        if ui.input(|i| i.pointer.any_down()) {
+            ui.data_mut(|d| d.insert_temp(held_id, rgb));
+        } else {
+            ui.data_mut(|d| d.remove_temp::<[u8; 3]>(held_id));
+            if rgb != current {
+                *slot = HexColor(rgb);
+                changed = true;
+            }
+        }
+    }
+    let reset = ui.add_enabled(*slot != default, egui::Button::new("Default").small());
+    if reset.clicked() {
+        *slot = default;
+        changed = true;
+    }
+    changed
+}
+
 /// The hotkey table.
 fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
     let key = |ui: &mut egui::Ui, k: &str| {
@@ -830,6 +975,9 @@ fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
             ui.end_row();
             key(ui, "Ctrl+= / Ctrl+- / Ctrl+0");
             ui.label("Zoom in, out, reset");
+            ui.end_row();
+            key(ui, "Ctrl+Shift+Z");
+            ui.label("Zen mode (no 3D scene)");
             ui.end_row();
         });
     hint(

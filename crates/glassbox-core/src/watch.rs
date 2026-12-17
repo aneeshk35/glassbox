@@ -50,6 +50,9 @@ pub const MAX_SEEN_PROMPT_CHARS: usize = 120;
 /// Longest chat title kept, in characters.
 pub const MAX_TITLE_CHARS: usize = 200;
 
+/// Longest nickname (Rename on a chat's chip), in characters.
+pub const MAX_NICKNAME_CHARS: usize = 40;
+
 /// Longest folder or transcript path kept, in bytes (longer ones are dropped).
 pub const MAX_PATH_BYTES: usize = 4096;
 
@@ -230,6 +233,42 @@ pub struct WatchEntry {
         deserialize_with = "provider::deserialize_backend_lenient"
     )]
     pub backend: Option<String>,
+    /// The user's name for it (Rename on its chip), shown wherever its title would be; at most
+    /// [`MAX_NICKNAME_CHARS`] characters. A malformed value is none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_text_lenient"
+    )]
+    pub nickname: Option<String>,
+    /// Pinned: its chip comes before the others. A malformed value is false.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "deserialize_bool_lenient"
+    )]
+    pub pinned: bool,
+}
+
+/// A string, or `None` for anything else (one odd field never drops the entry).
+fn deserialize_text_lenient<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// A bool, or false for anything else (one odd field never drops the entry).
+fn deserialize_bool_lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool().unwrap_or(false))
+}
+
+/// A nickname as kept: trimmed, at most [`MAX_NICKNAME_CHARS`]; `None` when empty.
+pub fn clean_nickname(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty()).then(|| clip_chars(name, MAX_NICKNAME_CHARS).trim_end().to_string())
 }
 
 /// The watch list file's shape.
@@ -314,6 +353,8 @@ impl WatchList {
                     last_seen_ms: now_ms,
                     provider: Provider::default(),
                     backend: None,
+                    nickname: None,
+                    pinned: false,
                 });
                 self.evict_beyond_cap(session);
                 self.entries.iter().position(|e| e.session == session)?
@@ -394,6 +435,30 @@ impl WatchList {
         changed
     }
 
+    /// Pins or unpins a watched chat (pinned chips come first). Returns true when it changed.
+    pub fn set_pinned(&mut self, session: &str, pinned: bool) -> bool {
+        match self.entries.iter_mut().find(|e| e.session == session) {
+            Some(e) if e.pinned != pinned => {
+                e.pinned = pinned;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Names a watched chat (see [`clean_nickname`]; an empty name clears it, and the chat goes
+    /// back to its own title). Returns true when it changed.
+    pub fn set_nickname(&mut self, session: &str, name: &str) -> bool {
+        let name = clean_nickname(name);
+        match self.entries.iter_mut().find(|e| e.session == session) {
+            Some(e) if e.nickname != name => {
+                e.nickname = name;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drops chats inactive for longer than [`WATCH_EXPIRY_MS`] at `now_ms`; returns how many.
     pub fn prune(&mut self, now_ms: u64) -> usize {
         let before = self.entries.len();
@@ -457,6 +522,7 @@ impl WatchList {
                 transcript_path: clip_opt(e.transcript_path.as_deref(), MAX_PATH_BYTES),
                 last_seen_ms: e.last_seen_ms.max(e.since_ms),
                 backend: clip_opt(e.backend.as_deref(), provider::MAX_BACKEND_BYTES),
+                nickname: e.nickname.as_deref().and_then(clean_nickname),
                 ..e
             });
         }
@@ -1141,5 +1207,57 @@ mod tests {
         // A tie goes to the shown chat.
         watched.touch("new", 40);
         assert_eq!(watch_target(true, &watched, &seen), Some("new"));
+    }
+
+    #[test]
+    fn pins_and_nicknames_are_kept_and_cleaned() {
+        let mut w = WatchList::new();
+        w.watch("a", 10);
+        w.watch("b", 10);
+        assert!(w.set_pinned("a", true));
+        assert!(!w.set_pinned("a", true), "no change");
+        assert!(!w.set_pinned("nope", true), "not watched");
+        assert!(w.set_nickname("b", "  Release notes  "));
+        assert!(!w.set_nickname("b", "Release notes"), "same once trimmed");
+        let long = "x".repeat(MAX_NICKNAME_CHARS + 10);
+        assert!(w.set_nickname("a", &long));
+        assert_eq!(
+            w.get("a")
+                .and_then(|e| e.nickname.as_deref())
+                .map(|n| n.chars().count()),
+            Some(MAX_NICKNAME_CHARS)
+        );
+
+        // Saved and read back.
+        let text = w.to_json();
+        assert!(text.contains("\"pinned\": true") && text.contains("Release notes"));
+        let back = WatchList::from_json(&text, 10);
+        assert!(back.get("a").is_some_and(|e| e.pinned));
+        assert_eq!(
+            back.get("b").and_then(|e| e.nickname.as_deref()),
+            Some("Release notes")
+        );
+        assert!(!back.get("b").is_some_and(|e| e.pinned));
+
+        // An empty name clears it; unpinned and unnamed entries write neither field.
+        assert!(w.set_nickname("b", "   "));
+        assert!(w.set_pinned("a", false));
+        assert!(w.set_nickname("a", ""));
+        let text = w.to_json();
+        assert!(
+            !text.contains("pinned") && !text.contains("nickname"),
+            "{text}"
+        );
+
+        // Odd values are dropped one by one; the entries still load.
+        let odd = r#"{"version":1,"chats":[
+            {"session":"a","since_ms":5,"last_seen_ms":5,"pinned":"yes","nickname":7},
+            {"session":"b","since_ms":5,"last_seen_ms":5,"pinned":true,"nickname":"  "}]}"#;
+        let w = WatchList::from_json(odd, 10);
+        assert_eq!(w.len(), 2);
+        let a = w.get("a").expect("a");
+        assert!(!a.pinned && a.nickname.is_none());
+        let b = w.get("b").expect("b");
+        assert!(b.pinned && b.nickname.is_none(), "a blank nickname is none");
     }
 }
