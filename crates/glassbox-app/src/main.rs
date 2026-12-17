@@ -32,6 +32,7 @@ mod panels;
 mod plan;
 mod popout;
 mod preview;
+mod research_panel;
 mod scene_panel;
 mod settings;
 mod settings_ui;

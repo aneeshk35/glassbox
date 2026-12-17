@@ -23,6 +23,7 @@ use crate::hud::Tier;
 use crate::inspector::{DockMode, Inspector};
 use crate::motion::FrameCtx;
 use crate::panels::{self, Timeline};
+use crate::research_panel::ResearchView;
 use crate::settings::{QualitySetting, Settings};
 use crate::status::StatusBar;
 use crate::{scene_panel, theme};
@@ -145,6 +146,8 @@ pub struct ViewState {
     pub files_selected: Option<String>,
     pub code: CodeView,
     pub activity: ActivityView,
+    /// The Research panel (its trail, folds and scroll).
+    pub research: ResearchView,
     /// The inspector of the selected call.
     pub inspector: Inspector,
     pub tabs: Tabs,
@@ -175,6 +178,7 @@ impl ViewState {
             files_selected: None,
             code: CodeView::new(follow),
             activity: ActivityView::default(),
+            research: ResearchView::default(),
             inspector: Inspector::default(),
             tabs: Tabs::default(),
             timeline: Timeline::default(),
@@ -194,6 +198,7 @@ impl ViewState {
         self.timeline.go_live();
         self.code.reset();
         self.activity.reset();
+        self.research.reset();
         self.tabs.reset();
         self.files_selected = None;
         self.selected = None;
@@ -253,6 +258,12 @@ impl ViewState {
         self.activity.jump_to(&id);
         self.selected = Some(id);
         self.focus_panel = Some(PanelId::Activity);
+    }
+
+    /// Shows tool call `id`'s step in the Research panel (from a feed chip).
+    pub fn show_research(&mut self, id: String) {
+        self.research.show_step(id);
+        self.focus_panel = Some(PanelId::Research);
     }
 
     /// Keeps the replay model in step with the timeline's cursor over `live`.
@@ -350,6 +361,7 @@ pub fn view_ui(
         files_selected,
         code,
         activity,
+        research,
         inspector,
         tabs,
         timeline,
@@ -438,6 +450,12 @@ pub fn view_ui(
         .scene
         .as_ref()
         .map(|s| if replay_seq.is_some() { shown } else { s.model });
+    // Research's clock: the replay's moment in a replay.
+    let research_ms = match replay_seq {
+        Some(_) => shown.ts_span().map_or(now_ms, |(_, last)| last),
+        None => now_ms,
+    };
+    research.refresh(shown, session.as_ref(), replay_seq, fx.clock.now());
     let input = LayoutInput {
         width: central.width(),
         height: central.height(),
@@ -445,11 +463,13 @@ pub fn view_ui(
         scene_available: cx.scene.is_some(),
         code_active: !shown.files().is_empty(),
         terminal_active: !shown.terminal().is_empty(),
+        research_active: !research.trail().is_empty(),
         hud_mode: cx.hud,
     };
     let lay = layout::compute(&input, *prev_orientation);
     *prev_orientation = Some(lay.orientation);
     tabs.observe_with_scene(shown, scene_model, now_ms);
+    tabs.note_research(research.signature(), !research.trail().is_empty());
     let to_rect = |r: layout::Rect| {
         Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h)).intersect(central)
     };
@@ -537,6 +557,7 @@ pub fn view_ui(
                     );
                 }
             }
+            PanelId::Research => research.ui(ui, content, bar, research_ms, &mut fx),
             PanelId::Timeline => {}
         }
     }
@@ -801,6 +822,7 @@ mod tests {
             scene_available: false,
             code_active: true,
             terminal_active: true,
+            research_active: false,
             hud_mode: false,
         };
         let r = layout::compute(&input, None)

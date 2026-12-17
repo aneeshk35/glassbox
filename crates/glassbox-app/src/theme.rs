@@ -275,7 +275,7 @@ egui_phosphor::subset! {
             USERS_THREE, STOP, BELL, CORNERS_OUT, CORNERS_IN, MOON, COPY, TRASH, CIRCLE,
             CIRCLE_DASHED, CHECK_SQUARE, LIST_CHECKS, TIMER, ARROW_UP, ARROW_DOWN, FLAG, RECEIPT,
             CLIPBOARD_TEXT, STACK, KEYBOARD, DOTS_SIX_VERTICAL, CARET_LEFT, SIDEBAR_SIMPLE, ROWS,
-            SQUARES_FOUR, PLUS, ARROW_SQUARE_IN
+            SQUARES_FOUR, PLUS, ARROW_SQUARE_IN, BINOCULARS, BOOK_OPEN
         };
     }
 }
@@ -586,6 +586,7 @@ pub fn panel_icon(id: PanelId) -> &'static str {
         PanelId::Terminal => icon::TERMINAL_WINDOW,
         PanelId::Files => icon::FILES,
         PanelId::Timeline => icon::CLOCK,
+        PanelId::Research => icon::BINOCULARS,
     }
 }
 
@@ -598,6 +599,7 @@ pub fn panel_color(id: PanelId) -> Color32 {
         PanelId::Terminal => OK,
         PanelId::Files => AGENT,
         PanelId::Timeline => DIM,
+        PanelId::Research => INFO,
     }
 }
 

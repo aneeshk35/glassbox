@@ -185,15 +185,19 @@ impl Step {
     }
 
     /// One plain line about the step: "Searching \"egui viewports\"", "Read docs.rs",
-    /// "Visiting example.com".
+    /// "Visiting example.com", or for a failed one "Couldn't read docs.rs".
     pub fn line(&self) -> String {
         let running = self.status == StepStatus::Running;
-        let (verb_now, verb_done) = match self.kind {
-            StepKind::Search => ("Searching", "Searched"),
-            StepKind::Read => ("Reading", "Read"),
-            StepKind::Visit => ("Visiting", "Visited"),
+        let (verb_now, verb_done, verb_failed) = match self.kind {
+            StepKind::Search => ("Searching", "Searched", "Couldn't search"),
+            StepKind::Read => ("Reading", "Read", "Couldn't read"),
+            StepKind::Visit => ("Visiting", "Visited", "Couldn't open"),
         };
-        let verb = if running { verb_now } else { verb_done };
+        let verb = match self.status {
+            StepStatus::Running => verb_now,
+            StepStatus::Done => verb_done,
+            StepStatus::Failed => verb_failed,
+        };
         let what = match self.kind {
             StepKind::Search if !self.target.is_empty() => {
                 format!("\"{}\"", crate::normalize::truncate_chars(&self.target, 60))
@@ -933,6 +937,7 @@ mod tests {
             t.steps[0].error.as_deref(),
             Some("Request failed with status code 404")
         );
+        assert_eq!(t.steps[0].line(), "Couldn't read gone.example");
         assert_eq!(t.steps[1].status, StepStatus::Failed);
         assert_eq!(
             t.steps[1].error.as_deref(),
@@ -956,6 +961,7 @@ mod tests {
         let t = f.trail();
         assert_eq!(t.steps[0].status, StepStatus::Failed);
         assert_eq!(t.steps[0].error.as_deref(), Some("No result"));
+        assert_eq!(t.steps[0].line(), "Couldn't search \"q\"");
         assert!(!t.active_at(f.ts));
     }
 

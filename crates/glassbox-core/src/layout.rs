@@ -17,6 +17,11 @@
 //! space between panels that share a column. The one exception is a narrow portrait window (a
 //! side strip, narrower than [`FEED_FIRST_BELOW_W`]): it puts the feed on top unless the 3D
 //! scene has something to show.
+//!
+//! The Research panel shares the Scene's slot as a tab (`Scene | Research`) where the window has
+//! room for columns; a narrow window (one column, under [`RESEARCH_WITH_SCENE_MIN_W`]) puts it
+//! behind a tab next to the terminal and files instead, unless the Scene's slot is the larger
+//! one. In a view without the scene, Research takes the Scene's slot.
 
 /// Window shape class (reported for diagnostics and hysteresis).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,14 +46,17 @@ pub enum PanelId {
     Terminal,
     Files,
     Timeline,
+    /// How Claude gets its information: searches, pages read and visited.
+    Research,
 }
 
 impl PanelId {
     /// Every panel that lives in a slot, in tab order.
-    pub const ALL: [PanelId; 5] = [
+    pub const ALL: [PanelId; 6] = [
         PanelId::Activity,
         PanelId::Code,
         PanelId::Viewport,
+        PanelId::Research,
         PanelId::Terminal,
         PanelId::Files,
     ];
@@ -62,6 +70,7 @@ impl PanelId {
             PanelId::Terminal => "Terminal",
             PanelId::Files => "Files",
             PanelId::Timeline => "Timeline",
+            PanelId::Research => "Research",
         }
     }
 }
@@ -113,6 +122,9 @@ pub struct LayoutInput {
     pub code_active: bool,
     /// Shell output exists.
     pub terminal_active: bool,
+    /// The chat has research to show: the Scene / Research slot gets the room an active scene
+    /// gets.
+    pub research_active: bool,
     /// HUD mode: no timeline, and the Code and Scene panels get the most room.
     pub hud_mode: bool,
 }
@@ -167,6 +179,9 @@ pub const MIN_ROW_H: f32 = 150.0;
 /// Portrait windows narrower than this (side strips) stack the feed first, then the code, and
 /// the 3D scene last, unless the scene has objects.
 pub const FEED_FIRST_BELOW_W: f32 = 420.0;
+/// Narrower than this (one column), the Research panel is a tab next to the terminal and files
+/// rather than next to the scene.
+pub const RESEARCH_WITH_SCENE_MIN_W: f32 = 2.0 * MIN_COL_W + GUTTER;
 
 /// Aspect (w/h) at or above which a window is ultrawide.
 const ULTRAWIDE_MIN: f32 = 2.1;
@@ -240,7 +255,7 @@ fn fit(total: f32, min: f32) -> usize {
     n.max(1)
 }
 
-use PanelId::{Activity, Code, Files, Terminal, Viewport};
+use PanelId::{Activity, Code, Files, Research, Terminal, Viewport};
 
 /// A slot description before placement: panels and a size weight.
 type Track = (Vec<PanelId>, f32);
@@ -289,11 +304,16 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
         } else {
             layout.slots = vec![single(main)];
         }
+        place_research(&mut layout.slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
         return finish(layout, input.scene_available);
     }
 
     // Weights that shift with activity, inside a column.
-    let scene_w = if input.scene_active { 0.62 } else { 0.5 };
+    let scene_w = if input.scene_active || input.research_active {
+        0.62
+    } else {
+        0.5
+    };
     let term_w = 1.0 - scene_w;
     // A side strip reads like a feed: what Claude does on top, the code under it, the scene last.
     let feed_first =
@@ -428,7 +448,39 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
     } else {
         vec![single(main)]
     };
+    place_research(&mut layout.slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
     finish(layout, input.scene_available)
+}
+
+/// Adds the Research panel: as a tab right after the Scene; in a `narrow` window, after the
+/// terminal and files (in the slot holding the terminal) unless the Scene's slot is larger.
+fn place_research(slots: &mut [Slot], narrow: bool) {
+    let area_of = |p: PanelId| {
+        slots
+            .iter()
+            .find(|s| s.panels.contains(&p))
+            .map_or(0.0, |s| s.rect.area())
+    };
+    let with_scene = !narrow || area_of(Viewport) > area_of(Terminal);
+    let after: &[PanelId] = if with_scene {
+        &[Viewport]
+    } else {
+        &[Files, Terminal]
+    };
+    for p in after {
+        if let Some(s) = slots.iter_mut().find(|s| s.panels.contains(p)) {
+            let at = s
+                .panels
+                .iter()
+                .rposition(|x| after.contains(x))
+                .unwrap_or(0);
+            s.panels.insert(at + 1, Research);
+            return;
+        }
+    }
+    if let Some(s) = slots.last_mut() {
+        s.panels.push(Research);
+    }
 }
 
 /// A single slot with every panel behind tabs.
@@ -470,13 +522,22 @@ fn finish(mut layout: Layout, scene_available: bool) -> Layout {
     layout
 }
 
-/// Takes the Scene panel out of `slots`. A slot left empty gets the last tab of the slot with the
-/// most tabs; where every slot has one panel, it joins the neighbour it shares a whole edge with.
+/// Takes the Scene panel out of `slots`. A slot left empty gets the Research panel when it shares
+/// a slot with others, else the last tab of the slot with the most tabs; where every slot has one
+/// panel, it joins the neighbour it shares a whole edge with.
 fn without_scene(slots: &mut Vec<Slot>) {
     for s in slots.iter_mut() {
         s.panels.retain(|p| *p != Viewport);
     }
     while let Some(k) = slots.iter().position(|s| s.panels.is_empty()) {
+        if let Some(d) = slots
+            .iter()
+            .position(|s| s.panels.len() > 1 && s.panels.contains(&Research))
+        {
+            slots[d].panels.retain(|p| *p != Research);
+            slots[k].panels.push(Research);
+            continue;
+        }
         let donor = (0..slots.len())
             .filter(|d| slots[*d].panels.len() > 1)
             .max_by_key(|d| slots[*d].panels.len());
@@ -611,6 +672,7 @@ mod tests {
             scene_available: true,
             code_active: true,
             terminal_active: true,
+            research_active: false,
             hud_mode: false,
         }
     }
@@ -671,6 +733,19 @@ mod tests {
                     if hud {
                         assert!(l.timeline.is_none());
                     }
+                    // Research is a tab next to the scene, or (narrow) the terminal and files.
+                    let research = l.slot_of(Research).map(|s| s.panels.clone());
+                    if let Some(panels) = research {
+                        let area = |p| l.slot_of(p).map_or(0.0, |s| s.rect.area());
+                        if w >= RESEARCH_WITH_SCENE_MIN_W || area(Viewport) > area(Terminal) {
+                            assert!(panels.contains(&Viewport), "{w}x{h}: {panels:?}");
+                        } else {
+                            assert!(
+                                panels.contains(&Terminal) || panels.contains(&Files),
+                                "{w}x{h}: {panels:?}"
+                            );
+                        }
+                    }
                 }
                 // A view without the scene: the other panels, and no area left blank.
                 let mut i = input(w, h);
@@ -691,6 +766,20 @@ mod tests {
                     "blank area at {w}x{h}: {l:?} vs {with:?}"
                 );
                 assert_eq!(l.timeline, with.timeline);
+                // The scene's own slot shows the research instead.
+                if let Some(scene) = with.slot_of(Viewport)
+                    && scene
+                        .panels
+                        .iter()
+                        .all(|p| [Viewport, Research].contains(p))
+                    && l.slots.len() == with.slots.len()
+                {
+                    assert_eq!(
+                        l.rect(Research),
+                        Some(scene.rect),
+                        "research in the scene's place at {w}x{h}: {l:?}"
+                    );
+                }
             }
         }
     }
@@ -700,26 +789,79 @@ mod tests {
         let mut i = input(1424.0, 800.0);
         i.scene_active = false;
         let with = compute(&i, None);
+        assert_eq!(
+            with.slot_of(Viewport).expect("scene").panels,
+            vec![Viewport, Research]
+        );
         i.scene_available = false;
         let l = compute(&i, None);
         assert!(l.slot_of(Viewport).is_none());
-        // The scene's slot shows the files instead, the feed keeping its column.
+        // The scene's slot shows the research alone, the feed keeping its column.
         let scene = with.slot_of(Viewport).expect("scene").rect;
-        assert_eq!(l.slot_of(Files).expect("files").rect, scene);
+        let research = l.slot_of(Research).expect("research");
+        assert_eq!(
+            (research.rect, research.panels.clone()),
+            (scene, vec![Research])
+        );
         assert_eq!(l.slot_of(Activity).expect("feed").panels, vec![Activity]);
-        // Where no slot has a tab to spare, the terminal under the scene takes its place.
-        let mut i = input(3400.0, 1300.0);
+        assert_eq!(l.slots.len(), with.slots.len());
+        // A side strip: research leaves the terminal's tabs for the scene's slot.
+        let mut i = input(360.0, 900.0);
         i.scene_active = false;
         let with = compute(&i, None);
+        assert_eq!(
+            with.slot_of(Viewport).expect("scene").panels,
+            vec![Viewport]
+        );
+        assert!(
+            with.slot_of(Research)
+                .expect("research")
+                .panels
+                .contains(&Terminal)
+        );
         i.scene_available = false;
         let l = compute(&i, None);
-        assert_eq!(l.slots.len(), with.slots.len() - 1);
-        let scene = with.rect(Viewport).expect("scene");
-        let term = l.rect(Terminal).expect("terminal");
-        assert_eq!((term.x, term.y, term.w), (scene.x, scene.y, scene.w));
+        let research = l.slot_of(Research).expect("research");
+        assert_eq!(research.panels, vec![Research]);
+        assert_eq!(Some(research.rect), with.rect(Viewport));
+        assert!(
+            !l.slot_of(Terminal)
+                .expect("terminal")
+                .panels
+                .contains(&Research)
+        );
+    }
+
+    #[test]
+    fn research_shares_the_scene_slot_or_the_terminal_tabs() {
+        // Desktop: `Scene | Research` above the terminal.
+        let l = compute(&input(1424.0, 800.0), None);
         assert_eq!(
-            term.bottom(),
-            with.rect(Terminal).expect("terminal").bottom()
+            l.slot_of(Research).expect("r").panels,
+            vec![Viewport, Research]
+        );
+        // Ultrawide and wide-short windows too.
+        for (w, h) in [(3400.0, 1300.0), (1600.0, 290.0), (900.0, 900.0)] {
+            let l = compute(&input(w, h), None);
+            assert!(
+                l.slot_of(Research).expect("r").panels.contains(&Viewport),
+                "{w}x{h}: {l:?}"
+            );
+        }
+        // Narrow windows: a tab with the terminal and files (the side strip's feed slot is the
+        // larger one)...
+        for (w, h) in [(360.0, 900.0), (320.0, 240.0)] {
+            let mut i = input(w, h);
+            i.scene_active = false;
+            let l = compute(&i, None);
+            let panels = &l.slot_of(Research).expect("r").panels;
+            assert!(panels.contains(&Terminal), "{w}x{h}: {panels:?}");
+        }
+        // ...unless the scene's slot is larger (a portrait window with the scene on top).
+        let l = compute(&input(480.0, 1000.0), None);
+        assert_eq!(
+            l.slot_of(Research).expect("r").panels,
+            vec![Viewport, Research]
         );
     }
 
@@ -791,18 +933,21 @@ mod tests {
         }
         // With a scene to show, the strip keeps the scene on top.
         let l = compute(&input(360.0, 820.0), None);
-        assert_eq!(l.slots[0].panels, vec![Viewport]);
+        assert_eq!(l.slots[0].panels, vec![Viewport, Research]);
         // Wider portrait windows keep their layout.
         let mut wide = input(500.0, 1000.0);
         wide.scene_active = false;
-        assert_eq!(compute(&wide, None).slots[0].panels, vec![Viewport]);
+        assert_eq!(
+            compute(&wide, None).slots[0].panels,
+            vec![Viewport, Research]
+        );
     }
 
     #[test]
     fn tiny_window_is_one_tabbed_slot() {
         let l = compute(&input(200.0, 120.0), None);
         assert_eq!(l.slots.len(), 1);
-        assert_eq!(l.slots[0].panels.len(), 5);
+        assert_eq!(l.slots[0].panels.len(), PanelId::ALL.len());
         assert!(l.timeline.is_none());
     }
 
@@ -838,6 +983,7 @@ mod tests {
         a.scene_active = false;
         a.terminal_active = false;
         a.code_active = false;
+        a.research_active = true;
         let c = compute(&a, None);
         let panels = |l: &Layout| l.slots.iter().map(|s| s.panels.clone()).collect::<Vec<_>>();
         assert_eq!(panels(&b), panels(&c));

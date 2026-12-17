@@ -1432,6 +1432,7 @@ fn skeleton(painter: &Painter, rect: Rect, card: Rect, opacity: f32) {
             scene_available: true,
             code_active: false,
             terminal_active: false,
+            research_active: false,
             hud_mode: false,
         },
         None,
