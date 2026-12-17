@@ -6,7 +6,11 @@
 //! what does not touch the network or the screen:
 //!
 //! * which hosts may be asked ([`fetchable_host`]: public DNS names only, never an IP address,
-//!   `localhost` or a local name), also after a redirect ([`redirect_target`]);
+//!   `localhost` or a local or internal name), also after a redirect ([`redirect_target`]), and
+//!   which addresses such a name may resolve to ([`public_addresses`]: never a loopback,
+//!   private, link-local, shared (CGNAT), unique-local, multicast or documentation address). The
+//!   fetcher resolves each host and checks its addresses before connecting; a name whose DNS
+//!   answer changes between that check and the connection (DNS rebinding) is not caught;
 //! * the bounds ([`MAX_ICON_BYTES`], [`MAX_CACHED`], [`FETCH_TIMEOUT`], [`ICON_PX`]);
 //! * the cache's file names ([`cache_name`]) and its eviction ([`lru_victims`]: oldest
 //!   modification time first; reading an icon touches it);
@@ -14,6 +18,7 @@
 //!   [`decode_dib`]) and shrinking an image to badge size ([`downscale`]). PNG data is decoded by
 //!   the app, with the `png` crate the UI already links.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
 
 /// Largest icon fetched (a bigger answer is dropped).
@@ -29,10 +34,40 @@ pub const ICON_PX: u32 = 32;
 /// Largest image side read from an icon file.
 const MAX_SIDE: u32 = 256;
 
+/// Last labels of names that are local or internal by convention (never asked): reserved
+/// names (`localhost`, `test`, `example`, `invalid`, `arpa` for `home.arpa`), mDNS (`local`),
+/// and suffixes commonly used inside home and corporate networks (`internal`, `lan`, `home`,
+/// `corp`, `intranet`, `localdomain`, `ad` (Active Directory; this also skips Andorra's
+/// sites), `private`...). Names that only resolve to a private address are caught by
+/// [`public_addresses`] instead.
+const LOCAL_TLDS: [&str; 20] = [
+    "localhost",
+    "local",
+    "internal",
+    "intranet",
+    "intra",
+    "corp",
+    "lan",
+    "home",
+    "homenet",
+    "localdomain",
+    "domain",
+    "ad",
+    "private",
+    "priv",
+    "workgroup",
+    "test",
+    "example",
+    "invalid",
+    "arpa",
+    "onion",
+];
+
 /// Whether GlassBox may ask `host` for its icon: a lowercase DNS name of at least two labels
 /// (letters, digits and inner hyphens, at most 63 characters each), not an IP address and not a
-/// local name (`localhost`, `.local`, `.internal`, `.lan`, `.home.arpa`, `.test`, `.example`,
-/// `.invalid`).
+/// local or internal name ([`LOCAL_TLDS`]: `localhost`, `.local`, `.internal`, `.lan`,
+/// `.corp`, `.intranet`, `.localdomain`, `.home.arpa`, `.test`...). The name alone proves
+/// nothing about where it leads: the fetcher also checks its addresses ([`public_addresses`]).
 pub fn fetchable_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || !host.contains('.') {
         return false;
@@ -47,18 +82,84 @@ pub fn fetchable_host(host: &str) -> bool {
     });
     let tld = host.rsplit('.').next().unwrap_or("");
     let numeric = tld.bytes().all(|b| b.is_ascii_digit());
-    const LOCAL: [&str; 9] = [
-        "localhost",
-        "local",
-        "internal",
-        "lan",
-        "home",
-        "test",
-        "example",
-        "invalid",
-        "arpa",
-    ];
-    labels_ok && !numeric && !LOCAL.contains(&tld)
+    labels_ok && !numeric && !LOCAL_TLDS.contains(&tld)
+}
+
+/// Whether `ip` is an address on the public internet: not unspecified, loopback, private
+/// (RFC 1918), shared / CGNAT (100.64/10), link-local, unique-local (fc00::/7), site-local,
+/// multicast, broadcast, reserved, benchmarking or documentation. An IPv6 address that carries
+/// an IPv4 one (mapped, compatible, NAT64, 6to4) is judged by that one; Teredo is refused.
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => public_v6(v6),
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let blocked = a == 0 // "this network", unspecified
+        || a == 10 // private
+        || a == 127 // loopback
+        || (a == 100 && (64..128).contains(&b)) // shared address space (CGNAT)
+        || (a == 169 && b == 254) // link-local
+        || (a == 172 && (16..32).contains(&b)) // private
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // documentation (TEST-NET-1)
+        || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast (deprecated)
+        || (a == 192 && b == 168) // private
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || (a == 198 && b == 51 && c == 100) // documentation (TEST-NET-2)
+        || (a == 203 && b == 0 && c == 113) // documentation (TEST-NET-3)
+        || a >= 224; // multicast, reserved, broadcast
+    !blocked
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    let embedded_v4 = || {
+        let o = ip.octets();
+        Ipv4Addr::new(o[12], o[13], o[14], o[15])
+    };
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) and the deprecated IPv4-compatible (::a.b.c.d).
+    if seg[..5] == [0; 5] && (seg[5] == 0xffff || seg[5] == 0) {
+        return public_v4(embedded_v4());
+    }
+    // NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48).
+    if seg[0] == 0x64 && seg[1] == 0xff9b {
+        return seg[2] == 0 && seg[3..6] == [0; 3] && public_v4(embedded_v4());
+    }
+    // 6to4 (2002::/16): the IPv4 address in the next 32 bits.
+    if seg[0] == 0x2002 {
+        let [a, b] = seg[1].to_be_bytes();
+        let [c, d] = seg[2].to_be_bytes();
+        return public_v4(Ipv4Addr::new(a, b, c, d));
+    }
+    let blocked = (seg[0] & 0xfe00) == 0xfc00 // unique-local
+        || (seg[0] & 0xffc0) == 0xfe80 // link-local
+        || (seg[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+        || (seg[0] == 0x2001 && seg[1] == 0) // Teredo
+        || (seg[0] == 0x2001 && seg[1] == 0xdb8) // documentation
+        || (seg[0] == 0x3fff && seg[1] < 0x1000) // documentation (3fff::/20)
+        || (seg[0] == 0x100 && seg[1..4] == [0; 3]); // discard-only
+    !blocked
+}
+
+/// Whether the addresses a host resolved to are all public ([`public_ip`]); `false` when there
+/// are none. One private address among public ones is enough to refuse the host: the
+/// connection could go to any of them.
+pub fn public_addresses(addrs: impl IntoIterator<Item = IpAddr>) -> bool {
+    let mut any = false;
+    for ip in addrs {
+        if !public_ip(ip) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Where a redirect from `https://<host>/...` to `location` (a `Location` header) leads, as a
@@ -415,10 +516,89 @@ pub(crate) mod tests {
             "user@evil.com",
             "a b.com",
             "1.home.arpa",
+            "wiki.corp",
+            "portal.intranet",
+            "host.localdomain",
+            "dc01.contoso.ad",
+            "files.private",
+            "nas.home",
+            "abc.onion",
         ] {
             assert!(!fetchable_host(bad), "{bad}");
         }
         assert_eq!(cache_name("docs.rs"), "docs.rs.ico");
+    }
+
+    #[test]
+    fn only_public_addresses_are_connected_to() {
+        let ip = |s: &str| s.parse::<IpAddr>().expect(s);
+        for ok in [
+            "93.184.215.14",
+            "140.82.112.3",
+            "1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+            "2a00:1450:4001:80b::200e",
+            "::ffff:93.184.215.14",
+            "64:ff9b::8.8.8.8",
+            "2002:5db8:d70e::1",
+        ] {
+            assert!(public_ip(ip(ok)), "{ok}");
+        }
+        for bad in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.8.8.8",
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.8",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "198.18.0.1",
+            "224.0.0.251",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::fb",
+            "2001:db8::1",
+            "3fff::1",
+            "2001:0:4136:e378::1",
+            "100::1",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            "2002:c0a8:0101::1",
+            "2002:7f00:1::1",
+        ] {
+            assert!(!public_ip(ip(bad)), "{bad}");
+        }
+        // Every address must be public, and there must be one.
+        assert!(public_addresses([
+            ip("1.1.1.1"),
+            ip("2606:4700:4700::1111")
+        ]));
+        assert!(!public_addresses([ip("1.1.1.1"), ip("10.1.2.3")]));
+        assert!(!public_addresses([ip("10.1.2.3"), ip("1.1.1.1")]));
+        assert!(!public_addresses(std::iter::empty()));
     }
 
     #[test]
@@ -456,6 +636,8 @@ pub(crate) mod tests {
             "https://intranet-host/favicon.ico",
             "https://router.lan/favicon.ico",
             "https://printer.local/",
+            "https://wiki.corp/api/x",
+            "https://intranet.contoso.localdomain/",
             "https://example.org:8443/favicon.ico",
             "https://user:pw@example.org/favicon.ico",
             "https://example.org@10.0.0.1/",

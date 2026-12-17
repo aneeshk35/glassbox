@@ -57,10 +57,12 @@ All notable changes to GlassBox are documented here. The format follows
   (`docs.rs`, `bbc.co.uk`), with the owner on code hosts (`github.com/rust-lang`)
   (`sites.rs`).
 - **Research: site icons, opt-in** (`[research] site_icons`, off by default; Windows only).
-  Fetches `https://<site>/favicon.ico` for sites shown, on a short-lived background thread per
-  batch (never at idle or on the UI thread), through WinHTTP: 16 KB cap, about 3 s per site, no
-  cookies or credentials, public host names only (redirects followed by hand, each target
-  checked the same way). Turning it off drops the queue and stops the running batch. PNG and ICO are decoded with decoders
+  Fetches `https://<site>/favicon.ico` for sites the agent opened (not search results it only
+  listed) that are on screen, on a short-lived background thread per batch (never at idle or on
+  the UI thread), through WinHTTP: 16 KB cap, about 3 s per site, no cookies or credentials,
+  public host names only, and only when every address the name resolves to is public
+  (redirects followed by hand, each target checked the same way; DNS rebinding between the
+  check and the connection is not caught). Turning it off drops the queue and stops the running batch. PNG and ICO are decoded with decoders
   already in the build; up to 200 icons are cached under the data folder's `favicons`, least
   recently used removed first. macOS and Linux keep letter badges.
 - [docs/AGENTS.md](docs/AGENTS.md) (Codex, Claude Code on DeepSeek, DeepSeek Harness,
@@ -68,6 +70,23 @@ All notable changes to GlassBox are documented here. The format follows
 
 ### Changed
 
+- **"Done" alerts are off after upgrading from 0.2.** In 0.2, `alert_done` (on by default) only
+  glowed and flashed the taskbar; in 0.3, `[notifications] done` also raises an OS notification
+  for every long turn. The migration therefore writes `done = false` (the 0.3 default) whatever
+  `settings.json` said, since 0.2 saved its default as if chosen. Turn it back on in Settings >
+  Notifications or `config.toml`.
+- **An app started from inside an agent no longer inherits the agent's environment.** When the
+  hook (`/glassbox on`), the MCP server, or the CLI run from an agent's shell tool starts the
+  app, it drops the agent's variables and credentials (`ANTHROPIC_*`, `CLAUDE*` except
+  `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_GIT_BASH_PATH`, `OPENAI_*`, `CODEX_*` except
+  `CODEX_HOME`, `DEEPSEEK_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, AWS and Google credentials),
+  so the VS Code, Codex or browser that Jump to chat starts does not get them either. These
+  names cannot be told apart from the user's own, so such an app also drops a `GITHUB_TOKEN` or
+  `OPENAI_API_KEY` you set yourself. An app you start yourself (Explorer, a desktop entry,
+  autostart, `glassbox launch` in your own terminal) keeps its environment as it is.
+- **A plain `glassbox uninstall` also disconnects DeepSeek Harness and Codewhale** when
+  GlassBox's files or hook entries are there (only GlassBox's own; nothing else is touched), so
+  the uninstall scripts remove everything 0.3 adds.
 - **Turned-off chats clear at once** from the title, taskbar badge, status bar, header cost and
   loop alerts.
 - The Research rollup counts distinct sites rather than distinct host names.

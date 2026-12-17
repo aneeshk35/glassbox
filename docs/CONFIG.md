@@ -34,7 +34,9 @@ How the file is read and written:
   the file does not parse (say, half-edited), the app does not write it; your Settings changes
   are written once it parses again.
 - **Migration.** On the first 0.3 start, a 0.2 `settings.json` becomes `config.toml` and is kept
-  as `settings.json.v2-backup`.
+  as `settings.json.v2-backup`. One value is not carried over: 0.2's `alert_done` only flashed
+  the taskbar, while `[notifications] done` also raises an OS notification, so it starts off
+  (`false`) after the upgrade.
 
 Every key, with its default:
 
@@ -108,7 +110,7 @@ Windows, flash the taskbar.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `site_icons` | `false` | Show each site's icon (favicon) in the Research panel. See below. |
+| `site_icons` | `false` | Show the icon (favicon) of each site the agent opened in the Research panel. See below. |
 | `friendly_errors` | `true` | Name failed searches and page reads in plain English. See below. |
 
 **`friendly_errors`.** A failed card says what went wrong in a word or two, and the exact error
@@ -129,12 +131,23 @@ With it on, a page read's status line ("200 · 34 KB") also moves to the hover a
 Set it to `false` to see the raw errors and status lines on the cards, as in 0.2.
 
 **`site_icons`.** Off by default, because fetching an icon means GlassBox contacts the site.
-Turned on, GlassBox asks each site shown in the Research panel for `https://<site>/favicon.ico`:
+Turned on, GlassBox asks each site the agent opened (a page it read or visited) for
+`https://<site>/favicon.ico`:
 
+- Only sites the agent opened. A search result it listed but never opened is not contacted;
+  its pill keeps the letter badge unless another page of that site was opened.
 - Only sites on screen, each once per run, on a short-lived background thread. Never at idle,
-  never on the UI thread. Only public host names (never an IP address, `localhost` or a local
-  name). Redirects are followed by GlassBox itself (at most 3, `https` only), and each one is
-  checked the same way, so a site cannot send the request to your local network.
+  never on the UI thread.
+- Two checks keep the request off your local network. The name: public host names only (never
+  an IP address, `localhost`, or a local or internal suffix such as `.local`, `.lan`,
+  `.internal`, `.corp`, `.intranet`, `.localdomain` or `.home.arpa`). The address: GlassBox
+  resolves the name first and skips it if any address is loopback, private, link-local, shared
+  (CGNAT), unique-local, multicast or reserved for documentation. Redirects are followed by
+  GlassBox itself (at most 3, `https` only, port 443), and each one gets both checks. One gap
+  remains: WinHTTP looks the name up again to connect, so a DNS server that answers with a
+  public address for the check and a local one for the connection (DNS rebinding) is not
+  caught. A name that does not resolve from this computer (behind a proxy that does the
+  lookups, say) gets no icon.
 - At most 16 KB per icon, about 3 seconds per site (redirects included), no cookies, no
   credentials.
 - Turning the setting off stops fetching right away: sites still waiting are dropped, and a

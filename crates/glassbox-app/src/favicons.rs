@@ -7,9 +7,13 @@
 //! hands it back; the next frame uploads it ([`Favicons::begin_frame`]). The thread wakes the UI
 //! once, when its batch is done.
 //!
-//! * Only sites on screen are asked for, each once per run, never at idle and never on the UI
-//!   thread. Only public DNS names are fetched ([`favicon::fetchable_host`]), also after a
-//!   redirect ([`favicon::redirect_target`]; WinHTTP's own redirects are off).
+//! * Only sites the agent opened are asked for (a page it read or visited, not a search result
+//!   it only listed: the research views ask for no other), and only those on screen, each once
+//!   per run, never at idle and never on the UI thread. Only public DNS names are fetched
+//!   ([`favicon::fetchable_host`]), also after a redirect ([`favicon::redirect_target`];
+//!   WinHTTP's own redirects are off), and only when every address the name resolves to is
+//!   public ([`favicon::public_addresses`], checked before each request; a DNS answer that
+//!   changes between that check and WinHTTP's own lookup is not caught).
 //! * Turning the setting off drops the queue and stops the running batch after the site it is
 //!   on; nothing more is fetched until it is turned on again.
 //! * At most [`favicon::MAX_ICON_BYTES`] per icon (a bigger answer counts as none) and about
@@ -40,6 +44,15 @@ const MAX_SLOTS: usize = 256;
 const PNG_LIMIT: usize = 1 << 20;
 
 /// What fetching a site's icon gave.
+// Only the WinHTTP fetcher (Windows) and the tests build one; elsewhere there is no fetcher yet,
+// and `load_or_fetch` still reads the type.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "built only by the Windows fetcher and the tests; other platforms have no fetcher yet"
+    )
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fetched {
     /// The response body (at most [`favicon::MAX_ICON_BYTES`]).
@@ -149,6 +162,27 @@ impl Favicons {
         inner.slots.insert(host.to_owned(), Slot::Pending);
         inner.queue.push(host.to_owned());
         None
+    }
+
+    /// The icon of `host` if this run already loaded it, without asking for it: for sites the
+    /// agent did not open (a search result it only listed), which never cause a request.
+    pub fn loaded(&self, host: &str) -> Option<egui::TextureId> {
+        let inner = self.lock();
+        if !inner.enabled {
+            return None;
+        }
+        match inner.slots.get(host) {
+            Some(Slot::Ready(t)) => Some(t.id()),
+            _ => None,
+        }
+    }
+
+    /// Test hook: the sites asked for so far this run (queued, loaded or without an icon).
+    #[cfg(test)]
+    pub fn asked(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = self.lock().slots.keys().cloned().collect();
+        hosts.sort();
+        hosts
     }
 
     /// Takes in what the background thread loaded (call once a frame, before drawing).
@@ -343,7 +377,9 @@ mod winhttp {
     use std::ptr::{null, null_mut};
     use std::time::{Duration, Instant};
 
-    use glassbox_core::favicon::{FETCH_TIMEOUT, MAX_ICON_BYTES, MAX_REDIRECTS, redirect_target};
+    use glassbox_core::favicon::{
+        FETCH_TIMEOUT, MAX_ICON_BYTES, MAX_REDIRECTS, public_addresses, redirect_target,
+    };
     use windows_sys::Win32::Networking::WinHttp::{
         INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
@@ -438,11 +474,33 @@ mod winhttp {
         (ok != 0).then(|| String::from_utf16_lossy(&buf[..chars]))
     }
 
+    /// Where `host` leads: `Some(true)` when it resolves, and only to public addresses
+    /// ([`public_addresses`]); `Some(false)` when any of its addresses is loopback, private,
+    /// link-local and so on; `None` when it does not resolve.
+    fn resolves_public(host: &str) -> Option<bool> {
+        use std::net::ToSocketAddrs;
+        let addrs = (host, 443).to_socket_addrs().ok()?;
+        Some(public_addresses(addrs.map(|a| a.ip())))
+    }
+
     /// One `GET https://<host><path>`, all of it before `deadline`: resolving, connecting and
     /// sending share what is left, each with a third of it; waiting for and reading the answer
     /// get what is left after that.
+    ///
+    /// The host is resolved first and refused when any of its addresses is not public, so a
+    /// public-looking name (or a redirect to one) that points into the local network is never
+    /// contacted. WinHTTP resolves the name again to connect: a DNS answer that changes in
+    /// between (DNS rebinding) is not caught.
     fn get(host: &str, path: &str, deadline: Instant) -> Answer {
         use Answer::Done;
+        match resolves_public(host) {
+            Some(true) => {}
+            Some(false) => {
+                log::debug!("site icons: {host} resolves to a local address; not asked");
+                return Done(Fetched::NoIcon);
+            }
+            None => return Done(Fetched::Unreachable),
+        }
         let Some(ms) = left_ms(deadline) else {
             return Done(Fetched::Unreachable);
         };
@@ -653,6 +711,10 @@ mod tests {
         settle(&icons, &ctx);
         assert_eq!(f.calls.load(Ordering::SeqCst), 5);
         assert!(icons.texture("docs.rs").is_some(), "loaded");
+        // `loaded` shows what is there and asks for nothing.
+        assert_eq!(icons.loaded("docs.rs"), icons.texture("docs.rs"));
+        assert_eq!(icons.loaded("never-opened.org"), None);
+        assert!(!icons.asked().contains(&"never-opened.org".to_owned()));
         for host in ["plain.org", "html.org", "big.org", "down.org"] {
             assert_eq!(icons.texture(host), None, "{host}: letter badge");
         }

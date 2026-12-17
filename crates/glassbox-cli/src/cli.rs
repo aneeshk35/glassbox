@@ -254,14 +254,24 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Uninstall(a) => {
+            let full = !(a.desktop || a.code || a.codex);
+            // A full uninstall also disconnects DeepSeek Harness and Codewhale when GlassBox
+            // connected them (only GlassBox's own files and entries), so nothing is left calling
+            // a `glassbox-hook` the uninstall scripts then delete.
+            let agents = if full {
+                crate::deepseek::uninstall_connected(a.dry_run)
+            } else {
+                Ok(())
+            };
             install::uninstall(&UninstallOptions {
                 targets: Targets::from_flags(a.desktop, a.code, a.codex, true),
                 dry_run: a.dry_run,
             })?;
             // A full uninstall also takes back what the app registered for its notifications.
-            if !(a.desktop || a.code || a.codex) {
+            if full {
                 install::remove_notifications(a.dry_run);
             }
+            agents?;
             Ok(0)
         }
         Command::Wrap(a) => {

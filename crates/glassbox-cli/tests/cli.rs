@@ -75,6 +75,16 @@ impl Sandbox {
         self.root.join(".codex")
     }
 
+    /// DeepSeek Harness's home in the sandbox.
+    fn dsh_home(&self) -> PathBuf {
+        self.root.join(".dsh")
+    }
+
+    /// Codewhale's config file in the sandbox.
+    fn codewhale_config(&self) -> PathBuf {
+        self.root.join(".codewhale").join("config.toml")
+    }
+
     fn codex_skill(&self) -> PathBuf {
         self.root
             .join(".agents")
@@ -100,6 +110,9 @@ impl Sandbox {
             // follow `USERPROFILE`).
             .env("CODEX_HOME", self.codex_home())
             .env("GLASSBOX_AGENTS_DIR", self.root.join(".agents"))
+            // Nor the real `~/.dsh` or `~/.codewhale`.
+            .env("DSH_HOME", self.dsh_home())
+            .env("GLASSBOX_CODEWHALE_CONFIG", self.codewhale_config())
             .env("GLASSBOX_AUTOLAUNCH", "0");
         c
     }
@@ -382,8 +395,10 @@ fn doctor_accepts_claude_code_plugin() {
         "{out}"
     );
     assert!(!out.contains("not connected to any Claude app"), "{out}");
+    // (The DeepSeek Harness section's `glassbox install --dsh` is another agent's setup.)
     assert!(
-        !out.contains("glassbox install"),
+        !out.lines()
+            .any(|l| l.contains("glassbox install") && !l.contains("glassbox install --dsh")),
         "never advise the duplicating route: {out}"
     );
     // The plugin runs glassbox-hook / glassbox-mcp from PATH; the sandbox PATH has neither.
@@ -974,4 +989,50 @@ fn uninstall_takes_back_the_notification_registration_only_when_made() {
     // An uninstall of one agent leaves it.
     let out = sb.run_ok(&["uninstall", "--code", "--dry-run"]);
     assert!(!out.contains("AppUserModelId"), "{out}");
+}
+
+/// A plain `glassbox uninstall` (what the uninstall scripts run) also disconnects DeepSeek
+/// Harness and Codewhale when GlassBox connected them, removing only GlassBox's own files and
+/// hook entries; with neither connected it does not mention them.
+#[test]
+fn a_full_uninstall_disconnects_deepseeks_agents() {
+    let sb = Sandbox::new();
+    let out = sb.run_ok(&["uninstall", "--dry-run"]);
+    assert!(!out.contains("DeepSeek Harness"), "{out}");
+    assert!(!out.contains("Codewhale"), "{out}");
+
+    let config = sb.codewhale_config();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let theirs = "# my hooks\n[[hooks.hooks]]\nname = \"lint\"\nevent = \"tool_call_after\"\ncommand = \"lint.sh\"\n";
+    fs::write(&config, theirs).unwrap();
+    let bin = sb.bin_arg();
+    sb.run_ok(&["install", "--dsh", "--codewhale", "--bin-dir", &bin]);
+    let dsh_dir = sb.dsh_home().join("glassbox");
+    assert!(dsh_dir.join("hooks.json").is_file());
+    assert!(dsh_dir.join("glassbox.patch.yml").is_file());
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("--client codewhale")
+    );
+
+    // A dry run names them and changes nothing.
+    let out = sb.run_ok(&["uninstall", "--dry-run"]);
+    assert!(out.contains("DeepSeek Harness"), "{out}");
+    assert!(out.contains("Codewhale"), "{out}");
+    assert!(dsh_dir.join("hooks.json").is_file());
+
+    let out = sb.run_ok(&["uninstall"]);
+    assert!(out.contains("DeepSeek Harness"), "{out}");
+    assert!(!dsh_dir.exists(), "GlassBox's dsh folder removed");
+    let left = fs::read_to_string(&config).unwrap();
+    assert!(!left.contains("glassbox"), "{left}");
+    assert!(
+        left.contains("lint.sh"),
+        "the user's own hook stays: {left}"
+    );
+
+    // Uninstalling again finds nothing to do.
+    let out = sb.run_ok(&["uninstall"]);
+    assert!(!out.contains("DeepSeek Harness"), "{out}");
 }

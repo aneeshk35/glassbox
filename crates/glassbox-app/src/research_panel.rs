@@ -71,9 +71,20 @@ impl ResearchPrefs {
         }
     }
 
-    /// The icon of `site` (a [`sites::site`]), once loaded; asks for it otherwise.
+    /// The icon of `site` (a [`sites::site`]), once loaded; asks for it otherwise. Only for a
+    /// site the agent opened (read or visited): see [`Self::opened_icon`].
     pub fn icon(&self, site: &str) -> Option<egui::TextureId> {
         self.icons.as_ref()?.texture(sites::site_host(site))
+    }
+
+    /// The icon of `site`: asked for only when the agent `opened` one of its pages; a site it
+    /// only saw in search results shows the icon only if it is already loaded (because another
+    /// of its pages was opened), so turning icons on never contacts a site the agent did not.
+    pub fn opened_icon(&self, site: &str, opened: bool) -> Option<egui::TextureId> {
+        if opened {
+            return self.icon(site);
+        }
+        self.icons.as_ref()?.loaded(sites::site_host(site))
     }
 }
 
@@ -1688,7 +1699,7 @@ impl ResearchView {
                         } else {
                             row.max.x - dx - 8.0
                         };
-                        let icon = prefs.icon(&s.domain);
+                        let icon = prefs.opened_icon(&s.domain, s.reads > 0);
                         if let Some(pill) = site_pill(&p, &s.domain, theme::small(), room) {
                             paint_site_pill(&p, pos2(dx, cy), &s.domain, pill, icon, *theme::TEXT);
                         } else {
@@ -2074,7 +2085,9 @@ fn link_row(
     }
     let x = row.min.x + 8.0;
     let room = (right - x).max(0.0);
-    let icon = (!site.is_empty()).then(|| env.prefs.icon(&site)).flatten();
+    let icon = (!site.is_empty())
+        .then(|| env.prefs.opened_icon(&site, opened))
+        .flatten();
     let title_room = match site_pill(p, &site, theme::caption(), room * 0.45) {
         Some(pill) => {
             let w = pill.width;
@@ -2734,6 +2747,20 @@ mod tests {
         live: bool,
         reduce_motion: bool,
     ) -> Option<(Instant, Class)> {
+        let prefs = ResearchPrefs::default();
+        draw_with(v, ctx, (w, now, clock_ms), live, reduce_motion, &prefs)
+    }
+
+    /// [`draw_as`] with `prefs`; `at` is the width, the instant and the clock.
+    fn draw_with(
+        v: &mut ResearchView,
+        ctx: &egui::Context,
+        at: (f32, Instant, u64),
+        live: bool,
+        reduce_motion: bool,
+        prefs: &ResearchPrefs,
+    ) -> Option<(Instant, Class)> {
+        let (w, now, clock_ms) = at;
         let mut clock = motion::AnimClock::new(now, clock_ms);
         let mut actions = Vec::new();
         let input = egui::RawInput {
@@ -2753,18 +2780,50 @@ mod tests {
                 actions: &mut actions,
             };
             let rect = ui.max_rect();
-            v.ui(
-                ui,
-                rect,
-                Rect::NOTHING,
-                clock_ms,
-                live,
-                &ResearchPrefs::default(),
-                &mut fx,
-            );
+            v.ui(ui, rect, Rect::NOTHING, clock_ms, live, prefs, &mut fx);
         });
         out.textures_delta.clear();
         clock.pending()
+    }
+
+    /// With site icons on, only sites the agent opened are asked for: a search result it only
+    /// listed is never contacted, in the trail or in the sources list.
+    #[test]
+    fn icons_are_asked_only_for_sites_the_agent_opened() {
+        struct NoFetch;
+        impl crate::favicons::Fetch for NoFetch {
+            fn fetch(&self, _host: &str) -> crate::favicons::Fetched {
+                crate::favicons::Fetched::NoIcon
+            }
+        }
+        let mut f = Feed::new();
+        f.search(
+            S,
+            "s1",
+            "egui",
+            &["https://docs.rs/egui", "https://crates.io/crates/egui"],
+            true,
+        );
+        f.fetch("f1", "https://docs.rs/egui", 200);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let icons = Favicons::new(std::path::PathBuf::new(), Some(Arc::new(NoFetch)));
+        icons.begin_frame(&ctx, true);
+        let prefs = ResearchPrefs {
+            friendly_errors: true,
+            icons: Some(icons.clone()),
+        };
+        let mut v = ResearchView::default();
+        let now = Instant::now();
+        v.refresh(&f.m, None, None, None, now);
+        for sources in [false, true] {
+            v.sources = sources;
+            draw_with(&mut v, &ctx, (600.0, now, f.ts + 500), true, true, &prefs);
+        }
+        assert_eq!(icons.asked(), ["docs.rs"]);
+        // The search result's site is drawn (its pill is there), just without an icon request.
+        let t = glassbox_core::research::trail(&f.m, &SessionKey::new(S));
+        assert_eq!(t.sources.len(), 2, "both sites listed");
     }
 
     #[test]

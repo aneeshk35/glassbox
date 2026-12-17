@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Removes GlassBox for the current user on macOS or Linux.
 #
-# Runs `glassbox uninstall` (removes GlassBox's entries from Claude Desktop and Claude Code and
-# unwraps wrapped MCP servers; backups of edited files are kept), then deletes the binaries,
-# symlinks, GlassBox.app (macOS) and the desktop entry (Linux).
+# Runs `glassbox uninstall` (removes everything GlassBox added to the agents' configuration:
+# Claude Desktop and Claude Code, unwrapping wrapped MCP servers, Codex, and DeepSeek Harness and
+# Codewhale when it connected them; backups of edited files are kept), then deletes the
+# binaries, symlinks, GlassBox.app (macOS) and the desktop entry (Linux).
 #
 # Usage: uninstall.sh [--keep-config] [--remove-data] [--bin-dir DIR] [--app-dir DIR]
 set -euo pipefail
@@ -23,7 +24,7 @@ while [[ $# -gt 0 ]]; do
     --remove-data) REMOVE_DATA=1 ;;
     --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir needs a value"; BIN_DIR="$2"; shift ;;
     --app-dir) [[ $# -ge 2 ]] || die "--app-dir needs a value"; APP_DIR="$2"; shift ;;
-    -h|--help) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
@@ -41,10 +42,10 @@ done
 # --- 1. Claude configuration ---------------------------------------------------------------------
 if [[ "$KEEP_CONFIG" == 0 ]]; then
   if [[ -n "$GLASSBOX" ]]; then
-    step "Removing GlassBox from Claude Desktop and Claude Code (glassbox uninstall)"
+    step "Removing GlassBox from the agents (glassbox uninstall)"
     "$GLASSBOX" uninstall || echo "warning: glassbox uninstall reported a problem; continuing" >&2
   else
-    echo "warning: glassbox binary not found; skipping the Claude configuration cleanup" >&2
+    echo "warning: glassbox binary not found; skipping the agents' configuration cleanup" >&2
   fi
 fi
 

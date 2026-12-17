@@ -71,6 +71,7 @@ use crate::args::{Args, USAGE};
 use crate::settings::QualitySetting;
 
 fn main() -> ExitCode {
+    forget_agent_secrets();
     let args = Args::parse(std::env::args().skip(1));
     if args.version {
         println!("glassbox-app {}", env!("CARGO_PKG_VERSION"));
@@ -157,6 +158,31 @@ fn main() -> ExitCode {
             eprintln!("glassbox-app: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// When this app was started from inside an agent
+/// ([`glassbox_core::launch::inside_agent`]), removes the agent's variables and credentials
+/// from its environment ([`glassbox_core::launch::is_agent_secret`]), before anything else runs.
+///
+/// Every program the app starts (Jump to chat's VS Code or Codex through `ShellExecuteW`,
+/// `open` or `xdg-open`, a browser for a link) inherits the app's environment; `ShellExecuteW`
+/// and the browser opener take none of their own. The hook, the MCP server and the CLI run
+/// from an agent's shell already start the app without the agent's variables, so this only
+/// matters for an app started by hand from an agent's shell (or by an older hook), which may
+/// carry `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDECODE` or API keys. An app the user
+/// starts (Explorer, a desktop entry, autostart, `glassbox launch` in their own terminal) keeps
+/// its environment as it is: there `GITHUB_TOKEN`, `OPENAI_API_KEY` and the like are the
+/// user's own, and the VS Code it starts needs them.
+#[allow(unsafe_code)]
+fn forget_agent_secrets() {
+    if !glassbox_core::launch::inside_agent() {
+        return;
+    }
+    for name in glassbox_core::launch::own_agent_secret_vars() {
+        // SAFETY: called first thing in `main`, before this process starts any thread of its
+        // own or calls into code that could read the environment concurrently.
+        unsafe { std::env::remove_var(name) };
     }
 }
 
