@@ -37,6 +37,7 @@ not exact positions.)
 - [Quick start](#quick-start)
 - [Replaying a recorded session](#replaying-a-recorded-session)
 - [Using with Claude Code](#using-with-claude-code)
+- [Watching a chat: /glassbox on](#watching-a-chat-glassbox-on)
 - [Using with Claude Desktop](#using-with-claude-desktop)
 - [Wrapping other MCP servers](#wrapping-other-mcp-servers)
 - [Hotkeys](#hotkeys)
@@ -228,7 +229,10 @@ connecting Claude Code, because the installers run `glassbox install`, which add
   is on your `PATH`.
 
 Use the plugin **or** `glassbox install --code`, not both, or every event is forwarded twice
-(`glassbox uninstall --code` removes the latter).
+(`glassbox uninstall --code` removes the latter). The plugin also ships the `glassbox` skill;
+Claude Code names plugin skills after their plugin, so with the plugin the command is
+`/glassbox:glassbox on` instead of `/glassbox on` (see
+[Watching a chat](#watching-a-chat-glassbox-on)).
 
 ## Quick start
 
@@ -238,7 +242,9 @@ glassbox demo
 
 starts the app (if it is not running) and plays a scripted session: a Claude Code session with an
 Explore subagent writes a landing page, edits it and runs its tests while a small city rises in
-the 3D viewport. Options: `--scenario all|code|city|agents`, `--speed 2`, `--preview` (also opens
+the 3D viewport, then three more chats turned on with `/glassbox on` work side by side (one
+waits on a permission prompt, one searches the web). Options:
+`--scenario all|code|city|agents|chats`, `--speed 2`, `--preview` (also opens
 the landing page in the live preview), `--no-launch`, `--print` (write the events to stdout as
 NDJSON instead of sending them; no app needed).
 
@@ -262,7 +268,10 @@ glassbox replay session.jsonl --dry-run     # count the events by kind; sends no
 
 Prompts you typed become `UserPromptSubmit`, tool calls `PreToolUse` and `PostToolUse` (or
 `PostToolUseFailure`), Claude's text `MessageDisplay`, and the end of each turn `Stop`.
-Subagent (sidechain) lines keep their subagent; Claude Code's own meta, reminder and
+Subagent (sidechain) lines keep their subagent, and the subagents' own transcripts, which
+Claude Code keeps next to the session's in `<session>/subagents/agent-<id>.jsonl`, are merged in
+by time (at most 32 of them, the most recently changed), so a subagent's calls appear where they
+happened, under its type; Claude Code's own meta, reminder and
 notification lines are skipped, as are lines it cannot read, without stopping the replay. Pauses
 follow the real timestamps, capped at `--max-gap` seconds (default 2) and divided by `--speed`
 (0.1 to 50; values outside are clamped, and the command says so). Events with no pause between
@@ -280,7 +289,7 @@ still waiting for their result), and it is only read; nothing in it leaves your 
 
 ## Using with Claude Code
 
-`glassbox install --code` does two things:
+`glassbox install --code` does three things:
 
 1. **Hooks.** It adds a GlassBox hook to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`)
    for `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
@@ -296,8 +305,65 @@ still waiting for their result), and it is only read; nothing in it leaves your 
    `claude mcp add --scope user glassbox -- <path to glassbox-mcp>` so Claude Code can also call
    `scene_apply` and friends; otherwise it prints that command for you. GlassBox never edits
    `~/.claude.json` directly.
+3. **The `/glassbox` command.** It writes the `glassbox` skill to
+   `~/.claude/skills/glassbox/SKILL.md` (or `$CLAUDE_CONFIG_DIR/skills/...`); see
+   [Watching a chat](#watching-a-chat-glassbox-on). The file is marked as GlassBox's; if a skill
+   of your own named `glassbox` is already there, it is left alone and `glassbox doctor` says so.
+   An older GlassBox version of the file is backed up before it is replaced, and
+   `glassbox uninstall --code` removes only GlassBox's own file.
 
-Hooks apply to sessions started after installing. Use `--no-hooks` to register only the tools.
+Hooks apply to sessions started after installing. Use `--no-hooks` to register only the tools
+(that also skips the `/glassbox` command, which needs the hooks).
+
+## Watching a chat: /glassbox on
+
+The hooks see every Claude Code session, but you choose which chats GlassBox shows. In any Claude
+Code chat (the terminal or the desktop app's Code tab), type:
+
+```text
+/glassbox on
+```
+
+GlassBox opens (if it is not running yet) and shows that chat. Claude answers with one line
+("GlassBox is now showing this chat.") and does nothing else: the command is handled outside the
+conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the chat; a bare
+`/glassbox` means on. With the Claude Code plugin the command is `/glassbox:glassbox on`.
+
+- **Starting the app.** When `glassbox-hook` sees `/glassbox on` and the app is not running, it
+  starts the `glassbox-app` installed next to it, waits up to 3 seconds for it, then sends the
+  event. It never starts the app for any other event or for `off`; for every other event the
+  hook does one string comparison more than before. Set `GLASSBOX_HOOK_NO_LAUNCH=1` in the
+  environment Claude Code runs hooks with to turn this off.
+- **From a terminal.** `glassbox chat on` shows the most recent Claude Code chat the app has seen,
+  and `glassbox chat on --session <id>` a specific one; `glassbox chat off [--session <id>]` stops
+  showing it. `chat on` starts the app if needed (`--no-launch` to fail instead). An app older
+  than this CLI ignores the request.
+- **What is always shown.** Only Claude Code hook sessions wait for `/glassbox on`. GlassBox's
+  own MCP tools (Claude Desktop), wrapped MCP servers, the usage meter, `glassbox demo` and
+  `glassbox replay` are shown as before. The **chats** setting switches between *Only chats
+  turned on with /glassbox on* (the default) and *Every Claude Code chat* (the 0.1 behavior).
+- **Remembered.** Chats you turned on stay on across app restarts: the app keeps up to 50 of
+  them in `watched-chats.json` in its data folder and forgets a chat after 14 days without
+  activity. When a chat is turned on, its history so far is read from its transcript (subagents
+  included, the last 1,500 events or so), so it does not start empty; its title comes from the
+  title the desktop app gave the chat, else its first prompt, else its folder name.
+
+The skill file looks like this (YAML front matter, then the text Claude reads when you type the
+command):
+
+```markdown
+---
+name: glassbox
+description: Show this chat in the GlassBox app, ...
+argument-hint: "on | off"
+disable-model-invocation: true
+---
+glassbox-chat: $ARGUMENTS session=${CLAUDE_SESSION_ID}
+...
+```
+
+`disable-model-invocation` keeps Claude from running it on its own; only you start it. It runs no
+shell commands.
 
 ## Using with Claude Desktop
 
@@ -568,7 +634,8 @@ runs them in CI and publishes a GitHub release.
 ```
 crates/
   glassbox-core/       wire protocol, local IPC, event model, normaliser, scene schema,
-                       MCP tool schemas, bounded model, layout engine, highlighter, paths
+                       MCP tool schemas, bounded model, layout engine, highlighter, paths,
+                       transcript converter, /glassbox command and watched chats
   glassbox-viewport/   wgpu 3D renderer (instanced meshes, selection outline, lighting tiers)
   glassbox-app/        the eframe window, panels, HUD, hotkeys, preview server, OTLP receiver
   glassbox-hook/       Claude Code hook (tiny, never blocks)
