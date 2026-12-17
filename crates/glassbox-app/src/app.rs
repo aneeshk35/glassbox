@@ -16,8 +16,8 @@ use egui::{
 };
 use glassbox_core::event::{Level, Origin, SessionKey};
 use glassbox_core::ipc::{IpcServer, ServerStats};
-use glassbox_core::layout::{self, LayoutInput, Orientation, PanelId};
-use glassbox_core::loopwatch::{ProblemIndex, Thresholds};
+use glassbox_core::layout::PanelId;
+use glassbox_core::loopwatch::Thresholds;
 use glassbox_core::model::{
     DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind,
 };
@@ -25,27 +25,24 @@ use glassbox_core::normalize::truncate_chars;
 use glassbox_viewport::Viewport;
 
 use crate::actions::UiAction;
-use crate::activity::ActivityView;
 use crate::attention::{self, Ladder};
-use crate::code_panel::CodeView;
 use crate::glance::{self, Glance, TitleTracker};
 use crate::header::{HeaderInfo, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::hud::{self, HudOut, Tier};
 use crate::ingest::{Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
-use crate::inspector::{DockMode, Inspector};
 use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
 use crate::onboarding::{self, OnboardingInputs};
 use crate::otel::OtelReceiver;
-use crate::panels::{self, Timeline};
 use crate::preview::{PreviewServer, guess_entry};
 use crate::settings::{QualitySetting, ReduceMotionSetting, Settings};
 use crate::settings_ui::{
     SettingsAction, SettingsCx, SettingsSection, SettingsUiState, UsageReceiver,
 };
-use crate::status::{StatusBar, StatusCx};
+use crate::status::StatusCx;
+use crate::theme;
 use crate::toasts::{NoticeAction, Toasts};
-use crate::{scene_panel, theme};
+use crate::view::{SceneCx, ViewCx, ViewId, ViewState, view_ui};
 
 /// The live dot turns idle after this long without events.
 pub const LIVE_WINDOW: Duration = Duration::from_secs(5);
@@ -78,10 +75,6 @@ pub const DEFAULT_INNER_SIZE: Vec2 = vec2(1280.0, 760.0);
 pub const MIN_INNER_SIZE: Vec2 = vec2(120.0, 64.0);
 /// The smallest size the window gets back when it leaves HUD mode.
 const RESTORE_MIN_SIZE: Vec2 = vec2(360.0, 260.0);
-/// Width of the draggable seam left of the docked inspector.
-const SEAM_W: f32 = 6.0;
-/// Height of the grip line painted on the hovered inspector seam.
-const SEAM_GRIP_H: f32 = 48.0;
 /// A HUD drag ends when the window has not moved for this long (where the button's release
 /// cannot be read: the OS move loop may swallow it).
 const DRAG_SETTLE: Duration = Duration::from_millis(150);
@@ -242,39 +235,19 @@ pub struct GlassBoxApp {
     otel: Option<OtelReceiver>,
     /// Why the usage receiver could not start.
     otel_error: Option<String>,
-    session_filter: Option<SessionKey>,
-    code: CodeView,
-    activity: ActivityView,
-    tabs: crate::chrome::Tabs,
-    files_selected: Option<String>,
-    timeline: Timeline,
-    replay_cache: Option<(u64, Model)>,
+    /// The main window's view: its panels and all they remember.
+    main: ViewState,
     stats: FrameStats,
     toasts: Toasts,
-    status: StatusBar,
     settings_ui: SettingsUiState,
-    /// The selected tool call id.
-    selected: Option<String>,
-    /// The inspector of the selected call.
-    inspector: Inspector,
-    /// The selection the inspector last showed in place of the feed (a new one brings the feed's
-    /// slot forward).
-    drilled: Option<String>,
-    /// A panel to bring forward in its slot on the next layout.
-    focus_panel: Option<PanelId>,
     clock: AnimClock,
     os_motion: OsMotionPref,
     /// Reduce Motion as last applied to egui's style.
     reduce_applied: Option<bool>,
     /// UI zoom as last handed to egui.
     zoom_applied: f32,
-    prev_orientation: Option<Orientation>,
     last_event_at: Option<Instant>,
     last_frame_at: Option<Instant>,
-    /// What Claude is doing now (live, not the replay), as of the last frame.
-    glance: Glance,
-    /// Problems and loops of the live model (recomputed only when it changes).
-    problems: ProblemIndex,
     /// The loop last alerted about, and loops the user dismissed.
     loop_alerted: Option<u64>,
     dismissed_loops: HashSet<u64>,
@@ -287,9 +260,6 @@ pub struct GlassBoxApp {
     glow: Option<(Color32, f32)>,
     /// Mouse passthrough (HUD click-through) as last sent to the window.
     passthrough: bool,
-    /// The tier shown last frame, and the crossfade's direction (flipped on every tier change).
-    tier: Option<Tier>,
-    tier_flip: bool,
     /// HUD mode as last applied to the window (decorations, level, size).
     hud_applied: bool,
     /// Where the window was before HUD mode.
@@ -422,7 +392,7 @@ impl GlassBoxApp {
             model: Model::new(DEFAULT_CAPACITY),
             ingest,
             ipc,
-            code: CodeView::new(opts.settings.follow_newest_file),
+            main: ViewState::new(ViewId::MAIN, opts.settings.follow_newest_file),
             settings: opts.settings,
             settings_path: opts.settings_path,
             settings_dirty: None,
@@ -442,29 +412,15 @@ impl GlassBoxApp {
             last_preview_gen: 0,
             otel: None,
             otel_error: None,
-            session_filter: None,
-            activity: ActivityView::default(),
-            tabs: crate::chrome::Tabs::default(),
-            files_selected: None,
-            timeline: Timeline::default(),
-            replay_cache: None,
             stats: FrameStats::new(),
             toasts,
-            status: StatusBar::default(),
             settings_ui: SettingsUiState::default(),
-            selected: None,
-            inspector: Inspector::default(),
-            drilled: None,
-            focus_panel: None,
             clock: AnimClock::new(Instant::now(), glassbox_core::now_ms()),
             os_motion: OsMotionPref::default(),
             reduce_applied: None,
             zoom_applied: ui_scale,
-            prev_orientation: None,
             last_event_at: None,
             last_frame_at: None,
-            glance: glance::build(&Model::new(1), None, 0),
-            problems: ProblemIndex::new(),
             loop_alerted: None,
             dismissed_loops: HashSet::new(),
             title: TitleTracker::default(),
@@ -472,8 +428,6 @@ impl GlassBoxApp {
             ladder: Ladder::default(),
             glow: None,
             passthrough: false,
-            tier: None,
-            tier_flip: false,
             hud_applied: false,
             restore_geom: None,
             hud_geom_sent: None,
@@ -544,6 +498,7 @@ impl GlassBoxApp {
         // The HUD and the tiny tiers have no toasts: they mark the newest warning instead.
         let no_toasts = self.hud
             || self
+                .main
                 .tier
                 .is_some_and(|t| matches!(t, Tier::Micro | Tier::Ticker));
         if no_toasts && matches!(level, Level::Warning | Level::Error) {
@@ -651,7 +606,8 @@ impl GlassBoxApp {
 
     /// The state the HUD shows: the replay's while replaying, else the live one.
     fn hud_kind(&self) -> RunKind {
-        self.replay_kind.unwrap_or_else(|| self.glance.shown_kind())
+        self.replay_kind
+            .unwrap_or_else(|| self.main.glance.shown_kind())
     }
 
     /// The HUD window's size now: the capsule or the card, or room for an open dialog.
@@ -842,8 +798,8 @@ impl GlassBoxApp {
             self.hud_alpha = u8::MAX;
             return;
         }
-        let kind = self.glance.shown_kind();
-        let since_done = now_ms.saturating_sub(self.glance.view.since_ms);
+        let kind = self.main.glance.shown_kind();
+        let since_done = now_ms.saturating_sub(self.main.glance.view.since_ms);
         // A dialog asks something: it must be readable.
         let hovered = hovered || self.dialog_open();
         let o = hud::hud_opacity(kind, since_done, hovered, self.settings.hud_opacity);
@@ -911,17 +867,10 @@ impl GlassBoxApp {
 
     fn reset(&mut self) {
         self.model.clear();
-        self.replay_cache = None;
-        self.timeline.go_live();
-        self.code.reset();
-        self.activity.reset();
-        self.tabs.reset();
-        self.files_selected = None;
-        self.selected = None;
-        self.inspector.reset();
-        self.focus_panel = None;
+        for view in self.views_mut() {
+            view.reset();
+        }
         self.last_preview_gen = 0;
-        self.session_filter = None;
         if let Some(vp) = &mut self.viewport {
             vp.reset_camera();
         }
@@ -946,17 +895,17 @@ impl GlassBoxApp {
         let undo = match self.undo.take() {
             Some(mut u) => {
                 replay_onto(&mut u.model, self.model.events());
-                u.session_filter = self.session_filter.take().or(u.session_filter);
-                u.selected = self.selected.take().or(u.selected);
-                u.files_selected = self.files_selected.take().or(u.files_selected);
+                u.session_filter = self.main.session.take().or(u.session_filter);
+                u.selected = self.main.selected.take().or(u.selected);
+                u.files_selected = self.main.files_selected.take().or(u.files_selected);
                 u.at = now;
                 u
             }
             None => ClearUndo {
                 model: Box::new(self.model.clone()),
-                session_filter: self.session_filter.clone(),
-                selected: self.selected.clone(),
-                files_selected: self.files_selected.clone(),
+                session_filter: self.main.session.clone(),
+                selected: self.main.selected.clone(),
+                files_selected: self.main.files_selected.clone(),
                 at: now,
             },
         };
@@ -992,16 +941,17 @@ impl GlassBoxApp {
         let mut model = undo.model;
         replay_onto(&mut model, self.model.events());
         self.model = *model;
-        self.replay_cache = None;
-        self.session_filter = self.session_filter.take().or(undo.session_filter);
-        self.selected = self.selected.take().or(undo.selected);
-        self.files_selected = self.files_selected.take().or(undo.files_selected);
-        if let Some(p) = &self.files_selected {
-            self.code.focus(p);
+        let main = &mut self.main;
+        main.replay_cache = None;
+        main.session = main.session.take().or(undo.session_filter);
+        main.selected = main.selected.take().or(undo.selected);
+        main.files_selected = main.files_selected.take().or(undo.files_selected);
+        if let Some(p) = &main.files_selected {
+            main.code.focus(p);
         }
-        self.code.mark_seen(self.model.last_seq());
+        main.code.mark_seen(self.model.last_seq());
         for key in &self.dismissed_loops {
-            self.activity.dismiss_loop(*key);
+            main.activity.dismiss_loop(*key);
         }
     }
 
@@ -1067,7 +1017,7 @@ impl GlassBoxApp {
 
     /// Warns once per detected doom loop (unless the user dismissed it).
     fn alert_loops(&mut self) {
-        let Some(alert) = self.problems.active_loop() else {
+        let Some(alert) = self.main.problems.active_loop() else {
             self.loop_alerted = None;
             return;
         };
@@ -1090,13 +1040,11 @@ impl GlassBoxApp {
     fn update_live_state(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         let now = self.clock.now();
         let (_, now_ms) = self.now();
-        self.problems.update(
-            &self.model,
-            self.session_filter.as_ref(),
-            &Thresholds::default(),
-        );
+        let main = &mut self.main;
+        main.problems
+            .update(&self.model, main.session.as_ref(), &Thresholds::default());
         self.alert_loops();
-        self.glance = glance::build(&self.model, self.session_filter.as_ref(), now_ms);
+        self.main.glance = glance::build(&self.model, self.main.session.as_ref(), now_ms);
         // A time already past changes nothing (asking for it would wake every frame).
         if let Some(at) = self.glance_changes_at().filter(|&at| at > now_ms) {
             // Nothing ticks until then: wake once, so the title, badge and pill follow.
@@ -1104,15 +1052,15 @@ impl GlassBoxApp {
             self.clock
                 .want(now + Duration::from_millis(left), Class::Afterglow);
         }
-        if let Some(title) = self.title.update(&self.glance) {
+        if let Some(title) = self.title.update(&self.main.glance) {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
-        self.icon.update(ctx, frame, self.glance.shown_kind());
+        self.icon.update(ctx, frame, self.main.glance.shown_kind());
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.ladder.reduce_motion = self.reduce_motion(now);
         let out = self
             .ladder
-            .step(&self.glance, now_ms, focused, &self.settings);
+            .step(&self.main.glance, now_ms, focused, &self.settings);
         self.apply_ladder(ctx, &out, now, now_ms);
         self.glow = out.glow;
     }
@@ -1120,10 +1068,11 @@ impl GlassBoxApp {
     /// When (Unix ms) the glance changes on its own with no event and no timer: a done or error
     /// state fades to idle, and a settling implicit turn reads as done.
     fn glance_changes_at(&self) -> Option<u64> {
-        let v = &self.glance.view;
+        let g = &self.main.glance;
+        let v = &g.view;
         match v.kind {
             RunKind::Done | RunKind::Error => Some(v.since_ms.saturating_add(DONE_FADES_AFTER_MS)),
-            RunKind::Working if self.glance.settling => self
+            RunKind::Working if g.settling => self
                 .model
                 .sessions()
                 .get(&v.session)
@@ -1153,28 +1102,30 @@ impl GlassBoxApp {
         }
     }
 
-    /// Scrolls the feed to a tool call and selects it.
-    fn jump_to_tool(&mut self, id: String) {
-        // The row flashes once the feed draws it, so bring the feed on screen.
-        self.activity.jump_to(&id);
-        self.selected = Some(id);
-        self.focus_panel = Some(PanelId::Activity);
+    /// The views of every window (only the main window's, for now).
+    fn views_mut(&mut self) -> impl Iterator<Item = &mut ViewState> {
+        std::iter::once(&mut self.main)
     }
 
-    /// The pill was clicked: acknowledges a wait, or jumps to the running tool.
-    fn pill_clicked(&mut self) {
-        match self.glance.view.kind {
+    /// A view and the live model it shows (`None`: the view is gone).
+    fn view_and_model(&mut self, id: ViewId) -> Option<(&mut ViewState, &Model)> {
+        (id == self.main.id).then_some((&mut self.main, &self.model))
+    }
+
+    /// The pill of `view` was clicked: acknowledges a wait, or jumps to the running tool.
+    fn pill_clicked(&mut self, view: ViewId) {
+        let Some((v, _)) = self.view_and_model(view) else {
+            return;
+        };
+        match v.glance.view.kind {
             RunKind::NeedsYou => self.ladder.ack(),
             RunKind::Working => {
-                if let Some(id) = self.glance.running_tool.clone() {
-                    self.jump_to_tool(id);
+                if let Some(id) = v.glance.running_tool.clone() {
+                    v.jump_to_tool(id);
                 }
                 // Only a tier with panels has one to show.
-                if self
-                    .tier
-                    .is_none_or(|t| matches!(t, Tier::Full | Tier::Strip))
-                {
-                    self.focus_panel = Some(PanelId::Activity);
+                if v.tier.is_none_or(|t| matches!(t, Tier::Full | Tier::Strip)) {
+                    v.focus_panel = Some(PanelId::Activity);
                 }
             }
             _ => {}
@@ -1288,7 +1239,7 @@ impl GlassBoxApp {
     }
 
     fn selected_or_active_cwd(&self) -> Option<String> {
-        session_cwd(&self.model, self.session_filter.as_ref())
+        session_cwd(&self.model, self.main.session.as_ref())
     }
 
     fn focus_window(ctx: &egui::Context) {
@@ -1310,7 +1261,13 @@ impl GlassBoxApp {
         }
     }
 
-    fn apply_ui_action(&mut self, ctx: &egui::Context, action: UiAction) {
+    /// Applies an action asked for by `view` (or by the chrome of its window): to that view
+    /// where it concerns what the view shows (see [`UiAction::is_view_scoped`]), else to the app.
+    fn apply_ui_action(&mut self, ctx: &egui::Context, view: ViewId, action: UiAction) {
+        if action.is_view_scoped() {
+            self.apply_view_action(view, action);
+            return;
+        }
         match action {
             UiAction::ToggleFullscreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -1321,18 +1278,9 @@ impl GlassBoxApp {
             UiAction::SetQuality(q) => self.set_quality(q),
             UiAction::ToggleAbout => self.settings_ui.toggle(),
             UiAction::OpenSettingsAt(s) => self.settings_ui.open_at(s),
-            UiAction::GoLive => {
-                self.timeline.go_live();
-                self.replay_cache = None;
-            }
-            UiAction::ReplayFrom(seq) => self.timeline.start_replay(&self.model, seq),
             UiAction::FollowChanged(f) => {
                 self.settings.follow_newest_file = f;
                 self.mark_settings_dirty();
-            }
-            UiAction::FocusFile(p) => {
-                self.code.focus(&p);
-                self.files_selected = Some(p);
             }
             UiAction::RequestClear => self.request_clear(ctx),
             UiAction::ConfirmClear => self.confirm_clear(),
@@ -1347,22 +1295,52 @@ impl GlassBoxApp {
                 };
                 self.notice(text, Level::Info, None);
             }
-            UiAction::JumpToTool(id) => self.jump_to_tool(id),
-            UiAction::PillClicked => self.pill_clicked(),
-            UiAction::DismissLoop(key) => {
-                self.dismissed_loops.insert(key);
-                self.activity.dismiss_loop(key);
-            }
             UiAction::CopyText(text) => ctx.copy_text(text),
             UiAction::SetDensity(d) => {
                 self.settings.density = d;
                 self.mark_settings_dirty();
             }
-            UiAction::FocusPanel(p) => self.focus_panel = Some(p),
-            UiAction::SelectTool(id) => self.selected = Some(id),
-            UiAction::ClearSelection => self.selected = None,
             UiAction::RetryPreview => self.open_preview(),
             UiAction::SetZoom(z) => self.set_ui_scale(z),
+            // View-scoped: applied to their view above.
+            UiAction::GoLive
+            | UiAction::ReplayFrom(_)
+            | UiAction::FocusFile(_)
+            | UiAction::JumpToTool(_)
+            | UiAction::PillClicked
+            | UiAction::DismissLoop(_)
+            | UiAction::FocusPanel(_)
+            | UiAction::SelectTool(_)
+            | UiAction::ClearSelection => {}
+        }
+    }
+
+    /// Applies a view-scoped action to `view`; one for a view that is gone does nothing.
+    fn apply_view_action(&mut self, view: ViewId, action: UiAction) {
+        if let UiAction::PillClicked = action {
+            self.pill_clicked(view);
+            return;
+        }
+        if let UiAction::DismissLoop(key) = action {
+            // Loop alerts are the app's: a dismissed loop stays dismissed in every view.
+            self.dismissed_loops.insert(key);
+        }
+        let Some((v, model)) = self.view_and_model(view) else {
+            return;
+        };
+        match action {
+            UiAction::GoLive => v.go_live(),
+            UiAction::ReplayFrom(seq) => v.timeline.start_replay(model, seq),
+            UiAction::FocusFile(p) => {
+                v.code.focus(&p);
+                v.files_selected = Some(p);
+            }
+            UiAction::JumpToTool(id) => v.jump_to_tool(id),
+            UiAction::DismissLoop(key) => v.activity.dismiss_loop(key),
+            UiAction::FocusPanel(p) => v.focus_panel = Some(p),
+            UiAction::SelectTool(id) => v.selected = Some(id),
+            UiAction::ClearSelection => v.selected = None,
+            other => debug_assert!(false, "not view-scoped: {other:?}"),
         }
     }
 
@@ -1440,14 +1418,7 @@ impl GlassBoxApp {
         }
 
         // Replay cache.
-        match self.timeline.replay_seq {
-            Some(seq) => {
-                if self.replay_cache.as_ref().is_none_or(|(s, _)| *s != seq) {
-                    self.replay_cache = Some((seq, self.model.replay_until(seq)));
-                }
-            }
-            None => self.replay_cache = None,
-        }
+        self.main.sync_replay(&self.model);
 
         if let Some(t) = self.settings_dirty {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
@@ -1515,7 +1486,7 @@ impl GlassBoxApp {
             )
         });
         // Esc clears a selection first (the feed's keys); only then does it leave fullscreen.
-        if f11 || (esc && fullscreen && self.selected.is_none()) {
+        if f11 || (esc && fullscreen && self.main.selected.is_none()) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
         }
         // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
@@ -1544,7 +1515,7 @@ impl GlassBoxApp {
             )
         });
         if debug {
-            self.status.toggle_debug();
+            self.main.status.toggle_debug();
         }
         let pressed: Vec<HotkeyAction> = ctx.input(|i| {
             if !(i.modifiers.ctrl || i.modifiers.command) || !i.modifiers.alt {
@@ -1657,7 +1628,7 @@ impl GlassBoxApp {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let cx = SettingsCx {
-            follow: self.code.follow,
+            follow: self.main.code.follow,
             hotkeys: &self.hotkeys,
             endpoint: &self.ipc.endpoint,
             gpu_name: &self.gpu_name,
@@ -1691,7 +1662,11 @@ impl GlassBoxApp {
                     self.settings = self.settings.clone().sanitized();
                     self.mark_settings_dirty();
                 }
-                SettingsAction::Follow(f) => self.code.follow = f,
+                SettingsAction::Follow(f) => {
+                    for view in self.views_mut() {
+                        view.code.follow = f;
+                    }
+                }
                 SettingsAction::Redock => self.hud_free = false,
                 SettingsAction::UsageReceiver(on) => {
                     self.settings.usage_receiver_enabled = on;
@@ -1817,15 +1792,9 @@ impl eframe::App for GlassBoxApp {
         let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
 
         // Replay playback.
-        if self.timeline.playing {
-            self.timeline.advance(&self.model, dt);
-            if let Some(seq) = self.timeline.replay_seq {
-                if self.replay_cache.as_ref().is_none_or(|(s, _)| *s != seq) {
-                    self.replay_cache = Some((seq, self.model.replay_until(seq)));
-                }
-            } else {
-                self.replay_cache = None;
-            }
+        if self.main.timeline.playing {
+            self.main.timeline.advance(&self.model, dt);
+            self.main.sync_replay(&self.model);
         }
 
         let full = ui.max_rect();
@@ -1835,19 +1804,20 @@ impl eframe::App for GlassBoxApp {
         let tier = hud::choose_tier(
             screen.x,
             screen.y,
-            self.tier,
+            self.main.tier,
             self.hud,
             self.hud_expanded,
             self.settings.lock_layout,
         );
         // The capsule and its card share their top row: hovering is not a tier change to fade.
         if self
+            .main
             .tier
             .is_some_and(|t| t != tier && !(t.is_hud() && tier.is_hud()))
         {
-            self.tier_flip = !self.tier_flip;
+            self.main.tier_flip = !self.main.tier_flip;
         }
-        self.tier = Some(tier);
+        self.main.tier = Some(tier);
 
         let window_alpha = (self.hud && !self.transparent_surface).then_some(self.hud_alpha);
         if self.alpha_stale || self.alpha_applied != Some(window_alpha) {
@@ -1870,9 +1840,10 @@ impl eframe::App for GlassBoxApp {
         } else {
             motion::BASE.as_secs_f32()
         };
-        let v =
-            ctx.animate_bool_with_time(egui::Id::unique("glassbox_tier"), self.tier_flip, fade_s);
-        let fade = if self.tier_flip { v } else { 1.0 - v };
+        let flip = self.main.tier_flip;
+        let tier_id = ui.make_persistent_id(("glassbox_tier", self.main.id.0));
+        let v = ctx.animate_bool_with_time(tier_id, flip, fade_s);
+        let fade = if flip { v } else { 1.0 - v };
         if fade < 1.0 {
             ui.multiply_opacity(fade);
         }
@@ -1903,12 +1874,14 @@ impl eframe::App for GlassBoxApp {
 
         // The glanceable tiers have no timeline to show a replay or to leave it: they go live.
         if !chrome {
-            self.timeline.go_live();
-            self.replay_cache = None;
+            self.main.go_live();
         }
         // Take the replay model out so panels can borrow it alongside `&mut self` views.
-        let replay = self.replay_cache.take();
+        let replay = self.main.replay_cache.take();
         let replay_seq = replay.as_ref().map(|(s, _)| *s);
+        // What the window's chrome and its view asked for, in the order asked, with the view
+        // each concerns.
+        let mut routed: Vec<(ViewId, UiAction)> = Vec::new();
         let mut actions: Vec<UiAction> = Vec::new();
         let mut hud_out = HudOut::default();
         // The live dot on the logo turns idle LIVE_WINDOW after the last event.
@@ -1917,15 +1890,15 @@ impl eframe::App for GlassBoxApp {
         {
             self.clock.want(t + LIVE_WINDOW, Class::Indicator);
         }
-        self.status.observe(
+        self.main.status.observe(
             &self.model,
-            self.session_filter.as_ref(),
+            self.main.session.as_ref(),
             self.stats.fps(),
             now_ms,
             &mut self.clock,
         );
         if status_h > 0.0
-            && let Some(a) = self.status.ui(ui, status_rect, &self.status_cx(now))
+            && let Some(a) = self.main.status.ui(ui, status_rect, &self.status_cx(now))
         {
             actions.push(a);
         }
@@ -1936,11 +1909,11 @@ impl eframe::App for GlassBoxApp {
             let replay_glance = replay.as_ref().map(|(_, m)| {
                 // The replay's clock stands at its cursor: timers read as they did then.
                 let at = m.ts_span().map_or(now_ms, |(_, last)| last);
-                let mut g = glance::build(m, self.session_filter.as_ref(), at);
+                let mut g = glance::build(m, self.main.session.as_ref(), at);
                 g.ticking = false;
                 g
             });
-            let shown = replay_glance.as_ref().unwrap_or(&self.glance);
+            let shown = replay_glance.as_ref().unwrap_or(&self.main.glance);
             // The HUD sizes itself by what it shows.
             self.replay_kind = replay_glance.as_ref().map(Glance::shown_kind);
             if matches!(tier, Tier::Full | Tier::Strip) {
@@ -1967,16 +1940,19 @@ impl eframe::App for GlassBoxApp {
                 quality: self.quality,
                 replaying: replay_seq.is_some(),
                 preview_available: self.model.preview().is_some()
-                    || session_cwd(&self.model, self.session_filter.as_ref()).is_some(),
+                    || session_cwd(&self.model, self.main.session.as_ref()).is_some(),
                 preview_port: self.preview.as_ref().map(PreviewServer::port),
                 now_ms,
                 opacity,
                 fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
                 dnd: self.settings.dnd,
                 glance: shown,
-                problems: &self.problems,
+                problems: &self.main.problems,
                 usage_listening: self.otel.is_some(),
             };
+            // The window's chrome asks on behalf of its view; the view's panels get the view's
+            // own selection (see `view_ui`).
+            let main_selected = self.main.selected.clone();
             let mut fx = FrameCtx {
                 now_ms,
                 time_s: ui.input(|i| i.time),
@@ -1985,13 +1961,13 @@ impl eframe::App for GlassBoxApp {
                 last_event_at: self.last_event_at,
                 density: self.settings.density,
                 opacity,
-                selected: self.selected.as_deref(),
+                selected: main_selected.as_deref(),
                 actions: &mut actions,
             };
             match tier {
                 Tier::Micro | Tier::Ticker | Tier::HudCapsule | Tier::HudExpanded => {
                     // No panels to focus at this size.
-                    self.focus_panel = None;
+                    self.main.focus_panel = None;
                 }
                 Tier::Strip | Tier::Full => {}
             }
@@ -2033,7 +2009,7 @@ impl eframe::App for GlassBoxApp {
                             header_rect,
                             view,
                             &info,
-                            &mut self.session_filter,
+                            &mut self.main.session,
                             &mut fx,
                         );
                     }
@@ -2043,7 +2019,7 @@ impl eframe::App for GlassBoxApp {
                             central,
                             shown,
                             &mut fx,
-                            Some((view, &mut self.session_filter)),
+                            Some((view, &mut self.main.session)),
                         );
                         central.min.y = (central.min.y + used + margin).min(central.max.y);
                     }
@@ -2080,216 +2056,28 @@ impl eframe::App for GlassBoxApp {
                         }
                     }
                     if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
-                        // The selected call's inspector: a column on the right of wide windows,
-                        // a pane along the bottom of tall ones, else in place of the feed.
-                        let dock = match &self.selected {
-                            Some(_) => {
-                                crate::inspector::dock_mode(central.width(), central.height())
-                            }
-                            None => DockMode::None,
+                        let cx = ViewCx {
+                            live: &self.model,
+                            replay: replay.as_ref().map(|(s, m)| (*s, m)),
+                            hud: self.hud,
+                            inspector_w: self.settings.inspector_w,
+                            margin,
+                            dialog_open: self.clear_confirm || self.settings_ui.open,
+                            scene: Some(SceneCx {
+                                viewport: &mut self.viewport,
+                                quality: self.quality,
+                                see_through,
+                            }),
                         };
-                        let mut docked = None;
-                        match dock {
-                            DockMode::Right => {
-                                let w = Settings::clamp_inspector_w(self.settings.inspector_w);
-                                let r = Rect::from_min_max(
-                                    pos2(central.max.x - w, central.min.y),
-                                    central.max,
-                                );
-                                central.max.x = r.min.x - margin;
-                                let seam = Rect::from_center_size(
-                                    pos2(r.min.x - margin / 2.0, r.center().y),
-                                    vec2(SEAM_W, r.height()),
-                                );
-                                let resp = ui
-                                    .interact(
-                                        seam,
-                                        egui::Id::unique("glassbox_inspector_seam"),
-                                        egui::Sense::drag(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                                if resp.dragged() && resp.drag_delta().x != 0.0 {
-                                    self.settings.inspector_w =
-                                        Settings::clamp_inspector_w(w - resp.drag_delta().x);
-                                    self.settings_dirty = Some(Instant::now());
-                                }
-                                // Hovered or dragged, the seam shows where it is: a short grip.
-                                if resp.hovered() || resp.dragged() {
-                                    let grip = Rect::from_center_size(
-                                        seam.center(),
-                                        vec2(2.0, (seam.height() - 16.0).clamp(0.0, SEAM_GRIP_H)),
-                                    );
-                                    ui.painter().rect_filled(
-                                        grip,
-                                        CornerRadius::ZERO,
-                                        theme::BORDER_STRONG,
-                                    );
-                                }
-                                docked = Some((r, true));
-                            }
-                            DockMode::Bottom => {
-                                let h = (central.height() * crate::inspector::BOTTOM_SHARE).round();
-                                let r = Rect::from_min_max(
-                                    pos2(central.min.x, central.max.y - h),
-                                    central.max,
-                                );
-                                central.max.y = r.min.y - margin;
-                                docked = Some((r, false));
-                            }
-                            DockMode::DrillIn => {
-                                // A new selection brings the feed's slot (where it shows) forward.
-                                if self.drilled != self.selected {
-                                    self.drilled.clone_from(&self.selected);
-                                    self.focus_panel = Some(PanelId::Activity);
-                                }
-                            }
-                            DockMode::None => {}
+                        // The chrome's requests so far go first, as they were asked.
+                        routed.extend(fx.actions.drain(..).map(|a| (ViewId::MAIN, a)));
+                        let out = view_ui(ui, central, &mut self.main, cx, &mut fx);
+                        routed.extend(out.actions.into_iter().map(|a| (ViewId::MAIN, a)));
+                        if let Some(w) = out.inspector_w {
+                            self.settings.inspector_w = w;
+                            self.settings_dirty = Some(Instant::now());
                         }
-                        if dock != DockMode::DrillIn {
-                            self.drilled = None;
-                        }
-                        let input = LayoutInput {
-                            width: central.width(),
-                            height: central.height(),
-                            scene_active: !view.scene().is_empty(),
-                            code_active: !view.files().is_empty(),
-                            terminal_active: !view.terminal().is_empty(),
-                            hud_mode: self.hud,
-                        };
-                        let lay = layout::compute(&input, self.prev_orientation);
-                        self.prev_orientation = Some(lay.orientation);
-                        let filter = self.session_filter.clone();
-                        self.tabs.observe(view, now_ms);
-                        let to_rect = |r: layout::Rect| {
-                            Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h))
-                                .intersect(central)
-                        };
-                        for slot in &lay.slots {
-                            if let Some(p) = self.focus_panel
-                                && slot.panels.contains(&p)
-                            {
-                                self.tabs.pick(slot, p);
-                                self.focus_panel = None;
-                            }
-                            let rect = to_rect(slot.rect);
-                            if !rect.is_positive() || rect.width() < 8.0 || rect.height() < 8.0 {
-                                continue;
-                            }
-                            let active = self.tabs.active(slot, now_ms);
-                            let chrome = crate::chrome::slot_frame(
-                                ui, rect, slot, active, &self.tabs, opacity,
-                            );
-                            if let Some(p) = chrome.clicked {
-                                self.tabs.pick(slot, p);
-                            }
-                            self.tabs.mark_seen(active);
-                            let content = chrome.content;
-                            let bar = chrome.bar;
-                            if content.height() < 4.0 {
-                                continue;
-                            }
-                            match active {
-                                PanelId::Code => {
-                                    self.code.ui(
-                                        ui,
-                                        content,
-                                        bar,
-                                        view,
-                                        replay_seq.is_some(),
-                                        &mut fx,
-                                    );
-                                }
-                                PanelId::Activity => {
-                                    if dock == DockMode::DrillIn
-                                        && let Some(id) = fx.selected
-                                    {
-                                        self.inspector.ui(
-                                            ui,
-                                            content,
-                                            view,
-                                            id,
-                                            true,
-                                            replay_seq.map(|_| &self.model),
-                                            &mut fx,
-                                        );
-                                    } else {
-                                        self.activity.ui(
-                                            ui,
-                                            content,
-                                            bar,
-                                            view,
-                                            filter.as_ref(),
-                                            replay_seq,
-                                            &mut fx,
-                                        );
-                                    }
-                                }
-                                PanelId::Terminal => {
-                                    panels::terminal_ui(
-                                        ui,
-                                        content,
-                                        bar,
-                                        view,
-                                        filter.as_ref(),
-                                        replay_seq.is_some(),
-                                        &mut fx,
-                                    );
-                                }
-                                PanelId::Files => {
-                                    panels::files_ui(
-                                        ui,
-                                        content,
-                                        bar,
-                                        view,
-                                        self.files_selected.as_deref(),
-                                        &mut fx,
-                                    );
-                                }
-                                PanelId::Viewport => {
-                                    scene_panel::ui(
-                                        &mut self.viewport,
-                                        self.quality,
-                                        see_through,
-                                        ui,
-                                        content,
-                                        bar,
-                                        view,
-                                        replay_seq.is_none(),
-                                        &mut fx,
-                                    );
-                                }
-                                PanelId::Timeline => {}
-                            }
-                        }
-                        if let Some(r) = lay.timeline {
-                            let rect = to_rect(r);
-                            if rect.is_positive() {
-                                self.timeline.ui(ui, rect, &self.model, &mut fx);
-                            }
-                        }
-                        if let Some((r, left)) = docked
-                            && let Some(id) = fx.selected
-                        {
-                            crate::inspector::dock_card(ui.painter(), r, left, opacity);
-                            self.inspector.ui(
-                                ui,
-                                r,
-                                view,
-                                id,
-                                false,
-                                replay_seq.map(|_| &self.model),
-                                &mut fx,
-                            );
-                        }
-                        // An open dialog, Settings or popup owns the keys (Enter, Esc, arrows).
-                        let blocked = self.clear_confirm
-                            || self.settings_ui.open
-                            || egui::Popup::is_any_open(&ctx)
-                            || ctx.memory(|m| m.top_modal_layer().is_some());
-                        self.activity
-                            .selection_keys(&ctx, view, fx.selected, blocked, fx.actions);
-                        // A panel to focus that is not on screen at this size: forget it.
-                        self.focus_panel = None;
+                        central = out.panels;
                     }
                     if let Some(inputs) = onboarding_inputs.as_ref().filter(|_| !empty) {
                         // The first session arrived: the card fades out over the panels.
@@ -2306,9 +2094,10 @@ impl eframe::App for GlassBoxApp {
                     }
                 }
             }
-            self.status.overlay(ui, full, self.stats.fps(), &fx);
+            self.main.status.overlay(ui, full, self.stats.fps(), &fx);
         }
-        self.replay_cache = replay;
+        self.main.replay_cache = replay;
+        routed.extend(actions.into_iter().map(|a| (ViewId::MAIN, a)));
         if hud_out.drag_started {
             self.hud_drag = Some(HudDrag {
                 started: now,
@@ -2327,12 +2116,12 @@ impl eframe::App for GlassBoxApp {
         {
             paint_glow(&ctx, full, color, alpha);
         }
-        if !actions.is_empty() {
+        if !routed.is_empty() {
             // Applied after drawing: show their effect in a follow-up frame.
             self.clock.want_in(Duration::ZERO, Class::Arrival);
         }
-        for a in actions {
-            self.apply_ui_action(&ctx, a);
+        for (view, a) in routed {
+            self.apply_ui_action(&ctx, view, a);
         }
         self.settings_window(&ctx);
         self.clear_dialog(&ctx);
@@ -2421,7 +2210,7 @@ impl GlassBoxApp {
 
     /// Test hook: the tier shown last frame.
     pub(crate) fn test_tier(&self) -> Option<Tier> {
-        self.tier
+        self.main.tier
     }
 
     /// Test hook: the HUD is expanded.
@@ -2436,7 +2225,7 @@ impl GlassBoxApp {
 
     /// Test hook: selects the tool call at `index` (its inspector opens).
     pub(crate) fn test_open_tool_detail(&mut self, index: usize) {
-        self.selected = self.model.tool_calls().get(index).map(|t| t.id.clone());
+        self.main.selected = self.model.tool_calls().get(index).map(|t| t.id.clone());
     }
 
     /// Test hook: index of the first tool call named `tool`.
@@ -2446,7 +2235,7 @@ impl GlassBoxApp {
 
     /// Test hook: the selected tool call id.
     pub(crate) fn test_selected(&self) -> Option<&str> {
-        self.selected.as_deref()
+        self.main.selected.as_deref()
     }
 
     /// Test hook: opens the settings window.
@@ -2492,7 +2281,7 @@ impl GlassBoxApp {
 
     /// Test hook: applies a UI action as if a panel had asked for it.
     pub(crate) fn test_apply(&mut self, ctx: &egui::Context, action: UiAction) {
-        self.apply_ui_action(ctx, action);
+        self.apply_ui_action(ctx, ViewId::MAIN, action);
     }
 
     /// Test hook: runs the app's clock `d` further ahead of the real one.
@@ -2556,7 +2345,7 @@ impl GlassBoxApp {
 
     /// Test hook: the live glance as of the last frame.
     pub(crate) fn test_glance(&self) -> &Glance {
-        &self.glance
+        &self.main.glance
     }
 
     /// Test hook: what `logic` does, as for a minimised window (no `ui` pass, no native window).

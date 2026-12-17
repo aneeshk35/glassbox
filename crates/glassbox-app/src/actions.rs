@@ -66,3 +66,22 @@ pub enum UiAction {
     /// Set the UI zoom.
     SetZoom(f32),
 }
+
+impl UiAction {
+    /// True when the action concerns what one view shows (its selection, replay, feed, focus),
+    /// so it goes to the view whose panels asked for it; the others concern the whole app.
+    pub fn is_view_scoped(&self) -> bool {
+        matches!(
+            self,
+            UiAction::GoLive
+                | UiAction::ReplayFrom(_)
+                | UiAction::FocusFile(_)
+                | UiAction::JumpToTool(_)
+                | UiAction::PillClicked
+                | UiAction::DismissLoop(_)
+                | UiAction::FocusPanel(_)
+                | UiAction::SelectTool(_)
+                | UiAction::ClearSelection
+        )
+    }
+}

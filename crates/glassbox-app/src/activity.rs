@@ -1992,6 +1992,12 @@ fn elide_server(name: &str, fits: impl Fn(&str) -> bool) -> String {
 }
 
 impl ActivityView {
+    /// Test hook: the feed's scroll offset as of its last draw.
+    #[cfg(test)]
+    pub(crate) fn test_scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
     /// Clears cached rows and selections.
     pub fn reset(&mut self) {
         *self = ActivityView::default();

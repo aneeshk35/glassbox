@@ -152,14 +152,14 @@ fn out_dir() -> Option<PathBuf> {
 /// GPU device creation is not reliably thread-safe across parallel harnesses on every driver.
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     GPU.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// True when wgpu finds an adapter (a GPU or a software rasterizer such as WARP or lavapipe).
 /// Without one the rendering tests skip themselves instead of failing on GPU-less machines.
-fn gpu_available() -> bool {
+pub(crate) fn gpu_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         let ok = std::panic::catch_unwind(|| {

@@ -1035,7 +1035,8 @@ fn body_ui(ui: &mut egui::Ui, rect: Rect, call: &ToolCall, cached: &Cached, fx: 
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    let id = egui::Id::unique(("glassbox_inspector", call.id.as_str()));
+    // Keyed under the view, so two views inspecting the same call scroll on their own.
+    let id = crate::view::scope(ui).with(("glassbox_inspector", call.id.as_str()));
     egui::ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])

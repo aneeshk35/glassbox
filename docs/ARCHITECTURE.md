@@ -70,6 +70,9 @@ in Claude Code's hook format needs an app update, not a reinstall of the hook.
    `Model::replay_until(seq)` rebuilds derived state for the timeline scrubber.
 5. **Render.** The layout engine assigns panel rectangles from the window size; panels read the
    model; the viewport renders the `SceneState` with instancing and per-object spawn animations.
+   The panels, inspector and timeline of a window form a *view* (`glassbox-app/src/view.rs`):
+   `view_ui` draws one from the model it is handed and its own `ViewState` (session, selection,
+   scroll, tabs, replay), under an egui id scope of its own, so several views can show at once.
 
 ## Back-pressure policy
 

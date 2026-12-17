@@ -1,0 +1,692 @@
+//! One view onto a chat: the panels (feed, code, terminal, files, scene), the inspector and the
+//! timeline, with everything they remember (selection, scroll, tabs, replay).
+//!
+//! The main window has one view; later, pop-outs and overview tiles get one each, possibly of
+//! different chats, so a view never reaches for app state: it draws the [`Model`] it is handed
+//! and keeps its own [`ViewState`]. It draws inside a child `Ui` salted with its [`ViewId`] and
+//! tagged [`VIEW_TAG`], so egui ids and egui memory keyed under it (see [`scope`]) never clash
+//! between two views drawn in the same frame or in two windows.
+
+use egui::{CornerRadius, Rect, pos2, vec2};
+use glassbox_core::event::SessionKey;
+use glassbox_core::layout::{self, LayoutInput, Orientation, PanelId};
+use glassbox_core::loopwatch::ProblemIndex;
+use glassbox_core::model::Model;
+use glassbox_viewport::Viewport;
+
+use crate::actions::UiAction;
+use crate::activity::ActivityView;
+use crate::chrome::Tabs;
+use crate::code_panel::CodeView;
+use crate::glance::{self, Glance};
+use crate::hud::Tier;
+use crate::inspector::{DockMode, Inspector};
+use crate::motion::FrameCtx;
+use crate::panels::{self, Timeline};
+use crate::settings::{QualitySetting, Settings};
+use crate::status::StatusBar;
+use crate::{scene_panel, theme};
+
+/// The [`egui::UiStackInfo`] tag on a view's root `Ui` (its value is the [`ViewId`]).
+pub const VIEW_TAG: &str = "gb_view";
+/// Width of the draggable seam left of the docked inspector.
+const SEAM_W: f32 = 6.0;
+/// Height of the grip line painted on the hovered inspector seam.
+const SEAM_GRIP_H: f32 = 48.0;
+
+/// Which view: unique among the views alive at once (in any window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewId(pub u64);
+
+impl ViewId {
+    /// The main window's view.
+    pub const MAIN: ViewId = ViewId(0);
+}
+
+/// The egui id scope of the view `ui` is drawn in: per-view widget state (open blocks, the
+/// terminal's scroll anchor, the scene stage) is keyed under it, the same from any depth of the
+/// view's `Ui` tree. Outside a view (panels drawn on their own, in unit tests) it is one fixed
+/// scope.
+pub fn scope(ui: &egui::Ui) -> egui::Id {
+    ui.stack()
+        .iter()
+        .find(|s| s.tags().contains(VIEW_TAG))
+        .map_or_else(|| egui::Id::unique("gb_view_none"), |s| s.scope_id)
+}
+
+/// What one view remembers between frames.
+pub struct ViewState {
+    /// Which view this is.
+    pub id: ViewId,
+    /// The session shown (`None`: every session).
+    pub session: Option<SessionKey>,
+    /// The selected tool call id.
+    pub selected: Option<String>,
+    /// The selection the inspector last showed in place of the feed (a new one brings the feed's
+    /// slot forward).
+    pub drilled: Option<String>,
+    /// A panel to bring forward in its slot on the next layout.
+    pub focus_panel: Option<PanelId>,
+    /// The file picked in the files panel.
+    pub files_selected: Option<String>,
+    pub code: CodeView,
+    pub activity: ActivityView,
+    /// The inspector of the selected call.
+    pub inspector: Inspector,
+    pub tabs: Tabs,
+    pub timeline: Timeline,
+    /// The model at the replay's cursor (sequence number, model), while replaying.
+    pub replay_cache: Option<(u64, Model)>,
+    /// The layout's orientation last frame (it changes with some hysteresis).
+    pub prev_orientation: Option<Orientation>,
+    /// The tier shown last frame, and the crossfade's direction (flipped on every tier change).
+    pub tier: Option<Tier>,
+    pub tier_flip: bool,
+    /// What Claude is doing now in this view's chat (live, not the replay), as of the last frame.
+    pub glance: Glance,
+    /// Problems and loops of the live model (recomputed only when it changes).
+    pub problems: ProblemIndex,
+    pub status: StatusBar,
+}
+
+impl ViewState {
+    /// A fresh view; the code panel follows the newest file when `follow` is set.
+    pub fn new(id: ViewId, follow: bool) -> ViewState {
+        ViewState {
+            id,
+            session: None,
+            selected: None,
+            drilled: None,
+            focus_panel: None,
+            files_selected: None,
+            code: CodeView::new(follow),
+            activity: ActivityView::default(),
+            inspector: Inspector::default(),
+            tabs: Tabs::default(),
+            timeline: Timeline::default(),
+            replay_cache: None,
+            prev_orientation: None,
+            tier: None,
+            tier_flip: false,
+            glance: glance::build(&Model::new(1), None, 0),
+            problems: ProblemIndex::new(),
+            status: StatusBar::default(),
+        }
+    }
+
+    /// Forgets what the view showed of a model that was cleared.
+    pub fn reset(&mut self) {
+        self.replay_cache = None;
+        self.timeline.go_live();
+        self.code.reset();
+        self.activity.reset();
+        self.tabs.reset();
+        self.files_selected = None;
+        self.selected = None;
+        self.inspector.reset();
+        self.focus_panel = None;
+        self.session = None;
+    }
+
+    /// Scrolls the feed to a tool call and selects it.
+    pub fn jump_to_tool(&mut self, id: String) {
+        // The row flashes once the feed draws it, so bring the feed on screen.
+        self.activity.jump_to(&id);
+        self.selected = Some(id);
+        self.focus_panel = Some(PanelId::Activity);
+    }
+
+    /// Keeps the replay model in step with the timeline's cursor over `live`.
+    pub fn sync_replay(&mut self, live: &Model) {
+        match self.timeline.replay_seq {
+            Some(seq) => {
+                if self.replay_cache.as_ref().is_none_or(|(s, _)| *s != seq) {
+                    self.replay_cache = Some((seq, live.replay_until(seq)));
+                }
+            }
+            None => self.replay_cache = None,
+        }
+    }
+
+    /// Leaves the replay.
+    pub fn go_live(&mut self) {
+        self.timeline.go_live();
+        self.replay_cache = None;
+    }
+}
+
+/// The 3D scene, which only the main window's view shows.
+pub struct SceneCx<'a> {
+    pub viewport: &'a mut Option<Viewport>,
+    pub quality: QualitySetting,
+    pub see_through: bool,
+}
+
+/// What a view draws from, besides its own state.
+pub struct ViewCx<'a> {
+    /// The chat's live model.
+    pub live: &'a Model,
+    /// The replay: its cursor and the model at it (taken out of the view's state while drawing).
+    pub replay: Option<(u64, &'a Model)>,
+    /// The window is the HUD.
+    pub hud: bool,
+    /// The docked inspector's width (the settings').
+    pub inspector_w: f32,
+    /// Space between panels.
+    pub margin: f32,
+    /// A dialog of the app (clear, settings) is open: it owns the keys.
+    pub dialog_open: bool,
+    /// The scene, where this view shows it.
+    pub scene: Option<SceneCx<'a>>,
+}
+
+/// What a view asks of the app after drawing.
+#[derive(Debug)]
+pub struct ViewOut {
+    /// Requests of its panels, applied to this view (or the app, for global ones).
+    pub actions: Vec<UiAction>,
+    /// The inspector seam was dragged to this width.
+    pub inspector_w: Option<f32>,
+    /// The panels' area, less the docked inspector (toasts keep to it).
+    pub panels: Rect,
+}
+
+/// Draws one view into `rect`: its panels laid out for the rect's shape, the inspector of its
+/// selection and the timeline. `fx` gives the frame's clock and timing; the view's own selection
+/// replaces `fx.selected`, and the actions its panels ask for come back in [`ViewOut`].
+pub fn view_ui(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &mut ViewState,
+    mut cx: ViewCx<'_>,
+    fx: &mut FrameCtx,
+) -> ViewOut {
+    let mut ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((VIEW_TAG, view.id.0))
+            .max_rect(rect)
+            .ui_stack_info(egui::UiStackInfo::default().with_tag_value(VIEW_TAG, view.id)),
+    );
+    let ui = &mut ui;
+    let ctx = ui.ctx().clone();
+    let ViewState {
+        session,
+        selected,
+        drilled,
+        focus_panel,
+        files_selected,
+        code,
+        activity,
+        inspector,
+        tabs,
+        timeline,
+        prev_orientation,
+        ..
+    } = view;
+    let mut actions = Vec::new();
+    let mut out_w = None;
+    let now_ms = fx.now_ms;
+    let opacity = fx.opacity;
+    let mut fx = FrameCtx {
+        now_ms: fx.now_ms,
+        time_s: fx.time_s,
+        clock: &mut *fx.clock,
+        reduce_motion: fx.reduce_motion,
+        last_event_at: fx.last_event_at,
+        density: fx.density,
+        opacity: fx.opacity,
+        selected: selected.as_deref(),
+        actions: &mut actions,
+    };
+    let live = cx.live;
+    let replay_seq = cx.replay.map(|(s, _)| s);
+    let shown: &Model = cx.replay.map_or(live, |(_, m)| m);
+    let margin = cx.margin;
+    let mut central = rect;
+
+    // The selected call's inspector: a column on the right of wide windows, a pane along the
+    // bottom of tall ones, else in place of the feed.
+    let dock = match fx.selected {
+        Some(_) => crate::inspector::dock_mode(central.width(), central.height()),
+        None => DockMode::None,
+    };
+    let mut docked = None;
+    match dock {
+        DockMode::Right => {
+            let w = Settings::clamp_inspector_w(cx.inspector_w);
+            let r = Rect::from_min_max(pos2(central.max.x - w, central.min.y), central.max);
+            central.max.x = r.min.x - margin;
+            let seam = Rect::from_center_size(
+                pos2(r.min.x - margin / 2.0, r.center().y),
+                vec2(SEAM_W, r.height()),
+            );
+            let resp = ui
+                .interact(
+                    seam,
+                    ui.make_persistent_id("glassbox_inspector_seam"),
+                    egui::Sense::drag(),
+                )
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if resp.dragged() && resp.drag_delta().x != 0.0 {
+                out_w = Some(Settings::clamp_inspector_w(w - resp.drag_delta().x));
+            }
+            // Hovered or dragged, the seam shows where it is: a short grip.
+            if resp.hovered() || resp.dragged() {
+                let grip = Rect::from_center_size(
+                    seam.center(),
+                    vec2(2.0, (seam.height() - 16.0).clamp(0.0, SEAM_GRIP_H)),
+                );
+                ui.painter()
+                    .rect_filled(grip, CornerRadius::ZERO, theme::BORDER_STRONG);
+            }
+            docked = Some((r, true));
+        }
+        DockMode::Bottom => {
+            let h = (central.height() * crate::inspector::BOTTOM_SHARE).round();
+            let r = Rect::from_min_max(pos2(central.min.x, central.max.y - h), central.max);
+            central.max.y = r.min.y - margin;
+            docked = Some((r, false));
+        }
+        DockMode::DrillIn => {
+            // A new selection brings the feed's slot (where it shows) forward.
+            if *drilled != *selected {
+                drilled.clone_from(selected);
+                *focus_panel = Some(PanelId::Activity);
+            }
+        }
+        DockMode::None => {}
+    }
+    if dock != DockMode::DrillIn {
+        *drilled = None;
+    }
+    let input = LayoutInput {
+        width: central.width(),
+        height: central.height(),
+        scene_active: cx.scene.is_some() && !shown.scene().is_empty(),
+        code_active: !shown.files().is_empty(),
+        terminal_active: !shown.terminal().is_empty(),
+        hud_mode: cx.hud,
+    };
+    let lay = layout::compute(&input, *prev_orientation);
+    *prev_orientation = Some(lay.orientation);
+    tabs.observe(shown, now_ms);
+    let to_rect = |r: layout::Rect| {
+        Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h)).intersect(central)
+    };
+    for slot in &lay.slots {
+        if let Some(p) = *focus_panel
+            && slot.panels.contains(&p)
+        {
+            tabs.pick(slot, p);
+            *focus_panel = None;
+        }
+        let rect = to_rect(slot.rect);
+        if !rect.is_positive() || rect.width() < 8.0 || rect.height() < 8.0 {
+            continue;
+        }
+        let active = tabs.active(slot, now_ms);
+        let chrome = crate::chrome::slot_frame(ui, rect, slot, active, tabs, opacity);
+        if let Some(p) = chrome.clicked {
+            tabs.pick(slot, p);
+        }
+        tabs.mark_seen(active);
+        let content = chrome.content;
+        let bar = chrome.bar;
+        if content.height() < 4.0 {
+            continue;
+        }
+        match active {
+            PanelId::Code => {
+                code.ui(ui, content, bar, shown, replay_seq.is_some(), &mut fx);
+            }
+            PanelId::Activity => {
+                if dock == DockMode::DrillIn
+                    && let Some(id) = fx.selected
+                {
+                    inspector.ui(
+                        ui,
+                        content,
+                        shown,
+                        id,
+                        true,
+                        replay_seq.map(|_| live),
+                        &mut fx,
+                    );
+                } else {
+                    activity.ui(
+                        ui,
+                        content,
+                        bar,
+                        shown,
+                        session.as_ref(),
+                        replay_seq,
+                        &mut fx,
+                    );
+                }
+            }
+            PanelId::Terminal => {
+                panels::terminal_ui(
+                    ui,
+                    content,
+                    bar,
+                    shown,
+                    session.as_ref(),
+                    replay_seq.is_some(),
+                    &mut fx,
+                );
+            }
+            PanelId::Files => {
+                panels::files_ui(ui, content, bar, shown, files_selected.as_deref(), &mut fx);
+            }
+            PanelId::Viewport => {
+                if let Some(s) = cx.scene.as_mut() {
+                    scene_panel::ui(
+                        s.viewport,
+                        s.quality,
+                        s.see_through,
+                        ui,
+                        content,
+                        bar,
+                        shown,
+                        replay_seq.is_none(),
+                        &mut fx,
+                    );
+                }
+            }
+            PanelId::Timeline => {}
+        }
+    }
+    if let Some(r) = lay.timeline {
+        let rect = to_rect(r);
+        if rect.is_positive() {
+            timeline.ui(ui, rect, live, &mut fx);
+        }
+    }
+    if let Some((r, left)) = docked
+        && let Some(id) = fx.selected
+    {
+        crate::inspector::dock_card(ui.painter(), r, left, opacity);
+        inspector.ui(ui, r, shown, id, false, replay_seq.map(|_| live), &mut fx);
+    }
+    // An open dialog, Settings or popup owns the keys (Enter, Esc, arrows).
+    let blocked = cx.dialog_open
+        || egui::Popup::is_any_open(&ctx)
+        || ctx.memory(|m| m.top_modal_layer().is_some());
+    activity.selection_keys(&ctx, shown, fx.selected, blocked, fx.actions);
+    // A panel to focus that is not on screen at this size: forget it.
+    *focus_panel = None;
+    ViewOut {
+        actions,
+        inspector_w: out_w,
+        panels: central,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::MutexGuard;
+    use std::time::Instant;
+
+    use egui::vec2;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use glassbox_cli::demo::{DemoOptions, Scenario, build_timeline};
+    use glassbox_core::model::{DEFAULT_CAPACITY, Model};
+    use glassbox_core::normalize::Normalizer;
+
+    use super::*;
+    use crate::ingest::{UiMsg, process_envelope};
+    use crate::motion::AnimClock;
+    use crate::settings::Density;
+
+    /// Width and height of each of the two views, side by side.
+    const VIEW_W: f32 = 760.0;
+    const VIEW_H: f32 = 700.0;
+
+    /// The scripted coding demo as one session's model.
+    fn demo_model(session: &str) -> Model {
+        let mut opts = DemoOptions::new(Scenario::All);
+        opts.session_id = session.into();
+        let mut normalizer = Normalizer::new();
+        let mut model = Model::new(DEFAULT_CAPACITY);
+        for step in build_timeline(&opts) {
+            for msg in process_envelope(&mut normalizer, &step.envelope) {
+                if let UiMsg::Event(e) = msg {
+                    model.push(*e);
+                }
+            }
+        }
+        model
+    }
+
+    /// Two views of two chats, drawn side by side in one frame.
+    struct Two {
+        models: [Model; 2],
+        views: [ViewState; 2],
+        clock: AnimClock,
+        now_ms: u64,
+        /// What each view asked for, frame after frame.
+        asked: [Vec<UiAction>; 2],
+    }
+
+    fn rects() -> [Rect; 2] {
+        [
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(VIEW_W, VIEW_H)),
+            Rect::from_min_size(pos2(VIEW_W, 0.0), vec2(VIEW_W, VIEW_H)),
+        ]
+    }
+
+    fn draw(ui: &mut egui::Ui, st: &mut Two) {
+        let time_s = ui.input(|i| i.time);
+        for (i, rect) in rects().into_iter().enumerate() {
+            let mut actions = Vec::new();
+            let mut fx = FrameCtx {
+                now_ms: st.now_ms,
+                time_s,
+                clock: &mut st.clock,
+                reduce_motion: true,
+                last_event_at: None,
+                density: Density::default(),
+                opacity: 1.0,
+                selected: None,
+                actions: &mut actions,
+            };
+            let cx = ViewCx {
+                live: &st.models[i],
+                replay: None,
+                hud: false,
+                inspector_w: Settings::default().inspector_w,
+                margin: theme::GAP,
+                dialog_open: false,
+                scene: None,
+            };
+            let out = view_ui(ui, rect, &mut st.views[i], cx, &mut fx);
+            st.asked[i].extend(out.actions);
+        }
+    }
+
+    /// Two views with these ids, of the chats "chat-a" and "chat-b". Where snapshots are asked
+    /// for (and a GPU is there) it renders, holding the GPU lock the harness's life long.
+    fn harness(ids: [ViewId; 2]) -> (Option<MutexGuard<'static, ()>>, Harness<'static, Two>) {
+        let gpu = (snapshot_dir().is_some() && crate::snapshot_tests::gpu_available())
+            .then(crate::snapshot_tests::gpu_lock);
+        let models = [demo_model("chat-a"), demo_model("chat-b")];
+        let now_ms = models[0].ts_span().map_or(0, |(_, last)| last) + 1_000;
+        let st = Two {
+            models,
+            views: ids.map(|id| ViewState::new(id, true)),
+            clock: AnimClock::new(Instant::now(), now_ms),
+            now_ms,
+            asked: [Vec::new(), Vec::new()],
+        };
+        let builder = Harness::builder()
+            .with_size(vec2(2.0 * VIEW_W, VIEW_H))
+            .with_step_dt(1.0 / 30.0)
+            // egui's clash warning starts with an emoji the bundled fonts lack.
+            .allow_missing_glyphs()
+            .with_context_setup(|ctx| {
+                theme::apply(ctx);
+                ctx.options_mut(|o| o.warn_on_id_clash = true);
+            });
+        // Rendered (to look at) only where snapshots are asked for, which needs a GPU.
+        let builder = if gpu.is_some() {
+            builder.wgpu()
+        } else {
+            builder
+        };
+        let mut h = builder.build_ui_state(draw, st);
+        for _ in 0..8 {
+            h.step();
+        }
+        (gpu, h)
+    }
+
+    fn snapshot_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("GLASSBOX_UI_SNAPSHOT_DIR").map(std::path::PathBuf::from)
+    }
+
+    fn save(gpu: Option<&MutexGuard<'static, ()>>, h: &mut Harness<'_, Two>, name: &str) {
+        if let Some(dir) = snapshot_dir().filter(|_| gpu.is_some()) {
+            let img = h.render().expect("render");
+            std::fs::create_dir_all(&dir).expect("snapshot dir");
+            img.save(dir.join(format!("{name}.png"))).expect("save png");
+        }
+    }
+
+    /// The id clash warnings egui painted last frame (it paints them on its debug layer).
+    fn clashes(h: &Harness<'_, Two>) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => {
+                    let text = t.galley.text();
+                    if text.contains(" use of ") && text.contains(" ID ") {
+                        out.push(text.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for c in &h.output().shapes {
+            walk(&c.shape, &mut out);
+        }
+        out
+    }
+
+    /// Steps a frame with the pointer at `pos`, sending a wheel scroll of `dy` points (negative:
+    /// down).
+    fn wheel(h: &mut Harness<'_, Two>, pos: egui::Pos2, dy: f32) {
+        h.hover_at(pos);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+
+    /// Where to point at the feed of view `i`: below its Activity tab.
+    fn feed_point(h: &Harness<'_, Two>, i: usize) -> egui::Pos2 {
+        let r = rects()[i];
+        let tab = h
+            .query_all_by_label("Activity")
+            .map(|n| n.rect())
+            .find(|t| r.contains(t.center()))
+            .expect("each view shows its feed");
+        pos2(tab.center().x, tab.max.y + 160.0)
+    }
+
+    #[test]
+    fn two_views_of_two_chats_keep_their_own_state() {
+        let (gpu, mut h) = harness([ViewId(1), ViewId(2)]);
+        save(gpu.as_ref(), &mut h, "two_views");
+        assert_eq!(clashes(&h), Vec::<String>::new(), "no id clashes");
+
+        // Scrolling one feed leaves the other where it was.
+        let before = h
+            .state()
+            .views
+            .each_ref()
+            .map(|v| v.activity.test_scroll_y());
+        let left = feed_point(&h, 0);
+        for _ in 0..4 {
+            wheel(&mut h, left, -300.0);
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+        let after = h
+            .state()
+            .views
+            .each_ref()
+            .map(|v| v.activity.test_scroll_y());
+        assert!(after[0] > before[0] + 100.0, "{before:?} -> {after:?}");
+        assert!(
+            (after[1] - before[1]).abs() < 0.5,
+            "{before:?} -> {after:?}"
+        );
+
+        // A key over one view's feed selects in that view only, in its own chat.
+        h.state_mut().asked = [Vec::new(), Vec::new()];
+        h.key_press(egui::Key::J);
+        h.step();
+        let asked = std::mem::take(&mut h.state_mut().asked);
+        let Some(UiAction::SelectTool(id)) = asked[0].first().cloned() else {
+            panic!("the left feed selects: {asked:?}");
+        };
+        assert!(asked[1].is_empty(), "{asked:?}");
+        let calls = &h.state().models[0].tool_calls();
+        let call = calls.iter().find(|c| c.id == id).expect("a call of chat-a");
+        assert!(
+            call.session.as_str().contains("chat-a"),
+            "{:?}",
+            call.session
+        );
+        h.state_mut().views[0].selected = Some(id);
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(h.state().views[1].selected.is_none());
+        assert!(h.state().views[1].drilled.is_none());
+        assert_eq!(
+            clashes(&h),
+            Vec::<String>::new(),
+            "none with an inspector open"
+        );
+        // The right view scrolls on its own too, the left staying put.
+        let before = h
+            .state()
+            .views
+            .each_ref()
+            .map(|v| v.activity.test_scroll_y());
+        let right = feed_point(&h, 1);
+        for _ in 0..4 {
+            wheel(&mut h, right, -300.0);
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+        let after = h
+            .state()
+            .views
+            .each_ref()
+            .map(|v| v.activity.test_scroll_y());
+        assert!(after[1] > before[1] + 100.0, "{before:?} -> {after:?}");
+        assert!(
+            (after[0] - before[0]).abs() < 0.5,
+            "{before:?} -> {after:?}"
+        );
+        save(gpu.as_ref(), &mut h, "two_views_scrolled_and_selected");
+    }
+
+    /// The check above can fail: two views under one id do clash.
+    #[test]
+    fn views_sharing_an_id_clash() {
+        let (gpu, mut h) = harness([ViewId(7), ViewId(7)]);
+        save(gpu.as_ref(), &mut h, "two_views_one_id");
+        assert!(!clashes(&h).is_empty());
+    }
+}
