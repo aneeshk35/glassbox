@@ -68,6 +68,8 @@ pub struct HeaderInfo<'a> {
     pub usage_listening: bool,
     /// The chats the session picker offers, most recently active first.
     pub chats: &'a [PickChat],
+    /// The main window shows the overview (every chat at once): the picker says so.
+    pub overview: bool,
 }
 
 /// A chat the session picker offers (one of [`crate::chats::Chats::list`]).
@@ -323,7 +325,14 @@ pub fn header_ui(
         x = replay_controls(ui, &painter, x + ITEM_GAP, cy, fx.actions);
     }
     if let Some(pw) = picker_w {
-        session_picker(ui, info.chats, filter, pos2(x + ITEM_GAP, cy), pw);
+        session_picker(
+            ui,
+            info.chats,
+            filter,
+            pos2(x + ITEM_GAP, cy),
+            pw,
+            info.overview,
+        );
     }
     if show_stats {
         let clip = painter.with_clip_rect(Rect::from_min_max(
@@ -1355,22 +1364,25 @@ fn replay_controls(
 }
 
 /// The session picker at `pos` (left-centre), `width` wide, offering `chats` (by title) and
-/// every chat at once; at [`MONOGRAM_PICKER_W`] it shows a two-letter monogram.
+/// every chat at once; at [`MONOGRAM_PICKER_W`] it shows a two-letter monogram. While the
+/// `overview` shows it says so (and picking a chat leaves it).
 pub(crate) fn session_picker(
     ui: &mut egui::Ui,
     chats: &[PickChat],
     filter: &mut Option<SessionKey>,
     pos: egui::Pos2,
     width: f32,
+    overview: bool,
 ) {
     let title_of = |k: &SessionKey| chats.iter().find(|c| c.key == *k).map(|c| c.title.clone());
     let label = match filter.as_ref() {
+        _ if overview => crate::strip::OVERVIEW.to_string(),
         Some(k) => title_of(k).unwrap_or_else(|| k.as_str().to_string()),
         None => chats
             .first()
             .map_or_else(|| NO_CHAT.to_string(), |c| c.title.clone()),
     };
-    let all_suffix = if filter.is_none() && chats.len() > 1 {
+    let all_suffix = if !overview && filter.is_none() && chats.len() > 1 {
         "  \u{b7} all"
     } else {
         ""

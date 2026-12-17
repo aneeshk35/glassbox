@@ -1443,7 +1443,13 @@ impl GlassBoxApp {
                 self.popouts.close(&key);
             }
             UiAction::PinPopOut(key, on) => self.popouts.set_pinned(&key, on),
-            UiAction::SetOverview(on) => self.overview = on,
+            UiAction::SetOverview(on) => {
+                if on {
+                    // The overview shows every chat live: a replay in the main view ends.
+                    self.main.go_live();
+                }
+                self.overview = on;
+            }
             // View-scoped: applied to their view above.
             UiAction::GoLive
             | UiAction::ReplayFrom(_)
@@ -1525,7 +1531,9 @@ impl GlassBoxApp {
         for k in self.chats.take_closed() {
             self.popouts.close(&k);
         }
-        // The pop-outs' chats keep their shards (never evicted while shown).
+        // The pop-outs' chats keep their shards (never evicted while shown, also while the next
+        // frame drains its events before this).
+        self.chats.keep_shards(self.popouts.keys());
         for p in &mut self.popouts.list {
             self.chats.ensure_shard(&p.key, &self.model);
             self.chats.use_shard(&p.key);
@@ -1593,7 +1601,7 @@ impl GlassBoxApp {
             .popouts
             .open(&key, &title, model, self.settings.follow_newest_file)
         {
-            Ok(true) => {}
+            Ok(true) => self.chats.keep_shards(self.popouts.keys()),
             Ok(false) => {
                 let id = crate::popout::viewport_id(&key);
                 ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
@@ -1634,6 +1642,7 @@ impl GlassBoxApp {
                 .iter()
                 .find(|r| r.key == p.key)
                 .map_or_else(|| p.key.as_str().to_owned(), |r| r.title.clone());
+            p.retitle(&title);
             let cx = crate::popout::PopCx {
                 model,
                 title: &title,
@@ -2315,7 +2324,15 @@ impl eframe::App for GlassBoxApp {
                 g.ticking = false;
                 g
             });
-            let shown = replay_glance.as_ref().unwrap_or(&self.main.glance);
+            // The overview shows every chat: the header's pill and stats are of them all.
+            let overview_on =
+                self.overview && replay.is_none() && matches!(tier, Tier::Full | Tier::Strip);
+            let shown = if overview_on {
+                &self.glance_all
+            } else {
+                replay_glance.as_ref().unwrap_or(&self.main.glance)
+            };
+            let view: &Model = if overview_on { &self.model } else { view };
             // The HUD sizes itself by what it shows.
             self.replay_kind = replay_glance.as_ref().map(Glance::shown_kind);
             if matches!(tier, Tier::Full | Tier::Strip) {
@@ -2371,6 +2388,7 @@ impl eframe::App for GlassBoxApp {
                 problems: &self.main.problems,
                 usage_listening: self.otel.is_some(),
                 chats: &pick,
+                overview: overview_on,
             };
             // The window's chrome asks on behalf of its view; the view's panels get the view's
             // own selection (see `view_ui`).
@@ -2425,8 +2443,14 @@ impl eframe::App for GlassBoxApp {
                     };
                 }
                 Tier::Strip | Tier::Full => {
-                    // The session picker picks the main view's chat.
-                    let mut picked = self.main.session.clone();
+                    // The session picker picks the main view's chat (in the overview, none: picking
+                    // one leaves it).
+                    let mut picked = if overview_on {
+                        None
+                    } else {
+                        self.main.session.clone()
+                    };
+                    let picked_before = picked.clone();
                     if header_h > 0.0 {
                         header_ui(ui, header_rect, view, &info, &mut picked, &mut fx);
                     }
@@ -2464,7 +2488,7 @@ impl eframe::App for GlassBoxApp {
                             self.strip.follow(&chat_rows);
                         }
                     }
-                    if picked != self.main.session {
+                    if picked != picked_before {
                         fx.actions.push(UiAction::ShowChat(picked));
                     }
                     let hook_seen = self.chats.gate().lock().hook_seen();

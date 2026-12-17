@@ -86,6 +86,9 @@ pub const SHARD_EVENT_BYTES: usize = 16 * 1024 * 1024;
 pub const SHARD_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Most chat shards live at once.
 pub const MAX_LIVE_SHARDS: usize = 8;
+/// Most shards kept whatever the frame ([`Chats::keep_shards`]): one less than
+/// [`MAX_LIVE_SHARDS`], so the main view's chat always has room.
+pub const MAX_KEPT_SHARDS: usize = MAX_LIVE_SHARDS - 1;
 /// Most approximate bytes of event log all live shards keep together: beyond it the least
 /// recently used shard no view draws goes (it is rebuilt when shown).
 pub const SHARDS_EVENT_BUDGET: usize = 48 * 1024 * 1024;
@@ -366,6 +369,10 @@ pub struct Chats {
     replaced: Vec<SessionKey>,
     /// Shards drawn this frame (pop-outs, the main view): never evicted while in use.
     in_use: HashSet<SessionKey>,
+    /// Shards kept whatever the frame (the pop-outs' chats, see [`Chats::keep_shards`]): never
+    /// evicted, also while events are drained before the pop-outs say they draw them. At most
+    /// [`MAX_KEPT_SHARDS`].
+    kept: HashSet<SessionKey>,
     tick: u64,
     watch_path: Option<PathBuf>,
     save_due: Option<Instant>,
@@ -396,6 +403,7 @@ impl Chats {
             closed: VecDeque::new(),
             replaced: Vec::new(),
             in_use: HashSet::new(),
+            kept: HashSet::new(),
             tick: 0,
             watch_path,
             save_due: None,
@@ -433,6 +441,18 @@ impl Chats {
         self.in_use.clear();
         if let Some(a) = self.active.clone() {
             self.in_use.insert(a);
+        }
+        self.in_use.extend(self.kept.iter().cloned());
+    }
+
+    /// The shards to keep from now on, whatever the frame (the pop-outs' chats): they are never
+    /// evicted, and one rebuilt anyway is reported by [`Chats::take_replaced`]. At most
+    /// [`MAX_KEPT_SHARDS`] are kept (the first ones given), so the main view always has room.
+    pub fn keep_shards(&mut self, keys: impl IntoIterator<Item = SessionKey>) {
+        self.kept.clear();
+        for k in keys.into_iter().take(MAX_KEPT_SHARDS) {
+            self.in_use.insert(k.clone());
+            self.kept.insert(k);
         }
     }
 
@@ -534,6 +554,9 @@ impl Chats {
 
     fn create_shard(&mut self, key: SessionKey, global: &Model) {
         let mut shard = Shard::new(self.tick);
+        // Numbered after the global model, which a view may have drawn meanwhile: nothing it
+        // caches by those numbers is taken for this history.
+        shard.model.continue_after(global.last_seq());
         for e in global.events().iter().filter(|e| e.session == key) {
             shard.model.push(e.clone());
         }
@@ -547,6 +570,10 @@ impl Chats {
             });
             // Until the ingest thread takes the request, live events miss the fill.
             shard.early_open = shard.loading;
+        }
+        if self.kept.contains(&key) && !self.replaced.contains(&key) {
+            // A kept shard that had to be rebuilt: the view drawing it starts over on it.
+            self.replaced.push(key.clone());
         }
         self.shards.insert(key.clone(), shard);
         self.keep_budget(&key);
@@ -1431,6 +1458,65 @@ mod tests {
         assert!(chats.live_shards() >= 2, "recent chats keep their shards");
         assert!(chats.shard_bytes() >= SHARDS_EVENT_BUDGET / 2);
         const { assert!(SHARD_FILE_BYTES * MAX_LIVE_SHARDS <= 32 * 1024 * 1024) };
+    }
+
+    /// The pop-outs' shards are kept whatever the frame: events drained before a pop-out says
+    /// it draws its shard never evict it to stay within the budget. One rebuilt anyway (after a
+    /// reset) is numbered after the global model and reported, so its view starts over.
+    #[test]
+    fn kept_shards_survive_the_budget() {
+        let mut chats = Chats::new(
+            Arc::new(Gate::new(ChatsSetting::Every, WatchList::default())),
+            None,
+            None,
+        );
+        let mut global = Model::new(DEFAULT_TEST_CAPACITY);
+        let big = "k".repeat(512 * 1024);
+        let key = |c: u64| SessionKey::new(format!("demo-{c}"));
+        let push = |chats: &mut Chats, global: &mut Model, c: u64, ts: u64| {
+            let ev = Event {
+                seq: 0,
+                ts_ms: ts,
+                origin: Origin::Demo,
+                session: key(c),
+                agent: None,
+                kind: EventKind::UserPrompt { text: big.clone() },
+            };
+            global.push(ev.clone());
+            chats.route(ev, global);
+        };
+        push(&mut chats, &mut global, 0, 1_000);
+        push(&mut chats, &mut global, 1, 1_001);
+        chats.keep_shards([key(0), key(1)]);
+        let first = |chats: &Chats, c: u64| {
+            chats
+                .model_for(&key(c))
+                .and_then(|m| m.events().front().map(|e| e.ts_ms))
+        };
+        // Four chats of up to a full shard each: more than the budget, every frame.
+        for round in 0..40u64 {
+            for c in 0..4u64 {
+                // A frame starts; its events are drained before any view draws.
+                chats.begin_frame();
+                push(&mut chats, &mut global, c, 2_000 + round * 10 + c);
+                assert!(first(&chats, 0).is_some(), "round {round}: kept");
+                assert!(first(&chats, 1).is_some(), "round {round}: kept");
+            }
+        }
+        assert!(chats.take_replaced().is_empty(), "never rebuilt");
+        assert!(chats.shard_bytes() <= SHARDS_EVENT_BUDGET + 2 * SHARD_EVENT_BYTES);
+
+        // Rebuilt anyway (the models were cleared): numbered after the global model, reported.
+        chats.clear();
+        assert!(chats.ensure_shard(&key(0), &global));
+        let m = chats.model_for(&key(0)).expect("rebuilt");
+        assert!(m.events().iter().all(|e| e.seq > global.last_seq()));
+        assert_eq!(chats.take_replaced(), [key(0)]);
+        // A chat no longer kept goes back to the usual rule.
+        chats.keep_shards([]);
+        chats.begin_frame();
+        assert!(chats.ensure_shard(&key(1), &global));
+        assert!(chats.take_replaced().is_empty());
     }
 
     fn ev_at(session: &str, ts_ms: u64, kind: EventKind) -> Event {

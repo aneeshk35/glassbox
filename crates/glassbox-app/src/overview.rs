@@ -33,7 +33,7 @@ pub const ROWS_SHOWN: usize = 3;
 /// Shortest tile.
 pub const MIN_TILE_H: f32 = 168.0;
 /// The tallest a tile gets (a few chats do not stretch to fill the window).
-pub const MAX_TILE_H: f32 = 300.0;
+pub const MAX_TILE_H: f32 = 228.0;
 /// Space between tiles.
 const GAP: f32 = 8.0;
 /// Most tool rows a tile shows.
@@ -145,6 +145,8 @@ pub fn overview_ui(
     let content_h = rows as f32 * h + GAP * (rows as f32 - 1.0);
     let mut child = ui.new_child(UiBuilder::new().id_salt("gb_overview").max_rect(rect));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    // A solid bar shows when tiles are out of view (a floating one hides until hovered).
+    child.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     egui::ScrollArea::vertical()
         .id_salt("gb_overview_scroll")
         .auto_shrink([false, false])
@@ -291,7 +293,7 @@ fn tile_ui(
     // Its research, when recent.
     if let Some((text, running)) = research_line(st, tile.model, key, fx.now_ms) {
         let ig = painter.layout_no_wrap(
-            icon::GLOBE.to_owned(),
+            icon::MAGNIFYING_GLASS.to_owned(),
             egui::FontId::proportional(12.0),
             theme::with_opacity(theme::INFO, opacity),
         );
@@ -381,11 +383,12 @@ mod tests {
         assert_eq!(columns(360.0), 1);
         assert_eq!(columns(700.0), 2);
         assert_eq!(columns(1400.0), 3);
-        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 640.0));
         // 3 tiles: one row, as tall as a tile gets.
         assert!((tile_h(r, 3) - MAX_TILE_H).abs() < 0.5);
         // 9 tiles: three rows share it; 20 tiles: still three rows' height, the rest scroll.
-        let three = (800.0 - 2.0 * GAP) / 3.0;
+        let three = (640.0 - 2.0 * GAP) / 3.0;
+        assert!(three < MAX_TILE_H);
         assert!((tile_h(r, 9) - three).abs() < 0.5);
         assert!((tile_h(r, 20) - three).abs() < 0.5);
         // Never shorter than a tile can be.

@@ -66,6 +66,9 @@ pub struct StripState {
     rect: Option<Rect>,
     /// The chip last scrolled into view (the active one, when it changes).
     revealed: Option<SessionKey>,
+    /// One of the strip's menus was open at the end of the last frame: the order holds still
+    /// (a context menu reaches below the strip, and its chip must not move away under it).
+    menu_open: bool,
 }
 
 /// What the strip draws, besides its own state.
@@ -198,11 +201,13 @@ pub fn strip_ui(
     cx: &StripCx<'_>,
     fx: &mut FrameCtx,
 ) {
-    let hold = st
-        .rect
-        .zip(ui.ctx().pointer_hover_pos())
-        .is_some_and(|(r, p)| r.contains(p));
+    let hold = st.menu_open
+        || st
+            .rect
+            .zip(ui.ctx().pointer_hover_pos())
+            .is_some_and(|(r, p)| r.contains(p));
     st.rect = Some(rect);
+    st.menu_open = false;
     let order = st.arrange(cx.rows, hold);
     if rect.width() < 60.0 || rect.height() < 16.0 {
         return;
@@ -274,7 +279,7 @@ pub fn strip_ui(
         pos2(rect.max.x - chip_h - 4.0, cy - chip_h / 2.0),
         vec2(chip_h + 4.0, chip_h),
     );
-    plus_menu(ui, plus, cx, fx);
+    st.menu_open |= plus_menu(ui, plus, cx, fx);
 
     // The chips between, scrolling sideways when they overflow.
     let plans: Vec<ChipPlan> = order
@@ -286,7 +291,7 @@ pub fn strip_ui(
         pos2(ov.max.x + 8.0, rect.min.y),
         pos2(plus.min.x - 6.0, rect.max.y),
     );
-    let count_w = 40.0;
+    let count_w = 46.0;
     let overflow = total > mid.width();
     if overflow {
         mid.max.x -= count_w;
@@ -315,7 +320,8 @@ pub fn strip_ui(
             ui.horizontal_centered(|ui| {
                 for (plan, &i) in plans.iter().zip(&order) {
                     let row = &cx.rows[i];
-                    let r = chip(ui, row, plan, chip_h, cx, fx);
+                    let (r, menu) = chip(ui, row, plan, chip_h, cx, fx);
+                    st.menu_open |= menu;
                     if reveal.as_ref() == Some(&row.key) {
                         ui.scroll_to_rect(r, None);
                     }
@@ -327,6 +333,18 @@ pub fn strip_ui(
         st.revealed = reveal;
     }
     let shown = out.inner_rect;
+    // Chips cut at an edge fade out there, so a cut reads as "more this way".
+    let fade_w = 18.0_f32.min(shown.width() / 4.0);
+    let painter = ui.painter_at(shown);
+    let bg = theme::with_opacity(theme::BG, opacity);
+    if out.state.clamped_offset().x > 0.5 {
+        let r = Rect::from_min_max(shown.min, pos2(shown.min.x + fade_w, shown.max.y));
+        edge_fade(&painter, r, true, bg);
+    }
+    if out.state.clamped_offset().x + shown.width() < out.content_size.x - 0.5 {
+        let r = Rect::from_min_max(pos2(shown.max.x - fade_w, shown.min.y), shown.max);
+        edge_fade(&painter, r, false, bg);
+    }
     let hidden: Vec<usize> = chip_rects
         .iter()
         .zip(&order)
@@ -335,11 +353,29 @@ pub fn strip_ui(
         .collect();
     if overflow && !hidden.is_empty() {
         let count = Rect::from_min_size(
-            pos2(mid.max.x + 2.0, cy - chip_h / 2.0),
-            vec2(count_w - 4.0, chip_h),
+            pos2(mid.max.x + 6.0, cy - chip_h / 2.0),
+            vec2(count_w - 8.0, chip_h),
         );
-        overflow_menu(ui, count, &hidden, cx, fx);
+        st.menu_open |= overflow_menu(ui, count, &hidden, cx, fx);
     }
+}
+
+/// A fade over `r` from `color` at its left (`solid_left`) or right edge to nothing at the other.
+fn edge_fade(painter: &egui::Painter, r: Rect, solid_left: bool, color: egui::Color32) {
+    let clear = egui::Color32::TRANSPARENT;
+    let (l, rt) = if solid_left {
+        (color, clear)
+    } else {
+        (clear, color)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), l);
+    mesh.colored_vertex(r.right_top(), rt);
+    mesh.colored_vertex(r.right_bottom(), rt);
+    mesh.colored_vertex(r.left_bottom(), l);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
 }
 
 /// The chip's surface: raised when `on`, lighter while hovered.
@@ -361,7 +397,13 @@ fn paint_chip_bg(painter: &egui::Painter, r: Rect, on: bool, hovered: bool, opac
     }
 }
 
-/// One chat's chip; returns its rect.
+/// The id of `key`'s chip (its chat's, not its place's: a menu open on it stays with its chat
+/// when the chips move).
+fn chip_id(ui: &egui::Ui, key: &SessionKey) -> egui::Id {
+    ui.scope_id().with(("gb_chip", key.as_str()))
+}
+
+/// One chat's chip; returns its rect, and whether its context menu is open.
 fn chip(
     ui: &mut egui::Ui,
     row: &ChatRow,
@@ -369,14 +411,15 @@ fn chip(
     h: f32,
     cx: &StripCx<'_>,
     fx: &mut FrameCtx,
-) -> Rect {
-    let (rect, resp) = ui.allocate_exact_size(vec2(plan.w, h), Sense::click());
+) -> (Rect, bool) {
+    let (_, rect) = ui.allocate_space(vec2(plan.w, h));
+    let resp = ui.interact(rect, chip_id(ui, &row.key), Sense::click());
     let active = cx.active == Some(&row.key);
     let words = glance::kind_words(row.state);
     let label = format!("Chat: {} ({words})", plan.title);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &label));
     if !ui.is_rect_visible(rect) {
-        return rect;
+        return (rect, false);
     }
     let opacity = fx.opacity;
     let painter = ui.painter().clone();
@@ -385,7 +428,8 @@ fn chip(
     let raised = active && !cx.overview;
     paint_chip_bg(&painter, rect, raised, over, opacity);
     if raised {
-        // The accent bar under the active chip.
+        // The bar under the active chip: neutral, so amber stays the colour of a chat that
+        // needs the user.
         let bar = Rect::from_min_max(
             pos2(rect.min.x + 8.0, rect.max.y - 2.0),
             pos2(rect.max.x - 8.0, rect.max.y),
@@ -393,7 +437,7 @@ fn chip(
         painter.rect_filled(
             bar,
             CornerRadius::same(1),
-            theme::with_opacity(theme::ACCENT, opacity),
+            theme::with_opacity(theme::TEXT, 0.75 * opacity),
         );
     }
     let color = glance::state_color(row.state);
@@ -486,7 +530,7 @@ fn chip(
     } else if resp.clicked() && cx.overview {
         fx.actions.push(UiAction::SetOverview(false));
     }
-    resp.context_menu(|ui| {
+    let menu = resp.context_menu(|ui| {
         ui.set_min_width(170.0);
         let pop = if popped { "Show its window" } else { "Pop out" };
         if ui.button(pop).clicked() {
@@ -500,7 +544,7 @@ fn chip(
                 .push(UiAction::CopyText(row.key.as_str().to_owned()));
         }
     });
-    rect
+    (rect, menu.is_some())
 }
 
 /// A chat that started to need the user sends one wave out of its chip (for
@@ -557,8 +601,9 @@ fn hover_button(
     resp.on_hover_text(tip).clicked()
 }
 
-/// The "+" chip and its menu: the chats seen but not shown, and how to add one.
-fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) {
+/// The "+" chip and its menu: the chats seen but not shown, and how to add one. True while the
+/// menu is open.
+fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) -> bool {
     let resp = ui.interact(r, ui.scope_id().with("plus"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add a chat"));
     let painter = ui.painter();
@@ -571,7 +616,7 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) {
         theme::with_opacity(theme::DIM, fx.opacity),
     );
     let resp = resp.on_hover_text("Add a chat");
-    egui::Popup::menu(&resp).show(|ui| {
+    let menu = egui::Popup::menu(&resp).show(|ui| {
         ui.set_min_width(260.0);
         ui.set_max_width(360.0);
         let listed = |s: &SeenChat| cx.rows.iter().any(|r| r.key.as_str() == s.session);
@@ -585,30 +630,36 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) {
             ui.label(theme::caption_upper("Chats seen", theme::FAINT));
             for s in seen {
                 let title = crate::chats_ui::seen_title(s);
-                let folder = s.cwd.as_deref().and_then(folder_name);
-                ui.horizontal(|ui| {
-                    let text = match &folder {
-                        Some(f) => format!("{title}  \u{b7} {f}"),
-                        None => title.clone(),
-                    };
-                    let b = egui::Button::new(
-                        egui::RichText::new("Show this chat").color(theme::ACCENT),
-                    )
-                    .small();
-                    let name = format!("Show {title}");
-                    let resp = ui.add(b);
-                    // Named for its chat (screen readers; every row says "Show this chat").
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str())
-                    });
-                    if resp.on_hover_text(name.as_str()).clicked() {
-                        fx.actions
-                            .push(UiAction::WatchChat(SessionKey::new(s.session.clone())));
-                    }
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(text).color(theme::TEXT)).truncate(),
+                // The folder, unless the title is the folder already (a chat with no prompt).
+                let folder = s
+                    .cwd
+                    .as_deref()
+                    .and_then(folder_name)
+                    .filter(|f| *f != title);
+                // The row is the button: its title, its folder, and what a click does.
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &title,
+                    0.0,
+                    egui::TextFormat::simple(theme::label(), theme::TEXT),
+                );
+                if let Some(f) = &folder {
+                    job.append(
+                        f,
+                        8.0,
+                        egui::TextFormat::simple(theme::caption(), theme::FAINT),
                     );
+                }
+                let name = format!("Show {title}");
+                let resp = ui.add(egui::Button::new(job).frame(false).truncate());
+                // Named for its chat (screen readers).
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str())
                 });
+                if resp.on_hover_text("Show this chat").clicked() {
+                    fx.actions
+                        .push(UiAction::WatchChat(SessionKey::new(s.session.clone())));
+                }
             }
             ui.separator();
         }
@@ -618,16 +669,18 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) {
                 .color(theme::DIM),
         );
     });
+    menu.is_some()
 }
 
-/// The "+N" count of chips out of view, and its menu listing them.
+/// The "+N" count of chips out of view, and its menu listing them. True while the menu is
+/// open.
 fn overflow_menu(
     ui: &mut egui::Ui,
     r: Rect,
     hidden: &[usize],
     cx: &StripCx<'_>,
     fx: &mut FrameCtx,
-) {
+) -> bool {
     let text = format!("+{}", hidden.len());
     let tip = match hidden.len() {
         1 => "1 more chat".to_owned(),
@@ -638,6 +691,15 @@ fn overflow_menu(
     let painter = ui.painter();
     let needs = hidden.iter().any(|&i| cx.rows[i].needs_you);
     paint_chip_bg(painter, r, false, resp.hovered(), fx.opacity);
+    if needs {
+        // Marked like the chip of a chat that needs the user.
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(theme::CONTROL_ROUNDING),
+            Stroke::new(1.0, theme::tint(theme::STATE_NEEDS, 0.7 * fx.opacity)),
+            StrokeKind::Inside,
+        );
+    }
     painter.text(
         r.center(),
         egui::Align2::CENTER_CENTER,
@@ -653,7 +715,7 @@ fn overflow_menu(
         ),
     );
     let resp = resp.on_hover_text(tip);
-    egui::Popup::menu(&resp).show(|ui| {
+    let menu = egui::Popup::menu(&resp).show(|ui| {
         ui.set_min_width(220.0);
         for &i in hidden.iter().take(MAX_MENU_ROWS) {
             let row = &cx.rows[i];
@@ -667,6 +729,7 @@ fn overflow_menu(
             }
         }
     });
+    menu.is_some()
 }
 
 #[cfg(test)]
@@ -691,6 +754,50 @@ mod tests {
 
     fn keys(st: &StripState) -> Vec<&str> {
         st.order().iter().map(SessionKey::as_str).collect()
+    }
+
+    /// What the pulse of a chat that needs the user since `since_ms` asks of the clock at
+    /// `now_ms`.
+    fn pulse_wants(since_ms: u64, now_ms: u64, reduce: bool) -> Option<Class> {
+        let ctx = egui::Context::default();
+        let mut clock = motion::AnimClock::new(std::time::Instant::now(), now_ms);
+        let mut actions = Vec::new();
+        let mut r = row("a", 1);
+        r.needs_you = true;
+        r.state = RunKind::NeedsYou;
+        r.state_since_ms = since_ms;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut fx = FrameCtx {
+                now_ms,
+                time_s: 0.0,
+                clock: &mut clock,
+                reduce_motion: reduce,
+                last_event_at: None,
+                density: crate::settings::Density::default(),
+                opacity: 1.0,
+                selected: None,
+                actions: &mut actions,
+            };
+            let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 24.0));
+            needs_pulse(ui.painter(), rect, &r, &mut fx);
+        });
+        out.textures_delta.clear();
+        clock.pending().map(|(_, class)| class)
+    }
+
+    #[test]
+    fn the_needs_you_pulse_runs_once_on_arrival_frames() {
+        let since = 50_000;
+        let period = u64::try_from(motion::PULSE_PERIOD.as_millis()).expect("ms");
+        assert_eq!(pulse_wants(since, since + 10, false), Some(Class::Arrival));
+        assert_eq!(
+            pulse_wants(since, since + period / 2, false),
+            Some(Class::Arrival)
+        );
+        assert_eq!(pulse_wants(since, since + period, false), None, "once");
+        assert_eq!(pulse_wants(since, since + 10 * period, false), None);
+        assert_eq!(pulse_wants(since, since + 10, true), None, "Reduce Motion");
+        assert_eq!(pulse_wants(0, 10, false), None, "no start known");
     }
 
     #[test]

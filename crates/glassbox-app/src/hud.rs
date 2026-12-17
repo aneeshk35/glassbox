@@ -881,7 +881,7 @@ pub fn state_card(
     let pill_max = (right_edge - theme::GAP - inner.min.x).max(0.0);
     if let Some((chats, filter)) = picker {
         let at = pos2(right_edge, inner.min.y + theme::CONTROL_H / 2.0);
-        crate::header::session_picker(ui, chats, filter, at, picker_w);
+        crate::header::session_picker(ui, chats, filter, at, picker_w, false);
     }
     let pill_w = glance::pill_width(&painter, g, true)
         .max(glance::MIN_PILL_W)

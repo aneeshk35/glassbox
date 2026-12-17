@@ -5488,6 +5488,107 @@ fn strip_needs_you_pulses_once_then_rests() {
     );
 }
 
+/// A chip's context menu stays with its chat: the strip holds its order while the menu is open
+/// (the pointer below the strip, on the menu), even when another chat becomes the most recent;
+/// "Copy session id" copies that chat's id.
+#[test]
+fn a_chip_menu_stays_with_its_chat() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..3, &[], &[]);
+    let before = h.state().test_strip_order().to_vec();
+    assert_eq!(before.len(), 3);
+    let index = |id: &str| (0..3).find(|&i| chat_id(i) == id).expect("one of ours");
+    let second = before[1].as_str().to_owned();
+    h.get_by_label_contains(&format!("Chat: {}", CHATS[index(&second)].0))
+        .click_secondary();
+    for _ in 0..2 {
+        h.step();
+    }
+    // The pointer goes down to the menu, out of the strip...
+    let copy = h.get_by_label("Copy session id").rect();
+    h.hover_at(copy.center());
+    h.step();
+    // ...while the chat last in the strip becomes the most recent.
+    let last = before[2].as_str().to_owned();
+    send_claude_hook(
+        &h,
+        &last,
+        CHATS[index(&last)].1,
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "One more thing"}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_strip_order(),
+        before.as_slice(),
+        "held while the menu is open"
+    );
+    h.get_by_label("Copy session id").click();
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copied,
+        std::slice::from_ref(&second),
+        "the chat the menu was opened on"
+    );
+    // The menu closed and the pointer away: the live order.
+    h.hover_at(egui::pos2(700.0, 600.0));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("Copy session id").is_none());
+    assert_eq!(h.state().test_strip_order()[0].as_str(), last);
+}
+
+/// The overview chip shows every chat even while the main view replays: the replay ends.
+#[test]
+fn the_overview_ends_a_replay() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..2, &[], &[]);
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::ReplayFrom(1));
+    h.step();
+    assert!(
+        h.state_mut()
+            .test_main_view_mut()
+            .timeline
+            .replay_seq
+            .is_some()
+    );
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_overview());
+    assert!(
+        h.state_mut()
+            .test_main_view_mut()
+            .timeline
+            .replay_seq
+            .is_none(),
+        "live, as the overview shows"
+    );
+    assert!(
+        h.state().test_main_rect().0.is_none(),
+        "the overview, not the replayed chat"
+    );
+}
+
 /// Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9 and Alt+arrows switch the main view through the strip's
 /// chats; a dialog keeps them.
 #[test]
@@ -5802,18 +5903,26 @@ fn popout_window_embedded() {
         Some(main_sel.as_str()),
         "not the main view's"
     );
-    // Off the pop-out, over the main view: the main view's.
+    // Off the pop-out, over the main view: the main view's (Esc clears its selection; its chat
+    // has one row, so j and k would not show a move).
     let (main_rect, _) = h.state().test_main_rect();
     let main_rect = main_rect.expect("the main view is drawn");
     h.hover_at(egui::pos2(main_rect.max.x - 40.0, main_rect.max.y - 40.0));
     h.step();
     h.key_press(egui::Key::K);
+    h.key_press(egui::Key::Escape);
     for _ in 0..2 {
         h.step();
     }
     assert_eq!(
         h.state().test_popouts().list[0].view.selected.as_deref(),
-        Some("toolu_1_test")
+        Some("toolu_1_test"),
+        "not the pop-out's"
+    );
+    assert_eq!(
+        h.state().test_selected(),
+        None,
+        "the main view's selection took the keys"
     );
 
     // Idle with a pop-out open, once its chat is done.
@@ -5838,6 +5947,7 @@ fn popout_window_embedded() {
     save(&mut h, "popout_idle_1440x900");
 
     // Pop back in: the window goes, the main view shows the chat.
+    let had = h.state().test_popouts().size_for(&key);
     h.get_by_label(crate::popout::POP_IN_TIP).click();
     for _ in 0..3 {
         h.step();
@@ -5849,9 +5959,16 @@ fn popout_window_embedded() {
     let ctx = h.ctx.clone();
     h.state_mut()
         .test_apply(&ctx, crate::actions::UiAction::PopOut(key.clone()));
+    assert_eq!(
+        h.state().test_popouts().list[0].builder().inner_size,
+        Some(had),
+        "opens at the size it had"
+    );
     h.step();
     h.step();
     assert!(h.state().test_popouts().contains(&key));
+    let embedded = h.state().test_popouts().size_for(&key);
+    assert!((embedded - had).length() < 1.0, "{embedded:?}, had {had:?}");
     h.state_mut()
         .test_apply(&ctx, crate::actions::UiAction::UnwatchChat(key.clone()));
     wait_ingest(&mut h);
@@ -5892,7 +6009,49 @@ fn popout_tiny_and_the_limit() {
             .is_some()
     );
     save(&mut h, "popout_tiny_micro_1440x900");
-    for i in [0, 1, 3, 4, 5, 6] {
+    // Too small for the header's buttons: its context menu has them.
+    h.get_by_label_contains("Claude state: needs you")
+        .click_secondary();
+    for _ in 0..2 {
+        h.step();
+    }
+    assert!(h.query_by_label(crate::popout::PIN_TIP).is_some());
+    save(&mut h, "popout_tiny_menu_1440x900");
+    h.get_by_label(crate::popout::POP_IN_TIP).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_popouts().contains(&key(2)));
+    assert_eq!(main_chat(&h), Some(chat_id(2)));
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key(2)));
+    for _ in 0..3 {
+        h.step();
+    }
+    // A short, wide one: the ticker.
+    h.state_mut()
+        .test_popouts_mut()
+        .remember(&key(0), egui::vec2(620.0, 96.0));
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key(0)));
+    for _ in 0..4 {
+        h.step();
+    }
+    let p = h
+        .state()
+        .test_popouts()
+        .list
+        .iter()
+        .find(|p| p.key == key(0))
+        .expect("popped out");
+    assert_eq!(
+        p.view.tier,
+        Some(crate::hud::Tier::Ticker),
+        "{:?}",
+        p.view.tier
+    );
+    save(&mut h, "popout_short_ticker_1440x900");
+    for i in [1, 3, 4, 5, 6] {
         h.state_mut()
             .test_apply(&ctx, crate::actions::UiAction::PopOut(key(i)));
     }

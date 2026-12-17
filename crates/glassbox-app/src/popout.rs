@@ -48,6 +48,8 @@ pub const HEADER_H: f32 = 38.0;
 const FIRST_VIEW: u64 = 100;
 /// Tooltip (and accessible name) of the pin.
 pub const PIN_TIP: &str = "Keep this window on top";
+/// The pin's context-menu entry while pinned.
+pub const UNPIN: &str = "Stop keeping on top";
 /// Tooltip (and accessible name) of "Pop back in".
 pub const POP_IN_TIP: &str = "Pop back in";
 
@@ -64,14 +66,29 @@ pub struct PopOut {
     /// It is kept on top of other windows.
     pub pinned: bool,
     pub id: ViewportId,
-    /// The window as built; changed only by pinning (egui re-applies a changed builder).
+    /// The window as built; changed only by pinning and by the chat's title (egui sends a
+    /// changed builder's difference as commands, so the window is not re-created).
     builder: ViewportBuilder,
 }
 
+/// The OS title of a window showing the chat titled `title`.
+fn window_title(title: &str) -> String {
+    format!("{title} \u{2014} GlassBox")
+}
+
 impl PopOut {
-    /// The window's builder (the same every frame unless pinned or unpinned).
+    /// The window's builder (the same every frame unless pinned, unpinned or retitled).
     pub fn builder(&self) -> ViewportBuilder {
         self.builder.clone()
+    }
+
+    /// The chat's title is now `title` (it often comes after the window opened, from the
+    /// transcript): the window's own title (the taskbar, Alt+Tab) follows.
+    pub fn retitle(&mut self, title: &str) {
+        let t = window_title(title);
+        if self.builder.title.as_deref() != Some(t.as_str()) {
+            self.builder = self.builder.clone().with_title(t);
+        }
     }
 }
 
@@ -110,7 +127,7 @@ impl PopOuts {
         view.show_chat(Some(key.clone()), model);
         let size = self.size_for(key);
         let builder = ViewportBuilder::default()
-            .with_title(format!("{title} \u{2014} GlassBox"))
+            .with_title(window_title(title))
             .with_app_id("glassbox")
             .with_inner_size(size)
             .with_min_inner_size(MIN_SIZE)
@@ -294,6 +311,20 @@ pub fn popout_ui(
         }
     }
     p.view.glance = g;
+    if matches!(tier, Tier::Micro | Tier::Ticker) {
+        // No room for the header's buttons: its context menu has them.
+        let whole = ui.interact(rect, ui.scope_id().with("gb_popout_menu"), Sense::hover());
+        whole.container_context_menu(|ui| {
+            ui.set_min_width(180.0);
+            let pin = if p.pinned { UNPIN } else { PIN_TIP };
+            if ui.button(pin).clicked() {
+                actions.push(UiAction::PinPopOut(p.key.clone(), !p.pinned));
+            }
+            if ui.button(POP_IN_TIP).clicked() {
+                actions.push(UiAction::PopIn(p.key.clone()));
+            }
+        });
+    }
     if matches!(tier, Tier::Full | Tier::Strip) {
         let margin = if rect.width() >= 320.0 {
             theme::GAP
@@ -459,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn the_builder_only_changes_when_pinned() {
+    fn the_builder_only_changes_when_pinned_or_retitled() {
         let mut pops = PopOuts::default();
         let key = SessionKey::new("c");
         pops.open(&key, "Fix the parser", &Model::new(10), true)
@@ -472,5 +503,24 @@ mod tests {
         assert_eq!(pinned.window_level, Some(WindowLevel::AlwaysOnTop));
         pops.set_pinned(&key, false);
         assert_eq!(pops.list[0].builder(), before);
+        // The same title changes nothing; a new one is the window's title (a Title command,
+        // the window stays).
+        pops.list[0].retitle("Fix the parser");
+        assert_eq!(pops.list[0].builder(), before);
+        pops.list[0].retitle("Parser accepts trailing commas");
+        let renamed = pops.list[0].builder();
+        assert_eq!(
+            renamed.title.as_deref(),
+            Some("Parser accepts trailing commas \u{2014} GlassBox")
+        );
+        let mut live = before.clone();
+        let (commands, recreate) = live.patch(renamed);
+        assert!(!recreate, "retitling keeps the window");
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Title(_))),
+            "{commands:?}"
+        );
     }
 }
