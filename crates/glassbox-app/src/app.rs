@@ -26,16 +26,17 @@ use glassbox_viewport::Viewport;
 
 use crate::actions::UiAction;
 use crate::attention::{self, Ladder};
+use crate::chats::{Chats, Gate};
 use crate::glance::{self, Glance, TitleTracker};
 use crate::header::{HeaderInfo, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::hud::{self, HudOut, Tier};
-use crate::ingest::{Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
+use crate::ingest::{ChatMsg, Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
 use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
 use crate::onboarding::{self, OnboardingInputs};
 use crate::otel::OtelReceiver;
 use crate::preview::{PreviewServer, guess_entry};
-use crate::settings::{QualitySetting, ReduceMotionSetting, Settings};
+use crate::settings::{ChatsSetting, QualitySetting, ReduceMotionSetting, Settings};
 use crate::settings_ui::{
     SettingsAction, SettingsCx, SettingsSection, SettingsUiState, UsageReceiver,
 };
@@ -127,6 +128,8 @@ pub struct StartOptions {
     /// Headless rendering (snapshot tests): no global hotkeys, never opens a browser, never
     /// writes settings, no IPC status errors.
     pub headless: bool,
+    /// Where the chats turned on are kept between runs (`None`: not kept).
+    pub watch_path: Option<PathBuf>,
 }
 
 /// IPC status for the header/status bar.
@@ -212,7 +215,13 @@ struct ClearUndo {
 
 /// The GlassBox app.
 pub struct GlassBoxApp {
+    /// Every shown chat's events: the window title, the taskbar icon and the attention ladder
+    /// read it (see [`crate::chats`]).
     model: Model,
+    /// The chats shown, a model per chat, and the main view's chat.
+    chats: Chats,
+    /// What Claude is doing in every shown chat (the title, icon and attention ladder).
+    glance_all: Glance,
     ingest: Ingest,
     ipc: IpcStatus,
     settings: Settings,
@@ -308,6 +317,9 @@ pub struct GlassBoxApp {
     /// Test hook: the window commands sent for the HUD (there is no real window in tests).
     #[cfg(test)]
     test_commands: Vec<ViewportCommand>,
+    /// Test hook: how often a chat turned on brought the window forward.
+    #[cfg(test)]
+    test_chat_focus: usize,
     /// Test hook: the monitor work area to report, in points (tests have no monitor).
     #[cfg(test)]
     test_monitor: Option<Rect>,
@@ -340,7 +352,19 @@ impl GlassBoxApp {
         });
 
         let read_files = Arc::new(AtomicBool::new(opts.settings.read_files_from_disk));
-        let ingest = Ingest::spawn(Arc::clone(&read_files), Arc::clone(&wake));
+        // The chats turned on in earlier runs.
+        let watched = opts
+            .watch_path
+            .as_deref()
+            .map(|p| glassbox_core::watch::WatchList::load(p, glassbox_core::now_ms()))
+            .unwrap_or_default();
+        let gate = Arc::new(Gate::new(opts.settings.chats, watched));
+        let ingest = Ingest::spawn(Arc::clone(&read_files), Arc::clone(&wake), gate);
+        let chats = Chats::new(
+            Arc::clone(&ingest.gate),
+            Some(ingest.commands.clone()),
+            opts.watch_path.clone(),
+        );
 
         let ipc = match opts.ipc {
             Ok(server) => {
@@ -390,6 +414,8 @@ impl GlassBoxApp {
 
         let mut app = GlassBoxApp {
             model: Model::new(DEFAULT_CAPACITY),
+            chats,
+            glance_all: glance::build(&Model::new(1), None, 0),
             ingest,
             ipc,
             main: ViewState::new(ViewId::MAIN, opts.settings.follow_newest_file),
@@ -452,6 +478,8 @@ impl GlassBoxApp {
             test_skew: Duration::ZERO,
             #[cfg(test)]
             test_commands: Vec::new(),
+            #[cfg(test)]
+            test_chat_focus: 0,
             #[cfg(test)]
             test_monitor: None,
             #[cfg(test)]
@@ -867,6 +895,7 @@ impl GlassBoxApp {
 
     fn reset(&mut self) {
         self.model.clear();
+        self.chats.clear();
         for view in self.views_mut() {
             view.reset();
         }
@@ -941,6 +970,12 @@ impl GlassBoxApp {
         let mut model = undo.model;
         replay_onto(&mut model, self.model.events());
         self.model = *model;
+        // The chats' shards are built again from the global model (and their transcripts).
+        self.chats.clear();
+        if let Some(k) = self.chats.active().cloned() {
+            self.chats.ensure_shard(&k, &self.model);
+        }
+        let seen_seq = self.chats.main_model(&self.model).last_seq();
         let main = &mut self.main;
         main.replay_cache = None;
         main.session = main.session.take().or(undo.session_filter);
@@ -949,7 +984,7 @@ impl GlassBoxApp {
         if let Some(p) = &main.files_selected {
             main.code.focus(p);
         }
-        main.code.mark_seen(self.model.last_seq());
+        main.code.mark_seen(seen_seq);
         for key in &self.dismissed_loops {
             main.activity.dismiss_loop(*key);
         }
@@ -1041,10 +1076,14 @@ impl GlassBoxApp {
         let now = self.clock.now();
         let (_, now_ms) = self.now();
         let main = &mut self.main;
+        // The main view's chat from its own model (exact, with its backfilled history); the
+        // title, icon and alerts from every shown chat.
+        let live = self.chats.main_model(&self.model);
         main.problems
-            .update(&self.model, main.session.as_ref(), &Thresholds::default());
+            .update(live, main.session.as_ref(), &Thresholds::default());
+        main.glance = glance::build(live, main.session.as_ref(), now_ms);
+        self.glance_all = glance::build(&self.model, None, now_ms);
         self.alert_loops();
-        self.main.glance = glance::build(&self.model, self.main.session.as_ref(), now_ms);
         // A time already past changes nothing (asking for it would wake every frame).
         if let Some(at) = self.glance_changes_at().filter(|&at| at > now_ms) {
             // Nothing ticks until then: wake once, so the title, badge and pill follow.
@@ -1052,15 +1091,15 @@ impl GlassBoxApp {
             self.clock
                 .want(now + Duration::from_millis(left), Class::Afterglow);
         }
-        if let Some(title) = self.title.update(&self.main.glance) {
+        if let Some(title) = self.title.update(&self.glance_all) {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
-        self.icon.update(ctx, frame, self.main.glance.shown_kind());
+        self.icon.update(ctx, frame, self.glance_all.shown_kind());
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.ladder.reduce_motion = self.reduce_motion(now);
         let out = self
             .ladder
-            .step(&self.main.glance, now_ms, focused, &self.settings);
+            .step(&self.glance_all, now_ms, focused, &self.settings);
         self.apply_ladder(ctx, &out, now, now_ms);
         self.glow = out.glow;
     }
@@ -1068,16 +1107,24 @@ impl GlassBoxApp {
     /// When (Unix ms) the glance changes on its own with no event and no timer: a done or error
     /// state fades to idle, and a settling implicit turn reads as done.
     fn glance_changes_at(&self) -> Option<u64> {
-        let g = &self.main.glance;
-        let v = &g.view;
-        match v.kind {
-            RunKind::Done | RunKind::Error => Some(v.since_ms.saturating_add(DONE_FADES_AFTER_MS)),
-            RunKind::Working if g.settling => self
-                .model
-                .sessions()
-                .get(&v.session)
-                .map(|s| s.last_ms.saturating_add(IMPLICIT_SETTLE_MS)),
-            _ => None,
+        let at = |g: &Glance, model: &Model| {
+            let v = &g.view;
+            match v.kind {
+                RunKind::Done | RunKind::Error => {
+                    Some(v.since_ms.saturating_add(DONE_FADES_AFTER_MS))
+                }
+                RunKind::Working if g.settling => model
+                    .sessions()
+                    .get(&v.session)
+                    .map(|s| s.last_ms.saturating_add(IMPLICIT_SETTLE_MS)),
+                _ => None,
+            }
+        };
+        let main = at(&self.main.glance, self.chats.main_model(&self.model));
+        let all = at(&self.glance_all, &self.model);
+        match (main, all) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -1109,7 +1156,7 @@ impl GlassBoxApp {
 
     /// A view and the live model it shows (`None`: the view is gone).
     fn view_and_model(&mut self, id: ViewId) -> Option<(&mut ViewState, &Model)> {
-        (id == self.main.id).then_some((&mut self.main, &self.model))
+        (id == self.main.id).then_some((&mut self.main, self.chats.main_model(&self.model)))
     }
 
     /// The pill of `view` was clicked: acknowledges a wait, or jumps to the running tool.
@@ -1239,7 +1286,10 @@ impl GlassBoxApp {
     }
 
     fn selected_or_active_cwd(&self) -> Option<String> {
-        session_cwd(&self.model, self.main.session.as_ref())
+        session_cwd(
+            self.chats.main_model(&self.model),
+            self.main.session.as_ref(),
+        )
     }
 
     fn focus_window(ctx: &egui::Context) {
@@ -1302,6 +1352,17 @@ impl GlassBoxApp {
             }
             UiAction::RetryPreview => self.open_preview(),
             UiAction::SetZoom(z) => self.set_ui_scale(z),
+            UiAction::WatchChat(key) => {
+                if !self.chats.watch(&key) {
+                    self.notice("cannot turn the chat on right now", Level::Warning, None);
+                }
+            }
+            UiAction::UnwatchChat(key) => {
+                if !self.chats.unwatch(&key) {
+                    self.notice("cannot turn the chat off right now", Level::Warning, None);
+                }
+            }
+            UiAction::ShowChat(key) => self.show_chat(key),
             // View-scoped: applied to their view above.
             UiAction::GoLive
             | UiAction::ReplayFrom(_)
@@ -1344,6 +1405,54 @@ impl GlassBoxApp {
         }
     }
 
+    /// Keeps the main view on the chats: the chat picked (or turned on) is the one it shows,
+    /// a chat turned on brings the window forward (the HUD stays the HUD and just shows it), a
+    /// chat whose history arrived starts its view over, and the watch list is saved when due.
+    fn sync_chats(&mut self, ctx: &egui::Context, now: Instant, now_ms: u64) {
+        // A Claude Code chat that is not shown still proves the hooks work: onboarding is done.
+        if !self.settings.seen_first_event && self.chats.gate().lock().hook_seen() {
+            self.settings.seen_first_event = true;
+            self.mark_settings_dirty();
+        }
+        self.chats.settle(&self.model, now_ms);
+        if self.chats.take_focus().is_some() && !self.hud {
+            #[cfg(test)]
+            {
+                self.test_chat_focus += 1;
+            }
+            Self::focus_window(ctx);
+        }
+        let active = self.chats.active().cloned();
+        if self.main.session != active {
+            self.main
+                .show_chat(active, self.chats.main_model(&self.model));
+        }
+        let replaced = self.chats.take_replaced();
+        if let Some(k) = &self.main.session
+            && replaced.contains(k)
+        {
+            let k = Some(k.clone());
+            self.main.show_chat(k, self.chats.main_model(&self.model));
+        }
+        let (due, error) = self.chats.persist(now);
+        if let Some(due) = due {
+            self.clock.want(due, Class::Indicator);
+        }
+        if let Some(e) = error {
+            self.notice(e, Level::Warning, None);
+        }
+    }
+
+    /// Shows `key`'s chat in the main view (`None`: every chat at once).
+    fn show_chat(&mut self, key: Option<SessionKey>) {
+        self.chats.set_active(key, &self.model);
+        let active = self.chats.active().cloned();
+        if self.main.session != active {
+            self.main
+                .show_chat(active, self.chats.main_model(&self.model));
+        }
+    }
+
     fn set_quality(&mut self, q: QualitySetting) {
         self.quality = q;
         self.settings.quality = q;
@@ -1367,6 +1476,7 @@ impl GlassBoxApp {
         self.clock.begin_frame(now, now_ms);
         let mut n = 0usize;
         let mut focus = false;
+        self.chats.begin_frame();
         while n < MAX_DRAIN_PER_FRAME {
             let Ok(msg) = self.ingest.messages.try_recv() else {
                 break;
@@ -1378,10 +1488,22 @@ impl GlassBoxApp {
                         self.settings.seen_first_event = true;
                         self.mark_settings_dirty();
                     }
-                    self.model.push(*e);
+                    // The global model, then the chat's shard (built from the global model when
+                    // the chat gets one now).
+                    self.model.push((*e).clone());
+                    self.chats.route(*e, &self.model);
                 }
                 UiMsg::Focus => focus = true,
                 UiMsg::Reset => self.reset(),
+                UiMsg::Chat(ChatMsg::On {
+                    session,
+                    focus,
+                    loading,
+                }) => self.chats.turned_on(session, focus, loading, &self.model),
+                UiMsg::Chat(ChatMsg::Off { session }) => {
+                    self.chats.turned_off(&session, &self.model, now_ms);
+                }
+                UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.model),
             }
         }
         if n > 0 {
@@ -1395,6 +1517,7 @@ impl GlassBoxApp {
         if focus {
             Self::focus_window(ctx);
         }
+        self.sync_chats(ctx, now, now_ms);
 
         for action in self.hotkeys.poll() {
             self.apply_action(ctx, action);
@@ -1418,7 +1541,7 @@ impl GlassBoxApp {
         }
 
         // Replay cache.
-        self.main.sync_replay(&self.model);
+        self.main.sync_replay(self.chats.main_model(&self.model));
 
         if let Some(t) = self.settings_dirty {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
@@ -1660,6 +1783,7 @@ impl GlassBoxApp {
                     self.read_files
                         .store(self.settings.read_files_from_disk, Ordering::Relaxed);
                     self.settings = self.settings.clone().sanitized();
+                    self.chats.set_mode(self.settings.chats);
                     self.mark_settings_dirty();
                 }
                 SettingsAction::Follow(f) => {
@@ -1793,8 +1917,9 @@ impl eframe::App for GlassBoxApp {
 
         // Replay playback.
         if self.main.timeline.playing {
-            self.main.timeline.advance(&self.model, dt);
-            self.main.sync_replay(&self.model);
+            let live = self.chats.main_model(&self.model);
+            self.main.timeline.advance(live, dt);
+            self.main.sync_replay(live);
         }
 
         let full = ui.max_rect();
@@ -1905,7 +2030,9 @@ impl eframe::App for GlassBoxApp {
         // The live state (glance, title, icon, attention ladder) was updated in `logic`; the
         // replay never alerts.
         {
-            let view: &Model = replay.as_ref().map_or(&self.model, |(_, m)| m);
+            // The main view's chat: its shard (or every chat, from the global model).
+            let live: &Model = self.chats.main_model(&self.model);
+            let view: &Model = replay.as_ref().map_or(live, |(_, m)| m);
             let replay_glance = replay.as_ref().map(|(_, m)| {
                 // The replay's clock stands at its cursor: timers read as they did then.
                 let at = m.ts_span().map_or(now_ms, |(_, last)| last);
@@ -1940,7 +2067,7 @@ impl eframe::App for GlassBoxApp {
                 quality: self.quality,
                 replaying: replay_seq.is_some(),
                 preview_available: self.model.preview().is_some()
-                    || session_cwd(&self.model, self.main.session.as_ref()).is_some(),
+                    || session_cwd(live, self.main.session.as_ref()).is_some(),
                 preview_port: self.preview.as_ref().map(PreviewServer::port),
                 now_ms,
                 opacity,
@@ -2003,26 +2130,20 @@ impl eframe::App for GlassBoxApp {
                     };
                 }
                 Tier::Strip | Tier::Full => {
+                    // The session picker picks the main view's chat.
+                    let mut picked = self.main.session.clone();
                     if header_h > 0.0 {
-                        header_ui(
-                            ui,
-                            header_rect,
-                            view,
-                            &info,
-                            &mut self.main.session,
-                            &mut fx,
-                        );
+                        header_ui(ui, header_rect, view, &info, &mut picked, &mut fx);
                     }
                     if tier == Tier::Strip {
-                        let used = hud::state_card(
-                            ui,
-                            central,
-                            shown,
-                            &mut fx,
-                            Some((view, &mut self.main.session)),
-                        );
+                        let used =
+                            hud::state_card(ui, central, shown, &mut fx, Some((view, &mut picked)));
                         central.min.y = (central.min.y + used + margin).min(central.max.y);
                     }
+                    if picked != self.main.session {
+                        fx.actions.push(UiAction::ShowChat(picked));
+                    }
+                    let hook_seen = self.chats.gate().lock().hook_seen();
 
                     // Onboarding shows until the first session (or a dismissal), then fades out
                     // over the panels rather than vanishing.
@@ -2033,7 +2154,8 @@ impl eframe::App for GlassBoxApp {
                     let onboarding_inputs = onboarding_on.then(|| OnboardingInputs {
                         ipc_ok: self.ipc.error.is_none(),
                         ipc_error: self.ipc.error.clone(),
-                        events_seen: self.last_event_at.is_some(),
+                        // A chat not shown yet proves the hooks work too.
+                        events_seen: self.last_event_at.is_some() || hook_seen,
                         hooks_hint: (),
                         mcp_seen: self
                             .model
@@ -2055,9 +2177,17 @@ impl eframe::App for GlassBoxApp {
                             self.settings_dirty = Some(Instant::now());
                         }
                     }
-                    if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
+                    // Nothing turned on yet: how to, and the chats seen so far.
+                    let no_chats = !onboarding
+                        && replay_seq.is_none()
+                        && self.chats.mode() == ChatsSetting::TurnedOn
+                        && self.chats.is_empty(&self.model, now_ms);
+                    if no_chats {
+                        let seen = self.chats.seen();
+                        crate::chats_ui::empty_state(ui, central, &seen, &mut fx);
+                    } else if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
                         let cx = ViewCx {
-                            live: &self.model,
+                            live,
                             replay: replay.as_ref().map(|(s, m)| (*s, m)),
                             hud: self.hud,
                             inspector_w: self.settings.inspector_w,
@@ -2067,6 +2197,7 @@ impl eframe::App for GlassBoxApp {
                                 viewport: &mut self.viewport,
                                 quality: self.quality,
                                 see_through,
+                                model: &self.model,
                             }),
                         };
                         // The chrome's requests so far go first, as they were asked.
@@ -2140,6 +2271,13 @@ impl eframe::App for GlassBoxApp {
     fn on_exit(&mut self) {
         if self.settings_dirty.is_some() {
             self.save_settings_now();
+        }
+        // Whatever changed in the watch list since its last save.
+        self.chats.persist(Instant::now());
+        if self.chats.save_pending()
+            && let Err(e) = self.chats.save_now()
+        {
+            log::warn!("{e}");
         }
     }
 }
@@ -2346,6 +2484,26 @@ impl GlassBoxApp {
     /// Test hook: the live glance as of the last frame.
     pub(crate) fn test_glance(&self) -> &Glance {
         &self.main.glance
+    }
+
+    /// Test hook: how often a chat turned on brought the window forward.
+    pub(crate) fn test_chat_focus(&self) -> usize {
+        self.test_chat_focus
+    }
+
+    /// Test hook: the chats.
+    pub(crate) fn test_chats(&self) -> &Chats {
+        &self.chats
+    }
+
+    /// Test hook: the model the main view shows.
+    pub(crate) fn test_main_model(&self) -> &Model {
+        self.chats.main_model(&self.model)
+    }
+
+    /// Test hook: the chat the main view shows.
+    pub(crate) fn test_main_session(&self) -> Option<&SessionKey> {
+        self.main.session.as_ref()
     }
 
     /// Test hook: what `logic` does, as for a minimised window (no `ui` pass, no native window).

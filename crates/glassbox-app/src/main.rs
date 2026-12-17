@@ -12,6 +12,8 @@ mod activity;
 mod app;
 mod args;
 mod attention;
+mod chats;
+mod chats_ui;
 mod chrome;
 mod code_panel;
 mod glance;
@@ -113,6 +115,7 @@ fn main() -> ExitCode {
         ipc,
         transparent_surface: !use_gl,
         headless: false,
+        watch_path: Some(glassbox_core::paths::watch_list_file()),
     };
     let result = eframe::run_native(
         "glassbox",

@@ -248,6 +248,7 @@ fn build_harness(
                 ipc: Err("headless".into()),
                 transparent_surface: true,
                 headless: true,
+                watch_path: None,
             },
         )
     })
@@ -2707,6 +2708,7 @@ fn hud_on_an_opaque_surface() {
                     ipc: Err("headless".into()),
                     transparent_surface: false,
                     headless: true,
+                    watch_path: None,
                 },
             )
         });
@@ -3670,8 +3672,13 @@ fn alert_and_hud_settings_are_editable() {
     );
 
     assert!(h.query_by_label_contains("Leave the HUD with").is_none());
-    h.get_by_label("Click-through (clicks reach the windows below)")
-        .click();
+    // Below the fold of the settings window (the Chats section is above it).
+    let click_through = "Click-through (clicks reach the windows below)";
+    h.get_by_label(click_through).scroll_to_me();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label(click_through).click();
     for _ in 0..3 {
         h.step();
     }
@@ -4947,4 +4954,251 @@ fn replay_transcript(path: &std::path::Path, limit: Option<usize>) {
         if s.limited { ", limited" } else { "" },
         slowest.as_secs_f64() * 1000.0,
     );
+}
+
+/// Sends one live Claude Code hook payload (`Source::Hook`: it needs `/glassbox on`) for
+/// `session`, in the folder `/work/<folder>`. Invented data.
+fn send_claude_hook(
+    h: &Harness<'static, GlassBoxApp>,
+    session: &str,
+    folder: &str,
+    event: &str,
+    extra: serde_json::Value,
+) {
+    use glassbox_core::protocol::{Envelope, Source};
+    let mut p = serde_json::json!({
+        "session_id": session,
+        "cwd": format!("/work/{folder}"),
+        "hook_event_name": event,
+    });
+    if let (Some(o), serde_json::Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    h.state().test_send(Envelope::new(Source::Hook, p));
+}
+
+/// With no chat turned on, the main view says how to turn one on and lists the chats seen so
+/// far; "Show" turns one on, and the view shows that chat alone.
+#[test]
+fn empty_state_lists_seen_chats_and_shows_one() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        seen_first_event: true,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data.path(), settings, false);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label_contains("in any Claude Code chat to watch it here")
+            .is_some(),
+        "the empty state shows before any chat is seen"
+    );
+    save(&mut h, "chats_empty_state_nothing_seen_1440x900");
+
+    send_claude_hook(
+        &h,
+        "chat-parser",
+        "parser",
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "Make the parser accept trailing commas"}),
+    );
+    send_claude_hook(
+        &h,
+        "chat-docs",
+        "handbook",
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "Tidy up the install guide"}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(
+        h.state().test_model().events().is_empty(),
+        "nothing shown yet"
+    );
+    assert!(
+        h.state()
+            .test_chats()
+            .list(h.state().test_model(), 0)
+            .is_empty()
+    );
+    assert_eq!(h.state().test_chats().seen().len(), 2);
+    save(&mut h, "chats_empty_state_seen_1440x900");
+    for name in [
+        "min_window_360x260",
+        "side_strip_360x900",
+        "wide_short_1600x360",
+    ] {
+        let shape = SHAPES.iter().find(|sh| sh.name == name).expect("shape");
+        resize(&mut h, shape);
+        save(&mut h, &format!("chats_empty_state_seen_{name}"));
+    }
+    let desktop = SHAPES
+        .iter()
+        .find(|sh| sh.name == "desktop_1440x900")
+        .expect("shape");
+    resize(&mut h, desktop);
+    let show = h
+        .query_by_label_contains("Show Make the parser accept trailing commas")
+        .expect("a Show button per seen chat");
+    show.click();
+    for _ in 0..3 {
+        h.step();
+    }
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    let st = h.state();
+    assert_eq!(
+        st.test_main_session().map(|k| k.as_str()),
+        Some("chat-parser")
+    );
+    assert!(
+        st.test_chats()
+            .gate()
+            .lock()
+            .watched()
+            .contains("chat-parser")
+    );
+    assert!(
+        h.query_by_label_contains("in any Claude Code chat to watch it here")
+            .is_none(),
+        "a chat is shown"
+    );
+    // The other chat's events stay out until it is turned on too.
+    send_claude_hook(
+        &h,
+        "chat-docs",
+        "handbook",
+        "PreToolUse",
+        serde_json::json!({"tool_name": "Read", "tool_use_id": "toolu_docs_1",
+                           "tool_input": {"file_path": "/work/handbook/install.md"}}),
+    );
+    send_claude_hook(
+        &h,
+        "chat-parser",
+        "parser",
+        "PreToolUse",
+        serde_json::json!({"tool_name": "Read", "tool_use_id": "toolu_parser_1",
+                           "tool_input": {"file_path": "/work/parser/src/lib.rs"}}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    let st = h.state();
+    assert!(
+        st.test_model()
+            .events()
+            .iter()
+            .all(|e| e.session.as_str() == "chat-parser")
+    );
+    assert!(
+        st.test_main_model()
+            .tool_calls()
+            .iter()
+            .any(|c| c.id == "toolu_parser_1")
+    );
+    save(&mut h, "chats_parser_shown_1440x900");
+}
+
+/// The demo's "chats" scenario shows its three chats under the default setting, and the main
+/// view shows one of them at a time; `/glassbox on` in a chat brings the view to it.
+#[test]
+fn demo_chats_scenario_shows_three_chats() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let steps = demo_steps(Scenario::Chats);
+    // The chat that turned on last is shown.
+    let last_on = steps
+        .iter()
+        .filter(|s| s.envelope.payload["prompt"] == "/glassbox on")
+        .filter_map(|s| s.envelope.payload["session_id"].as_str())
+        .next_back()
+        .expect("a chat turned on")
+        .to_string();
+    play_steps(&mut h, steps, 2);
+    let st = h.state();
+    let rows = st.test_chats().list(st.test_model(), st.test_now_ms());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| r.key.as_str().starts_with("demo-snapshot-chat-"))
+    );
+    assert_eq!(
+        st.test_main_session().map(|k| k.as_str()),
+        Some(last_on.as_str())
+    );
+    let main = st.test_main_model();
+    assert!(!main.events().is_empty());
+    assert!(main.events().iter().all(|e| e.session.as_str() == last_on));
+    assert!(rows.iter().all(|r| r.live_shard));
+    // The window title and attention follow every chat.
+    assert_eq!(st.test_model().sessions().len(), 3);
+}
+
+/// `/glassbox on` brings the window forward and shows that chat; in the HUD it only switches
+/// the chat the HUD shows. `/glassbox off` takes the chat away.
+#[test]
+fn glassbox_on_brings_the_window_forward_but_keeps_the_hud() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        seen_first_event: true,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data.path(), settings, false);
+    h.step();
+    let prompt = |text: &str| serde_json::json!({ "prompt": text });
+    send_claude_hook(
+        &h,
+        "chat-one",
+        "one",
+        "UserPromptSubmit",
+        prompt("/glassbox on"),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    assert_eq!(h.state().test_chat_focus(), 1);
+    assert_eq!(
+        h.state().test_main_session().map(|k| k.as_str()),
+        Some("chat-one")
+    );
+
+    h.state_mut().test_set_hud(true);
+    h.step();
+    send_claude_hook(
+        &h,
+        "chat-two",
+        "two",
+        "UserPromptSubmit",
+        prompt("/glassbox on"),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    assert_eq!(h.state().test_chat_focus(), 1, "the HUD is not raised");
+    assert_eq!(
+        h.state().test_main_session().map(|k| k.as_str()),
+        Some("chat-two"),
+        "the HUD shows the chat turned on"
+    );
+
+    send_claude_hook(
+        &h,
+        "chat-two",
+        "two",
+        "UserPromptSubmit",
+        prompt("/glassbox off"),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    assert_eq!(
+        h.state().test_main_session().map(|k| k.as_str()),
+        Some("chat-one"),
+        "back to the chat left"
+    );
+    assert_eq!(h.state().test_chat_focus(), 1);
 }

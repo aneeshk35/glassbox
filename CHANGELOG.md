@@ -21,6 +21,18 @@ All notable changes to GlassBox are documented here. The format follows
 - **`glassbox chat on|off [--session ID]`**: the same from a terminal (without `--session`, `on`
   takes the most recently active Claude Code chat and `off` the most recently active chat shown).
   It sends the new `watch` control message; an older app ignores it.
+- **The app shows the chats turned on, one at a time.** Claude Code hook sessions wait for
+  `/glassbox on` (or `glassbox chat on`); until then their events reach no model and the app
+  only notes the chat as seen. `/glassbox on` makes that chat the main window's chat and brings
+  the window forward (a HUD stays a HUD and switches to it); `/glassbox off` takes it away.
+  Turned-on chats are kept in `watched-chats.json` and come back after a restart. Each chat has
+  its own model (at most 2,000 events and 16 MiB of event log; at most 8 live at once, rebuilt
+  when shown) that starts with the chat's history read from its transcript on a background
+  thread. The window title, taskbar icon and alerts still follow every chat shown.
+- **Settings > Chats**: *Only chats turned on with /glassbox on* (the default) or *Every Claude
+  Code chat* (the 0.1 behavior: the main window shows every chat at once until you pick one).
+- **An empty state** when no chat is turned on: how to turn one on, and the chats GlassBox has
+  seen, each with a Show button. Onboarding has a row for the `/glassbox` command.
 - **`glassbox demo --scenario chats`** (also part of `all`): three Claude Code chats, each turned
   on with `/glassbox on`, working at once; one waits on a permission prompt, one searches the web.
 - Core pieces for showing several chats (`glassbox-core`): `chat_cmd` (recognises the command

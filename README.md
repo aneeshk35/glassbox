@@ -342,8 +342,16 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   request; if nothing changes, update the app.
 - **What is always shown.** Only Claude Code hook sessions wait for `/glassbox on`. GlassBox's
   own MCP tools (Claude Desktop), wrapped MCP servers, the usage meter, `glassbox demo` and
-  `glassbox replay` are shown as before. The **chats** setting switches between *Only chats
+  `glassbox replay` are shown as before (usage of a chat GlassBox has seen but that is not
+  turned on is left out). The **chats** setting (Settings > Chats) switches between *Only chats
   turned on with /glassbox on* (the default) and *Every Claude Code chat* (the 0.1 behavior).
+  With every chat, `/glassbox off` hides a chat until it says `/glassbox on` again.
+- **The main window** shows one chat at a time: the one you last turned on, else the most
+  recently active one. `/glassbox on` switches to its chat and brings the window forward (the
+  HUD stays the HUD and shows it). The session picker in the header switches chats. With no
+  chat turned on, the window says how to turn one on and lists the chats GlassBox has seen, each
+  with a **Show** button. With *Every Claude Code chat*, it shows every chat at once until you
+  pick one. The window title, the taskbar icon and the alerts follow every chat shown.
 - **Remembered.** Chats you turned on stay on across app restarts: the app keeps up to 50 of
   them in `watched-chats.json` in its data folder and forgets a chat after 14 days without
   activity. When a chat is turned on, its history so far is read from its transcript (subagents

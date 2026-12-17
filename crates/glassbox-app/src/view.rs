@@ -128,6 +128,16 @@ impl ViewState {
         self.session = None;
     }
 
+    /// Shows `session`'s chat (`None`: every chat), drawn from `model`: forgets what the view
+    /// showed of the previous one (selection, replay, scroll, tabs) and takes what `model`
+    /// already holds as seen, so its files do not type out again.
+    pub fn show_chat(&mut self, session: Option<SessionKey>, model: &Model) {
+        self.reset();
+        self.problems = ProblemIndex::new();
+        self.session = session;
+        self.code.mark_seen(model.last_seq());
+    }
+
     /// Scrolls the feed to a tool call and selects it.
     pub fn jump_to_tool(&mut self, id: String) {
         // The row flashes once the feed draws it, so bring the feed on screen.
@@ -155,11 +165,14 @@ impl ViewState {
     }
 }
 
-/// The 3D scene, which only the main window's view shows.
+/// The 3D scene, which only the main window's view shows. It stays global: every chat's scene
+/// operations build one scene, shown whichever chat the view shows.
 pub struct SceneCx<'a> {
     pub viewport: &'a mut Option<Viewport>,
     pub quality: QualitySetting,
     pub see_through: bool,
+    /// The model the scene comes from (the app's global model), when not replaying.
+    pub model: &'a Model,
 }
 
 /// What a view draws from, besides its own state.
@@ -304,10 +317,15 @@ pub fn view_ui(
     if dock != DockMode::DrillIn {
         *drilled = None;
     }
+    // The scene: the global one live, the replayed chat's while replaying.
+    let scene_model: Option<&Model> = cx
+        .scene
+        .as_ref()
+        .map(|s| if replay_seq.is_some() { shown } else { s.model });
     let input = LayoutInput {
         width: central.width(),
         height: central.height(),
-        scene_active: cx.scene.is_some() && !shown.scene().is_empty(),
+        scene_active: scene_model.is_some_and(|m| !m.scene().is_empty()),
         scene_available: cx.scene.is_some(),
         code_active: !shown.files().is_empty(),
         terminal_active: !shown.terminal().is_empty(),
@@ -315,7 +333,7 @@ pub fn view_ui(
     };
     let lay = layout::compute(&input, *prev_orientation);
     *prev_orientation = Some(lay.orientation);
-    tabs.observe(shown, now_ms);
+    tabs.observe_with_scene(shown, scene_model, now_ms);
     let to_rect = |r: layout::Rect| {
         Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h)).intersect(central)
     };
@@ -386,6 +404,7 @@ pub fn view_ui(
             }
             PanelId::Viewport => {
                 if let Some(s) = cx.scene.as_mut() {
+                    let scene = if replay_seq.is_some() { shown } else { s.model };
                     scene_panel::ui(
                         s.viewport,
                         s.quality,
@@ -393,7 +412,7 @@ pub fn view_ui(
                         ui,
                         content,
                         bar,
-                        shown,
+                        scene,
                         replay_seq.is_none(),
                         &mut fx,
                     );
