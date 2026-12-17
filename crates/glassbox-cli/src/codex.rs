@@ -448,8 +448,9 @@ mod tests {
         );
         assert_eq!(
             pre[1],
+            // The quoting differs by OS (`shell_quoted` has its own test).
             json!({"hooks": [{"type": "command",
-                "command": "\"C:\\Program Files\\GlassBox\\glassbox-hook.exe\" --client codex",
+                "command": hook_command(HOOK),
                 "timeout": 5, "async": true}]})
         );
         assert_eq!(

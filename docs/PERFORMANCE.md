@@ -147,6 +147,35 @@ the 0.1 single-chat demos because three windows draw. On the shared endpoint, th
 hook events from other Claude Code chats running on the machine at the time. Those chats were not
 turned on, so nothing was drawn for them, but parsing their envelopes cost about 1% CPU.
 
+### 0.3: the same scenarios, plus every demo
+
+Same machine and method, GlassBox 0.3.0 (release build, hidden desktop, own endpoint and data
+folder), measured 2026-12-17 with `-Demos chats,research -PopOuts 2` and `-Demos all -PopOuts 0`.
+The 0.3 additions (provider seam, Codex and DeepSeek readers, config file and layout state,
+notifier, tray, research pills) cost no idle memory.
+
+| Scenario | Private working set | Working set | Private bytes | CPU |
+|---|---|---|---|---|
+| Idle, 60 s after start | **47.9 MB** | 105.7 MB | 101.2 MB | 0.05% |
+| While the three chats play, two popped out | **51.5 MB** (peak 51.6) | 109.4 MB | 118.9 MB | 9.9% |
+| After the chats | **51.4 MB** | 109.3 MB | 118.8 MB | 0.16% |
+| While the research demo plays | **51.5 MB** (peak 51.8) | 109.3 MB | 117.8 MB | 2.8% |
+| After the research demo | **51.5 MB** | 109.3 MB | 116.2 MB | 0.00% |
+| While every demo plays (`all`) | **59.0 MB** (peak 59.0) | 109.0 MB | 131.2 MB | 6.7% |
+| After every demo | **59.0 MB** | 109.3 MB | 128.6 MB | 0.16% |
+
+Both budgets hold. CPU while chats play fell from 16% to about 10%.
+
+The after-activity CPU needs care to read. `Get-Process` charges CPU time in 15.6 ms ticks, so a
+single short frame a second reads as anything from 0% to 1.6% depending on where it lands. Up to
+0.3 the status bar's events-per-second sparkline asked for a frame every second for a full minute
+after the last event (0.2 had it too: the same ~100 Mcycles per 10 s, by
+`QueryProcessCycleTime`). It now ticks only while events arrive, plus one last frame. After
+activity the UI thread draws nothing: under 1 Mcycle per 10 s. The 0.00-0.16% left comes from two
+background threads that use the same few cycles at idle. A kittest regression test
+(`quiet_after_chats_and_research_wants_no_frames`) plays the chats and research demos with two
+pop-outs and fails if the app keeps waking afterwards.
+
 ### Graphics backend and memory
 
 | Backend (Windows) | Private working set, idle | Working set, idle |
