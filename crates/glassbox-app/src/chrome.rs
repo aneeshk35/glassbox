@@ -4,6 +4,10 @@
 //! Tab choice: a tab the user clicked stays; otherwise the slot follows the action (the panel
 //! that changed most recently), switching at most every [`MIN_DWELL_MS`] so it never flickers.
 //! Background tabs that changed since they were last shown carry a dot.
+//!
+//! The Research panel's data is the research trail, not the model itself: the view reports its
+//! signature with [`Tabs::note_research`]. Seen first (nothing changed yet), a trail with steps
+//! wins its slot over an empty 3D scene.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -43,6 +47,8 @@ pub fn signature(model: &Model, id: PanelId) -> u64 {
             }) + model.terminal().len() as u64 * 1_000_003
         }
         PanelId::Timeline => model.last_seq(),
+        // Reported by the view from the trail ([`Tabs::note_research`]).
+        PanelId::Research => 0,
     }
 }
 
@@ -59,6 +65,10 @@ pub struct Tabs {
     auto: HashMap<Vec<PanelId>, (PanelId, u64)>,
     /// Event clock at the latest [`Tabs::observe`].
     now_ms: u64,
+    /// The 3D scene has nothing to show, and the research trail has steps (as of the latest
+    /// [`Tabs::observe`] / [`Tabs::note_research`]).
+    scene_empty: bool,
+    research_any: bool,
 }
 
 impl Tabs {
@@ -67,23 +77,49 @@ impl Tabs {
         *self = Tabs::default();
     }
 
-    /// Records the current signatures. Call once per frame before choosing tabs.
+    /// Records the current signatures. Call once per frame before choosing tabs (and then
+    /// [`Tabs::note_research`]).
     pub fn observe(&mut self, model: &Model, now_ms: u64) {
         self.now_ms = now_ms;
+        self.scene_empty = model.scene().is_empty();
         for id in PanelId::ALL {
-            let s = signature(model, id);
-            match self.sig.get_mut(&id) {
-                Some((old, at)) if *old != s => {
-                    *old = s;
-                    *at = now_ms;
-                }
-                Some(_) => {}
-                None => {
-                    // First sight: nothing is "new" yet.
-                    self.sig.insert(id, (s, 0));
-                    self.seen.insert(id, s);
-                }
+            if id != PanelId::Research {
+                self.note(id, signature(model, id));
             }
+        }
+    }
+
+    /// Records the research trail's signature (any number that changes when the trail does) and
+    /// whether it has steps. Call after [`Tabs::observe`].
+    pub fn note_research(&mut self, sig: u64, any: bool) {
+        self.research_any = any;
+        self.note(PanelId::Research, sig);
+    }
+
+    fn note(&mut self, id: PanelId, s: u64) {
+        let now_ms = self.now_ms;
+        match self.sig.get_mut(&id) {
+            Some((old, at)) if *old != s => {
+                *old = s;
+                *at = now_ms;
+            }
+            Some(_) => {}
+            None => {
+                // First sight: nothing is "new" yet.
+                self.sig.insert(id, (s, 0));
+                self.seen.insert(id, s);
+            }
+        }
+    }
+
+    /// How fresh `id` is, for choosing a slot's tab: when it changed, except that research seen
+    /// first (not changed yet) ranks above an empty scene.
+    fn rank(&self, id: PanelId) -> u64 {
+        let t = self.changed_at(id);
+        if id == PanelId::Research && t == 0 && self.research_any && self.scene_empty {
+            1
+        } else {
+            t
         }
     }
 
@@ -123,9 +159,9 @@ impl Tabs {
         }
         // Freshest panel; ties keep tab order.
         let mut best = first;
-        let mut best_t = self.changed_at(first);
+        let mut best_t = self.rank(first);
         for p in &slot.panels {
-            let t = self.changed_at(*p);
+            let t = self.rank(*p);
             if t > best_t {
                 best = *p;
                 best_t = t;

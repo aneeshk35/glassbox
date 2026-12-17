@@ -4948,3 +4948,135 @@ fn replay_transcript(path: &std::path::Path, limit: Option<usize>) {
         slowest.as_secs_f64() * 1000.0,
     );
 }
+
+/// The research demo's steps, split before the `n`-th (0-based) `PreToolUse` of `tool`.
+fn research_split(tool: &str, n: usize) -> (Vec<Step>, Vec<Step>) {
+    let mut steps = demo_steps(Scenario::Research);
+    let at = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.envelope.payload["hook_event_name"] == "PreToolUse"
+                && s.envelope.payload["tool_name"] == tool
+        })
+        .nth(n)
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| panic!("the research demo has a {n}th {tool}"));
+    let rest = steps.split_off(at + 1);
+    (steps, rest)
+}
+
+/// The Research panel: live (a search running, the spinner on the live line, its tab picked on
+/// its own), then done at many window shapes; the sources view, an answer opened in full, and a
+/// feed chip jumping to the failed fetch. The HUD card shows the research line while it runs.
+#[test]
+fn research_panel_renders() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    let (head, rest) = research_split("WebSearch", 1);
+    play_steps(&mut h, head, 2);
+    // Past the tab's dwell: the Research tab follows the newer research on its own.
+    h.state_mut()
+        .test_skip_time(Duration::from_millis(crate::chrome::MIN_DWELL_MS + 100));
+    for _ in 0..3 {
+        h.step();
+    }
+    save(&mut h, "research_running_1440x900");
+    // The live line: the running search, and the counts so far.
+    assert!(
+        h.query_all_by_label_contains("Searching \"requestAnimationFrame")
+            .any(|n| {
+                let node = n.accesskit_node();
+                let text = format!("{:?} {:?}", node.label(), node.value());
+                text.contains("2 searches")
+            }),
+        "the live line names the running search"
+    );
+    // The HUD card: the research line over the tool rows.
+    enter_hud(&mut h);
+    hover_expand(&mut h);
+    save(&mut h, "research_hud_expanded");
+    h.event(egui::Event::PointerGone);
+    h.state_mut().test_set_hud(false);
+    for _ in 0..4 {
+        h.step();
+    }
+    resize(&mut h, shape("desktop_1440x900"));
+
+    play_steps(&mut h, rest, 2);
+    save(&mut h, "research_desktop_1440x900");
+    for name in [
+        "side_strip_360x900",
+        "tiny_320x240",
+        "4k_hidpi_3840x2160_x2",
+        "tall_narrow_480x1000",
+    ] {
+        let s = shape(name);
+        resize(&mut h, s);
+        // Narrow windows keep the panel behind a tab: show it.
+        let ctx = h.ctx.clone();
+        h.state_mut().test_apply(
+            &ctx,
+            crate::actions::UiAction::FocusPanel(glassbox_core::layout::PanelId::Research),
+        );
+        for _ in 0..4 {
+            h.step();
+        }
+        save(&mut h, &format!("research_{name}"));
+    }
+    resize(&mut h, shape("desktop_1440x900"));
+
+    // The sources, then back to the trail.
+    h.get_by_label("Sources").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "research_sources");
+    h.query_all_by_label("docs.example.org")
+        .next()
+        .expect("the source row")
+        .click();
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "research_sources_open");
+    h.get_by_label("Trail").click();
+    for _ in 0..4 {
+        h.step();
+    }
+
+    // A feed chip jumps to its step: the failed fetch.
+    let chip = h
+        .query_all_by_label_contains("show in Research")
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.starts_with("404") || l.starts_with("failed"))
+        })
+        .expect("a failed fetch's chip in the feed");
+    chip.click();
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "research_failed_fetch");
+
+    // An answer opened in full (a card's, in the right column; not the feed's reply).
+    let research_x = h.ctx.content_rect().center().x + 200.0;
+    h.query_all_by_label("Show more")
+        .find(|n| n.rect().min.x > research_x)
+        .expect("a folded answer in the Research panel")
+        .click();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_all_by_label("Show less")
+            .any(|n| n.rect().min.x > research_x),
+        "the answer opened"
+    );
+    save(&mut h, "research_expanded_answer");
+    // Done, the panel asks for no frames.
+    settle_idle(&mut h, "research panel");
+}

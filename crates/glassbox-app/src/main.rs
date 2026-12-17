@@ -28,6 +28,7 @@ mod otel;
 mod panels;
 mod plan;
 mod preview;
+mod research_panel;
 mod scene_panel;
 mod settings;
 mod settings_ui;

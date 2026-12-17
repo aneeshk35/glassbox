@@ -1310,6 +1310,7 @@ impl GlassBoxApp {
             | UiAction::PillClicked
             | UiAction::DismissLoop(_)
             | UiAction::FocusPanel(_)
+            | UiAction::ShowResearch(_)
             | UiAction::SelectTool(_)
             | UiAction::ClearSelection => {}
         }
@@ -1338,6 +1339,7 @@ impl GlassBoxApp {
             UiAction::JumpToTool(id) => v.jump_to_tool(id),
             UiAction::DismissLoop(key) => v.activity.dismiss_loop(key),
             UiAction::FocusPanel(p) => v.focus_panel = Some(p),
+            UiAction::ShowResearch(id) => v.show_research(id),
             UiAction::SelectTool(id) => v.selected = Some(id),
             UiAction::ClearSelection => v.selected = None,
             other => debug_assert!(false, "not view-scoped: {other:?}"),
@@ -1997,7 +1999,15 @@ impl eframe::App for GlassBoxApp {
                     };
                     let rect = Rect::from_min_size(pos2(x, y), size);
                     hud_out = if expanded {
-                        hud::expanded_ui(ui, rect, view, shown, &look, &mut fx)
+                        let research = self.main.research.hud_line(
+                            view,
+                            &shown.view.session,
+                            replay_glance
+                                .as_ref()
+                                .and_then(|_| view.ts_span().map(|(_, last)| last))
+                                .unwrap_or(now_ms),
+                        );
+                        hud::expanded_ui(ui, rect, view, shown, research.as_deref(), &look, &mut fx)
                     } else {
                         hud::capsule_ui(ui, rect, shown, &look, &mut fx)
                     };

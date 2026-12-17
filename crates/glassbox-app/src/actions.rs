@@ -57,6 +57,8 @@ pub enum UiAction {
     SetDensity(Density),
     /// Show a panel (picks its tab where it shares a slot).
     FocusPanel(PanelId),
+    /// Show a tool call's step in the Research panel (by call id).
+    ShowResearch(String),
     /// The state pill was clicked.
     PillClicked,
     /// Dismiss a detected loop (by the sequence number it was detected at).
@@ -80,6 +82,7 @@ impl UiAction {
                 | UiAction::PillClicked
                 | UiAction::DismissLoop(_)
                 | UiAction::FocusPanel(_)
+                | UiAction::ShowResearch(_)
                 | UiAction::SelectTool(_)
                 | UiAction::ClearSelection
         )

@@ -1101,14 +1101,16 @@ fn capsule_row(
 }
 
 /// The expanded HUD card filling `rect` (380×260, wider when the capsule is): the capsule row,
-/// the last six tool calls of the shown session (read-only), and the pending request (needs
-/// you), the error, the look's alert, or the turn's files and diffstat (done). Docked at a
-/// bottom corner (`look.grow_up`) the capsule row is at the bottom, where the capsule was.
+/// the research running now (`research`, its line, as [`crate::research_panel::research_line`]
+/// gives it), the last tool calls of the shown session (read-only), and the pending request
+/// (needs you), the error, the look's alert, or the turn's files and diffstat (done). Docked at
+/// a bottom corner (`look.grow_up`) the capsule row is at the bottom, where the capsule was.
 pub fn expanded_ui(
     ui: &mut egui::Ui,
     rect: Rect,
     view: &Model,
     g: &Glance,
+    research: Option<&str>,
     look: &Look,
     fx: &mut FrameCtx,
 ) -> HudOut {
@@ -1165,8 +1167,11 @@ pub fn expanded_ui(
         Some(Footer::Receipt { .. }) => 24.0,
         None => 0.0,
     };
+    // The research line takes a row of its own when there is room for a tool row besides.
+    let research = research.filter(|_| space.height() - footer_h >= 2.0 * ROW_H);
+    let research_h = if research.is_some() { ROW_MAX_H } else { 0.0 };
     // Whole rows only, as tall as the space allows (up to ROW_MAX_H).
-    let rows_room = (space.height() - footer_h).max(0.0);
+    let rows_room = (space.height() - footer_h - research_h).max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let fit = (rows_room / ROW_H).floor().max(0.0) as usize;
     let calls = recent_calls(view, g, fit.min(EXPANDED_ROWS));
@@ -1175,14 +1180,18 @@ pub fn expanded_ui(
     let row_h = (rows_room / n as f32).clamp(ROW_H, ROW_MAX_H);
     #[allow(clippy::cast_precision_loss)]
     let rows_h = if fit == 0 { 0.0 } else { row_h * n as f32 };
-    // The block (rows, then the footer) sits against the capsule row.
-    let block_h = (rows_h + footer_h).min(space.height());
+    // The block (research, rows, then the footer) sits against the capsule row.
+    let block_h = (research_h + rows_h + footer_h).min(space.height());
     let top = if look.grow_up {
         space.max.y - block_h
     } else {
         space.min.y
     };
-    let rows_rect = Rect::from_min_size(pos2(x0, top), vec2(space.width(), rows_h));
+    if let Some(line) = research {
+        let r = Rect::from_min_size(pos2(x0, top), vec2(space.width(), research_h));
+        research_row(&painter, r, line, fx);
+    }
+    let rows_rect = Rect::from_min_size(pos2(x0, top + research_h), vec2(space.width(), rows_h));
     if fit > 0 {
         tool_rows(&painter, rows_rect, row_h, &calls, fx);
     }
@@ -1194,6 +1203,39 @@ pub fn expanded_ui(
         paint_footer(&painter, r, &f, fx.opacity);
     }
     out
+}
+
+/// The research running now, on a tinted line: a spinner, then what it does ("Searching
+/// "egui viewports"…").
+fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameCtx) {
+    let r = rect.shrink2(vec2(0.0, 2.0));
+    painter.rect_filled(
+        r.expand2(vec2(6.0, 0.0)),
+        egui::CornerRadius::same(6),
+        theme::tint(theme::INFO, theme::TINT_CHIP),
+    );
+    let cy = r.center().y;
+    let time_s = if fx.reduce_motion { 0.0 } else { fx.time_s };
+    activity::paint_spinner(painter, pos2(r.min.x + 6.0, cy), 5.0, time_s, theme::ACCENT);
+    if !fx.reduce_motion {
+        fx.clock.want_in(Duration::ZERO, Class::Indicator);
+    }
+    painter.text(
+        pos2(r.min.x + 20.0, cy),
+        egui::Align2::LEFT_CENTER,
+        theme::icon::BINOCULARS,
+        egui::FontId::proportional(13.0),
+        theme::INFO,
+    );
+    text_at(
+        painter,
+        r.min.x + 38.0,
+        cy,
+        line,
+        theme::small(),
+        theme::TEXT,
+        r.width() - 40.0,
+    );
 }
 
 /// The newest `n` tool calls of the glance's session, oldest first.

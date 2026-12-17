@@ -1,0 +1,1953 @@
+//! The Research panel: how Claude gets its information, live.
+//!
+//! It draws a chat's research trail ([`glassbox_core::research`]): a live line on top (a spinner
+//! and "Searching "egui viewports"…" while a step runs) with counts, then every search, page read
+//! and page visit as a card, newest at the bottom. The list follows the newest card like the
+//! feed; scrolled up, a pill counts the cards that arrived since and brings the list back down.
+//! A toggle in the title bar swaps the trail for its sources: the domains it touched, most used
+//! first, each opening to its URLs.
+//!
+//! * Search cards: the query, the result links (a letter badge for the site, the title, the
+//!   domain, a check when a later step opened it) and the summary.
+//! * Read cards: the page, the question asked of it, the answer, its status code and size, or
+//!   why it failed. Visit cards: the page a browser opened.
+//! * Steps of a subagent sit under a badge naming it, with a rail in the agent colour.
+//! * Clicking a URL opens it in the browser; hovering shows it in full.
+//!
+//! Everything it remembers (folds, scroll, arrivals, caches) lives in the view's
+//! [`ResearchView`], and its egui ids are keyed under the view's scope, so two views never
+//! clash. The trail is rebuilt only when the model's tool calls change ([`TrailCache`]); frames
+//! are asked for only while a step runs or a card is landing.
+//!
+//! [`research_line`] and [`rollup_text`] are pure helpers for small surfaces (the HUD card,
+//! overview tiles).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, pos2, vec2};
+use glassbox_core::event::{SessionKey, ToolDetail};
+use glassbox_core::model::{Model, ToolCall};
+use glassbox_core::research::{
+    ResearchTrail, Rollup, Step, StepKind, StepStatus, TrailCache, TrailKey, trail_key,
+};
+use glassbox_core::tool_detail::{self, ToolClass};
+
+use crate::activity::{self, one_line};
+use crate::md;
+use crate::motion::{self, Class, FrameCtx};
+use crate::theme;
+
+/// A step that ended this recently still counts as the chat's current research for
+/// [`research_line`].
+pub const RECENT_MS: u64 = 5 * 60 * 1000;
+/// Result links a search card shows before "Show all".
+const LINKS_SHOWN: usize = 4;
+/// Lines of a search summary / a page's answer shown folded.
+const SUMMARY_LINES: usize = 2;
+const ANSWER_LINES: usize = 3;
+/// Most toggles (folds) remembered; more forgets them all.
+const MAX_TOGGLES: usize = 256;
+/// Most cards landing at once (more arrive without the animation).
+const MAX_ARRIVALS: usize = 32;
+/// Most laid-out texts kept.
+const MD_CACHE_LEN: usize = 48;
+/// Most card heights kept.
+const MAX_HEIGHTS: usize = 1024;
+/// Card geometry.
+const CARD_PAD_X: f32 = 10.0;
+const CARD_PAD_Y: f32 = 8.0;
+const CARD_GAP: f32 = 6.0;
+const HEAD_H: f32 = 22.0;
+const LINK_H: f32 = 22.0;
+const TOGGLE_H: f32 = 20.0;
+const META_H: f32 = 18.0;
+const AGENT_H: f32 = 26.0;
+/// The live line's row.
+const LIVE_ROW_H: f32 = 36.0;
+const CHIP_ROW_H: f32 = 24.0;
+/// A source row and one of its URLs.
+const SOURCE_H: f32 = 30.0;
+const SOURCE_URL_H: f32 = 22.0;
+/// How far a landing card slides down as it fades in.
+const ARRIVAL_SLIDE: f32 = 6.0;
+/// The resume pill.
+const PILL_H: f32 = 24.0;
+
+/// One line about a chat's research for small surfaces (the HUD card, overview tiles): the step
+/// running at `now_ms` ("Searching "egui viewports"…"), else the latest step if it ended within
+/// [`RECENT_MS`] ("Read docs.rs"), else `None`. Pure: it reads the trail only.
+pub fn research_line(trail: &ResearchTrail, now_ms: u64) -> Option<String> {
+    if let Some(s) = trail.current_at(now_ms) {
+        return Some(s.line());
+    }
+    let last = trail.latest()?;
+    // A step whose end never came is not "current", and saying "Searching…" would be wrong.
+    if last.status == StepStatus::Running {
+        return None;
+    }
+    let at = last
+        .ended_ms
+        .unwrap_or(last.started_ms)
+        .max(last.started_ms);
+    (now_ms.saturating_sub(at) < RECENT_MS).then(|| last.line())
+}
+
+/// The trail's counts in words: "3 searches · 4 pages · 9 sources" (parts that are zero left
+/// out; `""` for an empty trail).
+pub fn rollup_text(r: &Rollup) -> String {
+    let pages = r.reads + r.visits;
+    let mut parts = Vec::new();
+    if r.searches > 0 {
+        parts.push(count(r.searches, "search", "searches"));
+    }
+    if pages > 0 {
+        parts.push(count(pages, "page", "pages"));
+    }
+    if r.sources > 0 {
+        parts.push(count(r.sources, "source", "sources"));
+    }
+    parts.join(" \u{b7} ")
+}
+
+fn count(n: u32, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A size in bytes, short: "512 B", "34 KB", "1.2 MB".
+fn size_text(bytes: u64) -> String {
+    const K: u64 = 1024;
+    if bytes < K {
+        format!("{bytes} B")
+    } else if bytes < K * K {
+        format!("{} KB", (bytes + K / 2) / K)
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let mb = bytes as f64 / (K * K) as f64;
+        format!("{mb:.1} MB")
+    }
+}
+
+/// The chip a web search or page fetch shows in the feed: "8 results", "200 · 34 KB", or
+/// "404" / "failed" (`failed` set). `None` for other calls and for calls still running.
+pub struct FeedChip {
+    pub text: String,
+    pub failed: bool,
+}
+
+/// [`FeedChip`] of call `t`.
+pub fn feed_chip(t: &ToolCall) -> Option<FeedChip> {
+    let ok = t.ok?;
+    match t.detail.as_deref()? {
+        ToolDetail::Search(s) => {
+            let failed = !ok || s.error.is_some();
+            let text = if failed {
+                "failed".to_owned()
+            } else {
+                let n = u32::try_from(s.links.len()).unwrap_or(u32::MAX);
+                count(n, "result", "results")
+            };
+            Some(FeedChip { text, failed })
+        }
+        ToolDetail::Fetch(f) => {
+            let failed = !ok || f.error.is_some() || f.code.is_some_and(|c| c >= 400);
+            let text = if failed {
+                f.code
+                    .filter(|c| *c >= 400)
+                    .map_or_else(|| "failed".to_owned(), |c| c.to_string())
+            } else {
+                let parts: Vec<String> = f
+                    .code
+                    .map(|c| c.to_string())
+                    .into_iter()
+                    .chain(f.bytes.map(size_text))
+                    .collect();
+                if parts.is_empty() {
+                    "read".to_owned()
+                } else {
+                    parts.join(" \u{b7} ")
+                }
+            };
+            Some(FeedChip { text, failed })
+        }
+        ToolDetail::Browse(_) | ToolDetail::Agent(_) => None,
+    }
+}
+
+/// Whether `tool` does research (search, fetch, browse; not `Agent`).
+fn is_research_tool(tool: &str) -> bool {
+    tool_detail::classify(tool).is_some_and(|c| c != ToolClass::Agent)
+}
+
+/// A step's identity across rebuilds: its call and its part.
+fn step_key(s: &Step) -> u64 {
+    let mut h = DefaultHasher::new();
+    (&s.call_id, s.part).hash(&mut h);
+    h.finish()
+}
+
+/// The site name a letter badge shows: the label before the public suffix
+/// (`developer.mozilla.org` → `mozilla`, `bbc.co.uk` → `bbc`).
+fn site_label(domain: &str) -> &str {
+    let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
+    match labels.as_slice() {
+        [] => "",
+        [one] => one,
+        [.., a, b, c] if c.len() == 2 && b.len() <= 3 && !a.is_empty() => a,
+        [.., a, _] => a,
+    }
+}
+
+/// The letter and colour of a site's badge (the same site always gets the same colour).
+fn badge_of(domain: &str) -> (char, Color32) {
+    const PALETTE: [Color32; 6] = [
+        theme::INFO,
+        theme::SCENE,
+        theme::AGENT,
+        theme::FILE,
+        theme::OK,
+        theme::ACCENT,
+    ];
+    let site = site_label(domain);
+    let letter = site
+        .chars()
+        .find(char::is_ascii_alphanumeric)
+        .map_or('?', |c| c.to_ascii_uppercase());
+    let mut h = DefaultHasher::new();
+    site.hash(&mut h);
+    #[allow(clippy::cast_possible_truncation)]
+    let c = PALETTE[(h.finish() % PALETTE.len() as u64) as usize];
+    (letter, c)
+}
+
+/// Paints a site's letter badge, `size` square, centred at `c`.
+fn paint_badge(p: &egui::Painter, c: egui::Pos2, size: f32, domain: &str) {
+    let (letter, color) = badge_of(domain);
+    let r = Rect::from_center_size(c, vec2(size, size));
+    p.rect_filled(r, CornerRadius::same(4), theme::tint(color, 0.18));
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        FontId::new(size * 0.62, egui::FontFamily::Name("medium".into())),
+        color,
+    );
+}
+
+/// What a kind of step looks like: icon, colour and word.
+fn kind_look(kind: StepKind) -> (&'static str, Color32, &'static str) {
+    match kind {
+        StepKind::Search => (theme::icon::MAGNIFYING_GLASS, theme::INFO, "Search"),
+        StepKind::Read => (theme::icon::BOOK_OPEN, theme::SCENE, "Read"),
+        StepKind::Visit => (theme::icon::BROWSER, theme::FILE, "Visit"),
+    }
+}
+
+/// A URL's path and query, for showing beside its domain (`""` for the bare site).
+fn url_path(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    match rest.find(['/', '?', '#']) {
+        Some(i) => {
+            let p = &rest[i..];
+            if p == "/" { "" } else { p }
+        }
+        None => "",
+    }
+}
+
+/// An `http(s)` URL (only those open in the browser).
+fn openable(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("https://") || u.starts_with("http://")
+}
+
+/// Which fold of a card a toggle flips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Fold {
+    /// The summary or answer, in full.
+    Text,
+    /// Every result link.
+    Links,
+}
+
+/// Key of a laid-out text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MdKey {
+    step: u64,
+    len: usize,
+    width8: u32,
+    ppp: u32,
+}
+
+/// What one view's Research panel remembers.
+#[derive(Default)]
+pub struct ResearchView {
+    cache: TrailCache,
+    /// The HUD card's own cache (it may show another session than the panel).
+    hud: TrailCache,
+    /// Where the view shows every session: the session picked (the newest research call's) and
+    /// the model state it was picked at.
+    picked: Option<(TrailKey, SessionKey)>,
+    /// The session and replay cursor the trail was built for.
+    built_for: Option<(SessionKey, Option<u64>)>,
+    trail: Arc<ResearchTrail>,
+    /// Changes when the trail does (for the slot's tab choice).
+    sig: u64,
+    /// Showing the sources rather than the trail.
+    sources: bool,
+    folds: HashSet<(u64, Fold)>,
+    open_sources: HashSet<String>,
+    /// Steps of the trail as last built (new ones land with an animation).
+    known: HashSet<u64>,
+    arrivals: HashMap<u64, Instant>,
+    /// Steps that arrived while the list was scrolled away from the newest.
+    unseen: usize,
+    at_bottom: bool,
+    to_bottom: bool,
+    /// A call to scroll to (from the feed's chip), and the card flashing after the jump.
+    jump: Option<String>,
+    flash: Option<(u64, Instant)>,
+    md: VecDeque<(MdKey, Arc<Vec<md::MdBlock>>)>,
+    heights: HashMap<u64, f32>,
+}
+
+impl ResearchView {
+    /// Forgets everything (the view was cleared).
+    pub fn reset(&mut self) {
+        *self = ResearchView::default();
+    }
+
+    /// Shows the step of tool call `call_id`: the trail, scrolled to its card, which flashes.
+    pub fn show_step(&mut self, call_id: String) {
+        self.sources = false;
+        self.jump = Some(call_id);
+    }
+
+    /// Changes whenever the trail does (steps, their states, counts).
+    pub fn signature(&self) -> u64 {
+        self.sig
+    }
+
+    /// The trail shown, as of the last [`ResearchView::refresh`].
+    pub fn trail(&self) -> &ResearchTrail {
+        &self.trail
+    }
+
+    /// Brings the trail up to date with `model` (the view's live model, or the replay's at
+    /// cursor `replay`), for session `filter`, or, where the view shows every session, the one
+    /// that researched last. Cheap when nothing changed.
+    pub fn refresh(
+        &mut self,
+        model: &Model,
+        filter: Option<&SessionKey>,
+        replay: Option<u64>,
+        now: Instant,
+    ) {
+        let session = match filter {
+            Some(s) => Some(s.clone()),
+            None => self.pick(model),
+        };
+        let Some(session) = session else {
+            if self.built_for.is_some() || !self.trail.is_empty() {
+                self.trail = Arc::default();
+                self.built_for = None;
+                self.known.clear();
+                self.arrivals.clear();
+                self.unseen = 0;
+                self.sig = 0;
+            }
+            return;
+        };
+        let target = (session, replay);
+        let same = self.built_for.as_ref() == Some(&target);
+        if !same {
+            self.cache.invalidate();
+        }
+        let t = self.cache.get(model, &target.0);
+        if !Arc::ptr_eq(&t, &self.trail) {
+            self.take(&t, same, now);
+            self.trail = t;
+        }
+        self.built_for = Some(target);
+    }
+
+    /// The session of the newest research call, re-picked when the model's tool calls change.
+    fn pick(&mut self, model: &Model) -> Option<SessionKey> {
+        let key = trail_key(model);
+        if let Some((k, s)) = &self.picked
+            && *k == key
+        {
+            return Some(s.clone());
+        }
+        let s = model
+            .tool_calls()
+            .iter()
+            .rev()
+            .find(|t| is_research_tool(&t.tool))
+            .map(|t| t.session.clone());
+        self.picked = s.clone().map(|s| (key, s));
+        s
+    }
+
+    /// Takes a rebuilt trail: steps it did not have before land (when it is the same session's),
+    /// and the signature follows.
+    fn take(&mut self, t: &ResearchTrail, same: bool, now: Instant) {
+        let keys: HashSet<u64> = t.steps.iter().map(step_key).collect();
+        if same {
+            let fresh: Vec<u64> = t
+                .steps
+                .iter()
+                .map(step_key)
+                .filter(|k| !self.known.contains(k))
+                .collect();
+            if !self.at_bottom {
+                self.unseen += fresh.len();
+            }
+            for k in fresh {
+                if self.arrivals.len() < MAX_ARRIVALS {
+                    self.arrivals.insert(k, now);
+                }
+            }
+        } else {
+            self.arrivals.clear();
+            self.unseen = 0;
+            self.flash = None;
+            self.at_bottom = true;
+        }
+        self.known = keys;
+        let running = t
+            .steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Running)
+            .count();
+        let mut h = DefaultHasher::new();
+        let r = &t.rollup;
+        (
+            t.steps.len(),
+            t.dropped,
+            (
+                r.searches, r.reads, r.visits, r.failed, r.sources, r.last_ms,
+            ),
+            running,
+        )
+            .hash(&mut h);
+        self.sig = h.finish();
+    }
+
+    /// The HUD card's research line for `session` at `now_ms`: the running step's
+    /// ([`research_line`]), only while research runs.
+    pub fn hud_line(&mut self, model: &Model, session: &SessionKey, now_ms: u64) -> Option<String> {
+        let t = self.hud.get(model, session);
+        if t.active_at(now_ms) {
+            research_line(&t, now_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Draws the panel into `content`, its title row's free part `bar` holding the Trail /
+    /// Sources toggle. `clock_ms` is "now" for the steps (the replay's moment in a replay).
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        content: Rect,
+        bar: Rect,
+        clock_ms: u64,
+        fx: &mut FrameCtx,
+    ) {
+        let trail = Arc::clone(&self.trail);
+        if trail.is_empty() {
+            theme::empty_state(
+                &ui.painter_at(content),
+                content,
+                theme::icon::BINOCULARS,
+                "No research yet",
+                "Searches and pages Claude reads show up here as it works.",
+            );
+            self.jump = None;
+            return;
+        }
+        let scope = crate::view::scope(ui);
+        if self.mode_toggle(ui, bar, scope) {
+            self.sources = !self.sources;
+        }
+        let strip = live_strip(ui, content, &trail, clock_ms, fx);
+        let list = Rect::from_min_max(pos2(content.min.x, content.min.y + strip), content.max);
+        if list.height() < 24.0 {
+            return;
+        }
+        if self.sources {
+            self.sources_ui(ui, list, &trail);
+        } else {
+            self.trail_ui(ui, list, &trail, clock_ms, fx, scope);
+        }
+    }
+
+    /// The Trail / Sources toggle at the right of the title row. True when clicked.
+    fn mode_toggle(&self, ui: &egui::Ui, bar: Rect, scope: egui::Id) -> bool {
+        let p = ui.painter_at(bar);
+        let words = ["Trail", "Sources"];
+        let text_w: Vec<f32> = words
+            .iter()
+            .map(|w| {
+                p.layout_no_wrap((*w).to_owned(), theme::small(), theme::TEXT)
+                    .size()
+                    .x
+                    + 16.0
+            })
+            .collect();
+        let labels = text_w.iter().sum::<f32>() + 4.0 <= bar.width();
+        let seg_w: Vec<f32> = if labels { text_w } else { vec![26.0, 26.0] };
+        let all_w = seg_w.iter().sum::<f32>() + 4.0;
+        if all_w > bar.width() || bar.height() < 20.0 {
+            return false;
+        }
+        let all = Rect::from_min_size(
+            pos2(bar.max.x - all_w, bar.center().y - 11.0),
+            vec2(all_w, 22.0),
+        );
+        p.rect_filled(
+            all,
+            CornerRadius::same(theme::CONTROL_ROUNDING),
+            theme::SURFACE_2,
+        );
+        let icons = [theme::icon::ROWS, theme::icon::GLOBE];
+        let mut x = all.min.x + 2.0;
+        let mut clicked = false;
+        for (k, w) in seg_w.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, all.min.y + 2.0), vec2(*w, all.height() - 4.0));
+            x += w;
+            let on = (k == 1) == self.sources;
+            let resp = ui.interact(r, scope.with(("research_mode", k)), Sense::click());
+            let tip = if k == 0 {
+                "Every search and page, in order"
+            } else {
+                "The sites the research used"
+            };
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, words[k])
+            });
+            if on {
+                p.rect_filled(
+                    r,
+                    CornerRadius::same(theme::CONTROL_ROUNDING - 2),
+                    theme::SURFACE_3,
+                );
+            }
+            let color = if on {
+                theme::TEXT
+            } else if resp.hovered() {
+                theme::DIM
+            } else {
+                theme::FAINT
+            };
+            if labels {
+                p.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    words[k],
+                    theme::small(),
+                    color,
+                );
+            } else {
+                p.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icons[k],
+                    FontId::proportional(14.0),
+                    color,
+                );
+            }
+            let resp = if labels {
+                resp.on_hover_text(tip)
+            } else {
+                resp.on_hover_text(format!("{}: {tip}", words[k]))
+            };
+            clicked |= resp.clicked() && !on;
+        }
+        clicked
+    }
+
+    /// The trail: a card per step, newest at the bottom, following the newest.
+    fn trail_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        trail: &ResearchTrail,
+        clock_ms: u64,
+        fx: &mut FrameCtx,
+        scope: egui::Id,
+    ) {
+        let now = fx.clock.now();
+        let reduce = fx.reduce_motion;
+        // Landing cards: forget the ones that landed.
+        let wash_for = if reduce {
+            Duration::from_secs(1)
+        } else {
+            motion::AFTERGLOW
+        };
+        self.arrivals
+            .retain(|_, at| now.saturating_duration_since(*at) < wash_for);
+        if self
+            .flash
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) >= motion::AFTERGLOW)
+        {
+            self.flash = None;
+        }
+        // A jump to a call the trail does not have is dropped.
+        if let Some(id) = &self.jump
+            && trail.step_of(id).is_none()
+        {
+            self.jump = None;
+        }
+        let jump_key = self
+            .jump
+            .as_deref()
+            .and_then(|id| trail.step_of(id))
+            .map(|i| step_key(&trail.steps[i]));
+
+        let inner = rect.shrink2(vec2(theme::PAD - 2.0, 0.0));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("research_trail")
+                .max_rect(inner),
+        );
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let mut env = CardEnv {
+            now,
+            clock_ms,
+            time_s: if reduce { 0.0 } else { fx.time_s },
+            reduce,
+            scope,
+            jump: jump_key,
+            spinning: false,
+            ticking: false,
+            open_url: None,
+            fold: None,
+            jumped: false,
+        };
+        let to_bottom = std::mem::take(&mut self.to_bottom);
+        let out = egui::ScrollArea::vertical()
+            .id_salt("research_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(8.0);
+                if trail.dropped > 0 {
+                    caption_row(
+                        ui,
+                        &format!("{} earlier steps not shown", trail.dropped),
+                        theme::FAINT,
+                    );
+                }
+                let mut prev: Option<Option<&str>> = None;
+                for step in &trail.steps {
+                    let who = step.agent.as_ref().map(|a| a.id.as_str());
+                    if prev != Some(who) && (prev.is_some() || who.is_some()) {
+                        agent_row(ui, step);
+                    }
+                    prev = Some(who);
+                    self.card(ui, step, &mut env);
+                    ui.add_space(CARD_GAP);
+                }
+                ui.add_space(8.0);
+                if to_bottom {
+                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                }
+            });
+        let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        self.at_bottom = to_bottom || out.state.clamped_offset().y >= max - 4.0;
+        if self.at_bottom {
+            self.unseen = 0;
+        }
+        if env.jumped {
+            self.jump = None;
+            if let Some(k) = jump_key {
+                self.flash = Some((k, now));
+            }
+        }
+        if let Some((k, f)) = env.fold {
+            self.flip(k, f);
+        }
+        if let Some(url) = env.open_url {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        // Scrolled away from the newest card while research goes on: a pill to come back.
+        let running = trail.active_at(clock_ms);
+        if !self.at_bottom && (self.unseen > 0 || running) {
+            let text = if self.unseen > 0 {
+                format!("\u{2193} {} new \u{b7} Resume", self.unseen)
+            } else {
+                "\u{2193} Resume".to_owned()
+            };
+            if resume_pill(ui, rect, scope.with("research_resume"), &text) {
+                self.to_bottom = true;
+                self.unseen = 0;
+                fx.clock.want_in(Duration::ZERO, Class::Arrival);
+            }
+        }
+        // Frames: spinners, a ticking clock, landing cards, the flash.
+        if env.spinning && !reduce {
+            fx.clock.want_in(Duration::ZERO, Class::Indicator);
+        }
+        if env.ticking && reduce {
+            fx.clock.want_in(Duration::ZERO, Class::Ticker);
+        }
+        if !reduce
+            && self
+                .arrivals
+                .values()
+                .any(|at| now.saturating_duration_since(*at) < motion::BASE)
+        {
+            fx.clock.want_in(Duration::ZERO, Class::Arrival);
+        }
+        if let Some(end) = self.arrivals.values().map(|at| *at + wash_for).min() {
+            if reduce {
+                fx.clock.want(end, Class::Afterglow);
+            } else {
+                fx.clock.want_in(Duration::ZERO, Class::Afterglow);
+            }
+        }
+        if let Some((_, at)) = self.flash {
+            if reduce {
+                fx.clock.want(at + motion::AFTERGLOW, Class::Afterglow);
+            } else {
+                fx.clock.want_in(Duration::ZERO, Class::Afterglow);
+            }
+        }
+        if self.heights.len() > MAX_HEIGHTS {
+            self.heights.clear();
+        }
+    }
+
+    /// Flips fold `f` of step `k`.
+    fn flip(&mut self, k: u64, f: Fold) {
+        if !self.folds.remove(&(k, f)) {
+            if self.folds.len() >= MAX_TOGGLES {
+                self.folds.clear();
+            }
+            self.folds.insert((k, f));
+        }
+    }
+
+    /// The laid-out text of step `k` at `width`, cached.
+    fn md_blocks(
+        &mut self,
+        painter: &egui::Painter,
+        k: u64,
+        text: &str,
+        width: f32,
+    ) -> Arc<Vec<md::MdBlock>> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width8 = (width / 8.0).floor().max(1.0) as u32;
+        let key = MdKey {
+            step: k,
+            len: text.len(),
+            width8,
+            ppp: painter.pixels_per_point().to_bits(),
+        };
+        if let Some(pos) = self.md.iter().position(|(mk, _)| *mk == key)
+            && let Some(hit) = self.md.remove(pos)
+        {
+            let blocks = Arc::clone(&hit.1);
+            self.md.push_back(hit);
+            return blocks;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let w = width8 as f32 * 8.0;
+        let blocks = Arc::new(md::layout(
+            painter,
+            &md::parse(text),
+            w,
+            theme::DIM,
+            theme::SURFACE_3,
+        ));
+        self.md.push_back((key, Arc::clone(&blocks)));
+        while self.md.len() > MD_CACHE_LEN {
+            self.md.pop_front();
+        }
+        blocks
+    }
+
+    /// One step's card.
+    #[allow(clippy::too_many_lines)]
+    fn card(&mut self, ui: &mut egui::Ui, step: &Step, env: &mut CardEnv) {
+        let k = step_key(step);
+        let w = ui.available_width().max(40.0);
+        let text_open = self.folds.contains(&(k, Fold::Text));
+        let links_open = self.folds.contains(&(k, Fold::Links));
+        let hkey = {
+            let mut h = DefaultHasher::new();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let wq = w.round() as u32;
+            (
+                k,
+                wq,
+                text_open,
+                links_open,
+                step.status as u8,
+                step.text().len(),
+                step.links().len(),
+                step.target.len(),
+                ui.ctx().pixels_per_point().to_bits(),
+            )
+                .hash(&mut h);
+            h.finish()
+        };
+        let top = ui.cursor().min;
+        // Off screen with a known height: only its space.
+        if env.jump != Some(k)
+            && let Some(h) = self.heights.get(&hkey).copied()
+            && !ui.is_rect_visible(Rect::from_min_size(top, vec2(w, h)))
+        {
+            ui.allocate_space(vec2(w, h));
+            return;
+        }
+        let painter = ui.painter().clone();
+        let rail = step.agent.is_some() || step.status == StepStatus::Failed;
+        let x0 = CARD_PAD_X + if rail { 3.0 } else { 0.0 };
+        let iw = (w - x0 - CARD_PAD_X).max(20.0);
+        let running = step.is_running(env.clock_ms);
+
+        // Lay out: (y of each part, from the card's top).
+        let mut y = CARD_PAD_Y;
+        let head_y = y;
+        y += HEAD_H + 2.0;
+        let links = step.links();
+        let shown_links = if links_open {
+            links.len()
+        } else {
+            links.len().min(LINKS_SHOWN)
+        };
+        let links_y = y;
+        if step.kind == StepKind::Search {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                y += shown_links as f32 * LINK_H;
+            }
+        }
+        let links_toggle =
+            (step.kind == StepKind::Search && links.len() > LINKS_SHOWN).then(|| {
+                let r = y;
+                y += TOGGLE_H;
+                r
+            });
+        if step.kind == StepKind::Search && shown_links > 0 {
+            y += 4.0;
+        }
+        let prompt = step.prompt().trim();
+        let prompt_g = (!prompt.is_empty()).then(|| {
+            let mut job = LayoutJob::default();
+            job.append(
+                "Asked  ",
+                0.0,
+                TextFormat::simple(theme::caption(), theme::FAINT),
+            );
+            job.append(
+                prompt,
+                0.0,
+                TextFormat {
+                    font_id: theme::small(),
+                    color: theme::DIM,
+                    italics: true,
+                    ..TextFormat::default()
+                },
+            );
+            job.wrap.max_width = iw;
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('\u{2026}');
+            let g = painter.layout_job(job);
+            let at = y;
+            y += g.size().y + 6.0;
+            (at, g)
+        });
+        let error_g = step
+            .error
+            .as_deref()
+            .filter(|_| step.status == StepStatus::Failed)
+            .map(|e| {
+                let mut job =
+                    LayoutJob::simple(e.trim().to_owned(), theme::small(), theme::ERR, iw);
+                job.wrap.max_rows = 3;
+                job.wrap.overflow_character = Some('\u{2026}');
+                let g = painter.layout_job(job);
+                let at = y;
+                y += g.size().y + 6.0;
+                (at, g)
+            });
+        let text = step.text().trim();
+        let lines = if step.kind == StepKind::Search {
+            SUMMARY_LINES
+        } else {
+            ANSWER_LINES
+        };
+        let text_part = (!text.is_empty() && step.status != StepStatus::Failed).then(|| {
+            let blocks = self.md_blocks(&painter, k, text, iw);
+            let rows: usize = blocks.iter().map(|b| b.galley.rows.len()).sum();
+            let long = rows > lines;
+            let (h, fade) = if text_open || !long {
+                (md::height(&blocks), None)
+            } else {
+                let (h, last) = activity::collapsed_height(&blocks, lines);
+                (h, Some(last))
+            };
+            let at = y;
+            y += h + 4.0;
+            let toggle = long.then(|| {
+                let r = y;
+                y += TOGGLE_H;
+                r
+            });
+            (at, blocks, h, fade, toggle)
+        });
+        let meta = read_meta(step);
+        let meta_y = (!meta.is_empty()).then(|| {
+            let r = y;
+            y += META_H;
+            r
+        });
+        let h = (y + CARD_PAD_Y - 4.0).max(HEAD_H + 2.0 * CARD_PAD_Y);
+        self.heights.insert(hkey, h);
+
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        if env.jump == Some(k) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            env.jumped = true;
+        }
+        if !ui.is_rect_visible(rect) {
+            env.spinning |= running;
+            return;
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, step_label(step)));
+        // Landing: slides down into place as it fades in; then a short wash.
+        let (arrive, wash) = match self.arrivals.get(&k) {
+            Some(at) => {
+                let age = env.now.saturating_duration_since(*at);
+                if env.reduce {
+                    (1.0, 1.0)
+                } else {
+                    let t = age.as_secs_f32() / motion::BASE.as_secs_f32();
+                    let wash = 1.0 - age.as_secs_f32() / motion::AFTERGLOW.as_secs_f32();
+                    (motion::ease_out_cubic(t), wash.clamp(0.0, 1.0))
+                }
+            }
+            None => (1.0, 0.0),
+        };
+        let rect = rect.translate(vec2(0.0, -ARRIVAL_SLIDE * (1.0 - arrive)));
+        let mut p = ui.painter_at(rect.expand(1.0));
+        if arrive < 1.0 {
+            p.multiply_opacity(arrive);
+        }
+        let radius = CornerRadius::same(8);
+        let hovered = ui.rect_contains_pointer(rect);
+        p.rect_filled(rect, radius, theme::SURFACE_2);
+        let (_, kind_c, _) = kind_look(step.kind);
+        if wash > 0.0 {
+            p.rect_filled(rect, radius, theme::tint(kind_c, theme::TINT_WASH * wash));
+        }
+        if let Some((fk, at)) = self.flash
+            && fk == k
+        {
+            let f = 1.0
+                - env.now.saturating_duration_since(at).as_secs_f32()
+                    / motion::AFTERGLOW.as_secs_f32();
+            if f > 0.0 {
+                p.rect_filled(rect, radius, theme::tint(theme::ACCENT, 0.18 * f));
+                p.rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, theme::tint(theme::ACCENT, f)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if step.status == StepStatus::Failed {
+            p.rect_filled(rect, radius, theme::tint(theme::ERR, theme::TINT_ROW_ERR));
+        }
+        if rail {
+            let c = if step.status == StepStatus::Failed {
+                theme::ERR
+            } else {
+                theme::AGENT.gamma_multiply(0.55)
+            };
+            let bar = Rect::from_min_max(
+                pos2(rect.min.x + 4.0, rect.min.y + 6.0),
+                pos2(rect.min.x + 6.0, rect.max.y - 6.0),
+            );
+            p.rect_filled(bar, CornerRadius::same(1), c);
+        }
+        if running {
+            p.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, theme::tint(theme::ACCENT, 0.45)),
+                egui::StrokeKind::Inside,
+            );
+        } else if hovered {
+            p.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, theme::BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let x = rect.min.x + x0;
+        let right = rect.min.x + x0 + iw;
+
+        // Header: kind tile, what, status.
+        let cy = rect.min.y + head_y + HEAD_H / 2.0;
+        let (glyph, color, word) = kind_look(step.kind);
+        let tile = Rect::from_center_size(pos2(x + 10.0, cy), vec2(20.0, 20.0));
+        p.rect_filled(tile, CornerRadius::same(5), color.gamma_multiply(0.14));
+        p.text(
+            tile.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(13.0),
+            color,
+        );
+        let mut sr = right;
+        match step.status {
+            StepStatus::Running if running => {
+                activity::paint_spinner(&p, pos2(sr - 6.0, cy), 5.0, env.time_s, theme::ACCENT);
+                env.spinning = true;
+                env.ticking = true;
+                sr -= 18.0;
+                let g = p.text(
+                    pos2(sr, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    activity::clock_mmss(env.clock_ms.saturating_sub(step.started_ms)),
+                    theme::num(11.0),
+                    theme::DIM,
+                );
+                sr = g.min.x - 8.0;
+            }
+            StepStatus::Running => {
+                p.text(
+                    pos2(sr - 6.0, cy),
+                    egui::Align2::CENTER_CENTER,
+                    "\u{2026}",
+                    theme::small(),
+                    theme::FAINT,
+                );
+                sr -= 18.0;
+            }
+            StepStatus::Done | StepStatus::Failed => {
+                let failed = step.status == StepStatus::Failed;
+                if failed {
+                    activity::paint_cross(&p, pos2(sr - 6.0, cy), theme::ERR);
+                } else {
+                    activity::paint_check(&p, pos2(sr - 6.0, cy), theme::FAINT_DECOR);
+                }
+                sr -= 18.0;
+                if let Some(d) = step.duration_ms.filter(|d| *d >= 5) {
+                    let g = p.text(
+                        pos2(sr, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        activity::format_duration(d),
+                        theme::num(11.0),
+                        theme::FAINT,
+                    );
+                    sr = g.min.x - 8.0;
+                }
+            }
+        }
+        let tx = tile.max.x + 8.0;
+        let room = (sr - tx).max(0.0);
+        if room > 12.0 {
+            match step.kind {
+                StepKind::Search => {
+                    let q = if step.target.is_empty() {
+                        word.to_owned()
+                    } else {
+                        step.target.replace('\n', " ")
+                    };
+                    let g = one_line(&p, q, theme::label(), theme::TEXT, room);
+                    p.galley(pos2(tx, cy - g.size().y / 2.0), g, theme::TEXT);
+                }
+                StepKind::Read | StepKind::Visit => {
+                    let r = url_title(&p, ui, pos2(tx, cy), room, &step.target, env, (k, 0));
+                    if r.is_none() {
+                        let g = one_line(
+                            &p,
+                            format!("{word} the page"),
+                            theme::label(),
+                            theme::DIM,
+                            room,
+                        );
+                        p.galley(pos2(tx, cy - g.size().y / 2.0), g, theme::DIM);
+                    }
+                }
+            }
+        }
+
+        // Search results.
+        if step.kind == StepKind::Search {
+            for (i, l) in links.iter().take(shown_links).enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let row = Rect::from_min_size(
+                    pos2(x - 4.0, rect.min.y + links_y + i as f32 * LINK_H),
+                    vec2(iw + 8.0, LINK_H),
+                );
+                let opened = step.opened.get(i).copied().flatten().is_some();
+                link_row(ui, &p, row, l, opened, env, (k, i + 1));
+            }
+            if let Some(ty) = links_toggle {
+                let label = if links_open {
+                    "Show fewer".to_owned()
+                } else {
+                    format!("Show all {} results", links.len())
+                };
+                if toggle_link(
+                    ui,
+                    &p,
+                    pos2(x, rect.min.y + ty),
+                    &label,
+                    env.scope,
+                    (k, "links"),
+                ) {
+                    env.fold = Some((k, Fold::Links));
+                }
+            }
+        }
+        if let Some((py, g)) = prompt_g {
+            p.galley(pos2(x, rect.min.y + py), g, theme::DIM);
+        }
+        if let Some((ey, g)) = error_g {
+            p.galley(pos2(x, rect.min.y + ey), g, theme::ERR);
+        }
+        if let Some((ty, blocks, th, fade, toggle)) = text_part {
+            let area = Rect::from_min_size(pos2(x, rect.min.y + ty), vec2(iw, th));
+            let tp = p.with_clip_rect(area.intersect(p.clip_rect()));
+            activity::paint_md(&tp, area.min, iw, &blocks, fade.filter(|f| *f > 0.0));
+            for (bi, b) in blocks.iter().enumerate() {
+                for (li, (r, url)) in b.links.iter().enumerate() {
+                    let r = r.translate(area.min.to_vec2() + vec2(b.text_x, b.y));
+                    let r = r.intersect(area);
+                    if !r.is_positive() {
+                        continue;
+                    }
+                    let resp = ui.interact(
+                        r,
+                        env.scope.with(("research_md", k, bi, li)),
+                        Sense::click(),
+                    );
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.on_hover_text(url).clicked() && openable(url) {
+                        env.open_url = Some(url.clone());
+                    }
+                }
+            }
+            if let Some(ty) = toggle {
+                let label = if text_open { "Show less" } else { "Show more" };
+                if toggle_link(
+                    ui,
+                    &p,
+                    pos2(x, rect.min.y + ty),
+                    label,
+                    env.scope,
+                    (k, "text"),
+                ) {
+                    env.fold = Some((k, Fold::Text));
+                }
+            }
+        }
+        if let Some(my) = meta_y {
+            let g = one_line(&p, meta, theme::num(11.0), theme::FAINT, iw);
+            p.galley(
+                pos2(x, rect.min.y + my + (META_H - g.size().y) / 2.0),
+                g,
+                theme::FAINT,
+            );
+        }
+    }
+
+    /// The sources: domains ranked by use, each opening to its URLs.
+    fn sources_ui(&mut self, ui: &mut egui::Ui, rect: Rect, trail: &ResearchTrail) {
+        let inner = rect.shrink2(vec2(theme::PAD - 2.0, 0.0));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("research_sources")
+                .max_rect(inner),
+        );
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let mut toggle: Option<String> = None;
+        let mut open_url: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("research_sources_scroll")
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(6.0);
+                for s in &trail.sources {
+                    let open = self.open_sources.contains(&s.domain);
+                    let w = ui.available_width();
+                    let (row, resp) = ui.allocate_exact_size(vec2(w, SOURCE_H), Sense::click());
+                    let resp = resp.on_hover_text(if open {
+                        "Hide its pages"
+                    } else {
+                        "Show its pages"
+                    });
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, open, &s.domain)
+                    });
+                    if resp.clicked() {
+                        toggle = Some(s.domain.clone());
+                    }
+                    if ui.is_rect_visible(row) {
+                        let p = ui.painter_at(row);
+                        if resp.hovered() {
+                            p.rect_filled(row, CornerRadius::same(6), theme::SURFACE_2);
+                        }
+                        let cy = row.center().y;
+                        p.text(
+                            pos2(row.min.x + 8.0, cy),
+                            egui::Align2::CENTER_CENTER,
+                            if open {
+                                theme::icon::CARET_DOWN
+                            } else {
+                                theme::icon::CARET_RIGHT
+                            },
+                            FontId::proportional(12.0),
+                            theme::FAINT,
+                        );
+                        paint_badge(&p, pos2(row.min.x + 27.0, cy), 18.0, &s.domain);
+                        let mut parts = Vec::new();
+                        if s.reads > 0 {
+                            parts.push(format!("{} read", s.reads));
+                        }
+                        if s.results > 0 {
+                            parts.push(count(s.results, "result", "results"));
+                        }
+                        let stats = parts.join(" \u{b7} ");
+                        let sg = p.layout_no_wrap(stats, theme::caption(), theme::FAINT);
+                        let sx = row.max.x - 8.0 - sg.size().x;
+                        let dx = row.min.x + 42.0;
+                        let fits = sx - dx > 60.0;
+                        if fits {
+                            p.galley(pos2(sx, cy - sg.size().y / 2.0), sg, theme::FAINT);
+                        }
+                        let room = if fits {
+                            sx - dx - 8.0
+                        } else {
+                            row.max.x - dx - 8.0
+                        };
+                        let g = one_line(&p, s.domain.clone(), theme::label(), theme::TEXT, room);
+                        p.galley(pos2(dx, cy - g.size().y / 2.0), g, theme::TEXT);
+                    }
+                    if open {
+                        for u in &s.urls {
+                            let (r, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), SOURCE_URL_H),
+                                Sense::click(),
+                            );
+                            let label = if u.title.is_empty() {
+                                let p = url_path(&u.url);
+                                if p.is_empty() {
+                                    u.url.clone()
+                                } else {
+                                    p.to_owned()
+                                }
+                            } else {
+                                u.title.clone()
+                            };
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Link, true, &label)
+                            });
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let resp = resp.on_hover_text(&u.url);
+                            if resp.clicked() && openable(&u.url) {
+                                open_url = Some(u.url.clone());
+                            }
+                            if !ui.is_rect_visible(r) {
+                                continue;
+                            }
+                            let p = ui.painter_at(r);
+                            if resp.hovered() {
+                                p.rect_filled(
+                                    r.shrink2(vec2(30.0, 0.0)).translate(vec2(14.0, 0.0)),
+                                    CornerRadius::same(4),
+                                    theme::SURFACE_2,
+                                );
+                            }
+                            let cy = r.center().y;
+                            let x = r.min.x + 50.0;
+                            if u.read {
+                                activity::paint_check(&p, pos2(x - 4.0, cy), theme::OK);
+                            } else {
+                                p.circle_filled(pos2(x - 4.0, cy), 2.0, theme::FAINT_DECOR);
+                            }
+                            let g = one_line(
+                                &p,
+                                label,
+                                theme::small(),
+                                if u.read { theme::TEXT } else { theme::DIM },
+                                r.max.x - x - 16.0,
+                            );
+                            p.galley(pos2(x + 8.0, cy - g.size().y / 2.0), g, theme::TEXT);
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+                let more = (trail.rollup.sources as usize).saturating_sub(trail.sources.len());
+                if more > 0 {
+                    ui.add_space(4.0);
+                    caption_row(ui, &format!("{more} more sources not shown"), theme::FAINT);
+                }
+                ui.add_space(6.0);
+            });
+        if let Some(d) = toggle
+            && !self.open_sources.remove(&d)
+        {
+            if self.open_sources.len() >= MAX_TOGGLES {
+                self.open_sources.clear();
+            }
+            self.open_sources.insert(d);
+        }
+        if let Some(url) = open_url {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+    }
+}
+
+/// What drawing the cards needs and asks for.
+struct CardEnv {
+    now: Instant,
+    clock_ms: u64,
+    time_s: f64,
+    reduce: bool,
+    scope: egui::Id,
+    /// The card to scroll to.
+    jump: Option<u64>,
+    spinning: bool,
+    ticking: bool,
+    open_url: Option<String>,
+    fold: Option<(u64, Fold)>,
+    /// The jump's card was scrolled to.
+    jumped: bool,
+}
+
+/// The accessible label of a step's card.
+fn step_label(step: &Step) -> String {
+    let mut s = step.line();
+    if let Some(e) = &step.error
+        && step.status == StepStatus::Failed
+    {
+        s.push_str(": ");
+        s.push_str(e);
+    }
+    s
+}
+
+/// A page read's status code, size and redirect: "200 · 47 KB", "→ example.com". `""` when
+/// none are known.
+fn read_meta(step: &Step) -> String {
+    let mut parts = Vec::new();
+    // A failed read says why above; its status code would only repeat it.
+    if let Some(c) = step.code().filter(|_| step.status != StepStatus::Failed) {
+        parts.push(c.to_string());
+    }
+    if let Some(b) = step.bytes() {
+        parts.push(size_text(b));
+    }
+    if let Some(to) = step.redirect_to() {
+        let d = glassbox_core::research::domain(to);
+        parts.push(format!(
+            "redirects to {}",
+            if d.is_empty() { to.to_owned() } else { d }
+        ));
+    }
+    if step.truncated() {
+        parts.push("answer cut".to_owned());
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// A caption line in the list.
+fn caption_row(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    if ui.is_rect_visible(r) {
+        let p = ui.painter_at(r);
+        let g = one_line(
+            &p,
+            text.to_owned(),
+            theme::caption(),
+            color,
+            r.width() - 8.0,
+        );
+        p.galley(
+            pos2(r.min.x + 4.0, r.center().y - g.size().y / 2.0),
+            g,
+            color,
+        );
+    }
+}
+
+/// The badge over a run of steps by one agent: the subagent's type and its task, or Claude
+/// (the main thread) after a subagent.
+fn agent_row(ui: &mut egui::Ui, step: &Step) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), AGENT_H), Sense::hover());
+    let (kind, desc) = match &step.agent {
+        Some(a) => (
+            a.agent_type
+                .clone()
+                .unwrap_or_else(|| "subagent".to_owned()),
+            a.description.clone().unwrap_or_default(),
+        ),
+        None => ("Claude".to_owned(), String::new()),
+    };
+    resp.widget_info(|| {
+        let label = if desc.is_empty() {
+            kind.clone()
+        } else {
+            format!("{kind}: {desc}")
+        };
+        egui::WidgetInfo::labeled(egui::Role::Label, true, label)
+    });
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let p = ui.painter_at(r);
+    let cy = r.center().y + 1.0;
+    let (glyph, color) = if step.agent.is_some() {
+        (theme::icon::ROBOT, theme::AGENT)
+    } else {
+        (theme::icon::SPARKLE, theme::INFO)
+    };
+    let label_g = p.layout_no_wrap(kind, theme::caption(), color);
+    let chip = Rect::from_min_size(
+        pos2(r.min.x + 2.0, cy - 9.0),
+        vec2(label_g.size().x + 30.0, 18.0),
+    );
+    p.rect_filled(
+        chip,
+        CornerRadius::same(9),
+        theme::tint(color, theme::TINT_CHIP),
+    );
+    p.text(
+        pos2(chip.min.x + 11.0, cy),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(12.0),
+        color,
+    );
+    p.galley(
+        pos2(chip.min.x + 21.0, cy - label_g.size().y / 2.0),
+        label_g,
+        color,
+    );
+    if !desc.is_empty() {
+        let room = r.max.x - chip.max.x - 12.0;
+        if room > 24.0 {
+            let g = one_line(&p, desc, theme::small(), theme::DIM, room);
+            p.galley(pos2(chip.max.x + 8.0, cy - g.size().y / 2.0), g, theme::DIM);
+        }
+    }
+}
+
+/// A Read or Visit card's title: the page's domain then its path, a link to it. `None` when
+/// the step has no URL (a browser read the page it was on).
+fn url_title(
+    p: &egui::Painter,
+    ui: &egui::Ui,
+    left_center: egui::Pos2,
+    room: f32,
+    url: &str,
+    env: &mut CardEnv,
+    id: (u64, usize),
+) -> Option<()> {
+    let domain = glassbox_core::research::domain(url);
+    if domain.is_empty() {
+        if url.trim().is_empty() {
+            return None;
+        }
+        let g = one_line(p, url.trim().to_owned(), theme::label(), theme::TEXT, room);
+        p.galley(left_center - vec2(0.0, g.size().y / 2.0), g, theme::TEXT);
+        return Some(());
+    }
+    let dg = one_line(p, domain, theme::label(), theme::TEXT, room);
+    let dw = dg.size().x;
+    let x = left_center.x;
+    let cy = left_center.y;
+    let path = url_path(url);
+    let path_room = room - dw - 6.0;
+    let pg = (!path.is_empty() && path_room > 60.0).then(|| {
+        let fitted = activity::fit_summary(p, "WebFetch", path, &theme::small(), path_room);
+        one_line(p, fitted, theme::small(), theme::FAINT, path_room)
+    });
+    let total = dw + pg.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
+    let hit = Rect::from_min_size(pos2(x, cy - 10.0), vec2(total, 20.0));
+    let resp = ui.interact(hit, env.scope.with(("research_url", id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
+    let hovered = resp.hovered();
+    let text_c = if hovered { theme::INFO } else { theme::TEXT };
+    p.galley(pos2(x, cy - dg.size().y / 2.0), dg, text_c);
+    if let Some(g) = pg {
+        p.galley(pos2(x + dw + 6.0, cy - g.size().y / 2.0), g, theme::FAINT);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.line_segment(
+            [pos2(x, cy + 8.0), pos2(x + dw, cy + 8.0)],
+            Stroke::new(1.0, theme::INFO.gamma_multiply(0.6)),
+        );
+    }
+    if resp.on_hover_text(url).clicked() && openable(url) {
+        env.open_url = Some(url.to_owned());
+    }
+    Some(())
+}
+
+/// One search result: the site's badge, the title, the domain and a check when opened.
+fn link_row(
+    ui: &egui::Ui,
+    p: &egui::Painter,
+    row: Rect,
+    link: &glassbox_core::event::WebLink,
+    opened: bool,
+    env: &mut CardEnv,
+    id: (u64, usize),
+) {
+    let resp = ui.interact(row, env.scope.with(("research_link", id)), Sense::click());
+    let title = if link.title.trim().is_empty() {
+        link.url.clone()
+    } else {
+        link.title.trim().to_owned()
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &title));
+    if resp.hovered() {
+        p.rect_filled(row, CornerRadius::same(5), theme::SURFACE_3);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let cy = row.center().y;
+    let domain = glassbox_core::research::domain(&link.url);
+    paint_badge(p, pos2(row.min.x + 12.0, cy), 16.0, &domain);
+    let mut right = row.max.x - 6.0;
+    if opened {
+        activity::paint_check(p, pos2(right - 6.0, cy), theme::OK);
+        right -= 18.0;
+    }
+    let x = row.min.x + 26.0;
+    let room = (right - x).max(0.0);
+    let dg = p.layout_no_wrap(domain, theme::caption(), theme::FAINT);
+    let show_domain = dg.size().x + 8.0 < room * 0.45;
+    let title_room = if show_domain {
+        room - dg.size().x - 10.0
+    } else {
+        room
+    };
+    let color = if opened { theme::TEXT } else { theme::DIM };
+    let g = one_line(p, title, theme::small(), color, title_room);
+    let tw = g.size().x;
+    p.galley(pos2(x, cy - g.size().y / 2.0), g, color);
+    if show_domain {
+        p.galley(pos2(x + tw + 8.0, cy - dg.size().y / 2.0), dg, theme::FAINT);
+    }
+    let tip = if opened {
+        format!("{}\nOpened later in the research", link.url)
+    } else {
+        link.url.clone()
+    };
+    if resp.on_hover_text(tip).clicked() && openable(&link.url) {
+        env.open_url = Some(link.url.clone());
+    }
+}
+
+/// A small "Show more" style link at `at` (top-left). True when clicked.
+fn toggle_link(
+    ui: &egui::Ui,
+    p: &egui::Painter,
+    at: egui::Pos2,
+    label: &str,
+    scope: egui::Id,
+    id: (u64, &str),
+) -> bool {
+    let g = p.layout_no_wrap(label.to_owned(), theme::caption(), theme::INFO);
+    let r = Rect::from_min_size(at, vec2(g.size().x + 8.0, TOGGLE_H));
+    let resp = ui.interact(r, scope.with(("research_toggle", id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let c = if resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::INFO
+    };
+    p.galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, c);
+    resp.clicked()
+}
+
+/// The live line on top of the panel: a spinner and the running step ("Searching "…"…"), or the
+/// latest step, then the counts as chips (beside it when they fit, else under it). Returns its
+/// height.
+fn live_strip(
+    ui: &egui::Ui,
+    content: Rect,
+    trail: &ResearchTrail,
+    clock_ms: u64,
+    fx: &mut FrameCtx,
+) -> f32 {
+    let p = ui.painter_at(content);
+    let inner = content.shrink2(vec2(theme::PAD + 2.0, 0.0));
+    let current = trail.current_at(clock_ms);
+    let line = current
+        .or_else(|| trail.latest())
+        .map(Step::line)
+        .unwrap_or_default();
+    let r = &trail.rollup;
+    let pages = r.reads + r.visits;
+    let mut chips: Vec<(String, Color32)> = Vec::new();
+    if r.searches > 0 {
+        chips.push((count(r.searches, "search", "searches"), theme::INFO));
+    }
+    if pages > 0 {
+        chips.push((count(pages, "page", "pages"), theme::SCENE));
+    }
+    if r.sources > 0 {
+        chips.push((count(r.sources, "source", "sources"), theme::DIM));
+    }
+    if r.failed > 0 {
+        chips.push((format!("{} failed", r.failed), theme::ERR));
+    }
+    let chip_w = |t: &str| {
+        p.layout_no_wrap(
+            t.to_owned(),
+            FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into())),
+            theme::TEXT,
+        )
+        .size()
+        .x + 12.0
+    };
+    let widths: Vec<f32> = chips.iter().map(|(t, _)| chip_w(t)).collect();
+    let chips_w = widths.iter().sum::<f32>() + 6.0 * widths.len().saturating_sub(1) as f32;
+    let lead = 22.0;
+    let line_w = p
+        .layout_no_wrap(line.clone(), theme::label(), theme::TEXT)
+        .size()
+        .x;
+    let beside = lead + line_w.min(260.0) + 16.0 + chips_w <= inner.width();
+    let two_rows = !beside && content.height() >= 150.0 && !chips.is_empty();
+    let h = if two_rows {
+        LIVE_ROW_H + CHIP_ROW_H
+    } else {
+        LIVE_ROW_H
+    }
+    .min(content.height());
+    let strip = Rect::from_min_size(content.min, vec2(content.width(), h));
+    // Accessible: the line and the counts.
+    let resp = ui.interact(
+        strip,
+        crate::view::scope(ui).with("research_live"),
+        Sense::hover(),
+    );
+    resp.widget_info(|| {
+        let mut s = line.clone();
+        let counts = rollup_text(r);
+        if !counts.is_empty() {
+            s.push_str(" \u{b7} ");
+            s.push_str(&counts);
+        }
+        egui::WidgetInfo::labeled(egui::Role::Label, true, s)
+    });
+    let cy = content.min.y + LIVE_ROW_H / 2.0;
+    let x = inner.min.x;
+    if current.is_some() {
+        let t = if fx.reduce_motion { 0.0 } else { fx.time_s };
+        activity::paint_spinner(&p, pos2(x + 6.0, cy), 5.5, t, theme::ACCENT);
+        if !fx.reduce_motion {
+            fx.clock.want_in(Duration::ZERO, Class::Indicator);
+        }
+    } else {
+        theme::state_glyph(
+            &p,
+            pos2(x + 6.0, cy),
+            6.0,
+            theme::StateGlyph::Check,
+            theme::FAINT_DECOR,
+        );
+    }
+    let chips_x = if beside {
+        inner.max.x - chips_w
+    } else {
+        inner.min.x
+    };
+    let line_room = if beside {
+        chips_x - (x + lead) - 12.0
+    } else {
+        inner.max.x - (x + lead)
+    };
+    let (font, color) = if current.is_some() {
+        (theme::label(), theme::TEXT)
+    } else {
+        (theme::body(), theme::DIM)
+    };
+    let g = one_line(&p, line, font, color, line_room.max(8.0));
+    p.galley(pos2(x + lead, cy - g.size().y / 2.0), g, color);
+    if beside || two_rows {
+        let ccy = if beside {
+            cy
+        } else {
+            content.min.y + LIVE_ROW_H + CHIP_ROW_H / 2.0 - 6.0
+        };
+        let mut cx = chips_x;
+        for ((t, c), w) in chips.iter().zip(&widths) {
+            theme::chip(&p, pos2(cx, ccy), t, *c, theme::tint(*c, theme::TINT_CHIP));
+            cx += w + 6.0;
+        }
+    }
+    theme::hairline_below(&p, strip, fx.opacity);
+    h + 2.0
+}
+
+/// The floating "↓ 3 new · Resume" pill at the bottom of `area`. True when clicked.
+fn resume_pill(ui: &egui::Ui, area: Rect, id: egui::Id, text: &str) -> bool {
+    let p = ui.painter_at(area);
+    let g = p.layout_no_wrap(text.to_owned(), theme::small(), theme::TEXT);
+    let w = (g.size().x + 24.0).min(area.width() - 8.0);
+    if w < 40.0 || area.height() < PILL_H + 16.0 {
+        return false;
+    }
+    let r = Rect::from_center_size(
+        pos2(area.center().x, area.max.y - 8.0 - PILL_H / 2.0),
+        vec2(w, PILL_H),
+    );
+    let resp = ui.interact(r, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    let resp = resp.on_hover_text("Back to the newest step");
+    let radius = CornerRadius::same(theme::PILL_ROUNDING);
+    p.add(theme::ELEV_RAISED.as_shape(r, radius));
+    p.rect(
+        r,
+        radius,
+        if resp.hovered() {
+            theme::BORDER_STRONG
+        } else {
+            theme::SURFACE_3
+        },
+        Stroke::new(1.0, theme::BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+    let g = one_line(
+        &p,
+        text.to_owned(),
+        theme::small(),
+        theme::TEXT,
+        r.width() - 16.0,
+    );
+    p.galley(r.center() - g.size() / 2.0, g, theme::TEXT);
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use glassbox_core::model::Model;
+    use glassbox_core::normalize::Normalizer;
+    use glassbox_core::protocol::{Envelope, Source};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const S: &str = "chat-research";
+
+    /// Hook payloads through the real normaliser into a model.
+    struct Feed {
+        n: Normalizer,
+        m: Model,
+        ts: u64,
+    }
+
+    impl Feed {
+        fn new() -> Self {
+            Self {
+                n: Normalizer::new(),
+                m: Model::new(5_000),
+                ts: 1_000_000,
+            }
+        }
+
+        fn hook(&mut self, session: &str, event: &str, extra: Value) {
+            self.ts += 1_000;
+            let mut p = json!({"session_id": session, "hook_event_name": event, "cwd": "/w"});
+            for (k, v) in extra.as_object().expect("object") {
+                p[k] = v.clone();
+            }
+            let mut env = Envelope::new(Source::Hook, p);
+            env.ts_ms = self.ts;
+            for e in self.n.normalize(&env) {
+                self.m.push(e);
+            }
+        }
+
+        fn search(&mut self, session: &str, id: &str, q: &str, urls: &[&str], end: bool) {
+            let input = json!({"query": q});
+            // A search ended here that was started before has no start of its own.
+            if self.m.tool(id).is_none() {
+                self.hook(
+                    session,
+                    "PreToolUse",
+                    json!({"tool_name": "WebSearch", "tool_input": input, "tool_use_id": id}),
+                );
+            }
+            if end {
+                let links: Vec<Value> = urls
+                    .iter()
+                    .map(|u| json!({"title": format!("About {u}"), "url": u}))
+                    .collect();
+                self.hook(
+                    session,
+                    "PostToolUse",
+                    json!({"tool_name": "WebSearch", "tool_input": input, "tool_use_id": id,
+                           "tool_response": {"query": q, "durationSeconds": 1.5,
+                               "results": [{"tool_use_id": "x", "content": links}, "A summary."]}}),
+                );
+            }
+        }
+
+        fn fetch(&mut self, id: &str, url: &str, code: u16) {
+            let input = json!({"url": url, "prompt": "What does it say?"});
+            self.hook(
+                S,
+                "PreToolUse",
+                json!({"tool_name": "WebFetch", "tool_input": input, "tool_use_id": id}),
+            );
+            self.hook(
+                S,
+                "PostToolUse",
+                json!({"tool_name": "WebFetch", "tool_input": input, "tool_use_id": id,
+                       "tool_response": {"url": url, "code": code, "codeText": "OK",
+                           "bytes": 34_816, "durationMs": 900, "result": "It says **yes**."}}),
+            );
+        }
+    }
+
+    #[test]
+    fn research_line_says_what_runs_then_what_ran_recently() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "egui viewports", &[], false);
+        let t = glassbox_core::research::trail(&f.m, &SessionKey::new(S));
+        let now = f.ts + 500;
+        assert_eq!(
+            research_line(&t, now).as_deref(),
+            Some("Searching \"egui viewports\"\u{2026}")
+        );
+        f.search(S, "s1", "egui viewports", &["https://docs.rs/egui"], true);
+        let t = glassbox_core::research::trail(&f.m, &SessionKey::new(S));
+        assert_eq!(
+            research_line(&t, f.ts + 1_000).as_deref(),
+            Some("Searched \"egui viewports\"")
+        );
+        assert_eq!(research_line(&t, f.ts + RECENT_MS + 1), None);
+        assert_eq!(research_line(&ResearchTrail::default(), now), None);
+    }
+
+    #[test]
+    fn rollup_and_sizes_read_plainly() {
+        let r = Rollup {
+            searches: 1,
+            reads: 3,
+            visits: 1,
+            sources: 9,
+            ..Rollup::default()
+        };
+        assert_eq!(rollup_text(&r), "1 search \u{b7} 4 pages \u{b7} 9 sources");
+        assert_eq!(rollup_text(&Rollup::default()), "");
+        assert_eq!(size_text(512), "512 B");
+        assert_eq!(size_text(34_816), "34 KB");
+        assert_eq!(size_text(5 * 1024 * 1024 / 2), "2.5 MB");
+    }
+
+    #[test]
+    fn feed_chips_count_results_and_show_status() {
+        let mut f = Feed::new();
+        f.search(
+            S,
+            "s1",
+            "q",
+            &["https://a.example.com/1", "https://b.example.com/2"],
+            true,
+        );
+        f.fetch("f1", "https://a.example.com/1", 200);
+        f.fetch("f2", "https://b.example.com/gone", 404);
+        let chip =
+            |m: &Model, id: &str| feed_chip(m.tool(id).expect("call")).map(|c| (c.text, c.failed));
+        assert_eq!(chip(&f.m, "s1"), Some(("2 results".to_owned(), false)));
+        assert_eq!(
+            chip(&f.m, "f1"),
+            Some(("200 \u{b7} 34 KB".to_owned(), false))
+        );
+        assert_eq!(chip(&f.m, "f2"), Some(("404".to_owned(), true)));
+        // Still running: no chip yet.
+        f.search(S, "s2", "more", &[], false);
+        assert!(chip(&f.m, "s2").is_none());
+    }
+
+    #[test]
+    fn badges_use_the_site_name() {
+        assert_eq!(site_label("developer.mozilla.org"), "mozilla");
+        assert_eq!(site_label("bbc.co.uk"), "bbc");
+        assert_eq!(site_label("docs.rs"), "docs");
+        assert_eq!(site_label("localhost"), "localhost");
+        assert_eq!(badge_of("developer.mozilla.org").0, 'M');
+        assert_eq!(badge_of("mozilla.org"), badge_of("developer.mozilla.org"));
+        assert_eq!(url_path("https://docs.rs/egui/latest/"), "/egui/latest/");
+        assert_eq!(url_path("https://docs.rs/"), "");
+        assert_eq!(url_path("docs.rs"), "");
+    }
+
+    #[test]
+    fn view_follows_the_researching_chat_and_lands_new_steps() {
+        let mut f = Feed::new();
+        f.search("other", "o1", "something else", &[], true);
+        f.search(S, "s1", "first", &["https://a.example.com/x"], true);
+        let mut v = ResearchView::default();
+        let now = Instant::now();
+        // Every session shown: the one that researched last.
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
+        assert_eq!(v.trail().steps.len(), 1);
+        assert!(v.arrivals.is_empty(), "the first sight lands nothing");
+        let sig = v.signature();
+        // Unchanged model: the same trail, the same signature.
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(v.signature(), sig);
+        // A new step lands, and changes the signature; scrolled away, it counts as unseen.
+        v.at_bottom = false;
+        f.fetch("f1", "https://a.example.com/x", 200);
+        v.refresh(&f.m, None, None, now);
+        assert_ne!(v.signature(), sig);
+        assert_eq!(v.arrivals.len(), 1);
+        assert_eq!(v.unseen, 1);
+        // Another chat's trail: nothing lands, nothing unseen.
+        v.refresh(&f.m, Some(&SessionKey::new("other")), None, now);
+        assert_eq!(v.trail().steps.len(), 1);
+        assert!(v.arrivals.is_empty());
+        assert_eq!(v.unseen, 0);
+        // A chat without research: the empty trail.
+        v.refresh(&f.m, Some(&SessionKey::new("quiet")), None, now);
+        assert!(v.trail().is_empty());
+    }
+
+    #[test]
+    fn a_jump_shows_the_trail() {
+        let mut v = ResearchView {
+            sources: true,
+            ..ResearchView::default()
+        };
+        v.show_step("f1".to_owned());
+        assert!(!v.sources);
+        assert_eq!(v.jump.as_deref(), Some("f1"));
+        for k in 0..(MAX_TOGGLES as u64 + 10) {
+            v.flip(k, Fold::Text);
+        }
+        assert!(v.folds.len() <= MAX_TOGGLES);
+    }
+}

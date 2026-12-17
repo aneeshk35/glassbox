@@ -3557,7 +3557,9 @@ impl FeedDraw<'_> {
         }
         self.out.spinning |= out.spins;
         self.out.ticking |= out.ticks;
-        if out.clicked {
+        if out.research {
+            self.out.actions.push(UiAction::ShowResearch(t.id.clone()));
+        } else if out.clicked {
             self.out.actions.push(if selected {
                 UiAction::ClearSelection
             } else {
@@ -4404,6 +4406,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
         clicked: resp.clicked(),
         spins: false,
         ticks: false,
+        research: false,
         rect,
     };
     if !ui.is_rect_visible(rect) {
@@ -5039,6 +5042,8 @@ struct RowOut {
     spins: bool,
     /// A running timer is visible.
     ticks: bool,
+    /// The research chip ("8 results", "200 · 34 KB") was clicked.
+    research: bool,
     rect: Rect,
 }
 
@@ -5062,6 +5067,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
         clicked: resp.clicked(),
         spins: false,
         ticks: false,
+        research: false,
         rect,
     };
     if !ui.is_rect_visible(rect) {
@@ -5243,6 +5249,61 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
         }
     }
 
+    // A web search's result count or a page's status and size, which opens the Research panel
+    // at its step; only where the name and summary keep their room.
+    let mut keep_name = false;
+    if let Some(chip) = crate::research_panel::feed_chip(t) {
+        let font = FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into()));
+        let w = p
+            .layout_no_wrap(chip.text.clone(), font, theme::TEXT)
+            .size()
+            .x
+            + 12.0;
+        let left_edge = row.min.x + env.indent + 4.0 + if env.compact { 20.0 } else { 28.0 };
+        let name_w = p
+            .layout_no_wrap(look.name.clone(), theme::label(), theme::TEXT)
+            .size()
+            .x;
+        if right - w - 6.0 > left_edge + name_w + 40.0 {
+            let r = Rect::from_min_size(
+                pos2(right - w, cy - theme::CHIP_H / 2.0),
+                vec2(w, theme::CHIP_H),
+            );
+            let chip_resp = ui.interact(
+                r,
+                ui.scope_id().with(("research_chip", &t.id)),
+                Sense::click(),
+            );
+            chip_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    format!("{}: show in Research", chip.text),
+                )
+            });
+            let fg = if chip.failed { theme::ERR } else { theme::INFO };
+            let strength = if chip_resp.hovered() {
+                0.26
+            } else {
+                theme::TINT_CHIP
+            };
+            theme::chip(
+                &p,
+                r.left_center(),
+                &chip.text,
+                fg,
+                theme::tint(fg, strength),
+            );
+            if chip_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            out.research = chip_resp.on_hover_text("Show in Research").clicked();
+            right = r.min.x - 8.0;
+            // The chip took the summary's room, not the name's.
+            keep_name = true;
+        }
+    }
+
     // Left: relative time (compact), then the icon.
     let mut x = row.min.x + 4.0 + env.indent;
     if env.compact && cols.time {
@@ -5301,6 +5362,12 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             let room = text_right - text_x;
             let name_room = if summary.is_empty() {
                 room
+            } else if keep_name {
+                let full = p
+                    .layout_no_wrap(look.name.clone(), name_font.clone(), theme::TEXT)
+                    .size()
+                    .x;
+                (room * 0.55).max(room.min(full))
             } else {
                 (room * 0.55).max(room.min(64.0))
             };
@@ -5475,7 +5542,7 @@ struct TranscriptOut {
 }
 
 /// Height of the first `n` rows of laid-out Markdown, and the height of the last of them.
-fn collapsed_height(blocks: &[md::MdBlock], n: usize) -> (f32, f32) {
+pub(crate) fn collapsed_height(blocks: &[md::MdBlock], n: usize) -> (f32, f32) {
     let mut left = n;
     for b in blocks {
         for row in &b.galley.rows {
@@ -5492,7 +5559,7 @@ fn collapsed_height(blocks: &[md::MdBlock], n: usize) -> (f32, f32) {
 /// of a cut-off reply's last visible line), the lower part of that line fades from full to a
 /// quarter opacity, in one strip per physical pixel, which reads right on any background, HUD
 /// glass included.
-fn paint_md(
+pub(crate) fn paint_md(
     p: &egui::Painter,
     origin: egui::Pos2,
     width: f32,
