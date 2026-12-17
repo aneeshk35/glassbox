@@ -82,8 +82,8 @@ impl Provider {
     /// Whether the agent says when a turn ends (a `Stop` hook). A chat of an agent that does not
     /// would have its turns settled after a quiet spell, as MCP clients' are.
     pub fn ends_turns(self) -> bool {
-        // Claude Code, Codex and DeepSeek Harness send `Stop`; Codewhale's hooks name a turn
-        // end too.
+        // Claude Code, Codex and DeepSeek Harness send `Stop`. Codewhale's turn end is not
+        // checked yet: assumed until its adapter is built.
         true
     }
 
