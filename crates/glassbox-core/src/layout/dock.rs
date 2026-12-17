@@ -546,7 +546,35 @@ mod tests {
         assert_eq!(seen, all, "{what}: each panel once: {l:?}");
     }
 
-    /// The sweep of `layout`'s guarantee test, with random placements, sizes and empty panels.
+    /// No area the automatic layout `plain` fills is left blank in `l`: points sampled over
+    /// `plain`'s slots each lie in one of `l`'s slots or bars, or in the gutter beside one.
+    fn no_blank_area(l: &Layout, plain: &Layout, what: &str) {
+        let near = |x: f32, y: f32| {
+            let g = GUTTER + 0.01;
+            l.slots
+                .iter()
+                .map(|s| s.rect)
+                .chain(l.bars.iter().map(|b| b.rect))
+                .any(|r| x >= r.x - g && x <= r.right() + g && y >= r.y - g && y <= r.bottom() + g)
+        };
+        for s in &plain.slots {
+            let r = s.rect;
+            for i in 0..=6u8 {
+                for j in 0..=4u8 {
+                    let (x, y) = (
+                        r.x + r.w * f32::from(i) / 6.0,
+                        r.y + r.h * f32::from(j) / 4.0,
+                    );
+                    assert!(near(x, y), "{what}: blank at ({x}, {y}): {l:?}");
+                }
+            }
+        }
+    }
+
+    /// The sweep of `layout`'s guarantee test (every window shape; HUD or not; the scene shown
+    /// and active, shown and idle, or not in this view; research or not), with random
+    /// placements, sizes and empty panels: the panels fit without overlaps, each shows once, no
+    /// area is left blank, the timeline is the automatic layout's, and the HUD is unchanged.
     #[test]
     fn guarantees_hold_with_user_placements_at_every_size() {
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
@@ -555,24 +583,75 @@ mod tests {
                 #[allow(clippy::cast_precision_loss)]
                 let (w, h) = (w as f32, h as f32);
                 for hud in [false, true] {
-                    for scene in [false, true] {
-                        let prefs = rng.prefs();
-                        let empty = rng.set();
+                    for (available, active) in [(false, false), (true, false), (true, true)] {
                         let mut i = input(w, h);
                         i.hud_mode = hud;
-                        i.scene_available = scene;
-                        i.scene_active = scene;
+                        i.scene_available = available;
+                        i.scene_active = active;
+                        i.research_active = rng.below(2) == 0;
+                        let prefs = rng.prefs();
+                        let empty = rng.set();
+                        let what = format!("{i:?} {prefs:?} {empty:?}");
                         let l = compute(&i, None, &prefs, empty);
                         let panels: Vec<PanelId> = PanelId::ALL
                             .into_iter()
-                            .filter(|p| scene || *p != Viewport)
+                            .filter(|p| available || *p != Viewport)
                             .collect();
-                        check(&l, w, h, &panels, &format!("{w}x{h} {prefs:?} {empty:?}"));
-                        if hud {
-                            assert_eq!(l, super::super::compute(&i, None), "HUD: as before");
-                        }
+                        check(&l, w, h, &panels, &what);
                         let plain = super::super::compute(&i, None);
+                        if hud {
+                            assert_eq!(l, plain, "HUD: as before");
+                        }
                         assert_eq!(l.timeline, plain.timeline);
+                        no_blank_area(&l, &plain, &what);
+                        // No placements, nothing empty: the automatic layout itself.
+                        let auto = compute(&i, None, &Prefs::default(), PanelSet::EMPTY);
+                        assert_eq!(auto, plain, "{i:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A single tab placement (any panel with any other) and any set of empty panels, at the
+    /// shapes where the layout changes most: never a blank area, every panel once.
+    #[test]
+    fn single_tabs_and_empty_sets_leave_no_gap() {
+        // The check sees a slot gone missing.
+        let plain = super::super::compute(&input(1424.0, 800.0), None);
+        let mut holed = plain.clone();
+        holed.slots.pop();
+        let caught = std::panic::catch_unwind(|| no_blank_area(&holed, &plain, "a slot gone"));
+        assert!(caught.is_err());
+        for (w, h) in [
+            (1424.0, 800.0),
+            (900.0, 700.0),
+            (360.0, 900.0),
+            (2400.0, 1300.0),
+            (640.0, 420.0),
+        ] {
+            for research in [false, true] {
+                let mut i = input(w, h);
+                i.research_active = research;
+                let plain = super::super::compute(&i, None);
+                for a in PanelId::ALL {
+                    for b in PanelId::ALL {
+                        for bits in 0u8..(1 << 6) {
+                            let mut empty = PanelSet::EMPTY;
+                            for (k, p) in PanelId::ALL.into_iter().enumerate() {
+                                if bits & (1 << k) != 0 {
+                                    empty.insert(p);
+                                }
+                            }
+                            let mut prefs = Prefs::default();
+                            if a != b {
+                                prefs.spots[index(a)] = Some(Spot::TabWith(b));
+                            }
+                            let what = format!("{w}x{h} {a:?} with {b:?} {empty:?}");
+                            let l = compute(&i, None, &prefs, empty);
+                            check(&l, w, h, &PanelId::ALL, &what);
+                            no_blank_area(&l, &plain, &what);
+                        }
                     }
                 }
             }
