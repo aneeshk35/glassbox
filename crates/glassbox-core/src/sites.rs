@@ -45,14 +45,16 @@ pub const CODE_HOSTS: [&str; 6] = [
     "sr.ht",
 ];
 
-/// First path segments on a code host that are pages of the host, not owners.
-const NOT_OWNERS: [&str; 24] = [
+/// First path segments on a code host that are pages or sections of the host, not owners
+/// (Hugging Face puts `datasets/`, `models/`, `papers/` and `spaces/` before the owner).
+const NOT_OWNERS: [&str; 28] = [
     "about",
     "api",
     "apps",
     "blog",
     "collections",
     "contact",
+    "datasets",
     "docs",
     "enterprise",
     "explore",
@@ -60,14 +62,17 @@ const NOT_OWNERS: [&str; 24] = [
     "issues",
     "login",
     "marketplace",
+    "models",
     "new",
     "notifications",
     "orgs",
+    "papers",
     "pricing",
     "pulls",
     "search",
     "settings",
     "signup",
+    "spaces",
     "sponsors",
     "topics",
     "trending",
@@ -207,6 +212,20 @@ mod tests {
             ("https://github.com/search?q=egui", "github.com"),
             ("https://github.com/topics/rust", "github.com"),
             ("https://gitlab.com/gnome/gtk", "gitlab.com/gnome"),
+            ("https://huggingface.co/datasets/squad", "huggingface.co"),
+            (
+                "https://huggingface.co/spaces/someone/app",
+                "huggingface.co",
+            ),
+            (
+                "https://huggingface.co/models?sort=trending",
+                "huggingface.co",
+            ),
+            ("https://huggingface.co/papers/2401.00001", "huggingface.co"),
+            (
+                "https://huggingface.co/openai/whisper",
+                "huggingface.co/openai",
+            ),
             ("https://git.sr.ht/~sircmpwn/hare", "sr.ht/sircmpwn"),
             ("https://gist.github.com/someone/abc", "github.com/someone"),
             ("https://someone.github.io/blog/post", "someone.github.io"),

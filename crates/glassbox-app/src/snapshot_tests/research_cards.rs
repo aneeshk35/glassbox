@@ -264,4 +264,18 @@ fn research_cards_render() {
     }
     save(&mut h, "research_cards_raw_dark");
     settle_idle(&mut h, "research cards");
+
+    // The HUD's research line: the page being read now, as a site pill (while the capsule's
+    // headline names another call).
+    h.state_mut().test_settings_mut().research_friendly_errors = true;
+    let read = json!({"tool_name": "WebFetch", "tool_use_id": "now",
+        "tool_input": {"url": "https://github.com/emilk/egui/issues/1", "prompt": "Is it fixed?"}});
+    send_hook(&h, S, "PreToolUse", read, glassbox_core::now_ms());
+    let build = json!({"tool_name": "Bash", "tool_use_id": "build",
+        "tool_input": {"command": "cargo build"}});
+    send_hook(&h, S, "PreToolUse", build, glassbox_core::now_ms() + 50);
+    wait_ingest(&mut h);
+    enter_hud(&mut h);
+    hover_expand(&mut h);
+    save(&mut h, "research_cards_hud_pill");
 }

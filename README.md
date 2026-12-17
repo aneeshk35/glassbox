@@ -89,7 +89,9 @@ not exact positions.)
   Site icons are opt-in (`[research] site_icons`, Windows only): see [Privacy](#privacy).
 - **Tray and notifications.** Alerts can raise an OS notification and play a short chime, and
   respect Do Not Disturb; the tray icon offers Auto-watch new chats, Show GlassBox, Zen mode
-  and Quit. The keys are under `[notifications]` and `[chats]` in `config.toml`.
+  and Quit. The keys are under `[notifications]` and `[chats]` in `config.toml`. Not in this
+  build yet: the OS notification, Do Not Disturb and tray parts come with the OS-integration
+  work (see [docs/CONFIG.md](docs/CONFIG.md#notifications)).
 
 ## What you can see
 
@@ -639,7 +641,8 @@ macOS and Linux have not been measured yet (see [Platform status](#platform-stat
 - **Site icons are off by default.** With `[research] site_icons = true` (Settings > Research >
   Show site icons), GlassBox asks each site shown in the Research panel for its
   `/favicon.ico`: only sites on screen, once per run, on a short background thread (never at
-  idle), at most 16 KB each with a 3 s timeout, no cookies or credentials. PNG and ICO icons
+  idle), at most 16 KB each and about 3 s per site, no cookies or credentials, never an IP
+  address or a local name (redirects included). Turning it off stops fetching at once. PNG and ICO icons
   are cached in the data directory's `favicons` folder (at most 200, least recently used
   removed first). This is Windows only in 0.3 (it uses WinHTTP); on macOS and Linux sites keep
   their letter badges.

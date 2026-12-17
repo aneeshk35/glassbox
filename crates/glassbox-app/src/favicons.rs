@@ -8,9 +8,12 @@
 //! once, when its batch is done.
 //!
 //! * Only sites on screen are asked for, each once per run, never at idle and never on the UI
-//!   thread. Only public DNS names are fetched ([`favicon::fetchable_host`]).
-//! * At most [`favicon::MAX_ICON_BYTES`] per icon (a bigger answer counts as none), with
-//!   [`favicon::FETCH_TIMEOUT`] for each phase of the request; no cookies, no credentials.
+//!   thread. Only public DNS names are fetched ([`favicon::fetchable_host`]), also after a
+//!   redirect ([`favicon::redirect_target`]; WinHTTP's own redirects are off).
+//! * Turning the setting off drops the queue and stops the running batch after the site it is
+//!   on; nothing more is fetched until it is turned on again.
+//! * At most [`favicon::MAX_ICON_BYTES`] per icon (a bigger answer counts as none) and about
+//!   [`favicon::FETCH_TIMEOUT`] per site, redirects included; no cookies, no credentials.
 //! * The disk cache (`favicons/` in the data folder) keeps at most [`favicon::MAX_CACHED`]
 //!   icons, the least recently used dropped first (reading an icon touches it). An empty file
 //!   records a site without a usable icon; a site that could not be reached is tried again on
@@ -22,14 +25,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glassbox_core::favicon::{self, Format, IcoImage, Rgba};
 
-/// Most sites fetched by one background thread.
-const BATCH: usize = 32;
+/// Most sites fetched by one background thread (small, so sites shown later wait little).
+const BATCH: usize = 8;
 /// Most sites remembered in memory (icons and the sites without one).
 const MAX_SLOTS: usize = 256;
 /// Largest decoded PNG, in bytes of decoder memory.
@@ -73,6 +77,10 @@ struct Inner {
     slots: HashMap<String, Slot>,
     queue: Vec<String>,
     busy: bool,
+    /// `research.site_icons`, as the last [`Favicons::begin_frame`] saw it.
+    enabled: bool,
+    /// Set to stop the running batch (the setting was turned off).
+    cancel: Arc<AtomicBool>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: Option<egui::Context>,
@@ -98,6 +106,8 @@ impl Favicons {
             slots: HashMap::new(),
             queue: Vec::new(),
             busy: false,
+            enabled: false,
+            cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
             ctx: None,
@@ -125,6 +135,9 @@ impl Favicons {
     pub fn texture(&self, host: &str) -> Option<egui::TextureId> {
         let mut inner = self.lock();
         inner.fetcher.as_ref()?;
+        if !inner.enabled {
+            return None;
+        }
         match inner.slots.get(host) {
             Some(Slot::Ready(t)) => return Some(t.id()),
             Some(_) => return None,
@@ -139,7 +152,9 @@ impl Favicons {
     }
 
     /// Takes in what the background thread loaded (call once a frame, before drawing).
-    pub fn begin_frame(&self, ctx: &egui::Context) {
+    /// `enabled` is `research.site_icons`: turned off, the queue is dropped and the running
+    /// batch stops after the site it is on.
+    pub fn begin_frame(&self, ctx: &egui::Context, enabled: bool) {
         let mut inner = self.lock();
         if inner.fetcher.is_none() {
             return;
@@ -147,9 +162,16 @@ impl Favicons {
         if inner.ctx.is_none() {
             inner.ctx = Some(ctx.clone());
         }
+        if inner.enabled && !enabled {
+            inner.cancel.store(true, Ordering::Release);
+            inner.queue.clear();
+            // Sites not loaded yet are asked for again if the setting comes back on.
+            inner.slots.retain(|_, s| !matches!(s, Slot::Pending));
+        }
+        inner.enabled = enabled;
         while let Ok(msg) = inner.rx.try_recv() {
             match msg {
-                Msg::Icon(host, Some(img)) => {
+                Msg::Icon(host, Some(img)) if inner.enabled => {
                     let image = egui::ColorImage::from_rgba_unmultiplied(
                         [img.w as usize, img.h as usize],
                         &img.px,
@@ -161,9 +183,10 @@ impl Favicons {
                     );
                     inner.slots.insert(host, Slot::Ready(tex));
                 }
-                Msg::Icon(host, None) => {
+                Msg::Icon(host, None) if inner.enabled => {
                     inner.slots.insert(host, Slot::Missing);
                 }
+                Msg::Icon(..) => {}
                 Msg::Done => inner.busy = false,
             }
         }
@@ -173,7 +196,7 @@ impl Favicons {
     /// once a frame, after drawing).
     pub fn end_frame(&self) {
         let mut inner = self.lock();
-        if inner.busy || inner.queue.is_empty() {
+        if !inner.enabled || inner.busy || inner.queue.is_empty() {
             return;
         }
         let (Some(fetcher), Some(ctx)) = (inner.fetcher.clone(), inner.ctx.clone()) else {
@@ -183,12 +206,17 @@ impl Favicons {
         let batch: Vec<String> = inner.queue.drain(..n).collect();
         let dir = inner.dir.clone();
         let tx = inner.tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        inner.cancel = cancel.clone();
         let spawned = std::thread::Builder::new()
             .name("glassbox-favicons".into())
             .spawn({
                 let batch = batch.clone();
                 move || {
                     for host in batch {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
                         let img = load_or_fetch(&dir, fetcher.as_ref(), &host);
                         let _ = tx.send(Msg::Icon(host, img));
                     }
@@ -313,14 +341,14 @@ mod winhttp {
 
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use glassbox_core::favicon::{FETCH_TIMEOUT, MAX_ICON_BYTES};
+    use glassbox_core::favicon::{FETCH_TIMEOUT, MAX_ICON_BYTES, MAX_REDIRECTS, redirect_target};
     use windows_sys::Win32::Networking::WinHttp::{
         INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
-        WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_OPTION_RECEIVE_TIMEOUT, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
         WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
         WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
@@ -333,8 +361,28 @@ mod winhttp {
 
     impl Fetch for WinHttp {
         fn fetch(&self, host: &str) -> Fetched {
-            get(host)
+            let deadline = Instant::now() + FETCH_TIMEOUT;
+            let mut host = host.to_owned();
+            let mut path = "/favicon.ico".to_owned();
+            for _ in 0..=MAX_REDIRECTS {
+                match get(&host, &path, deadline) {
+                    Answer::Done(f) => return f,
+                    // Followed by hand, so every hop is checked like the first host.
+                    Answer::Redirect(loc) => match redirect_target(&host, &loc) {
+                        Some((h, p)) => (host, path) = (h, p),
+                        None => return Fetched::NoIcon,
+                    },
+                }
+            }
+            Fetched::NoIcon
         }
+    }
+
+    /// What one request gave.
+    enum Answer {
+        Done(Fetched),
+        /// A 3xx answer and its `Location`.
+        Redirect(String),
     }
 
     /// A WinHTTP handle, closed on drop.
@@ -362,13 +410,47 @@ mod winhttp {
         }
     }
 
-    fn get(host: &str) -> Fetched {
-        let started = Instant::now();
-        let ms = i32::try_from(FETCH_TIMEOUT.as_millis()).unwrap_or(3_000);
+    /// Milliseconds left before `deadline` (`None` once it has passed).
+    fn left_ms(deadline: Instant) -> Option<u32> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (left >= Duration::from_millis(1))
+            .then(|| u32::try_from(left.as_millis()).unwrap_or(u32::MAX))
+    }
+
+    /// `Location` of an answer.
+    ///
+    /// SAFETY: `req` is an open request whose response was received.
+    unsafe fn location(req: &Handle) -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut len = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(0);
+        // SAFETY: as the caller promises; the buffer and its length outlive the call.
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_LOCATION,
+                null(),
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                null_mut(),
+            )
+        };
+        let chars = (len as usize / 2).min(buf.len());
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..chars]))
+    }
+
+    /// One `GET https://<host><path>`, all of it before `deadline`: resolving, connecting and
+    /// sending share what is left, each with a third of it; waiting for and reading the answer
+    /// get what is left after that.
+    fn get(host: &str, path: &str, deadline: Instant) -> Answer {
+        use Answer::Done;
+        let Some(ms) = left_ms(deadline) else {
+            return Done(Fetched::Unreachable);
+        };
+        let phase = i32::try_from((ms / 3).max(1)).unwrap_or(i32::MAX);
         let agent = wide("GlassBox");
         let host_w = wide(host);
         let verb = wide("GET");
-        let path = wide("/favicon.ico");
+        let path_w = wide(path);
         // SAFETY: every pointer passed is a NUL-terminated UTF-16 string or buffer that outlives
         // the call, or null where WinHTTP allows it; every handle is checked before use and
         // closed by `Handle` (request, then connection, then session).
@@ -390,9 +472,8 @@ mod winhttp {
                 ));
             }
             if session.0.is_null() {
-                return Fetched::Unreachable;
+                return Done(Fetched::Unreachable);
             }
-            WinHttpSetTimeouts(session.0, ms, ms, ms, ms);
             let connect = Handle(WinHttpConnect(
                 session.0,
                 host_w.as_ptr(),
@@ -400,32 +481,39 @@ mod winhttp {
                 0,
             ));
             if connect.0.is_null() {
-                return Fetched::Unreachable;
+                return Done(Fetched::Unreachable);
             }
             let req = Handle(WinHttpOpenRequest(
                 connect.0,
                 verb.as_ptr(),
-                path.as_ptr(),
+                path_w.as_ptr(),
                 null(),
                 null(),
                 null(),
                 WINHTTP_FLAG_SECURE,
             ));
             if req.0.is_null() {
-                return Fetched::Unreachable;
+                return Done(Fetched::Unreachable);
             }
-            // No cookies, no credentials; a few redirects (never from https to http, WinHTTP's
-            // default).
+            WinHttpSetTimeouts(req.0, phase, phase, phase, phase);
+            // No cookies, no credentials, no redirects of WinHTTP's own (they are followed by
+            // hand, checking where they lead).
             set_u32(
                 &req,
                 WINHTTP_OPTION_DISABLE_FEATURE,
-                WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
+                WINHTTP_DISABLE_COOKIES
+                    | WINHTTP_DISABLE_AUTHENTICATION
+                    | WINHTTP_DISABLE_REDIRECTS,
             );
-            set_u32(&req, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, 3);
-            if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
-                || WinHttpReceiveResponse(req.0, null_mut()) == 0
-            {
-                return Fetched::Unreachable;
+            if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0 {
+                return Done(Fetched::Unreachable);
+            }
+            let Some(ms) = left_ms(deadline) else {
+                return Done(Fetched::Unreachable);
+            };
+            set_u32(&req, WINHTTP_OPTION_RECEIVE_TIMEOUT, ms);
+            if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+                return Done(Fetched::Unreachable);
             }
             let mut status: u32 = 0;
             let mut len: u32 = 4;
@@ -438,32 +526,39 @@ mod winhttp {
                 null_mut(),
             ) == 0
             {
-                return Fetched::Unreachable;
+                return Done(Fetched::Unreachable);
             }
             match status {
                 200 => {}
-                400..=499 => return Fetched::NoIcon,
-                _ => return Fetched::Unreachable,
+                301 | 302 | 303 | 307 | 308 => {
+                    return match location(&req) {
+                        Some(loc) => Answer::Redirect(loc),
+                        None => Done(Fetched::NoIcon),
+                    };
+                }
+                400..=499 => return Done(Fetched::NoIcon),
+                _ => return Done(Fetched::Unreachable),
             }
             let mut body = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
+                let Some(ms) = left_ms(deadline) else {
+                    return Done(Fetched::Unreachable);
+                };
+                set_u32(&req, WINHTTP_OPTION_RECEIVE_TIMEOUT, ms);
                 let mut n: u32 = 0;
                 if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), 4096, &raw mut n) == 0 {
-                    return Fetched::Unreachable;
+                    return Done(Fetched::Unreachable);
                 }
                 if n == 0 {
                     break;
                 }
                 body.extend_from_slice(&buf[..(n as usize).min(buf.len())]);
                 if body.len() > MAX_ICON_BYTES {
-                    return Fetched::NoIcon;
-                }
-                if started.elapsed() > 4 * FETCH_TIMEOUT {
-                    return Fetched::Unreachable;
+                    return Done(Fetched::NoIcon);
                 }
             }
-            Fetched::Icon(body)
+            Done(Fetched::Icon(body))
         }
     }
 }
@@ -518,14 +613,14 @@ mod tests {
     fn settle(icons: &Favicons, ctx: &egui::Context) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            icons.begin_frame(ctx);
+            icons.begin_frame(ctx, true);
             icons.end_frame();
             if icons.idle() || Instant::now() > deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        icons.begin_frame(ctx);
+        icons.begin_frame(ctx, true);
     }
 
     #[test]
@@ -545,7 +640,7 @@ mod tests {
             ),
         ]);
         let icons = Favicons::new(dir.path().to_path_buf(), Some(f.clone()));
-        icons.begin_frame(&ctx);
+        icons.begin_frame(&ctx, true);
         for host in ["docs.rs", "plain.org", "html.org", "big.org", "down.org"] {
             assert_eq!(icons.texture(host), None, "{host}: not yet");
         }
@@ -576,13 +671,86 @@ mod tests {
         // The next run reads the cache: only the unreachable site is fetched again.
         let again = fake(&[]);
         let icons = Favicons::new(dir.path().to_path_buf(), Some(again.clone()));
-        icons.begin_frame(&ctx);
+        icons.begin_frame(&ctx, true);
         for host in ["docs.rs", "plain.org", "down.org"] {
             let _ = icons.texture(host);
         }
         settle(&icons, &ctx);
         assert!(icons.texture("docs.rs").is_some(), "from the cache");
         assert_eq!(again.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Blocks in each fetch until released; counts the fetches.
+    struct Gated {
+        started: Sender<()>,
+        release: Receiver<()>,
+        calls: AtomicUsize,
+    }
+
+    impl Fetch for Gated {
+        fn fetch(&self, _host: &str) -> Fetched {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.started.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            Fetched::NoIcon
+        }
+    }
+
+    #[test]
+    fn turning_icons_off_stops_fetching() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = egui::Context::default();
+        let (started_tx, started) = unbounded();
+        let (release, release_rx) = unbounded();
+        let f = Arc::new(Gated {
+            started: started_tx,
+            release: release_rx,
+            calls: AtomicUsize::new(0),
+        });
+        let icons = Favicons::new(dir.path().to_path_buf(), Some(f.clone()));
+        // Off: nothing is even queued.
+        icons.begin_frame(&ctx, false);
+        assert_eq!(icons.texture("docs.rs"), None);
+        icons.end_frame();
+        assert!(icons.idle());
+        // On, with more sites than one batch: the first batch starts, the rest wait.
+        icons.begin_frame(&ctx, true);
+        let hosts: Vec<String> = (0..BATCH + 3).map(|i| format!("site{i}.org")).collect();
+        for h in &hosts {
+            assert_eq!(icons.texture(h), None);
+        }
+        icons.end_frame();
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first fetch");
+        // Turned off mid-batch: the queue is dropped and the batch stops after this site.
+        icons.begin_frame(&ctx, false);
+        assert_eq!(icons.texture("other.org"), None);
+        for _ in 0..hosts.len() {
+            let _ = release.send(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !icons.idle() && Instant::now() < deadline {
+            icons.begin_frame(&ctx, false);
+            icons.end_frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(icons.idle());
+        assert_eq!(
+            f.calls.load(Ordering::SeqCst),
+            1,
+            "no site fetched after turning off"
+        );
+        // Back on: the sites not loaded are asked for again.
+        icons.begin_frame(&ctx, true);
+        assert_eq!(icons.texture(&hosts[1]), None);
+        icons.end_frame();
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fetched again");
+        let _ = release.send(());
+        settle(&icons, &ctx);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -595,7 +763,7 @@ mod tests {
         .expect("write");
         let ctx = egui::Context::default();
         let icons = Favicons::new(dir.path().to_path_buf(), None);
-        icons.begin_frame(&ctx);
+        icons.begin_frame(&ctx, true);
         assert_eq!(icons.texture("docs.rs"), None);
         icons.end_frame();
         assert!(icons.idle());

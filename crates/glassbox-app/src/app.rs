@@ -2656,7 +2656,8 @@ impl eframe::App for GlassBoxApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.wake_pending.store(false, Ordering::Release);
         let ctx = ui.ctx().clone();
-        self.favicons.begin_frame(&ctx);
+        self.favicons
+            .begin_frame(&ctx, self.settings.research_site_icons);
         let (now, now_ms) = self.now();
         let dt = self
             .last_frame_at

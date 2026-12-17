@@ -104,6 +104,11 @@ arrive.
 Alerts never take focus. Without native notifications they glow the window edge and, on
 Windows, flash the taskbar.
 
+> **Not acted on yet.** `native` and `respect_do_not_disturb` (and `[chats] auto_watch_new`)
+> are read, kept and saved, but this build does nothing with them: OS notifications, Do Not
+> Disturb detection and the tray arrive with the OS-integration work. Until then alerts use the
+> window glow, the taskbar flash and the chime only.
+
 ### `[research]`
 
 | Key | Default | Meaning |
@@ -133,8 +138,12 @@ Turned on, GlassBox asks each site shown in the Research panel for `https://<sit
 
 - Only sites on screen, each once per run, on a short-lived background thread. Never at idle,
   never on the UI thread. Only public host names (never an IP address, `localhost` or a local
-  name).
-- At most 16 KB per icon, 3 seconds for each step of the request, no cookies, no credentials.
+  name). Redirects are followed by GlassBox itself (at most 3, `https` only), and each one is
+  checked the same way, so a site cannot send the request to your local network.
+- At most 16 KB per icon, about 3 seconds per site (redirects included), no cookies, no
+  credentials.
+- Turning the setting off stops fetching right away: sites still waiting are dropped, and a
+  fetch already under way stops after the site it is on.
 - PNG and ICO only; anything else keeps the letter badge.
 - Cached in the `favicons` folder of the data folder: at most 200 icons, the least recently
   used removed first. A site without a usable icon is remembered as such; a site that could not

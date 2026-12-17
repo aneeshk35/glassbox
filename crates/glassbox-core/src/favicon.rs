@@ -6,7 +6,7 @@
 //! what does not touch the network or the screen:
 //!
 //! * which hosts may be asked ([`fetchable_host`]: public DNS names only, never an IP address,
-//!   `localhost` or a local name);
+//!   `localhost` or a local name), also after a redirect ([`redirect_target`]);
 //! * the bounds ([`MAX_ICON_BYTES`], [`MAX_CACHED`], [`FETCH_TIMEOUT`], [`ICON_PX`]);
 //! * the cache's file names ([`cache_name`]) and its eviction ([`lru_victims`]: oldest
 //!   modification time first; reading an icon touches it);
@@ -20,8 +20,10 @@ use std::time::{Duration, SystemTime};
 pub const MAX_ICON_BYTES: usize = 16 * 1024;
 /// Most icons kept on disk.
 pub const MAX_CACHED: usize = 200;
-/// Longest a fetch may take (resolve, connect, send and receive each).
+/// Longest one site's fetch may take, redirects included.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Most redirects followed for one icon (each target checked by [`redirect_target`]).
+pub const MAX_REDIRECTS: usize = 3;
 /// Icons are shrunk to at most this many pixels a side.
 pub const ICON_PX: u32 = 32;
 /// Largest image side read from an icon file.
@@ -57,6 +59,48 @@ pub fn fetchable_host(host: &str) -> bool {
         "arpa",
     ];
     labels_ok && !numeric && !LOCAL.contains(&tld)
+}
+
+/// Where a redirect from `https://<host>/...` to `location` (a `Location` header) leads, as a
+/// host and a path, when GlassBox may follow it: `https` only (never down to `http`, never another
+/// port, never user info), and only to a [`fetchable_host`]. A path alone keeps `host`.
+pub fn redirect_target(host: &str, location: &str) -> Option<(String, String)> {
+    let loc = location.trim();
+    let loc = loc.split('#').next().unwrap_or("");
+    if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (to_host, path) =
+        if let Some(rest) = strip_prefix_ci(loc, "https://").or_else(|| loc.strip_prefix("//")) {
+            let end = rest.find(['/', '?']).unwrap_or(rest.len());
+            let (authority, path) = rest.split_at(end);
+            let authority = authority.to_ascii_lowercase();
+            let authority = authority.strip_suffix(":443").unwrap_or(&authority);
+            if authority.contains(['@', ':', '[']) {
+                return None;
+            }
+            let authority = authority.strip_suffix('.').unwrap_or(authority);
+            (authority.to_owned(), path.to_owned())
+        } else if loc.contains("://") || loc.starts_with('\\') {
+            return None;
+        } else if loc.starts_with('/') {
+            (host.to_owned(), loc.to_owned())
+        } else {
+            (host.to_owned(), format!("/{loc}"))
+        };
+    let path = if path.is_empty() || path.starts_with('?') {
+        format!("/{path}")
+    } else {
+        path
+    };
+    fetchable_host(&to_host).then_some((to_host, path))
+}
+
+/// `s` without a leading `prefix`, compared without case.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 /// The cache file of `host`'s icon (only for a [`fetchable_host`], whose characters are safe in
@@ -375,6 +419,55 @@ pub(crate) mod tests {
             assert!(!fetchable_host(bad), "{bad}");
         }
         assert_eq!(cache_name("docs.rs"), "docs.rs.ico");
+    }
+
+    #[test]
+    fn redirects_only_lead_to_public_https_names() {
+        let to = |loc: &str| redirect_target("example.org", loc);
+        let ok = |h: &str, p: &str| Some((h.to_owned(), p.to_owned()));
+        assert_eq!(
+            to("https://www.example.org/favicon.ico"),
+            ok("www.example.org", "/favicon.ico")
+        );
+        assert_eq!(to("HTTPS://CDN.Example.org"), ok("cdn.example.org", "/"));
+        assert_eq!(
+            to("https://cdn.example.org:443/i.ico?v=2#x"),
+            ok("cdn.example.org", "/i.ico?v=2")
+        );
+        assert_eq!(
+            to("https://cdn.example.org?v=2"),
+            ok("cdn.example.org", "/?v=2")
+        );
+        assert_eq!(
+            to("//static.example.org/f.ico"),
+            ok("static.example.org", "/f.ico")
+        );
+        assert_eq!(
+            to("/static/favicon.png"),
+            ok("example.org", "/static/favicon.png")
+        );
+        assert_eq!(to("favicon.png"), ok("example.org", "/favicon.png"));
+        for bad in [
+            "http://example.org/favicon.ico",
+            "https://192.168.1.1/favicon.ico",
+            "https://10.0.0.1:443/",
+            "https://[::1]/favicon.ico",
+            "https://localhost/favicon.ico",
+            "https://intranet-host/favicon.ico",
+            "https://router.lan/favicon.ico",
+            "https://printer.local/",
+            "https://example.org:8443/favicon.ico",
+            "https://user:pw@example.org/favicon.ico",
+            "https://example.org@10.0.0.1/",
+            "ftp://example.org/favicon.ico",
+            "file:///C:/x.ico",
+            "\\\\server\\share",
+            "/fav icon.ico",
+            "",
+            "   ",
+        ] {
+            assert_eq!(to(bad), None, "{bad}");
+        }
     }
 
     #[test]

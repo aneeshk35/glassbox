@@ -47,8 +47,9 @@ All notable changes to GlassBox are documented here. The format follows
   (`sites.rs`).
 - **Research: site icons, opt-in** (`[research] site_icons`, off by default; Windows only).
   Fetches `https://<site>/favicon.ico` for sites shown, on a short-lived background thread per
-  batch (never at idle or on the UI thread), through WinHTTP: 16 KB cap, 3 s timeouts, no
-  cookies or credentials, public host names only. PNG and ICO are decoded with decoders
+  batch (never at idle or on the UI thread), through WinHTTP: 16 KB cap, about 3 s per site, no
+  cookies or credentials, public host names only (redirects followed by hand, each target
+  checked the same way). Turning it off drops the queue and stops the running batch. PNG and ICO are decoded with decoders
   already in the build; up to 200 icons are cached under the data folder's `favicons`, least
   recently used removed first. macOS and Linux keep letter badges.
 - [docs/AGENTS.md](docs/AGENTS.md) (Codex, Claude Code on DeepSeek, DeepSeek Harness,

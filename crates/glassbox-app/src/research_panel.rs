@@ -1260,26 +1260,31 @@ impl ResearchView {
         } else {
             ANSWER_LINES
         };
-        let text_part = (!text.is_empty() && step.status != StepStatus::Failed).then(|| {
-            let blocks = self.md_blocks(&painter, k, text, iw);
-            let rows: usize = blocks.iter().map(|b| b.galley.rows.len()).sum();
-            let long = rows > lines;
-            // Folded, whole lines only: the "Show more" under them says there is more (a
-            // faded last line over the link reads as clipped).
-            let h = if text_open || !long {
-                md::height(&blocks)
-            } else {
-                activity::collapsed_height(&blocks, lines).0
-            };
-            let at = y;
-            y += h + 4.0;
-            let toggle = long.then(|| {
-                let r = y;
-                y += TOGGLE_H;
-                r
+        // A read that stopped at a redirect has WebFetch's "REDIRECT DETECTED" note for an
+        // answer: with plain-English errors the Redirected tag says it, and the target is in
+        // the details.
+        let redirect_note = friendly && step.redirect_to().is_some();
+        let text_part = (!text.is_empty() && step.status != StepStatus::Failed && !redirect_note)
+            .then(|| {
+                let blocks = self.md_blocks(&painter, k, text, iw);
+                let rows: usize = blocks.iter().map(|b| b.galley.rows.len()).sum();
+                let long = rows > lines;
+                // Folded, whole lines only: the "Show more" under them says there is more (a
+                // faded last line over the link reads as clipped).
+                let h = if text_open || !long {
+                    md::height(&blocks)
+                } else {
+                    activity::collapsed_height(&blocks, lines).0
+                };
+                let at = y;
+                y += h + 4.0;
+                let toggle = long.then(|| {
+                    let r = y;
+                    y += TOGGLE_H;
+                    r
+                });
+                (at, blocks, h, toggle)
             });
-            (at, blocks, h, toggle)
-        });
         let meta = if friendly {
             String::new()
         } else {
