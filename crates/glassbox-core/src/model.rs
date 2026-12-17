@@ -659,6 +659,9 @@ pub struct Model {
     /// All-time usage per known session (what [`Model::usage`] adds up), so the usage of the
     /// sessions not retired is exact ([`Model::usage_shown`]).
     session_usage: HashMap<SessionKey, UsageSums>,
+    /// All-time usage of retired sessions evicted past [`MAX_SESSIONS`]: still part of
+    /// [`Model::usage`], so it stays subtracted from what is shown ([`Model::usage_shown`]).
+    evicted_retired: UsageSums,
 }
 
 /// One session's all-time usage (see `Model::session_usage`).
@@ -789,6 +792,7 @@ impl Model {
             retired: HashSet::new(),
             retired_rev: 0,
             session_usage: HashMap::new(),
+            evicted_retired: UsageSums::default(),
         }
     }
 
@@ -959,9 +963,9 @@ impl Model {
         (self.usage.cost_usd - self.retired_usage().cost_usd).max(0.0)
     }
 
-    /// The all-time usage of the retired sessions.
+    /// The all-time usage of the retired sessions, evicted ones included.
     fn retired_usage(&self) -> UsageSums {
-        let mut gone = UsageSums::default();
+        let mut gone = self.evicted_retired;
         for k in &self.retired {
             if let Some(u) = self.session_usage.get(k) {
                 gone.add(u);
@@ -1585,6 +1589,7 @@ impl Model {
         self.task_creates.clear();
         self.usage_series.clear();
         self.session_usage.clear();
+        self.evicted_retired = UsageSums::default();
         self.orphan_tool_ends.clear();
         self.orphan_outputs.clear();
         self.file_undos.clear();
@@ -2444,8 +2449,16 @@ impl Model {
             match victim {
                 Some(k) => {
                     self.sessions.remove(&k);
-                    self.retired.remove(&k);
-                    self.session_usage.remove(&k);
+                    let usage = self.session_usage.remove(&k);
+                    if self.retired.remove(&k) {
+                        // Its reports stay in the all-time total: keep them out of what is
+                        // shown (the sum, and the reports a window without a filter adds up).
+                        if let Some(u) = usage {
+                            self.evicted_retired.add(&u);
+                        }
+                        self.usage_series.retain(|p| p.session != k);
+                        self.retired_rev = self.retired_rev.wrapping_add(1);
+                    }
                 }
                 None => break,
             }
@@ -5941,6 +5954,39 @@ mod tests {
         assert!(m.restore_session(&key("early")));
         assert!((m.cost_shown() - (all + 3.5)).abs() < 1e-6);
         assert_eq!(m.usage_between(5_000, 5_001, None).requests, 2);
+    }
+
+    /// A retired session evicted past [`MAX_SESSIONS`] stays out of what is shown: its usage
+    /// does not come back into the totals or into a window without a filter.
+    #[test]
+    fn an_evicted_retired_session_is_not_counted_again() {
+        let mut m = Model::default();
+        m.push(ev(1, "off", prompt("hi")));
+        m.push(ev(2, "off", usage(5.0, "opus")));
+        m.push(ev(3, "on", usage(1.0, "opus")));
+        assert!(m.retire_session(&key("off")));
+        assert!((m.cost_shown() - 1.0).abs() < 1e-9);
+        // Enough newer sessions to evict "off" (the least recently active).
+        for k in 0..MAX_SESSIONS as u64 {
+            m.push(ev(10 + k, &format!("n{k}"), prompt("x")));
+        }
+        assert!(!m.sessions().contains_key(&key("off")), "evicted");
+        assert!(!m.is_retired(&key("off")));
+        assert!((m.cost_shown() - 1.0).abs() < 1e-9, "not counted again");
+        let shown = m.usage_shown();
+        assert_eq!(shown.requests, 1);
+        assert!((shown.cost_usd - 1.0).abs() < 1e-9);
+        let window = m.usage_between(0, u64::MAX, None);
+        assert_eq!(window.requests, 1);
+        assert!((window.cost_usd - 1.0).abs() < 1e-9);
+        assert_eq!(m.usage().requests, 2, "the running total stays whole");
+
+        // The chat coming back counts only what it reports from then on.
+        m.push(ev(500, "off", usage(2.0, "opus")));
+        assert!((m.cost_shown() - 3.0).abs() < 1e-9);
+        m.clear();
+        m.push(ev(600, "on", usage(1.0, "opus")));
+        assert!((m.cost_shown() - 1.0).abs() < 1e-9, "a clear forgets it");
     }
 
     #[test]

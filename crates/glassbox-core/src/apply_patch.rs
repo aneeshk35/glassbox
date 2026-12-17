@@ -398,11 +398,17 @@ pub fn from_changes(changes: &serde_json::Map<String, Value>) -> String {
                 if let Some(to) = field("move_path").filter(|t| !t.is_empty()) {
                     out.push_str(&format!("{MOVE} {to}\n"));
                 }
+                // File headers (`diff`, `---`, `+++`) only come before the first `@@`; inside
+                // the hunks a `--- x` line is the removal of `-- x` (an SQL or Lua comment).
+                let mut in_hunks = false;
                 for l in field("unified_diff").unwrap_or("").lines() {
-                    if l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("diff ") {
+                    if !in_hunks
+                        && (l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("diff "))
+                    {
                         continue;
                     }
                     if l.starts_with("@@") {
+                        in_hunks = true;
                         out.push_str("@@\n");
                     } else if l.starts_with('\\') {
                         // "\ No newline at end of file"
@@ -632,6 +638,39 @@ mod tests {
                     hunks: vec![Hunk {
                         old: "keep\none".into(),
                         new: "keep\ntwo".into()
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_body_lines_that_look_like_file_headers_are_kept() {
+        // Removing `-- old note` and adding `++ x` encode as `--- old note` / `+++ x`.
+        let changes = json!({
+            "b.lua": {"type": "update",
+                "unified_diff": "diff --git a/b.lua b/b.lua\n--- a/b.lua\n+++ b/b.lua\n@@ -1 +1 @@\n--- a\n+-- b\n"},
+            "schema.sql": {"type": "update",
+                "unified_diff": "@@ -1,2 +1,3 @@\n--- old note\n+-- new note\n+++ x\n select 1;\n"},
+        });
+        let text = from_changes(changes.as_object().unwrap());
+        assert_eq!(
+            parse(&text),
+            vec![
+                FileChange::Update {
+                    path: "b.lua".into(),
+                    move_to: None,
+                    hunks: vec![Hunk {
+                        old: "-- a".into(),
+                        new: "-- b".into()
+                    }],
+                },
+                FileChange::Update {
+                    path: "schema.sql".into(),
+                    move_to: None,
+                    hunks: vec![Hunk {
+                        old: "-- old note\nselect 1;".into(),
+                        new: "-- new note\n++ x\nselect 1;".into()
                     }],
                 },
             ]
