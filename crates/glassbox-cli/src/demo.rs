@@ -25,8 +25,8 @@ pub const DEMO_PREVIEW_PROJECT: &str = "demo";
 /// Which part of the demo to play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Scenario {
-    /// Everything: a Claude Code session with an Explore subagent, building a landing page while
-    /// a city rises in the 3D viewport.
+    /// Everything: a Claude Code session with an Explore and a research subagent, building a
+    /// landing page while a city rises in the 3D viewport.
     All,
     /// The Claude Code coding session only.
     Code,
@@ -34,6 +34,8 @@ pub enum Scenario {
     City,
     /// Subagents only.
     Agents,
+    /// Live research: a research subagent searches the web and reads pages (one fails).
+    Research,
 }
 
 /// Inputs of [`build_timeline`].
@@ -596,7 +598,237 @@ fn explore_subagent(script: &mut Script, s: &mut FakeSession, agent_id: &str, de
             "PostToolUse",
             None,
             json!({"tool_name": "Task", "tool_input": task_input, "tool_use_id": task_id,
-                   "tool_response": {"content": [{"type": "text", "text": summary}], "totalToolUseCount": 4}}),
+                   "tool_response": agent_result(agent_id, &task_input, summary, 4)}),
+        ),
+    );
+}
+
+/// An `Agent` / `Task` call's `tool_response` as Claude Code reports it: the subagent's id
+/// (which links the subagent to the call), its final text and totals.
+fn agent_result(agent_id: &str, input: &Value, text: &str, tools: u32) -> Value {
+    json!({
+        "status": "completed",
+        "prompt": input["prompt"],
+        "agentId": agent_id,
+        "content": [{"type": "text", "text": text}],
+        "totalDurationMs": 9_840,
+        "totalTokens": 18_412,
+        "totalToolUseCount": tools,
+        "usage": {"input_tokens": 12, "output_tokens": 806, "cache_read_input_tokens": 17_594}
+    })
+}
+
+/// One `WebSearch` result object, as the live hook reports it.
+fn search_result(query: &str, links: &[(&str, &str)], summary: &str, seconds: f64) -> Value {
+    let content: Vec<Value> = links
+        .iter()
+        .map(|(title, url)| json!({"title": title, "url": url}))
+        .collect();
+    json!({
+        "query": query,
+        "results": [{"tool_use_id": "srvtoolu_demo", "content": content}, summary],
+        "durationSeconds": seconds,
+        "searchCount": 1
+    })
+}
+
+/// One `WebFetch` result object, as the live hook reports it.
+fn fetch_result(url: &str, bytes: u64, ms: u64, answer: &str) -> Value {
+    json!({"bytes": bytes, "code": 200, "codeText": "OK", "result": answer, "durationMs": ms, "url": url})
+}
+
+const RESEARCH_QUESTION: &str = "How should the block counter animate for people who prefer reduced motion, and how do screen readers hear it?";
+
+const RESEARCH_SUMMARY: &str = "- **Reduced motion**: check `prefers-reduced-motion: reduce` and jump straight to the final number; keep a short fade at most.\n- **Animation loop**: drive the counter with `requestAnimationFrame` and an easing curve instead of `setInterval`; it pauses in background tabs.\n- **Screen readers**: put the count in an `aria-live=\"polite\"` region and announce only the final value, not every tick.\n- One reference (a 2019 article on counters) is gone (404); the other three agree.";
+
+/// A research subagent: three web searches and four page reads (one fails), each with
+/// realistic, invented results.
+fn research_subagent(script: &mut Script, s: &mut FakeSession, agent_id: &str, delay_ms: u64) {
+    let task_id = s.tool_id();
+    let task_input = json!({
+        "description": "Research counter animation",
+        "prompt": RESEARCH_QUESTION,
+        "subagent_type": "general-purpose"
+    });
+    script.hook(
+        delay_ms,
+        s.payload(
+            "PreToolUse",
+            None,
+            json!({"tool_name": "Agent", "tool_input": task_input, "tool_use_id": task_id}),
+        ),
+    );
+    script.hook(
+        250,
+        s.payload(
+            "SubagentStart",
+            None,
+            json!({"agent_id": agent_id, "agent_type": "general-purpose"}),
+        ),
+    );
+    let a = Some(Agent {
+        id: agent_id,
+        kind: "general-purpose",
+    });
+
+    let q1 = "prefers-reduced-motion number counter animation";
+    script.tool(
+        s,
+        a,
+        "WebSearch",
+        json!({"query": q1}),
+        search_result(
+            q1,
+            &[
+                ("prefers-reduced-motion - CSS media feature reference", "https://docs.example.org/css/media/prefers-reduced-motion"),
+                ("Designing with reduced motion in mind", "https://a11yweekly.example.com/posts/designing-reduced-motion"),
+                ("Animated counters that respect user settings", "https://blog.example.net/2024/animated-counters"),
+                ("Reduced motion: a practical checklist", "https://uxnotes.example.com/reduced-motion-checklist"),
+                ("Stack Exchange: disable count-up animation for reduced motion", "https://qa.example.com/questions/41822/count-up-reduced-motion"),
+            ],
+            "Sites honour `prefers-reduced-motion: reduce` by skipping the count-up and showing the final value right away. The media query can be read in JavaScript with `matchMedia`, and the change event lets a page react when the setting changes.",
+            3.1,
+        ),
+        (500, 2_600),
+    );
+    let u1 = "https://docs.example.org/css/media/prefers-reduced-motion";
+    script.tool(
+        s,
+        a,
+        "WebFetch",
+        json!({"url": u1, "prompt": "How do I detect reduced motion from JavaScript, and what should an animation do instead?"}),
+        fetch_result(u1, 48_213, 1_420, "Use `window.matchMedia('(prefers-reduced-motion: reduce)')`. When it matches, **remove or shorten** non-essential motion: skip the animation and render the end state. Listen for the `change` event so the page follows the setting live.\n\n```js\nconst reduce = matchMedia('(prefers-reduced-motion: reduce)');\nif (reduce.matches) showFinal();\n```"),
+        (350, 1_700),
+    );
+
+    let q2 = "requestAnimationFrame vs setInterval count up easing";
+    script.tool(
+        s,
+        a,
+        "WebSearch",
+        json!({"query": q2}),
+        search_result(
+            q2,
+            &[
+                ("Timing animations with requestAnimationFrame", "https://docs.example.org/api/window/requestAnimationFrame"),
+                ("Why your setInterval animation stutters", "https://perf.example.net/articles/setinterval-stutter"),
+                ("Easing functions cheat sheet", "https://easings.example.com/"),
+                ("Count-up numbers in 20 lines", "https://blog.example.net/2019/count-up-numbers"),
+            ],
+            "`requestAnimationFrame` syncs updates with the display refresh and pauses in hidden tabs, so it avoids the drift and wasted work of `setInterval`. Count-ups usually compute the value from elapsed time with an ease-out curve.",
+            2.4,
+        ),
+        (450, 2_200),
+    );
+    let u2 = "https://perf.example.net/articles/setinterval-stutter";
+    script.tool(
+        s,
+        a,
+        "WebFetch",
+        json!({"url": u2, "prompt": "Why does setInterval stutter for animations, and what is the fix?"}),
+        fetch_result(u2, 31_904, 1_130, "Timers are not aligned with frames: callbacks drift and can fire twice in one frame or skip one. Compute progress from `performance.now()` inside `requestAnimationFrame`, so a late frame still lands on the right value."),
+        (350, 1_400),
+    );
+    // A reference that no longer exists: the fetch fails.
+    let u3 = "https://blog.example.net/2019/count-up-numbers";
+    let fetch3 = json!({"url": u3, "prompt": "What easing does the count-up use?"});
+    let fail_id = s.tool_id();
+    script.hook(
+        300,
+        s.payload(
+            "PreToolUse",
+            a,
+            json!({"tool_name": "WebFetch", "tool_input": fetch3, "tool_use_id": fail_id}),
+        ),
+    );
+    script.hook(
+        900,
+        s.payload(
+            "PostToolUseFailure",
+            a,
+            json!({"tool_name": "WebFetch", "tool_input": fetch3, "tool_use_id": fail_id,
+                   "error": "Request failed with status code 404", "is_interrupt": false}),
+        ),
+    );
+
+    let q3 = "aria-live polite animated number screen reader";
+    script.tool(
+        s,
+        a,
+        "WebSearch",
+        json!({"query": q3}),
+        search_result(
+            q3,
+            &[
+                ("ARIA live regions", "https://docs.example.org/accessibility/aria/live-regions"),
+                ("Announcing changing numbers without the noise", "https://a11yweekly.example.com/posts/announcing-numbers"),
+                ("Live region pitfalls", "https://uxnotes.example.com/live-region-pitfalls"),
+            ],
+            "Put the number in a polite live region and update the announced text only when the animation ends; announcing every frame floods screen readers.",
+            2.0,
+        ),
+        (500, 2_000),
+    );
+    let u4 = "https://a11yweekly.example.com/posts/announcing-numbers";
+    script.tool(
+        s,
+        a,
+        "WebFetch",
+        json!({"url": u4, "prompt": "How should a count-up be announced to screen readers?"}),
+        fetch_result(u4, 22_317, 980, "Keep the animated digits `aria-hidden` and put a visually hidden copy with the **final** value in an `aria-live=\"polite\"` region. Update it once, when the count finishes."),
+        (350, 1_300),
+    );
+
+    script.hook(
+        400,
+        s.payload(
+            "SubagentStop",
+            None,
+            json!({
+                "stop_hook_active": false,
+                "agent_id": agent_id,
+                "agent_type": "general-purpose",
+                "agent_transcript_path": s.transcript.replace(".jsonl", &format!("/subagents/{agent_id}.jsonl")),
+                "last_assistant_message": RESEARCH_SUMMARY
+            }),
+        ),
+    );
+    script.hook(
+        150,
+        s.payload(
+            "PostToolUse",
+            None,
+            json!({"tool_name": "Agent", "tool_input": task_input, "tool_use_id": task_id,
+                   "tool_response": agent_result(agent_id, &task_input, RESEARCH_SUMMARY, 7)}),
+        ),
+    );
+}
+
+/// The end of the research scenario: Claude reports what the research found.
+fn research_wrap_up(script: &mut Script, s: &FakeSession) {
+    let message_id = format!("{}-msg-research", s.id);
+    let turn_id = format!("{}-turn-research", s.id);
+    let parts = [
+        "Here's what the research found:\n\n",
+        RESEARCH_SUMMARY,
+        "\n\nWant me to update `app.js` to follow it?\n",
+    ];
+    for (i, delta) in parts.iter().enumerate() {
+        script.hook(
+            if i == 0 { 600 } else { 400 },
+            s.payload(
+                "MessageDisplay",
+                None,
+                json!({"turn_id": turn_id, "message_id": message_id, "index": i, "final": i + 1 == parts.len(), "delta": delta}),
+            ),
+        );
+    }
+    script.hook(
+        400,
+        s.payload(
+            "Stop",
+            None,
+            json!({"stop_hook_active": false, "last_assistant_message": parts.concat()}),
         ),
     );
 }
@@ -729,6 +961,7 @@ pub fn build_timeline(opts: &DemoOptions) -> Vec<Step> {
         Scenario::All => {
             session_start(&mut script, &s, "Build a landing page and a tiny city");
             explore_subagent(&mut script, &mut s, "agent-explore-1", 900);
+            research_subagent(&mut script, &mut s, "agent-research-1", 600);
             script.note(500, notes[0], "info");
             next_city(&mut script, 200);
             write_call(&mut script, &mut s, 400, "index.html", INDEX_HTML);
@@ -788,6 +1021,11 @@ pub fn build_timeline(opts: &DemoOptions) -> Vec<Step> {
                     json!({"stop_hook_active": false, "last_assistant_message": "Survey complete."}),
                 ),
             );
+        }
+        Scenario::Research => {
+            session_start(&mut script, &s, RESEARCH_QUESTION);
+            research_subagent(&mut script, &mut s, "agent-research-1", 900);
+            research_wrap_up(&mut script, &s);
         }
     }
     script.steps
@@ -965,6 +1203,7 @@ mod tests {
             Scenario::Code,
             Scenario::City,
             Scenario::Agents,
+            Scenario::Research,
         ] {
             let steps = build_timeline(&opts(scenario));
             assert!(!steps.is_empty());
@@ -1006,7 +1245,7 @@ mod tests {
                 Some("PreToolUse") => {
                     open.insert(p["tool_use_id"].as_str().unwrap().to_string(), ());
                 }
-                Some("PostToolUse") => {
+                Some("PostToolUse" | "PostToolUseFailure") => {
                     assert!(open.remove(p["tool_use_id"].as_str().unwrap()).is_some());
                 }
                 _ => {}
@@ -1182,5 +1421,66 @@ mod tests {
         assert_eq!(a, heights(16, 4.0, 30.0, 7));
         assert!(a.iter().all(|h| (4.0..=30.0).contains(h)));
         assert!(a.iter().any(|h| *h > 10.0));
+    }
+
+    /// The research scenario, normalised and folded into a model, gives the trail it promises:
+    /// three searches and four reads by the research subagent, one failed, linked exactly to
+    /// its `Agent` call.
+    #[test]
+    fn research_scenario_builds_a_trail() {
+        use glassbox_core::model::Model;
+        use glassbox_core::normalize::Normalizer;
+        use glassbox_core::research::{StepKind, StepStatus, trail};
+
+        for scenario in [Scenario::Research, Scenario::All] {
+            let steps = build_timeline(&opts(scenario));
+            let mut n = Normalizer::new();
+            let mut m = Model::new(5_000);
+            for (i, step) in steps.iter().enumerate() {
+                let mut env = step.envelope.clone();
+                env.ts_ms = 1_000_000 + i as u64 * 100;
+                for e in n.normalize(&env) {
+                    m.push(e);
+                }
+            }
+            let session = glassbox_core::event::SessionKey::new("demo-test");
+            let t = trail(&m, &session);
+            assert_eq!(t.rollup.searches, 3, "{scenario:?}");
+            assert_eq!(t.rollup.reads, 4);
+            assert_eq!(t.rollup.failed, 1);
+            assert!(!t.active_at(1_000_000 + steps.len() as u64 * 100));
+            let failed: Vec<_> = t
+                .steps
+                .iter()
+                .filter(|s| s.status == StepStatus::Failed)
+                .collect();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].kind, StepKind::Read);
+            assert_eq!(failed[0].code(), Some(404));
+            for s in &t.steps {
+                let agent = s.agent.as_ref().expect("research runs in the subagent");
+                assert_eq!(agent.id, "agent-research-1");
+                assert!(agent.exact, "linked by the Agent result's agentId");
+                assert_eq!(
+                    agent.description.as_deref(),
+                    Some("Research counter animation")
+                );
+                assert_eq!(agent.agent_type.as_deref(), Some("general-purpose"));
+            }
+            // Three of the four reads opened a search result.
+            let opened: usize = t
+                .steps
+                .iter()
+                .map(|s| s.opened.iter().filter(|o| o.is_some()).count())
+                .sum();
+            assert_eq!(opened, 3);
+            assert!(t.rollup.sources >= 5);
+            assert!(
+                t.steps
+                    .iter()
+                    .filter(|s| s.kind == StepKind::Search)
+                    .all(|s| s.links().len() >= 3 && !s.text().is_empty())
+            );
+        }
     }
 }

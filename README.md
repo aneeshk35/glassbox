@@ -237,8 +237,9 @@ glassbox demo
 ```
 
 starts the app (if it is not running) and plays a scripted session: a Claude Code session with an
-Explore subagent writes a landing page, edits it and runs its tests while a small city rises in
-the 3D viewport. Options: `--scenario all|code|city|agents`, `--speed 2`, `--preview` (also opens
+Explore subagent writes a landing page, edits it and runs its tests, and a research subagent
+searches the web and reads pages, while a small city rises in the 3D viewport. Options:
+`--scenario all|code|city|agents|research`, `--speed 2`, `--preview` (also opens
 the landing page in the live preview), `--no-launch`, `--print` (write the events to stdout as
 NDJSON instead of sending them; no app needed).
 

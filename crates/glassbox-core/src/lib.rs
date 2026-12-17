@@ -19,6 +19,10 @@
 //! * [`testparse`]: reads pass / fail / skip counts from test-runner output (cargo, jest, vitest,
 //!   pytest, TAP).
 //! * [`loopwatch`]: problems (failed calls, error statuses) and doom-loop detection.
+//! * [`tool_detail`]: structured, bounded detail of research tool calls (web search, page
+//!   fetch, browser and docs MCP tools) and of subagent launches.
+//! * [`research`]: the research trail of a session (searches, pages read, sources), derived from
+//!   the model.
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
@@ -34,8 +38,10 @@ pub mod model;
 pub mod normalize;
 pub mod paths;
 pub mod protocol;
+pub mod research;
 pub mod scene;
 pub mod testparse;
+pub mod tool_detail;
 
 /// Milliseconds since the Unix epoch, saturating to 0 if the clock is before 1970.
 pub fn now_ms() -> u64 {

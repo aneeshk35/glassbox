@@ -217,11 +217,6 @@ pub fn feed_turns<'m>(model: &'m Model, filter: Option<&SessionKey>) -> Vec<&'m 
         .collect()
 }
 
-/// Whether a tool starts a subagent.
-fn is_agent_tool(tool: &str) -> bool {
-    matches!(tool, "Task" | "Agent")
-}
-
 /// The merge family of a tool, if it has one.
 fn merge_kind(tool: &str) -> Option<MergeKind> {
     match tool {
@@ -414,8 +409,8 @@ pub fn build_feed(
             cards.entry(card).or_default().push((ts, seq, order, item));
         };
 
-    // Subagents: each `Task` call claims the earliest unclaimed subagent of its session that
-    // started while it ran; the others get a group of their own.
+    // Subagents: each `Task` call that ran one ([`Model::agent_parents`]: named by its result, else
+    // matched by time) holds its group; the rest get a group of their own.
     let calls = model.tool_calls();
     let mut children_of: HashMap<(&SessionKey, &str), Vec<usize>> = HashMap::new();
     for (i, t) in calls.iter().enumerate() {
@@ -428,35 +423,17 @@ pub fn build_feed(
                 .push(i);
         }
     }
-    let mut tasks: Vec<usize> = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| keep(&t.session) && t.agent.is_none() && is_agent_tool(&t.tool))
-        .map(|(i, _)| i)
-        .collect();
-    tasks.sort_by_key(|i| (calls[*i].started_ms, *i));
     let mut claimed: HashSet<(&SessionKey, usize)> = HashSet::new();
     let mut group_of_task: HashMap<usize, usize> = HashMap::new();
-    for i in tasks {
-        let t = &calls[i];
-        let Some(s) = model.sessions().get(&t.session) else {
+    for (key, s) in model.sessions() {
+        if !keep(key) || s.agents.is_empty() {
             continue;
-        };
-        let until = t.ended_ms.unwrap_or(u64::MAX);
-        let node = s
-            .agents
-            .iter()
-            .enumerate()
-            .filter(|(k, a)| {
-                !claimed.contains(&(&t.session, *k))
-                    && a.started_ms >= t.started_ms
-                    && a.started_ms <= until
-            })
-            .min_by_key(|(k, a)| (a.started_ms, *k))
-            .map(|(k, _)| k);
-        if let Some(k) = node {
-            claimed.insert((&t.session, k));
-            group_of_task.insert(i, k);
+        }
+        for (k, parent) in model.agent_parents(key).into_iter().enumerate() {
+            if let Some(i) = parent {
+                claimed.insert((key, k));
+                group_of_task.insert(i, k);
+            }
         }
     }
     let group = |session: &SessionKey, k: usize, parent: Option<usize>| {
@@ -6029,6 +6006,7 @@ mod tests {
             ok,
             output_preview: preview.into(),
             duration_ms: Some(ms),
+            detail: None,
         }
     }
 
@@ -6666,6 +6644,92 @@ mod tests {
         assert_eq!(tool_ids(&m, &items), vec!["main"]);
         // The children's reads are never merged.
         assert!(!items.iter().any(|it| matches!(it, FeedItem::Merged { .. })));
+    }
+
+    #[test]
+    fn exact_agent_links_beat_the_time_window() {
+        use glassbox_core::event::{AgentDetail, ToolDetail};
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "two agents"));
+        // Two Task calls run at once; both subagents start while both run. By time alone the
+        // first call claims the first subagent; the results say it is the other way round.
+        for (id, ts) in [("t1", 1_100), ("t2", 1_110)] {
+            m.push(ev(ts, call(id, "Task", json!({"description": id}))));
+        }
+        for (agent, ts) in [("first", 1_150), ("second", 1_160)] {
+            m.push(ev(
+                ts,
+                EventKind::SubagentStart {
+                    agent_id: agent.into(),
+                    agent_type: None,
+                },
+            ));
+            let mut e = ev(
+                ts + 5,
+                call(&format!("c-{agent}"), "Read", json!({"file_path": agent})),
+            );
+            e.agent = Some(agent.into());
+            m.push(e);
+        }
+        let groups = |m: &Model| -> Vec<(String, Vec<String>)> {
+            feed(m, None, true)
+                .iter()
+                .filter_map(|it| match it {
+                    FeedItem::AgentGroup {
+                        parent_tool: Some(p),
+                        children,
+                        ..
+                    } => Some((
+                        m.tool_calls()[*p].id.clone(),
+                        children
+                            .iter()
+                            .map(|i| m.tool_calls()[*i].id.clone())
+                            .collect(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let has = |g: &[(String, Vec<String>)], task: &str, child: &str| {
+            g.iter()
+                .any(|(t, c)| t == task && c.len() == 1 && c[0] == child)
+        };
+        // While both run: one call per subagent, in order, and the research trail's attribution
+        // (the core's `agent_parents`) agrees.
+        let g = groups(&m);
+        assert!(
+            has(&g, "t1", "c-first") && has(&g, "t2", "c-second"),
+            "{g:?}"
+        );
+        let s = SessionKey::new("s");
+        assert_eq!(
+            m.agent_parent(&s, "first").map(|t| t.id.as_str()),
+            Some("t1")
+        );
+        assert_eq!(
+            m.agent_parent(&s, "second").map(|t| t.id.as_str()),
+            Some("t2")
+        );
+
+        for (id, agent, ts) in [("t1", "second", 1_400), ("t2", "first", 1_500)] {
+            let mut k = end(id, "Task", true, "done", 300);
+            if let EventKind::ToolEnd { detail, .. } = &mut k {
+                *detail = Some(std::sync::Arc::new(ToolDetail::Agent(AgentDetail {
+                    agent_id: agent.into(),
+                    status: Some("completed".into()),
+                })));
+            }
+            m.push(ev(ts, k));
+        }
+        let g = groups(&m);
+        assert!(
+            has(&g, "t1", "c-second") && has(&g, "t2", "c-first"),
+            "{g:?}"
+        );
+        assert_eq!(
+            m.agent_parent(&s, "second").map(|t| t.id.as_str()),
+            Some("t1")
+        );
     }
 
     #[test]

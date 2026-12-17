@@ -895,6 +895,7 @@ mod tests {
             diffstat: None,
             target_key: None,
             new_file: false,
+            detail: None,
         }
     }
 
@@ -1001,6 +1002,7 @@ mod tests {
                     ok: true,
                     output_preview: String::new(),
                     duration_ms: None,
+                    detail: None,
                 }
             } else {
                 EventKind::ToolStart {
@@ -1040,6 +1042,7 @@ mod tests {
                     ok: true,
                     output_preview: String::new(),
                     duration_ms: None,
+                    detail: None,
                 }
             } else {
                 EventKind::ToolStart {
@@ -1105,6 +1108,7 @@ mod tests {
                     ok: true,
                     output_preview: String::new(),
                     duration_ms: None,
+                    detail: None,
                 }
             } else {
                 EventKind::ToolStart {

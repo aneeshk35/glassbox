@@ -4,6 +4,19 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Research details**: web searches, page fetches, browser page visits and reads, and docs or
+  search MCP tools keep a small, bounded record of what was asked and what came back (query and
+  result links, URL, status and answer), and each subagent is linked to the `Agent` call that ran
+  it. `glassbox demo --scenario research` plays a subagent researching the web.
+
+### Changed
+
+- A `WebFetch` that returns an HTTP error now counts as a failed call.
+
 ## [0.1.0] - 2026-12-15
 
 First public release.

@@ -51,12 +51,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::io;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::event::{
-    AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, language_for_path,
+    AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
+    language_for_path,
 };
 use crate::highlight::canonical_language;
 use crate::mcp_tools::{
@@ -64,6 +66,7 @@ use crate::mcp_tools::{
     TOOL_PREVIEW_WRITE, TOOL_SCENE_APPLY, TOOL_STATUS_NOTE,
 };
 use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Source};
+use crate::tool_detail;
 
 /// Reads a file from disk for the "show the whole file after an edit" feature. Returns `None` if
 /// the file is missing, unreadable, binary or larger than the reader's limit.
@@ -135,6 +138,9 @@ struct PendingRpc {
     /// For `tools/call`: (event id, full tool name).
     tool: Option<(String, String)>,
     ts_ms: u64,
+    /// For a research tool's `tools/call`: the detail its arguments give, completed by the
+    /// response (see [`crate::tool_detail`]).
+    research: Option<Box<ToolDetail>>,
 }
 
 impl Default for Normalizer {
@@ -458,12 +464,33 @@ impl Normalizer {
             self.reread_edited_file(&tool, obj, response, out);
         }
 
+        let input = obj.get("tool_input").unwrap_or(&Value::Null);
+        let detail = if own {
+            None
+        } else {
+            tool_detail::extract(&tool, input, response).map(Arc::new)
+        };
+        let mut ok = true;
+        let mut preview = output_preview(response);
+        if let Some(d) = &detail {
+            // A fetch whose result reports a failure (an HTTP error, an error string) failed.
+            if let Some(error) = d.error() {
+                ok = false;
+                preview = clip(error, MAX_OUTPUT_PREVIEW_CHARS);
+            } else if let ToolDetail::Search(s) = d.as_ref()
+                && response.is_object()
+            {
+                preview = search_preview(s);
+            }
+        }
+        let duration_ms = duration_ms.or_else(|| detail.as_deref().and_then(detail_duration));
         out.push(EventKind::ToolEnd {
             id,
             tool,
-            ok: true,
-            output_preview: output_preview(response),
+            ok,
+            output_preview: preview,
             duration_ms,
+            detail,
         });
     }
 
@@ -542,12 +569,19 @@ impl Normalizer {
                 interrupted,
             });
         }
+        let detail = if is_glassbox_tool(&tool) {
+            None
+        } else {
+            let input = obj.get("tool_input").unwrap_or(&Value::Null);
+            tool_detail::extract_failure(&tool, input, &error).map(Arc::new)
+        };
         out.push(EventKind::ToolEnd {
             id,
             tool,
             ok: false,
             output_preview: clip(error.trim(), MAX_OUTPUT_PREVIEW_CHARS),
             duration_ms: u64_field(obj, "duration_ms"),
+            detail,
         });
     }
 
@@ -595,6 +629,7 @@ impl Normalizer {
             ok,
             output_preview,
             duration_ms: None,
+            detail: None,
         });
         out.events
     }
@@ -639,6 +674,10 @@ impl Normalizer {
                                 ok: false,
                                 output_preview: "server exited before responding".to_string(),
                                 duration_ms: Some(env.ts_ms.saturating_sub(p.ts_ms)),
+                                detail: failed_detail(
+                                    p.research,
+                                    "server exited before responding",
+                                ),
                             });
                         }
                     }
@@ -790,12 +829,14 @@ impl Normalizer {
                             preview_root: None,
                         });
                     }
+                    let research = tool_detail::from_input(&tool, args).map(Box::new);
                     self.pending.insert(
                         (server.to_string(), rpc.pid, dir, id_key),
                         PendingRpc {
                             method: method.to_string(),
                             tool: Some((event_id, tool)),
                             ts_ms,
+                            research,
                         },
                     );
                 } else {
@@ -811,6 +852,7 @@ impl Normalizer {
                             method: method.to_string(),
                             tool: None,
                             ts_ms,
+                            research: None,
                         },
                     );
                 }
@@ -844,6 +886,7 @@ impl Normalizer {
                     Some(PendingRpc {
                         tool: Some((event_id, tool)),
                         ts_ms: started,
+                        research,
                         ..
                     }) => {
                         let is_error = result
@@ -855,12 +898,18 @@ impl Normalizer {
                             Some(e) => clip(&rpc_error_text(e), MAX_OUTPUT_PREVIEW_CHARS),
                             None => clip(&mcp_result_text(result), MAX_OUTPUT_PREVIEW_CHARS),
                         };
+                        let detail = if ok {
+                            research.map(|r| Arc::new(tool_detail::complete(*r, &tool, result)))
+                        } else {
+                            failed_detail(research, &output_preview)
+                        };
                         out.push(EventKind::ToolEnd {
                             id: event_id,
                             tool,
                             ok,
                             output_preview,
                             duration_ms: Some(ts_ms.saturating_sub(started)),
+                            detail,
                         });
                     }
                     other => {
@@ -935,6 +984,7 @@ impl Normalizer {
                 id,
                 tool,
                 ok: false,
+                detail: failed_detail(pending.research, &output_preview),
                 output_preview,
                 duration_ms: Some(rpc.ts_ms.saturating_sub(pending.ts_ms)),
             });
@@ -1179,6 +1229,39 @@ fn output_preview(response: &Value) -> String {
         other => compact_json(other, 2048),
     };
     clip(text.trim(), MAX_OUTPUT_PREVIEW_CHARS)
+}
+
+/// The preview of a `WebSearch` result object: its result count and summary.
+fn search_preview(s: &crate::event::SearchDetail) -> String {
+    let n = s.links.len();
+    let head = format!("{n} result{}", plural(n));
+    if s.summary.is_empty() {
+        head
+    } else {
+        clip(&format!("{head}: {}", s.summary), MAX_OUTPUT_PREVIEW_CHARS)
+    }
+}
+
+/// The duration a research tool reported in its result.
+fn detail_duration(d: &ToolDetail) -> Option<u64> {
+    match d {
+        ToolDetail::Search(s) => s.duration_ms,
+        ToolDetail::Fetch(f) => f.duration_ms,
+        _ => None,
+    }
+}
+
+/// A planned research detail marked failed with `error`.
+fn failed_detail(planned: Option<Box<ToolDetail>>, error: &str) -> Option<Arc<ToolDetail>> {
+    let mut d = *planned?;
+    let error = Some(clip(error.trim(), tool_detail::MAX_ERROR_CHARS));
+    match &mut d {
+        ToolDetail::Search(s) => s.error = error,
+        ToolDetail::Fetch(f) => f.error = error,
+        ToolDetail::Browse(b) => b.error = error,
+        ToolDetail::Agent(_) => {}
+    }
+    Some(Arc::new(d))
 }
 
 /// Joins the text of MCP-style content items (`[{type:"text",text}, {type:"image"}, ...]`).
@@ -2768,5 +2851,124 @@ mod tests {
             };
             let _ = n.normalize(&e);
         }
+    }
+
+    fn detail_of(ev: &[Event]) -> Option<&ToolDetail> {
+        ev.iter().find_map(|e| match &e.kind {
+            EventKind::ToolEnd { detail, .. } => detail.as_deref(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn research_details_on_hook_tool_ends() {
+        let mut n = Normalizer::new();
+        let post = |tool: &str, input: Value, response: Value| {
+            env(
+                Source::Hook,
+                json!({"session_id": "s", "hook_event_name": "PostToolUse", "tool_name": tool,
+                       "tool_use_id": "t", "tool_input": input, "tool_response": response}),
+            )
+        };
+        let ev = n.normalize(&post(
+            "WebSearch",
+            json!({"query": "q"}),
+            json!({"query": "q", "durationSeconds": 1.5, "results": [
+                {"tool_use_id": "x", "content": [{"title": "A", "url": "https://a.example/"}]},
+                "The summary."
+            ]}),
+        ));
+        let Some(ToolDetail::Search(d)) = detail_of(&ev) else {
+            panic!("{ev:?}");
+        };
+        assert_eq!(d.links.len(), 1);
+        // The preview reads as text, not JSON, and the search's own duration is used.
+        assert!(ev.iter().any(|e| matches!(&e.kind,
+            EventKind::ToolEnd { ok: true, output_preview, duration_ms: Some(1500), .. }
+                if output_preview == "1 result: The summary.")));
+
+        // A fetch whose result is an HTTP error failed.
+        let ev = n.normalize(&post(
+            "WebFetch",
+            json!({"url": "https://a.example/x", "prompt": "p"}),
+            json!({"url": "https://a.example/x", "code": 404, "codeText": "Not Found", "bytes": 0, "durationMs": 9, "result": ""}),
+        ));
+        assert!(ev.iter().any(|e| matches!(&e.kind,
+            EventKind::ToolEnd { ok: false, output_preview, duration_ms: Some(9), .. }
+                if output_preview == "HTTP 404 Not Found")));
+
+        // Failures keep what was asked.
+        let ev = n.normalize(&env(
+            Source::Hook,
+            json!({"session_id": "s", "hook_event_name": "PostToolUseFailure", "tool_name": "WebFetch",
+                   "tool_use_id": "t2", "tool_input": {"url": "https://b.example/", "prompt": "p"},
+                   "error": "Request failed with status code 500"}),
+        ));
+        let Some(ToolDetail::Fetch(f)) = detail_of(&ev) else {
+            panic!("{ev:?}");
+        };
+        assert_eq!((f.url.as_str(), f.code), ("https://b.example/", Some(500)));
+
+        // Agent results keep the subagent id; ordinary tools get no detail.
+        let ev = n.normalize(&post(
+            "Agent",
+            json!({"description": "d"}),
+            json!({"status": "completed", "agentId": "ag1", "content": []}),
+        ));
+        assert_eq!(detail_of(&ev).and_then(ToolDetail::agent_id), Some("ag1"));
+        let ev = n.normalize(&post(
+            "Read",
+            json!({"file_path": "/a"}),
+            json!({"type": "text"}),
+        ));
+        assert!(detail_of(&ev).is_none());
+        // Serialised events without a detail stay as they were.
+        let end = ev
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::ToolEnd { .. }))
+            .unwrap();
+        assert!(
+            serde_json::to_value(end).unwrap()["kind"]
+                .get("detail")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn research_details_on_proxied_calls() {
+        let mut n = Normalizer::new();
+        let fetch_env = |dir: Direction, payload: Value| {
+            let mut e = proxy_env(dir, payload);
+            e.server = Some("fetch".into());
+            e
+        };
+        n.normalize(&fetch_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch","arguments":{"url":"https://docs.example/a"}}}),
+        ));
+        let ev = n.normalize(&fetch_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Page text"}]}}),
+        ));
+        let Some(ToolDetail::Browse(b)) = detail_of(&ev) else {
+            panic!("{ev:?}");
+        };
+        assert_eq!(b.steps[0].target, "https://docs.example/a");
+        assert_eq!(b.steps[0].excerpt, "Page text");
+
+        // An error response keeps the target and the error.
+        n.normalize(&fetch_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"url":"https://docs.example/b"}}}),
+        ));
+        let ev = n.normalize(&fetch_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"timeout"}}),
+        ));
+        let Some(ToolDetail::Browse(b)) = detail_of(&ev) else {
+            panic!("{ev:?}");
+        };
+        assert_eq!(b.steps[0].target, "https://docs.example/b");
+        assert_eq!(b.error.as_deref(), Some("error -32000: timeout"));
     }
 }

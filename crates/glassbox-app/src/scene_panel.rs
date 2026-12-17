@@ -933,6 +933,7 @@ mod tests {
                 ok: true,
                 output_preview: String::new(),
                 duration_ms: Some(1),
+                detail: None,
             },
         );
     }

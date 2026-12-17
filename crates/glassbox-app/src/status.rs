@@ -733,6 +733,7 @@ pub(crate) mod tests {
                 ok: true,
                 output_preview: String::new(),
                 duration_ms: Some(5),
+                detail: None,
             },
         ));
         for (i, id) in ["b1", "b2"].into_iter().enumerate() {
@@ -753,6 +754,7 @@ pub(crate) mod tests {
                     ok: false,
                     output_preview: "error[E0308]".into(),
                     duration_ms: Some(900),
+                    detail: None,
                 },
             ));
         }

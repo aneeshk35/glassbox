@@ -1499,6 +1499,7 @@ mod tests {
             ok,
             output_preview: preview.into(),
             duration_ms: Some(2140),
+            detail: None,
         }
     }
 
