@@ -189,6 +189,9 @@ pub struct ViewOut {
     pub inspector_w: Option<f32>,
     /// The panels' area, less the docked inspector (toasts keep to it).
     pub panels: Rect,
+    /// Test hook: the view's egui id scope ([`scope`] inside it), its egui memory keyed under it.
+    #[cfg(test)]
+    pub scope: egui::Id,
 }
 
 /// Draws one view into `rect`: its panels laid out for the rect's shape, the inspector of its
@@ -208,6 +211,8 @@ pub fn view_ui(
             .ui_stack_info(egui::UiStackInfo::default().with_tag_value(VIEW_TAG, view.id)),
     );
     let ui = &mut ui;
+    #[cfg(test)]
+    let view_scope = scope(ui);
     let ctx = ui.ctx().clone();
     let ViewState {
         session,
@@ -303,6 +308,7 @@ pub fn view_ui(
         width: central.width(),
         height: central.height(),
         scene_active: cx.scene.is_some() && !shown.scene().is_empty(),
+        scene_available: cx.scene.is_some(),
         code_active: !shown.files().is_empty(),
         terminal_active: !shown.terminal().is_empty(),
         hud_mode: cx.hud,
@@ -419,6 +425,8 @@ pub fn view_ui(
         actions,
         inspector_w: out_w,
         panels: central,
+        #[cfg(test)]
+        scope: view_scope,
     }
 }
 
@@ -428,8 +436,8 @@ mod tests {
     use std::time::Instant;
 
     use egui::vec2;
-    use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::{Harness, Node};
     use glassbox_cli::demo::{DemoOptions, Scenario, build_timeline};
     use glassbox_core::model::{DEFAULT_CAPACITY, Model};
     use glassbox_core::normalize::Normalizer;
@@ -467,6 +475,8 @@ mod tests {
         now_ms: u64,
         /// What each view asked for, frame after frame.
         asked: [Vec<UiAction>; 2],
+        /// Each view's id scope, as of the last frame.
+        scopes: [egui::Id; 2],
     }
 
     fn rects() -> [Rect; 2] {
@@ -502,6 +512,7 @@ mod tests {
             };
             let out = view_ui(ui, rect, &mut st.views[i], cx, &mut fx);
             st.asked[i].extend(out.actions);
+            st.scopes[i] = out.scope;
         }
     }
 
@@ -518,6 +529,7 @@ mod tests {
             clock: AnimClock::new(Instant::now(), now_ms),
             now_ms,
             asked: [Vec::new(), Vec::new()],
+            scopes: [egui::Id::NULL; 2],
         };
         let builder = Harness::builder()
             .with_size(vec2(2.0 * VIEW_W, VIEW_H))
@@ -588,15 +600,44 @@ mod tests {
         h.step();
     }
 
-    /// Where to point at the feed of view `i`: below its Activity tab.
-    fn feed_point(h: &Harness<'_, Two>, i: usize) -> egui::Pos2 {
-        let r = rects()[i];
-        let tab = h
-            .query_all_by_label("Activity")
-            .map(|n| n.rect())
-            .find(|t| r.contains(t.center()))
-            .expect("each view shows its feed");
-        pos2(tab.center().x, tab.max.y + 160.0)
+    /// The slot of panel `p` in view `i`, as a view without the scene lays itself out.
+    fn slot_rect(i: usize, p: PanelId) -> Rect {
+        let input = LayoutInput {
+            width: VIEW_W,
+            height: VIEW_H,
+            scene_active: false,
+            scene_available: false,
+            code_active: true,
+            terminal_active: true,
+            hud_mode: false,
+        };
+        let r = layout::compute(&input, None)
+            .rect(p)
+            .expect("panel on screen");
+        Rect::from_min_size(rects()[i].min + vec2(r.x, r.y), vec2(r.w, r.h))
+    }
+
+    /// Where to point at the feed of view `i` (or the inspector drilled in in its place).
+    fn feed_point(i: usize) -> egui::Pos2 {
+        slot_rect(i, PanelId::Activity).center()
+    }
+
+    /// The header of the terminal block of command `npm test` in view `i`.
+    fn npm_test_header<'h>(h: &'h Harness<'_, Two>, i: usize) -> Node<'h> {
+        let term = slot_rect(i, PanelId::Terminal);
+        h.query_all_by_label_contains("npm test")
+            .find(|n| {
+                let r = n.rect();
+                n.accesskit_node().toggled().is_some()
+                    && r.min.x >= term.min.x
+                    && r.max.x <= term.max.x
+            })
+            .expect("the block's header")
+    }
+
+    /// The terminal block of `npm test` is open in view `i`.
+    fn npm_test_open(h: &Harness<'_, Two>, i: usize) -> bool {
+        npm_test_header(h, i).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
     }
 
     #[test]
@@ -611,7 +652,7 @@ mod tests {
             .views
             .each_ref()
             .map(|v| v.activity.test_scroll_y());
-        let left = feed_point(&h, 0);
+        let left = feed_point(0);
         for _ in 0..4 {
             wheel(&mut h, left, -300.0);
         }
@@ -662,7 +703,7 @@ mod tests {
             .views
             .each_ref()
             .map(|v| v.activity.test_scroll_y());
-        let right = feed_point(&h, 1);
+        let right = feed_point(1);
         for _ in 0..4 {
             wheel(&mut h, right, -300.0);
         }
@@ -680,6 +721,88 @@ mod tests {
             "{before:?} -> {after:?}"
         );
         save(gpu.as_ref(), &mut h, "two_views_scrolled_and_selected");
+    }
+
+    #[test]
+    fn two_views_inspecting_one_call_id_keep_their_own_state() {
+        let (gpu, mut h) = harness([ViewId(1), ViewId(2)]);
+        let scopes = h.state().scopes;
+        assert_ne!(
+            scopes[0], scopes[1],
+            "each view keys its memory under its own scope"
+        );
+        // The demo chats share their tool ids: one id, a call in each chat.
+        let id = h.state().models[0]
+            .tool_calls()
+            .iter()
+            .find(|c| c.tool == "Bash")
+            .expect("a command")
+            .id
+            .clone();
+        assert!(h.state().models[1].tool(&id).is_some());
+
+        // Selected in the left view only: its terminal holds on the block, the right one's not.
+        h.state_mut().views[0].selected = Some(id.clone());
+        for _ in 0..4 {
+            h.step();
+        }
+        let held = |h: &Harness<'_, Two>, s: egui::Id| {
+            h.ctx
+                .data(|d| d.get_temp::<bool>(s.with("glassbox_term_held")))
+                .unwrap_or(false)
+        };
+        let scrolled = |h: &Harness<'_, Two>, s: egui::Id| {
+            h.ctx
+                .data(|d| d.get_temp::<String>(s.with("glassbox_term_scrolled_to")))
+        };
+        assert!(held(&h, scopes[0]) && !held(&h, scopes[1]));
+        assert_eq!(scrolled(&h, scopes[0]).as_deref(), Some(id.as_str()));
+        assert_eq!(scrolled(&h, scopes[1]), None);
+
+        // Both inspect it: no clashes, and each inspector scrolls on its own.
+        h.state_mut().views[1].selected = Some(id.clone());
+        for _ in 0..4 {
+            h.step();
+        }
+        assert_eq!(clashes(&h), Vec::<String>::new(), "no id clashes");
+        assert!(held(&h, scopes[1]));
+        for (moved, still) in [(0, 1), (1, 0)] {
+            let before = h
+                .state()
+                .views
+                .each_ref()
+                .map(|v| v.inspector.test_scroll_y());
+            for _ in 0..3 {
+                wheel(&mut h, feed_point(moved), -120.0);
+            }
+            for _ in 0..10 {
+                h.step();
+            }
+            let after = h
+                .state()
+                .views
+                .each_ref()
+                .map(|v| v.inspector.test_scroll_y());
+            assert!(
+                after[moved] > before[moved] + 20.0,
+                "{before:?} -> {after:?}"
+            );
+            assert!(
+                (after[still] - before[still]).abs() < 0.5,
+                "{before:?} -> {after:?}"
+            );
+        }
+
+        // Folding the command in the left terminal leaves it open in the right one.
+        assert!(npm_test_open(&h, 0) && npm_test_open(&h, 1));
+        npm_test_header(&h, 0).click_accesskit();
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(!npm_test_open(&h, 0), "folded where clicked");
+        assert!(npm_test_open(&h, 1), "still open in the other view");
+        assert_eq!(clashes(&h), Vec::<String>::new(), "no id clashes");
+        save(gpu.as_ref(), &mut h, "two_views_one_call");
     }
 
     /// The check above can fail: two views under one id do clash.

@@ -106,6 +106,9 @@ pub struct LayoutInput {
     pub height: f32,
     /// The 3D scene has objects.
     pub scene_active: bool,
+    /// This view shows the 3D scene at all (only the main window's does). Without it the Scene
+    /// panel has no slot: a slot it had alone goes to another panel.
+    pub scene_available: bool,
     /// A file is being shown in the code panel.
     pub code_active: bool,
     /// Shell output exists.
@@ -286,7 +289,7 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
         } else {
             layout.slots = vec![single(main)];
         }
-        return finish(layout);
+        return finish(layout, input.scene_available);
     }
 
     // Weights that shift with activity, inside a column.
@@ -425,7 +428,7 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
     } else {
         vec![single(main)]
     };
-    finish(layout)
+    finish(layout, input.scene_available)
 }
 
 /// A single slot with every panel behind tabs.
@@ -443,8 +446,12 @@ fn split_last_vertically(out: &mut Vec<Slot>, tracks: &[Track]) {
     }
 }
 
-/// Drops degenerate slots (their panels move to a neighbour so nothing becomes unreachable).
-fn finish(mut layout: Layout) -> Layout {
+/// Drops degenerate slots (their panels move to a neighbour so nothing becomes unreachable), and
+/// the Scene panel where the view has no scene.
+fn finish(mut layout: Layout, scene_available: bool) -> Layout {
+    if !scene_available {
+        without_scene(&mut layout.slots);
+    }
     let mut orphans = Vec::new();
     layout.slots.retain(|s| {
         let ok = s.rect.w >= 1.0 && s.rect.h >= 1.0 && s.rect.w.is_finite() && s.rect.h.is_finite();
@@ -461,6 +468,52 @@ fn finish(mut layout: Layout) -> Layout {
         biggest.panels.extend(orphans);
     }
     layout
+}
+
+/// Takes the Scene panel out of `slots`. A slot left empty gets the last tab of the slot with the
+/// most tabs; where every slot has one panel, it joins the neighbour it shares a whole edge with.
+fn without_scene(slots: &mut Vec<Slot>) {
+    for s in slots.iter_mut() {
+        s.panels.retain(|p| *p != Viewport);
+    }
+    while let Some(k) = slots.iter().position(|s| s.panels.is_empty()) {
+        let donor = (0..slots.len())
+            .filter(|d| slots[*d].panels.len() > 1)
+            .max_by_key(|d| slots[*d].panels.len());
+        if let Some(d) = donor
+            && let Some(p) = slots[d].panels.pop()
+        {
+            slots[k].panels.push(p);
+            continue;
+        }
+        let empty = slots.remove(k);
+        if let Some(n) = slots.iter_mut().find(|s| share_edge(&s.rect, &empty.rect)) {
+            n.rect = union(&n.rect, &empty.rect);
+        }
+    }
+}
+
+/// `a` and `b` lie side by side (one gutter apart) along an edge of the same length.
+fn share_edge(a: &Rect, b: &Rect) -> bool {
+    let near = |x: f32, y: f32| (x - y).abs() < 0.5;
+    let stacked = near(a.x, b.x)
+        && near(a.w, b.w)
+        && (near(a.bottom() + GUTTER, b.y) || near(b.bottom() + GUTTER, a.y));
+    let beside = near(a.y, b.y)
+        && near(a.h, b.h)
+        && (near(a.right() + GUTTER, b.x) || near(b.right() + GUTTER, a.x));
+    stacked || beside
+}
+
+/// The smallest rect holding `a` and `b`.
+fn union(a: &Rect, b: &Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
 }
 
 fn row_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
@@ -555,6 +608,7 @@ mod tests {
             width: w,
             height: h,
             scene_active: true,
+            scene_available: true,
             code_active: true,
             terminal_active: true,
             hud_mode: false,
@@ -562,6 +616,11 @@ mod tests {
     }
 
     fn check(l: &Layout, w: f32, h: f32) {
+        check_panels(l, w, h, &PanelId::ALL);
+    }
+
+    /// Checks `l` fits `w` × `h` without overlaps and shows each of `panels` exactly once.
+    fn check_panels(l: &Layout, w: f32, h: f32, panels: &[PanelId]) {
         let eps = 0.01;
         let mut seen = Vec::new();
         for s in &l.slots {
@@ -587,7 +646,7 @@ mod tests {
             }
         }
         seen.sort();
-        let mut all = PanelId::ALL.to_vec();
+        let mut all = panels.to_vec();
         all.sort();
         assert_eq!(seen, all, "each panel exactly once in {w}x{h}: {l:?}");
     }
@@ -613,8 +672,55 @@ mod tests {
                         assert!(l.timeline.is_none());
                     }
                 }
+                // A view without the scene: the other panels, and no area left blank.
+                let mut i = input(w, h);
+                i.hud_mode = hud;
+                i.scene_active = false;
+                let with = compute(&i, None);
+                i.scene_available = false;
+                let l = compute(&i, None);
+                let rest: Vec<PanelId> = PanelId::ALL
+                    .iter()
+                    .copied()
+                    .filter(|p| *p != Viewport)
+                    .collect();
+                check_panels(&l, w, h, &rest);
+                let area = |l: &Layout| l.slots.iter().map(|s| s.rect.area()).sum::<f32>();
+                assert!(
+                    area(&l) >= area(&with) - 0.5,
+                    "blank area at {w}x{h}: {l:?} vs {with:?}"
+                );
+                assert_eq!(l.timeline, with.timeline);
             }
         }
+    }
+
+    #[test]
+    fn a_view_without_the_scene_gives_its_slot_away() {
+        let mut i = input(1424.0, 800.0);
+        i.scene_active = false;
+        let with = compute(&i, None);
+        i.scene_available = false;
+        let l = compute(&i, None);
+        assert!(l.slot_of(Viewport).is_none());
+        // The scene's slot shows the files instead, the feed keeping its column.
+        let scene = with.slot_of(Viewport).expect("scene").rect;
+        assert_eq!(l.slot_of(Files).expect("files").rect, scene);
+        assert_eq!(l.slot_of(Activity).expect("feed").panels, vec![Activity]);
+        // Where no slot has a tab to spare, the terminal under the scene takes its place.
+        let mut i = input(3400.0, 1300.0);
+        i.scene_active = false;
+        let with = compute(&i, None);
+        i.scene_available = false;
+        let l = compute(&i, None);
+        assert_eq!(l.slots.len(), with.slots.len() - 1);
+        let scene = with.rect(Viewport).expect("scene");
+        let term = l.rect(Terminal).expect("terminal");
+        assert_eq!((term.x, term.y, term.w), (scene.x, scene.y, scene.w));
+        assert_eq!(
+            term.bottom(),
+            with.rect(Terminal).expect("terminal").bottom()
+        );
     }
 
     #[test]
