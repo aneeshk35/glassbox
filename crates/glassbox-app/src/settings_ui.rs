@@ -111,6 +111,8 @@ pub enum SettingsAction {
     UsageReceiver(bool),
     /// The HUD corner was picked: dock there again, even after a free drag.
     Redock,
+    /// Forget the arranged layout (tiles, panels, windows) and go back to the automatic one.
+    ResetLayout,
 }
 
 /// Section heading; scrolls itself into view when it is the requested section.
@@ -283,6 +285,25 @@ pub fn settings_window(
                                 }
                             });
                         hint(ui, chats_hint(settings.chats));
+                    });
+
+                    heading(ui, theme::icon::SQUARES_FOUR, "Layout", false);
+                    group(ui, |ui| {
+                        changed |= ui
+                            .checkbox(&mut settings.restore_layout, "Restore last layout")
+                            .changed();
+                        hint(
+                            ui,
+                            "On start: the windows where they were, the overview's tiles and \
+                             the panels as you arranged them.",
+                        );
+                        if ui
+                            .button("Reset layout")
+                            .on_hover_text("Tiles, panels and windows back to the automatic layout")
+                            .clicked()
+                        {
+                            out.push(SettingsAction::ResetLayout);
+                        }
                     });
 
                     heading(ui, theme::icon::BELL, "Alerts", false);

@@ -35,7 +35,7 @@ use crate::ingest::{ChatMsg, Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
 use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
 use crate::onboarding::{self, OnboardingInputs};
 use crate::otel::OtelReceiver;
-use crate::overview::{OverviewState, Tile};
+use crate::overview::{OverviewCx, OverviewState};
 use crate::popout::PopOuts;
 use crate::preview::{PreviewServer, guess_entry};
 use crate::settings::{ChatsSetting, QualitySetting, ReduceMotionSetting, Settings};
@@ -277,6 +277,8 @@ pub struct GlassBoxApp {
     was_focused: bool,
     /// `state.json`: the remembered layout.
     ui_state: crate::ui_state::StateStore,
+    /// Putting the windows back where they were, and noting where they are.
+    place: crate::place::Placer,
     read_files: Arc<AtomicBool>,
     hud: bool,
     pinned: bool,
@@ -495,9 +497,17 @@ impl GlassBoxApp {
 
         let config = crate::config::ConfigFile::new(opts.settings_path, opts.settings.clone());
         // Headless renders never write it.
-        let ui_state = crate::ui_state::StateStore::load(
+        let mut ui_state = crate::ui_state::StateStore::load(
             (!opts.headless).then(glassbox_core::paths::app_state_file),
         );
+        // `layout.restore_last` off: the automatic layout, the windows where the platform puts
+        // them (what changes from now on is still noted, for a start with it on).
+        if !opts.settings.restore_layout {
+            ui_state.forget_layout();
+        }
+        let place =
+            crate::place::Placer::new(ui_state.state().windows.main.clone().filter(|_| !opts.hud));
+        let dock = crate::dock_ui::prefs_of(ui_state.state());
         let mut app = GlassBoxApp {
             model: Model::new(DEFAULT_CAPACITY),
             chats,
@@ -519,6 +529,7 @@ impl GlassBoxApp {
             settings_dirty: None,
             was_focused: false,
             ui_state,
+            place,
             read_files,
             hud: false,
             pinned: opts.pinned,
@@ -594,6 +605,7 @@ impl GlassBoxApp {
             #[cfg(test)]
             test_outer: None,
         };
+        app.main.dock = dock;
         if app.settings.usage_receiver_enabled {
             app.set_usage_receiver(true);
         }
@@ -1804,7 +1816,19 @@ impl GlassBoxApp {
             .popouts
             .open(&key, &title, model, self.settings.follow_newest_file)
         {
-            Ok(true) => self.chats.keep_shards(self.popouts.keys()),
+            Ok(true) => {
+                self.chats.keep_shards(self.popouts.keys());
+                // Where its window was last (this run, or before with `layout.restore_last`).
+                if let Some(saved) = self.ui_state.state().remembered_popout(key.as_str()) {
+                    let monitors = self.place.monitors();
+                    let (pos, size) = crate::place::popout_place(
+                        saved,
+                        ctx.pixels_per_point(),
+                        monitors.as_deref(),
+                    );
+                    self.popouts.place(&key, pos, size);
+                }
+            }
             Ok(false) => {
                 let id = crate::popout::viewport_id(&key);
                 ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
@@ -1868,8 +1892,32 @@ impl GlassBoxApp {
                     selected: None,
                     actions: &mut actions,
                 };
-                crate::popout::popout_ui(ui, class, p, cx, &mut fx)
+                let out = crate::popout::popout_ui(ui, class, p, cx, &mut fx);
+                let geometry = if embedded {
+                    None
+                } else {
+                    ui.input(|i| crate::place::popout_geometry(i.viewport(), i.pixels_per_point))
+                };
+                (out, geometry)
             });
+            let (out, geometry) = out;
+            // Where its window is, noted when it moved or was resized.
+            if let Some((pos_px, size_pt)) = geometry
+                && self
+                    .ui_state
+                    .state()
+                    .remembered_popout(p.key.as_str())
+                    .is_none_or(|w| (w.pos_px, w.size_pt, w.pinned) != (pos_px, size_pt, p.pinned))
+            {
+                let win = crate::ui_state::PopoutWindow {
+                    chat: p.key.as_str().to_owned(),
+                    pos_px,
+                    size_pt,
+                    pinned: p.pinned,
+                };
+                self.ui_state
+                    .update(Instant::now(), |s| s.remember_popout(win));
+            }
             if embedded && let Some((rect, layer)) = out.spot {
                 self.key_focus.note(ViewSpot {
                     id: p.view.id,
@@ -2152,8 +2200,10 @@ impl GlassBoxApp {
         if let Some(to) = crate::switcher::keys(&ctx, blocked) {
             self.switch_chat(to, t, reduce_motion);
         }
+        // (Esc during a tile's drag cancels the drag, see `overview`.)
         if self.overview
             && !blocked
+            && !self.overview_state.busy()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.overview = false;
@@ -2259,6 +2309,42 @@ impl GlassBoxApp {
         }
     }
 
+    /// What changed in the layout this frame, into `state.json` (saved debounced): the
+    /// overview's tiles, the main view's panels and the main window's geometry; and on the first
+    /// frame, the main window put back where it was.
+    fn layout_changes(&mut self, ctx: &egui::Context, now: Instant) {
+        if let Some(tiles) = self.overview_state.take_commit() {
+            self.ui_state.update(now, |s| s.overview.tiles = tiles);
+        }
+        if let Some(change) = self.main.docking.take_change() {
+            self.ui_state
+                .update(now, |s| crate::dock_ui::apply(s, change));
+            self.main.dock = crate::dock_ui::prefs_of(self.ui_state.state());
+        }
+        if self.hud {
+            return;
+        }
+        if let Some(saved) = self.place.pending.take() {
+            let monitors = self.place.monitors();
+            for cmd in crate::place::restore_commands(
+                &saved,
+                ctx.pixels_per_point(),
+                ctx.zoom_factor(),
+                monitors.as_deref(),
+            ) {
+                self.send(ctx, cmd);
+            }
+            // Noted again once it is there.
+            return;
+        }
+        let prev = self.ui_state.state().windows.main.as_ref();
+        if let Some(w) =
+            ctx.input(|i| crate::place::capture(i.viewport(), i.pixels_per_point, prev))
+        {
+            self.ui_state.set_main_window(now, w);
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let cx = SettingsCx {
             follow: self.main.code.follow,
@@ -2302,6 +2388,14 @@ impl GlassBoxApp {
                     }
                 }
                 SettingsAction::Redock => self.hud_free = false,
+                SettingsAction::ResetLayout => {
+                    let now = self.now().0;
+                    self.ui_state
+                        .update(now, crate::ui_state::UiState::reset_layout);
+                    self.main.dock = glassbox_core::layout::dock::Prefs::default();
+                    self.main.docking.reset();
+                    self.reply("Layout reset");
+                }
                 SettingsAction::UsageReceiver(on) => {
                     self.settings.usage_receiver_enabled = on;
                     self.set_usage_receiver(on);
@@ -2784,19 +2878,21 @@ impl eframe::App for GlassBoxApp {
                         crate::chats_ui::empty_state(ui, central, &seen_chats, skill, &mut fx);
                     } else if !onboarding && self.overview && replay_seq.is_none() {
                         // Every chat at once, each a live mini view.
-                        let tiles: Vec<Tile<'_>> = chat_rows
-                            .iter()
-                            .map(|r| Tile {
-                                row: r,
-                                model: self.chats.model_for(&r.key).unwrap_or(&self.model),
-                                popped: popped.contains(&r.key),
-                            })
-                            .collect();
+                        let (chats, global) = (&self.chats, &self.model);
+                        let model_for = |k: &SessionKey| chats.model_for(k).unwrap_or(global);
+                        let state = self.ui_state.state();
+                        let cx = OverviewCx {
+                            rows: &chat_rows,
+                            model_for: &model_for,
+                            popped: &popped,
+                            saved: &state.overview.tiles,
+                            dense: state.overview.dense,
+                        };
                         crate::overview::overview_ui(
                             ui,
                             central,
                             &mut self.overview_state,
-                            &tiles,
+                            &cx,
                             &mut fx,
                         );
                     } else if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
@@ -2906,6 +3002,7 @@ impl eframe::App for GlassBoxApp {
             self.apply_ui_action(&ctx, view, a);
         }
         self.settings_window(&ctx);
+        self.layout_changes(&ctx, now);
         self.clear_dialog(&ctx);
         // A dialog opened (or closed) this frame, or the replay changed what the HUD shows:
         // the HUD window takes its new size now (nothing is sent when it has it).
@@ -3189,6 +3286,31 @@ impl GlassBoxApp {
 
     pub(crate) fn test_strip_order(&self) -> &[SessionKey] {
         self.strip.order()
+    }
+
+    /// The remembered layout (`state.json`).
+    pub(crate) fn test_ui_state(&self) -> &crate::ui_state::StateStore {
+        &self.ui_state
+    }
+
+    /// Changes the remembered layout as a drag or a menu would; the main view's panels follow.
+    pub(crate) fn test_update_ui_state(
+        &mut self,
+        change: impl FnOnce(&mut crate::ui_state::UiState),
+    ) {
+        let now = self.now().0;
+        self.ui_state.update(now, change);
+        self.main.dock = crate::dock_ui::prefs_of(self.ui_state.state());
+    }
+
+    /// Window placement (the saved geometry to put back, the monitors to put it on).
+    pub(crate) fn test_place_mut(&mut self) -> &mut crate::place::Placer {
+        &mut self.place
+    }
+
+    /// A tile is being dragged or resized.
+    pub(crate) fn test_overview_busy(&self) -> bool {
+        self.overview_state.busy()
     }
 
     /// Where the main view was drawn, and where it does not take swipes.

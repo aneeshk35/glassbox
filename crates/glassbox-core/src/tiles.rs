@@ -352,7 +352,7 @@ mod tests {
         for w in (1..4000).step_by(7) {
             #[allow(clippy::cast_precision_loss)]
             let c = cols_for(w as f32);
-            assert!(c == 1 || c % 2 == 0, "{w}: {c}");
+            assert!(c == 1 || c.is_multiple_of(2), "{w}: {c}");
         }
     }
 

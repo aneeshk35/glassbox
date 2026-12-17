@@ -14,6 +14,8 @@
 //! clear of the taskbar, or of the menu bar and the Dock; Windows and macOS), and whether the
 //! primary mouse button is down ([`primary_button_down`], read only while the HUD is dragged: the
 //! OS move loop swallows the button's release; Windows only). Elsewhere both are unknown (`None`).
+//! And the work areas of all monitors ([`monitors`]), so a restored window lands on one that is
+//! still there.
 
 /// Tracks what was last applied so the Win32 calls run only on changes.
 #[derive(Debug, Default)]
@@ -54,6 +56,14 @@ pub fn quantize(opacity: f32) -> u8 {
 /// mostly on, in global physical pixels; `None` where unknown.
 pub fn work_area(frame: &eframe::Frame) -> Option<egui::Rect> {
     imp::work_area(frame)
+}
+
+/// The work areas of every monitor, in global physical pixels (for keeping a restored window on
+/// one that is still there); `None` where the platform cannot tell. Call once the event loop
+/// runs (on Windows the process is DPI aware only from then on).
+#[cfg_attr(test, allow(dead_code, reason = "tests never ask the platform"))]
+pub fn monitors() -> Option<Vec<egui::Rect>> {
+    imp::monitors()
 }
 
 /// Whether the primary mouse button is physically down right now; `None` where unknown.
@@ -106,6 +116,51 @@ mod imp {
             egui::pos2(r.right as f32, r.bottom as f32),
         );
         rect.is_positive().then_some(rect)
+    }
+
+    #[cfg_attr(test, allow(dead_code, reason = "tests never ask the platform"))]
+    pub fn monitors() -> Option<Vec<egui::Rect>> {
+        use windows_sys::Win32::Foundation::{LPARAM, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        /// Adds one monitor's work area to the list `data` points at.
+        unsafe extern "system" fn each(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> windows_sys::core::BOOL {
+            // SAFETY: `data` is the `&mut Vec` passed to EnumDisplayMonitors below, alive and not
+            // otherwise borrowed for the duration of the (synchronous) enumeration; `info` is a
+            // properly sized, writable MONITORINFO on the stack.
+            unsafe {
+                let out = &mut *(data as *mut Vec<egui::Rect>);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &raw mut info) != 0 {
+                    let r = info.rcWork;
+                    #[allow(clippy::cast_precision_loss)]
+                    out.push(egui::Rect::from_min_max(
+                        egui::pos2(r.left as f32, r.top as f32),
+                        egui::pos2(r.right as f32, r.bottom as f32),
+                    ));
+                }
+            }
+            1
+        }
+        let mut out: Vec<egui::Rect> = Vec::new();
+        // SAFETY: a null HDC and clip rect enumerate every monitor; the callback only writes to
+        // `out` through the pointer passed as its data, during this call.
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(each),
+                &raw mut out as LPARAM,
+            )
+        };
+        (ok != 0).then_some(out)
     }
 
     #[cfg_attr(test, allow(dead_code, reason = "tests never read the real mouse"))]
@@ -197,6 +252,15 @@ mod imp {
     #[cfg(target_os = "macos")]
     pub use super::macos::work_area;
 
+    #[cfg(not(target_os = "macos"))]
+    #[cfg_attr(test, allow(dead_code, reason = "tests never ask the platform"))]
+    pub fn monitors() -> Option<Vec<egui::Rect>> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub use super::macos::monitors;
+
     #[cfg_attr(test, allow(dead_code, reason = "tests never read the real mouse"))]
     pub fn primary_button_down() -> Option<bool> {
         None
@@ -227,6 +291,20 @@ mod macos {
         let screen = window.screen()?;
         let primary = NSScreen::screens(mtm).first()?.frame();
         flip_to_pixels(screen.visibleFrame(), primary, window.backingScaleFactor())
+    }
+
+    /// The visible frame of every screen, as [`work_area`] gives one.
+    #[cfg_attr(test, allow(dead_code, reason = "tests never ask the platform"))]
+    pub fn monitors() -> Option<Vec<egui::Rect>> {
+        let mtm = MainThreadMarker::new()?;
+        let screens = NSScreen::screens(mtm);
+        let primary = screens.first()?.frame();
+        Some(
+            screens
+                .iter()
+                .filter_map(|s| flip_to_pixels(s.visibleFrame(), primary, s.backingScaleFactor()))
+                .collect(),
+        )
     }
 
     /// `visible` (AppKit points, origin at the primary screen's bottom-left, y up) as physical

@@ -64,6 +64,27 @@ pub enum Size {
     Large,
 }
 
+impl From<Size> for glassbox_core::tiles::TileSize {
+    fn from(s: Size) -> Self {
+        match s {
+            Size::Small => Self::Small,
+            Size::Medium => Self::Medium,
+            Size::Large => Self::Large,
+        }
+    }
+}
+
+impl From<glassbox_core::tiles::TileSize> for Size {
+    fn from(s: glassbox_core::tiles::TileSize) -> Self {
+        use glassbox_core::tiles::TileSize;
+        match s {
+            TileSize::Small => Size::Small,
+            TileSize::Medium => Size::Medium,
+            TileSize::Large => Size::Large,
+        }
+    }
+}
+
 /// One overview tile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Tile {
@@ -329,6 +350,14 @@ impl UiState {
         self.windows.remembered.iter().find(|p| p.chat == chat)
     }
 
+    /// Forgets the arranged layout: the overview's tiles, the panels and the window geometry
+    /// (the chip order stays).
+    pub fn reset_layout(&mut self) {
+        self.overview = Overview::default();
+        self.panels.clear();
+        self.windows = Windows::default();
+    }
+
     /// The size of `chat`'s tile (Medium when it has none).
     pub fn tile_size(&self, chat: &str) -> Size {
         self.overview
@@ -399,6 +428,26 @@ impl StateStore {
             self.request_save(now);
         }
         changed
+    }
+
+    /// Starts from the default layout, leaving the file as it is until the next change
+    /// (`layout.restore_last` off: the remembered layout is not restored).
+    pub fn forget_layout(&mut self) {
+        self.state.reset_layout();
+    }
+
+    /// Notes where the main window is (when it moved or was resized, not per frame: it
+    /// compares first). Returns whether it changed.
+    pub fn set_main_window(&mut self, now: Instant, main: MainWindow) -> bool {
+        let Some(main) = main.sanitized() else {
+            return false;
+        };
+        if self.state.windows.main.as_ref() == Some(&main) {
+            return false;
+        }
+        self.state.windows.main = Some(main);
+        self.request_save(now);
+        true
     }
 
     /// Asks for a save: written [`SAVE_AFTER`] after the first request not written yet.
@@ -604,6 +653,78 @@ mod tests {
             UiState::from_json(&over).windows.remembered.len(),
             MAX_REMEMBERED
         );
+    }
+
+    /// The arranged layout (tiles, panels, windows) survives a restart; resetting it keeps the
+    /// chip order; turned off (`forget_layout`) it starts from the default without writing.
+    #[test]
+    fn the_layout_round_trips_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = StateStore::load(Some(path.clone()));
+        let t0 = Instant::now();
+        store.update(t0, |s| {
+            s.overview.tiles = vec![
+                Tile {
+                    chat: "a".into(),
+                    size: Size::Large,
+                },
+                Tile {
+                    chat: "b".into(),
+                    size: Size::Small,
+                },
+            ];
+            s.panels.insert(
+                "terminal".into(),
+                Panel {
+                    size: Size::Medium,
+                    dock: Some(Dock::Left(0.3)),
+                },
+            );
+            s.panels.insert(
+                "research".into(),
+                Panel {
+                    size: Size::Small,
+                    dock: Some(Dock::TabWith("activity".into())),
+                },
+            );
+            s.strip.order = vec!["b".into(), "a".into()];
+            s.remember_popout(popout("a", 1500));
+        });
+        let main = MainWindow {
+            pos_px: [-1800, 40],
+            size_pt: [1280.0, 760.0],
+            scale: 1.5,
+            maximized: true,
+        };
+        assert!(store.set_main_window(t0, main.clone()));
+        assert!(
+            !store.set_main_window(t0, main.clone()),
+            "unchanged: no save"
+        );
+        store.flush().unwrap();
+        let again = StateStore::load(Some(path.clone()));
+        assert_eq!(again.state(), store.state());
+        assert_eq!(again.state().windows.main.as_ref(), Some(&main));
+        let prefs = crate::dock_ui::prefs_of(again.state());
+        assert_eq!(
+            prefs.spot(glassbox_core::layout::PanelId::Terminal),
+            Some(glassbox_core::layout::dock::Spot::Left(0.3))
+        );
+
+        // Reset: the chip order stays.
+        let mut s = again.state().clone();
+        s.reset_layout();
+        assert!(s.overview.tiles.is_empty() && s.panels.is_empty());
+        assert_eq!(s.windows, Windows::default());
+        assert_eq!(s.strip.order, ["b", "a"]);
+
+        // Not restored: the default, the file untouched until something changes.
+        let mut off = StateStore::load(Some(path.clone()));
+        off.forget_layout();
+        assert!(off.state().panels.is_empty() && off.state().windows.main.is_none());
+        assert_eq!(off.due(), None);
+        assert_eq!(load(&path).windows.main, Some(main));
     }
 
     #[test]

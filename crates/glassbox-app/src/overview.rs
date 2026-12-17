@@ -1,20 +1,35 @@
 //! The overview: every chat shown at once, as tiles in the main window.
 //!
-//! A tile is a live mini view of one chat: its state, title and project, what it is doing now,
-//! its last tool calls (the HUD card's rows), its latest research step when it researched in the
-//! last few minutes ([`research_line`]), and the running time and cost when known. A click on a
-//! tile shows the chat in the main view (and leaves the overview); its button pops it out.
+//! A tile is a live mini view of one chat, Small, Medium or Large ([`TileSize`], packed by
+//! [`glassbox_core::tiles::pack`] into cells of about 200 points; Medium is the default and the
+//! size tiles always had):
 //!
-//! One column below [`TWO_COLUMNS_W`], two below [`THREE_COLUMNS_W`], else three; up to three
-//! rows share the height, and more scroll.
+//! - **Small:** its state, provider badge, title and what it is doing now.
+//! - **Medium:** adds its last tool calls (the HUD card's rows), its latest research step when it
+//!   researched in the last few minutes ([`research_line`]), and the running time and cost.
+//! - **Large:** adds a preview: the latest command's output, else the file it last changed, else
+//!   more tool calls.
+//!
+//! A click on a tile shows the chat in the main view (and leaves the overview); its button pops
+//! it out. Drag a tile to move it (a ghost follows the pointer, the tile it would take the place
+//! of is outlined; Esc cancels), drag its corner grip to make it Small, Medium or Large, or pick a
+//! size from its right-click menu. Tiles slide to their new places after a drop (on the app's
+//! clock, [`crate::motion::BASE`]; snapped with Reduce Motion). The order and sizes are kept in
+//! `state.json` (`overview.tiles`): the app takes them from [`OverviewState::take_commit`].
+//!
+//! Up to three rows share the height, and more scroll. Drawing allocates no buffers per frame
+//! (the order, sizes and packing are reused), and each tile's glance is built again only when its
+//! chat changed or a quarter second passed.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use egui::{CornerRadius, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use egui::{CornerRadius, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2};
 use glassbox_core::event::SessionKey;
 use glassbox_core::model::{Model, RunKind};
 use glassbox_core::research::{ResearchTrail, TrailCache};
+use glassbox_core::tiles::{self, Cell, TileSize};
 
 use crate::actions::UiAction;
 use crate::activity::one_line;
@@ -22,70 +37,136 @@ use crate::badge;
 use crate::chats::ChatRow;
 use crate::glance::{self, Glance};
 use crate::hud;
-use crate::motion::FrameCtx;
+use crate::motion::{self, Class, FrameCtx};
 use crate::theme::{self, icon};
+use crate::ui_state;
 
-/// Narrower than this: one column of tiles.
-pub const TWO_COLUMNS_W: f32 = 560.0;
-/// Narrower than this: two columns.
-pub const THREE_COLUMNS_W: f32 = 900.0;
 /// Rows of tiles that share the height before the overview scrolls.
 pub const ROWS_SHOWN: usize = 3;
-/// Shortest tile.
+/// Shortest cell.
 pub const MIN_TILE_H: f32 = 168.0;
-/// The tallest a tile gets (a few chats do not stretch to fill the window).
+/// The tallest a cell gets (a few chats do not stretch to fill the window).
 pub const MAX_TILE_H: f32 = 228.0;
 /// Space between tiles.
-const GAP: f32 = 8.0;
-/// Most tool rows a tile shows.
+const GAP: f32 = tiles::GAP;
+/// Most tool rows a Medium tile shows.
 const TILE_ROWS: usize = 6;
+/// Most tool rows a Large tile shows.
+const LARGE_ROWS: usize = 14;
 /// Height of a tool row.
 const ROW_H: f32 = 20.0;
+/// Size of the resize grip in a tile's bottom-right corner.
+const GRIP: f32 = 14.0;
+/// Most lines a Large tile's preview shows.
+const PREVIEW_LINES: usize = 12;
 /// A research step shows on its tile for this long after it happened.
 pub const RESEARCH_RECENT_MS: u64 = 5 * 60 * 1000;
-/// Most chats whose research trail is cached at once: more than the tiles a window shows, so
-/// the tiles drawn every frame never push each other out (the least recently drawn goes).
+/// Most chats whose research trail or glance is cached at once: more than the tiles a window
+/// shows, so the tiles drawn every frame never push each other out (the least recently drawn
+/// goes).
 const MAX_TRAILS: usize = 64;
+/// A tile's glance is built again at most this often while its chat does not change.
+const GLANCE_EVERY_MS: u64 = 250;
 /// The overview with no chat to show.
 const EMPTY: &str = "No chats shown";
 
-/// What the overview remembers between frames: each chat's research trail, rebuilt only when
-/// its model changed.
+/// A tile being dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TileDrag {
+    /// Its place in the order.
+    from: usize,
+    /// Where the pointer took hold of it, from its top-left.
+    grab: Vec2,
+    /// Esc was pressed: nothing happens on release.
+    cancelled: bool,
+}
+
+/// A tile being resized by its grip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TileResize {
+    /// Its place in the order.
+    at: usize,
+    /// The size it snaps to now.
+    size: TileSize,
+}
+
+/// Tiles sliding to their places after a drop: where each chat's tile was.
+struct Settle {
+    start: Option<Instant>,
+    from: HashMap<SessionKey, Rect>,
+}
+
+/// A tile's glance and preview, with when they were made.
+struct TileCache {
+    /// When it was last asked for ([`OverviewState::uses`]).
+    used: u64,
+    /// The model's last sequence number when it was made.
+    seq: u64,
+    /// The time slot ([`GLANCE_EVERY_MS`]) its glance was built for.
+    slot: u64,
+    glance: Glance,
+    /// The Large tile's preview (`Some(None)`: nothing to preview), made when first asked for.
+    preview: Option<Option<String>>,
+}
+
+/// What the overview remembers between frames: each chat's research trail and glance (rebuilt
+/// only when its model changed), the buffers the grid is packed into, and a drag in progress.
 #[derive(Default)]
 pub struct OverviewState {
     /// Each chat's trail, with when it was last asked for ([`OverviewState::uses`]).
     trails: HashMap<SessionKey, (u64, TrailCache)>,
+    /// Each chat's glance: when it was last asked for, the model's last sequence number and the
+    /// time slot it was built for.
+    glances: HashMap<SessionKey, TileCache>,
     uses: u64,
+    /// The rows in tile order, their sizes, a scratch flag per row, and the packing.
+    order: Vec<usize>,
+    sizes: Vec<TileSize>,
+    taken: Vec<bool>,
+    masks: Vec<u64>,
+    cells: Vec<Cell>,
+    drag: Option<TileDrag>,
+    resize: Option<TileResize>,
+    settle: Option<Settle>,
+    /// The tiles' new order and sizes, for `state.json`.
+    commit: Option<Vec<ui_state::Tile>>,
 }
 
-/// One tile's chat.
-pub struct Tile<'a> {
-    pub row: &'a ChatRow,
-    /// The chat's model: its shard, else the app's global model (the tile shows its session).
-    pub model: &'a Model,
-    /// It has a window of its own.
-    pub popped: bool,
+/// What the overview draws.
+pub struct OverviewCx<'a> {
+    /// The chats shown.
+    pub rows: &'a [ChatRow],
+    /// A chat's model: its shard, else the app's global model (the tile shows its session).
+    pub model_for: &'a dyn Fn(&SessionKey) -> &'a Model,
+    /// The chats with a window of their own.
+    pub popped: &'a [SessionKey],
+    /// The tiles' order and sizes as kept in `state.json`.
+    pub saved: &'a [ui_state::Tile],
+    /// Pack densely (fill holes, changing the reading order).
+    pub dense: bool,
 }
 
-/// Columns of tiles for an overview `w` points wide.
-pub fn columns(w: f32) -> usize {
-    if w < TWO_COLUMNS_W {
-        1
-    } else if w < THREE_COLUMNS_W {
-        2
-    } else {
-        3
-    }
-}
-
-/// The tiles' height for `n` tiles in `rect`: rows of up to [`ROWS_SHOWN`] share the height,
-/// none shorter than [`MIN_TILE_H`].
-pub fn tile_h(rect: Rect, n: usize) -> f32 {
-    let cols = columns(rect.width());
-    let rows = n.div_ceil(cols).clamp(1, ROWS_SHOWN);
+/// The cells' height for a grid of `rows` rows in `rect`: up to [`ROWS_SHOWN`] share the
+/// height, none shorter than [`MIN_TILE_H`] or taller than [`MAX_TILE_H`].
+pub fn cell_h(rect: Rect, rows: usize) -> f32 {
+    let rows = rows.clamp(1, ROWS_SHOWN);
     #[allow(clippy::cast_precision_loss)]
     let rows_f = rows as f32;
     ((rect.height() - GAP * (rows_f - 1.0)) / rows_f).clamp(MIN_TILE_H, MAX_TILE_H)
+}
+
+/// Where `cell` is in a grid at `origin` whose cells are `cw` × `ch`.
+fn cell_rect(cell: Cell, origin: egui::Pos2, cw: f32, ch: f32) -> Rect {
+    let (c, r, w, h) = (
+        f32::from(cell.col),
+        f32::from(cell.row),
+        f32::from(cell.w),
+        f32::from(cell.h),
+    );
+    Rect::from_min_size(
+        origin + vec2(c * (cw + GAP), r * (ch + GAP)),
+        vec2(w * cw + (w - 1.0) * GAP, h * ch + (h - 1.0) * GAP),
+    )
 }
 
 impl OverviewState {
@@ -105,6 +186,116 @@ impl OverviewState {
         let entry = self.trails.entry(key.clone()).or_default();
         entry.0 = self.uses;
         entry.1.get(model, key)
+    }
+
+    /// The glance of `key` in `model` at `now_ms`, built again only when the model changed or
+    /// [`GLANCE_EVERY_MS`] passed; with its Large tile's preview when `preview` (made again only
+    /// when the model changed).
+    fn glance(
+        &mut self,
+        model: &Model,
+        key: &SessionKey,
+        now_ms: u64,
+        preview: bool,
+    ) -> (&Glance, Option<&str>) {
+        let (seq, slot) = (model.last_seq(), now_ms / GLANCE_EVERY_MS);
+        if !self.glances.contains_key(key)
+            && self.glances.len() >= MAX_TRAILS
+            && let Some(oldest) = self
+                .glances
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+        {
+            self.glances.remove(&oldest);
+        }
+        self.uses += 1;
+        let used = self.uses;
+        let e = self
+            .glances
+            .entry(key.clone())
+            .or_insert_with(|| TileCache {
+                used,
+                seq,
+                slot,
+                glance: glance::build(model, Some(key), now_ms),
+                preview: None,
+            });
+        if e.seq != seq {
+            e.preview = None;
+        }
+        if e.seq != seq || e.slot != slot {
+            *e = TileCache {
+                used,
+                seq,
+                slot,
+                glance: glance::build(model, Some(key), now_ms),
+                preview: e.preview.take(),
+            };
+        }
+        e.used = used;
+        if preview && e.preview.is_none() {
+            e.preview = Some(preview_text(model, key));
+        }
+        (&e.glance, e.preview.as_ref().and_then(Option::as_deref))
+    }
+
+    /// The tiles' new order and sizes, once (after a drop, a resize or a size picked).
+    pub fn take_commit(&mut self) -> Option<Vec<ui_state::Tile>> {
+        self.commit.take()
+    }
+
+    /// A tile is being dragged or resized (Esc is the drag's, not the overview's).
+    pub fn busy(&self) -> bool {
+        self.drag.is_some() || self.resize.is_some()
+    }
+
+    /// Puts the rows of `cx` in tile order with their sizes (into the reused buffers).
+    fn arrange(&mut self, cx: &OverviewCx<'_>) {
+        self.order.clear();
+        self.sizes.clear();
+        self.taken.clear();
+        self.taken.resize(cx.rows.len(), false);
+        for t in cx.saved {
+            if let Some(i) = cx.rows.iter().position(|r| r.key.as_str() == t.chat)
+                && !self.taken[i]
+            {
+                self.taken[i] = true;
+                self.order.push(i);
+                self.sizes.push(t.size.into());
+            }
+        }
+        for i in 0..cx.rows.len() {
+            if !self.taken[i] {
+                self.order.push(i);
+                self.sizes.push(TileSize::default());
+            }
+        }
+    }
+
+    /// Asks the app to keep the tiles in their order now, with `size` for the one at `at`, and
+    /// the remembered tiles of chats not shown after them.
+    fn commit_order(&mut self, cx: &OverviewCx<'_>, resized: Option<(usize, TileSize)>) {
+        let mut tiles: Vec<ui_state::Tile> = self
+            .order
+            .iter()
+            .zip(&self.sizes)
+            .enumerate()
+            .map(|(k, (i, s))| ui_state::Tile {
+                chat: cx.rows[*i].key.as_str().to_owned(),
+                size: resized
+                    .filter(|(at, _)| *at == k)
+                    .map_or(*s, |(_, s)| s)
+                    .into(),
+            })
+            .collect();
+        tiles.extend(
+            cx.saved
+                .iter()
+                .filter(|t| !cx.rows.iter().any(|r| r.key.as_str() == t.chat))
+                .cloned(),
+        );
+        self.commit = Some(tiles);
     }
 }
 
@@ -129,18 +320,18 @@ pub fn research_line(
     trail.latest().filter(|_| recent).map(|s| (s.line(), false))
 }
 
-/// Draws the overview of `tiles` into `rect`.
+/// Draws the overview of `cx`'s chats into `rect`.
 pub fn overview_ui(
     ui: &mut egui::Ui,
     rect: Rect,
     st: &mut OverviewState,
-    tiles: &[Tile<'_>],
+    cx: &OverviewCx<'_>,
     fx: &mut FrameCtx,
 ) {
     if rect.width() < 60.0 || rect.height() < 40.0 {
         return;
     }
-    if tiles.is_empty() {
+    if cx.rows.is_empty() {
         theme::empty_state(
             ui.painter(),
             rect,
@@ -150,13 +341,28 @@ pub fn overview_ui(
         );
         return;
     }
-    let cols = columns(rect.width());
-    let h = tile_h(rect, tiles.len());
+    st.arrange(cx);
+    let cols = tiles::cols_for(rect.width());
+    let mut sizes = std::mem::take(&mut st.sizes);
+    let rows = tiles::pack(cols, &sizes, cx.dense, &mut st.masks, &mut st.cells);
+    std::mem::swap(&mut st.sizes, &mut sizes);
+    let ch = cell_h(rect, rows);
     #[allow(clippy::cast_precision_loss)]
-    let w = (rect.width() - GAP * (cols as f32 - 1.0)) / cols as f32;
-    let rows = tiles.len().div_ceil(cols);
-    #[allow(clippy::cast_precision_loss)]
-    let content_h = rows as f32 * h + GAP * (rows as f32 - 1.0);
+    let content_h = rows as f32 * ch + GAP * (rows as f32 - 1.0);
+    let (pointer, released, esc) = ui.input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.pointer.any_released() || !i.pointer.any_down(),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    if esc {
+        if let Some(d) = &mut st.drag {
+            d.cancelled = true;
+        }
+        st.resize = None;
+    }
+    let now = fx.clock.now();
     let mut child = ui.new_child(UiBuilder::new().id_salt("gb_overview").max_rect(rect));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     // A solid bar shows when tiles are out of view (a floating one hides until hovered).
@@ -165,17 +371,190 @@ pub fn overview_ui(
         .id_salt("gb_overview_scroll")
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
-            let (area, _) = ui.allocate_exact_size(vec2(rect.width(), content_h), Sense::hover());
-            for (i, tile) in tiles.iter().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
-                let (c, r) = ((i % cols) as f32, (i / cols) as f32);
-                let tr =
-                    Rect::from_min_size(area.min + vec2(c * (w + GAP), r * (h + GAP)), vec2(w, h));
-                if ui.is_rect_visible(tr) {
-                    tile_ui(ui, tr, st, tile, fx);
+            // Clear of the scroll bar when there is one.
+            let w = ui.available_width().min(rect.width());
+            #[allow(clippy::cast_precision_loss)]
+            let cw = (w - GAP * (cols as f32 - 1.0)) / cols as f32;
+            let (area, _) = ui.allocate_exact_size(vec2(w, content_h), Sense::hover());
+            // Where a dragged tile would go.
+            let target = st.drag.filter(|d| !d.cancelled).and_then(|_| {
+                let p = pointer?;
+                let (c, r) = tiles::cell_at_point(p.x - area.min.x, p.y - area.min.y, cw, ch);
+                Some(tiles::drop_index(
+                    &st.cells,
+                    c.min(cols.saturating_sub(1)),
+                    r,
+                ))
+            });
+            // Tiles settling after a drop slide from where they were.
+            let t = st.settle.as_mut().map(|s| {
+                let start = *s.start.get_or_insert(now);
+                now.saturating_duration_since(start).as_secs_f32() / motion::BASE.as_secs_f32()
+            });
+            if t.is_some_and(|t| t >= 1.0) || fx.reduce_motion {
+                st.settle = None;
+            } else if t.is_some() {
+                fx.clock.want_in(std::time::Duration::ZERO, Class::Arrival);
+            }
+            for k in 0..st.order.len() {
+                let (Some(cell), Some(&i)) = (st.cells.get(k).copied(), st.order.get(k)) else {
+                    continue;
+                };
+                let row = &cx.rows[i];
+                let mut tr = cell_rect(cell, area.min, cw, ch);
+                if let (Some(s), Some(t)) = (&st.settle, t)
+                    && let Some(from) = s.from.get(&row.key)
+                {
+                    let e = motion::standard(t);
+                    tr = Rect::from_min_max(from.min.lerp(tr.min, e), from.max.lerp(tr.max, e));
+                }
+                if !ui.is_rect_visible(tr) {
+                    continue;
+                }
+                let model = (cx.model_for)(&row.key);
+                let tile = TileCx {
+                    row,
+                    model,
+                    popped: cx.popped.contains(&row.key),
+                    size: st.sizes[k],
+                    dragged: st.drag.is_some_and(|d| d.from == k && !d.cancelled),
+                    target: target.is_some_and(|t| st.drag.is_some_and(|d| d.from != t) && t == k),
+                };
+                let out = tile_ui(ui, tr, st, &tile, fx);
+                if out.drag_started && st.resize.is_none() {
+                    st.drag = Some(TileDrag {
+                        from: k,
+                        grab: pointer.map_or(Vec2::ZERO, |p| p - tr.min),
+                        cancelled: false,
+                    });
+                }
+                if out.grip_started {
+                    st.drag = None;
+                    st.resize = Some(TileResize {
+                        at: k,
+                        size: st.sizes[k],
+                    });
+                }
+                if let Some(r) = st.resize.filter(|r| r.at == k)
+                    && let Some(p) = pointer
+                {
+                    // The grip follows the pointer: the size it snaps to, outlined.
+                    let w = (p.x - tr.min.x + GAP) / (cw + GAP);
+                    let h = (p.y - tr.min.y + GAP) / (ch + GAP);
+                    let size = TileSize::snap(w, h);
+                    st.resize = Some(TileResize { size, ..r });
+                    let (sw, sh) = size.span(cols);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let ghost = cell_rect(
+                        Cell {
+                            w: sw as u16,
+                            h: sh as u16,
+                            ..cell
+                        },
+                        area.min,
+                        cw,
+                        ch,
+                    );
+                    ui.painter().rect_stroke(
+                        ghost,
+                        CornerRadius::same(theme::ROUNDING),
+                        Stroke::new(1.5, theme::ACCENT),
+                        StrokeKind::Inside,
+                    );
+                }
+                if let Some(size) = out.picked {
+                    st.commit_order(cx, Some((k, size)));
+                }
+            }
+            // The ghost of a dragged tile follows the pointer.
+            if let Some(d) = st.drag.filter(|d| !d.cancelled)
+                && let (Some(p), Some(&i)) = (pointer, st.order.get(d.from))
+            {
+                let size = st
+                    .cells
+                    .get(d.from)
+                    .map_or(vec2(cw, ch), |c| cell_rect(*c, area.min, cw, ch).size());
+                let ghost = Rect::from_min_size(p - d.grab, size.min(vec2(cw, ch)));
+                paint_ghost(ui.ctx(), ghost, &cx.rows[i]);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            if released {
+                if let Some(d) = st.drag.take()
+                    && !d.cancelled
+                    && let Some(to) = target
+                    && to != d.from
+                {
+                    // Where each tile was, to slide from.
+                    let from: HashMap<SessionKey, Rect> = st
+                        .order
+                        .iter()
+                        .zip(&st.cells)
+                        .map(|(i, c)| (cx.rows[*i].key.clone(), cell_rect(*c, area.min, cw, ch)))
+                        .collect();
+                    tiles::move_item(&mut st.order, d.from, to);
+                    tiles::move_item(&mut st.sizes, d.from, to);
+                    st.commit_order(cx, None);
+                    if !fx.reduce_motion {
+                        st.settle = Some(Settle { start: None, from });
+                    }
+                }
+                if let Some(r) = st.resize.take()
+                    && st.sizes.get(r.at).is_some_and(|s| *s != r.size)
+                {
+                    st.commit_order(cx, Some((r.at, r.size)));
                 }
             }
         });
+}
+
+/// One tile's chat and how it is drawn.
+struct TileCx<'a> {
+    row: &'a ChatRow,
+    model: &'a Model,
+    /// It has a window of its own.
+    popped: bool,
+    size: TileSize,
+    /// It is being dragged (drawn faint in its place).
+    dragged: bool,
+    /// A dragged tile would take its place.
+    target: bool,
+}
+
+/// What a tile reported.
+#[derive(Default)]
+struct TileOut {
+    drag_started: bool,
+    grip_started: bool,
+    /// A size picked from its menu.
+    picked: Option<TileSize>,
+}
+
+/// The ghost of a dragged tile: a card with its title, on top of everything.
+fn paint_ghost(ctx: &egui::Context, rect: Rect, row: &ChatRow) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("gb_overview_ghost"),
+    ));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(theme::ROUNDING),
+        theme::with_opacity(theme::PANEL, 0.85),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(theme::ROUNDING),
+        Stroke::new(1.5, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(vec2(theme::PAD + 2.0, 10.0));
+    let title = one_line(
+        &painter,
+        row.title.clone(),
+        theme::label(),
+        *theme::TEXT,
+        inner.width().max(1.0),
+    );
+    painter.galley(inner.min, title, *theme::TEXT);
 }
 
 /// One tile.
@@ -183,23 +562,59 @@ fn tile_ui(
     ui: &mut egui::Ui,
     rect: Rect,
     st: &mut OverviewState,
-    tile: &Tile<'_>,
+    tile: &TileCx<'_>,
     fx: &mut FrameCtx,
-) {
+) -> TileOut {
+    let mut out = TileOut::default();
     let row = tile.row;
     let key = &row.key;
-    let g = glance::build(tile.model, Some(key), fx.now_ms);
-    let resp = ui.interact(rect, ui.scope_id().with(("tile", key)), Sense::click());
-    let label = format!("Open {}", row.title);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-    let opacity = fx.opacity;
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with(("tile", key)),
+        Sense::click_and_drag(),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {}", row.title))
+    });
+    out.drag_started = resp.drag_started();
+    let opacity = if tile.dragged {
+        0.35 * fx.opacity
+    } else {
+        fx.opacity
+    };
     let painter = ui.painter_at(rect);
-    let hovered = resp.hovered();
-    if hovered {
+    if resp.hovered() || tile.target {
         theme::card_focused(&painter, rect, opacity);
     } else {
         theme::card(&painter, rect, opacity);
     }
+    if tile.target {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(theme::ROUNDING),
+            Stroke::new(2.0, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+    // Its size, from the right-click menu.
+    resp.context_menu(|ui| {
+        ui.label(egui::RichText::new("Tile size").color(theme::FAINT));
+        for s in TileSize::ALL {
+            if ui.radio(tile.size == s, s.label()).clicked() {
+                if s != tile.size {
+                    out.picked = Some(s);
+                }
+                ui.close();
+            }
+        }
+    });
+    // Its research when recent (Medium and Large), then its glance (cached).
+    let research = if tile.size == TileSize::Small {
+        None
+    } else {
+        research_line(st, tile.model, key, fx.now_ms)
+    };
+    let (g, preview) = st.glance(tile.model, key, fx.now_ms, tile.size == TileSize::Large);
     let kind = g.shown_kind();
     if row.needs_you || kind == RunKind::NeedsYou {
         painter.rect_stroke(
@@ -230,6 +645,24 @@ fn tile_ui(
     } else if resp.clicked() {
         fx.actions.push(UiAction::ShowChat(Some(key.clone())));
         fx.actions.push(UiAction::SetOverview(false));
+    }
+    // The resize grip in the bottom-right corner.
+    let grip = Rect::from_min_size(rect.max - vec2(GRIP + 2.0, GRIP + 2.0), vec2(GRIP, GRIP));
+    let gresp = ui
+        .interact(grip, ui.scope_id().with(("tile_grip", key)), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+    out.grip_started = gresp.drag_started();
+    if resp.hovered() || gresp.hovered() || gresp.dragged() {
+        let c = theme::with_opacity(theme::FAINT, opacity);
+        for d in [4.0, 8.0, 12.0] {
+            painter.line_segment(
+                [
+                    pos2(grip.max.x - d, grip.max.y),
+                    pos2(grip.max.x, grip.max.y - d),
+                ],
+                Stroke::new(1.0, c),
+            );
+        }
     }
 
     // The state and the title.
@@ -310,8 +743,11 @@ fn tile_ui(
     );
     painter.galley(pos2(inner.min.x, y), line, *theme::TEXT);
     y += 18.0;
+    if tile.size == TileSize::Small {
+        return out;
+    }
     // Its research, when recent.
-    if let Some((text, running)) = research_line(st, tile.model, key, fx.now_ms) {
+    if let Some((text, running)) = research {
         let ig = painter.layout_no_wrap(
             icon::MAGNIFYING_GLASS.to_owned(),
             egui::FontId::proportional(12.0),
@@ -330,7 +766,7 @@ fn tile_ui(
     }
 
     // The footer: time and cost.
-    let footer = footer_text(&g, row);
+    let footer = footer_text(g, row);
     let footer_h = if footer.is_empty() { 0.0 } else { 18.0 };
     if !footer.is_empty() {
         let fg = one_line(
@@ -338,27 +774,85 @@ fn tile_ui(
             footer,
             theme::num(11.0),
             theme::with_opacity(theme::FAINT, opacity),
-            inner.width(),
+            inner.width() - GRIP,
         );
         painter.galley(
-            pos2(inner.max.x - fg.size().x, inner.max.y - fg.size().y),
+            pos2(inner.max.x - GRIP - fg.size().x, inner.max.y - fg.size().y),
             fg,
             *theme::TEXT,
         );
     }
+    let mut bottom = inner.max.y - footer_h;
+    // A Large tile's preview takes the lower part.
+    if let Some(lines) = preview {
+        let h = ((bottom - y) * 0.5).max(0.0);
+        let r = Rect::from_min_max(
+            pos2(inner.min.x, bottom - h),
+            pos2(inner.max.x, bottom - 4.0),
+        );
+        if r.height() > 3.0 * ROW_H {
+            painter.rect_filled(
+                r,
+                CornerRadius::same(6),
+                theme::with_opacity(theme::BG, opacity),
+            );
+            let clip = painter.with_clip_rect(r.shrink(4.0));
+            let mut ly = r.min.y + 6.0;
+            for l in lines.lines().take(PREVIEW_LINES) {
+                if ly + 14.0 > r.max.y {
+                    break;
+                }
+                clip.text(
+                    pos2(r.min.x + 8.0, ly),
+                    egui::Align2::LEFT_TOP,
+                    l,
+                    egui::FontId::monospace(11.0),
+                    theme::with_opacity(theme::DIM, opacity),
+                );
+                ly += 14.0;
+            }
+            bottom = r.min.y - 4.0;
+        }
+    }
     // The last tool calls, as many as fit.
-    let rows_rect = Rect::from_min_max(
-        pos2(inner.min.x, y + 4.0),
-        pos2(inner.max.x, inner.max.y - footer_h),
-    );
+    let rows_rect = Rect::from_min_max(pos2(inner.min.x, y + 4.0), pos2(inner.max.x, bottom));
+    let most = if tile.size == TileSize::Large {
+        LARGE_ROWS
+    } else {
+        TILE_ROWS
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let fit = ((rows_rect.height() / ROW_H).floor().max(0.0) as usize).min(TILE_ROWS);
+    let fit = ((rows_rect.height() / ROW_H).floor().max(0.0) as usize).min(most);
     if fit > 0 {
-        let calls = hud::recent_calls(tile.model, &g, fit);
+        let calls = hud::recent_calls(tile.model, g, fit);
         if !calls.is_empty() {
             hud::tool_rows(&painter, rows_rect, ROW_H, &calls, fx);
         }
     }
+    out
+}
+
+/// A Large tile's preview of `key`'s chat: the tail of its latest command's output, else the
+/// start of the file it changed last.
+fn preview_text(model: &Model, key: &SessionKey) -> Option<String> {
+    if let Some(t) = model.terminal().iter().rev().find(|t| &t.session == key) {
+        let out = if t.stdout.trim().is_empty() {
+            &t.stderr
+        } else {
+            &t.stdout
+        };
+        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = lines[lines.len().saturating_sub(PREVIEW_LINES - 1)..].join("\n");
+        let command = t.command.lines().next().unwrap_or("");
+        return Some(format!("$ {command}\n{tail}"));
+    }
+    // Files are not kept per chat: only a model of this chat alone tells which is its.
+    if model.sessions().len() > 1 {
+        return None;
+    }
+    let f = model.focus_file()?;
+    let head: Vec<&str> = f.content.lines().take(PREVIEW_LINES).collect();
+    Some(head.join("\n")).filter(|s| !s.trim().is_empty())
 }
 
 /// The tile's footer: the running timer (or how long the turn took), the cost, and whether its
@@ -399,21 +893,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn columns_by_width_and_rows_share_the_height() {
-        assert_eq!(columns(360.0), 1);
-        assert_eq!(columns(700.0), 2);
-        assert_eq!(columns(1400.0), 3);
+    fn rows_share_the_height() {
         let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 640.0));
-        // 3 tiles: one row, as tall as a tile gets.
-        assert!((tile_h(r, 3) - MAX_TILE_H).abs() < 0.5);
-        // 9 tiles: three rows share it; 20 tiles: still three rows' height, the rest scroll.
+        // One row: as tall as a cell gets.
+        assert!((cell_h(r, 1) - MAX_TILE_H).abs() < 0.5);
+        // Three rows share it; more still three rows' height, the rest scroll.
         let three = (640.0 - 2.0 * GAP) / 3.0;
         assert!(three < MAX_TILE_H);
-        assert!((tile_h(r, 9) - three).abs() < 0.5);
-        assert!((tile_h(r, 20) - three).abs() < 0.5);
+        assert!((cell_h(r, 3) - three).abs() < 0.5);
+        assert!((cell_h(r, 7) - three).abs() < 0.5);
         // Never shorter than a tile can be.
         let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
-        assert!((tile_h(short, 5) - MIN_TILE_H).abs() < 0.5);
+        assert!((cell_h(short, 5) - MIN_TILE_H).abs() < 0.5);
+        // Cells and their gaps.
+        let c = Cell {
+            col: 1,
+            row: 1,
+            w: 2,
+            h: 2,
+        };
+        let r = cell_rect(c, pos2(10.0, 20.0), 100.0, 50.0);
+        assert_eq!(r.min, pos2(10.0 + 100.0 + GAP, 20.0 + 50.0 + GAP));
+        assert_eq!(r.size(), vec2(200.0 + GAP, 100.0 + GAP));
     }
 
     /// Many tiles drawn every frame, the model unchanged: no trail is built again.
@@ -434,5 +935,9 @@ mod tests {
         }
         assert_eq!(st.trails.len(), MAX_TRAILS);
         assert!(!st.trails.contains_key(&keys[0]));
+        for i in 0..(MAX_TRAILS + 10) {
+            st.glance(&model, &SessionKey::new(format!("g{i}")), 0, true);
+        }
+        assert_eq!(st.glances.len(), MAX_TRAILS);
     }
 }

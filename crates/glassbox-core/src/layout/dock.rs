@@ -40,8 +40,9 @@ pub const BOTTOM_FRAC: f32 = 0.3;
 pub const LARGE_BOOST: f32 = 1.6;
 /// How much more a Large docked panel's fraction is.
 pub const LARGE_DOCK: f32 = 1.4;
-/// A panel that got content shows on its own after it kept it this long.
-pub const SHOW_AFTER_MS: u64 = 1000;
+/// A panel that got content shows on its own after it kept it this long (at once: what an agent
+/// just did shows without delay; [`HIDE_AFTER_MS`] keeps it from flickering).
+pub const SHOW_AFTER_MS: u64 = 0;
 /// A panel whose content went away stays on its own this long first.
 pub const HIDE_AFTER_MS: u64 = 3000;
 
@@ -338,13 +339,12 @@ fn placed(
     }
 
     // 4. Panels with nothing to show join a neighbour (automatic slots only).
-    while let Some(k) = (0..slots.len())
-        .find(|k| slots.len() > 1 && slots[*k].panels.iter().all(|p| empty.contains(*p)))
-    {
-        if !absorb(&mut slots, k, empty) {
-            break;
-        }
-    }
+    // (A slot with no neighbour along a whole edge waits until one next to it has merged.)
+    while slots.len() > 1
+        && (0..slots.len()).any(|k| {
+            slots[k].panels.iter().all(|p| empty.contains(*p)) && absorb(&mut slots, k, empty)
+        })
+    {}
     slots.extend(docked);
 
     // 5. Panels put next to another.
@@ -673,6 +673,16 @@ mod tests {
         p.spots[index(Terminal)] = Some(Spot::Left(0.25));
         let l = compute(&i, None, &p, all);
         assert_eq!(l.slot_of(Terminal).expect("t").panels, vec![Terminal]);
+        // The feed a bar, the code docked: the empty rest share one slot, whatever their
+        // places (some have no neighbour along a whole edge until others merged).
+        let mut p = Prefs::default();
+        p.spots[index(Code)] = Some(Spot::Left(0.25));
+        p.sizes[index(Activity)] = TileSize::Small;
+        let empty = PanelSet::of(&[Viewport, Research, Terminal, Files]);
+        let l = compute(&i, None, &p, empty);
+        assert_eq!(l.slots.len(), 2, "{l:?}");
+        assert_eq!(l.bars.len(), 1);
+        assert_eq!(l.slot_of(Code).expect("code").panels, vec![Code]);
     }
 
     #[test]
@@ -683,29 +693,21 @@ mod tests {
         // First sight: as it is.
         let (e, next) = latch.update(none, 0);
         assert!(e.contains(Terminal) && !e.contains(Activity) && next.is_none());
-        // Content arrives: shown on its own only after SHOW_AFTER_MS.
+        // Content arrives: shown on its own at once (`SHOW_AFTER_MS` is zero).
+        assert_eq!(SHOW_AFTER_MS, 0);
         let (e, next) = latch.update(term, 100);
-        assert!(e.contains(Terminal));
-        assert_eq!(next, Some(100 + SHOW_AFTER_MS));
+        assert!(!e.contains(Terminal));
+        assert_eq!(next, None);
+        // A blip of content that goes again stays for HIDE_AFTER_MS, then joins again.
+        let mut blip = EmptyLatch::default();
+        blip.update(none, 0);
+        blip.update(term, 10 + SHOW_AFTER_MS);
+        assert!(!blip.update(none, 500 + SHOW_AFTER_MS).0.contains(Terminal));
         assert!(
-            latch
-                .update(term, 100 + SHOW_AFTER_MS - 1)
+            blip.update(none, 500 + SHOW_AFTER_MS + HIDE_AFTER_MS)
                 .0
                 .contains(Terminal)
         );
-        let (e, next) = latch.update(term, 100 + SHOW_AFTER_MS);
-        assert!(!e.contains(Terminal));
-        assert_eq!(next, None);
-        // A blip of content that goes again never shows.
-        let mut blip = EmptyLatch::default();
-        blip.update(none, 0);
-        blip.update(term, 10);
-        assert!(blip.update(none, 500).0.contains(Terminal));
-        assert!(
-            blip.update(term, 600).0.contains(Terminal),
-            "the wait starts over"
-        );
-        assert!(blip.update(term, 1599).0.contains(Terminal));
         // Content going away: still shown for HIDE_AFTER_MS.
         let t = 5000;
         let (e, next) = latch.update(none, t);

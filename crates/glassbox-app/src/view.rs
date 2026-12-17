@@ -9,6 +9,7 @@
 
 use egui::{CornerRadius, Rect, pos2, vec2};
 use glassbox_core::event::SessionKey;
+use glassbox_core::layout::dock::{self, PanelSet, Prefs};
 use glassbox_core::layout::{self, LayoutInput, Orientation, PanelId};
 use glassbox_core::loopwatch::ProblemIndex;
 use glassbox_core::model::Model;
@@ -164,6 +165,10 @@ pub struct ViewState {
     /// Problems and loops of the live model (recomputed only when it changes).
     pub problems: ProblemIndex,
     pub status: StatusBar,
+    /// The user's panel placements and sizes (the main view's; a pop-out keeps the defaults).
+    pub dock: Prefs,
+    /// Moving and sizing panels, empty panels joining a neighbour, and slots sliding.
+    pub docking: crate::dock_ui::Docking,
 }
 
 impl ViewState {
@@ -189,6 +194,8 @@ impl ViewState {
             glance: glance::build(&Model::new(1), None, 0),
             problems: ProblemIndex::new(),
             status: StatusBar::default(),
+            dock: Prefs::default(),
+            docking: crate::dock_ui::Docking::new(id == ViewId::MAIN),
         }
     }
 
@@ -205,6 +212,7 @@ impl ViewState {
         self.inspector.reset();
         self.focus_panel = None;
         self.session = None;
+        self.docking.reset();
     }
 
     /// Shows `session`'s chat (`None`: every chat), drawn from `model`: forgets what the view
@@ -371,6 +379,8 @@ pub fn view_ui(
         tabs,
         timeline,
         prev_orientation,
+        dock: prefs,
+        docking,
         ..
     } = view;
     let mut actions = Vec::new();
@@ -477,8 +487,30 @@ pub fn view_ui(
         research_active: !research.trail().is_empty(),
         hud_mode: cx.hud,
     };
-    let lay = layout::compute(&input, *prev_orientation);
+    // Panels with nothing to show join a neighbour (latched, see `dock_ui`). The activity and
+    // the code panel always keep their place (an empty code panel says what it waits for).
+    let mut has = PanelSet::of(&[PanelId::Activity, PanelId::Code]);
+    for (on, panels) in [
+        (input.code_active, &[PanelId::Files][..]),
+        (input.terminal_active, &[PanelId::Terminal]),
+        (input.scene_active, &[PanelId::Viewport]),
+        (input.research_active, &[PanelId::Research]),
+    ] {
+        if on {
+            panels.iter().for_each(|p| has.insert(*p));
+        }
+    }
+    let empty = docking.empty(has, &mut fx);
+    let lay = dock::compute(&input, *prev_orientation, prefs, empty);
     *prev_orientation = Some(lay.orientation);
+    docking.area = Some(central);
+    docking.motion.observe(
+        &lay,
+        central.width(),
+        central.height(),
+        fx.clock.now(),
+        fx.reduce_motion,
+    );
     tabs.observe_with_scene(shown, scene_model, now_ms);
     tabs.note_research(research.signature(), !research.trail().is_empty());
     let to_rect = |r: layout::Rect| {
@@ -491,11 +523,18 @@ pub fn view_ui(
             tabs.pick(slot, p);
             *focus_panel = None;
         }
-        let rect = to_rect(slot.rect);
+        let first = slot.panels.first().copied().unwrap_or(PanelId::Activity);
+        let (r, sliding) = docking.motion.rect(first, slot.rect, fx.clock.now());
+        if sliding {
+            fx.clock
+                .want_in(std::time::Duration::ZERO, crate::motion::Class::Arrival);
+        }
+        let rect = to_rect(r);
         if !rect.is_positive() || rect.width() < 8.0 || rect.height() < 8.0 {
             continue;
         }
         let active = tabs.active(slot, now_ms);
+        docking.header(ui, rect, active, prefs);
         let chrome = crate::chrome::slot_frame(ui, rect, slot, active, tabs, opacity);
         if let Some(p) = chrome.clicked {
             tabs.pick(slot, p);
@@ -574,11 +613,29 @@ pub fn view_ui(
             PanelId::Timeline => {}
         }
     }
+    // Panels collapsed to a header bar, with their live line.
+    for b in &lay.bars {
+        let rect = to_rect(b.rect);
+        if rect.width() < 24.0 || rect.height() < 8.0 {
+            continue;
+        }
+        let sig = match b.panel {
+            PanelId::Research => research.signature(),
+            PanelId::Viewport => scene_model.map_or(0, |m| m.scene().revision()),
+            p => crate::chrome::signature(shown, p),
+        };
+        let make = || bar_line(b.panel, shown, scene_model, research);
+        docking.bar_ui(ui, rect, b.panel, (sig, make), prefs, opacity);
+    }
     if let Some(r) = lay.timeline {
         let rect = to_rect(r);
         if rect.is_positive() {
             timeline.ui(ui, rect, live, &mut fx);
         }
+    }
+    if docking.dragging() {
+        let slots: Vec<Rect> = lay.slots.iter().map(|s| to_rect(s.rect)).collect();
+        docking.drag_ui(&ctx, central, &lay, &slots);
     }
     if let Some((r, left)) = docked
         && let Some(id) = fx.selected
@@ -602,6 +659,62 @@ pub fn view_ui(
         h_scroll,
         #[cfg(test)]
         scope: view_scope,
+    }
+}
+
+/// A collapsed panel's live line: what the feed did last, the file in the code panel, the
+/// latest command, how many files or scene objects, the latest research step.
+fn bar_line(p: PanelId, shown: &Model, scene: Option<&Model>, research: &ResearchView) -> String {
+    match p {
+        PanelId::Activity => shown.tool_calls().back().map_or_else(
+            || {
+                shown
+                    .transcript()
+                    .back()
+                    .map(|_| "Talking".to_owned())
+                    .unwrap_or_default()
+            },
+            |t| glance::verb_target(t, 0).0,
+        ),
+        PanelId::Code => shown
+            .focus_file()
+            .map(|f| {
+                f.path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&f.path)
+                    .to_owned()
+            })
+            .unwrap_or_default(),
+        PanelId::Files => match shown.files().len() {
+            0 => String::new(),
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        },
+        PanelId::Terminal => shown
+            .terminal()
+            .back()
+            .map(|t| {
+                t.description
+                    .as_deref()
+                    .unwrap_or(&t.command)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .unwrap_or_default(),
+        PanelId::Viewport => match scene.map_or(0, |m| m.scene().len()) {
+            0 => String::new(),
+            1 => "1 object".to_owned(),
+            n => format!("{n} objects"),
+        },
+        PanelId::Research => research
+            .trail()
+            .latest()
+            .map(glassbox_core::research::Step::line)
+            .unwrap_or_default(),
+        PanelId::Timeline => String::new(),
     }
 }
 

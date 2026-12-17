@@ -171,6 +171,18 @@ impl PopOuts {
         }
     }
 
+    /// Opens `key`'s window (when it has not shown yet) at `pos` (outer, points; `None`: where
+    /// the platform puts it) and `size` (inner, points), where it was last.
+    pub fn place(&mut self, key: &SessionKey, pos: Option<egui::Pos2>, size: Vec2) {
+        if let Some(p) = self.list.iter_mut().find(|p| &p.key == key) {
+            let mut b = p.builder.clone().with_inner_size(size.max(MIN_SIZE));
+            if let Some(pos) = pos {
+                b = b.with_position(pos);
+            }
+            p.builder = b;
+        }
+    }
+
     /// The size `key`'s window opens at.
     pub fn size_for(&self, key: &SessionKey) -> Vec2 {
         self.sizes
