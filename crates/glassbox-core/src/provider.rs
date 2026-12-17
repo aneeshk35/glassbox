@@ -225,7 +225,7 @@ pub fn host_of_url(url: &str) -> Option<String> {
 }
 
 /// The backend Claude Code runs on when its API host is `host` (see [`host_of_url`]): the
-/// backend's name for a host in [`KNOWN_HOSTS`] (`api.deepseek.com`: "DeepSeek"), else `None`.
+/// backend's name for a host in the known table (`api.deepseek.com`: "DeepSeek"), else `None`.
 ///
 /// `None` covers Anthropic's own API, no host, and every unknown host: a proxy or gateway in
 /// front of Anthropic's API is common (`ANTHROPIC_BASE_URL` set for logging, caching or a company
