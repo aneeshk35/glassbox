@@ -194,8 +194,8 @@ pub struct Feed {
     pub note: Option<String>,
 }
 
-/// Cache key: the feed is rebuilt only when the model, the filter, the failures-only mode or the
-/// density (merges are a Comfortable-density feature) changes.
+/// Cache key: the feed is rebuilt only when the model, the filter, the failures-only mode, the
+/// density (merges are a Comfortable-density feature) or the palette (cards keep colours) changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct RowsKey {
     last_seq: u64,
@@ -208,6 +208,8 @@ struct RowsKey {
     /// Key of the loop whose failures alone are shown.
     failures_only: Option<u64>,
     density: Density,
+    /// [`theme::epoch`]: receipts and monograms store the colours they were built with.
+    theme: u64,
 }
 
 /// The turns a feed for `filter` shows, oldest first.
@@ -2238,6 +2240,7 @@ impl ActivityView {
             replay,
             failures_only: self.failures_only,
             density: fx.density,
+            theme: theme::epoch(),
         };
         let rebuilt = key != self.key;
         // Rows that new data put in the feed (not a new filter, mode or density): what the
@@ -7388,6 +7391,30 @@ mod tests {
         v.scroll_y = 300.0;
         assert_eq!(v.next_header(true), Some(600.0));
         assert_eq!(v.next_header(false), Some(0.0));
+    }
+
+    /// A light/dark switch with no new events rebuilds the cards: receipts keep no colours of
+    /// the old palette.
+    #[test]
+    fn cards_follow_a_palette_switch() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(40_000, "long"));
+        done(&mut m, 40_100, "b", "Bash", true);
+        m.push(turn_end(291_000));
+        let head = |v: &ActivityView| {
+            v.cards
+                .iter()
+                .find_map(|c| c.receipt.as_ref())
+                .map(|r| r.segments[0].color)
+        };
+        let mut v = ActivityView::default();
+        theme::set_appearance(theme::Mode::Dark, &theme::Overrides::default());
+        draw_feed(&mut v, &m, 300_000, None, &[]);
+        assert_eq!(head(&v), Some(theme::DARK.text));
+        theme::set_appearance(theme::Mode::Light, &theme::Overrides::default());
+        draw_feed(&mut v, &m, 300_000, None, &[]);
+        assert_eq!(head(&v), Some(theme::LIGHT.text));
+        theme::set_appearance(theme::Mode::System, &theme::Overrides::default());
     }
 
     /// Draws `v` once (800 × 600) at `now_ms` with `selected`, sending `keys`; then runs the
