@@ -4966,9 +4966,67 @@ fn research_split(tool: &str, n: usize) -> (Vec<Step>, Vec<Step>) {
     (steps, rest)
 }
 
+/// The id of the research demo's failed page fetch.
+fn failed_fetch_id(h: &Harness<'static, GlassBoxApp>) -> String {
+    h.state()
+        .test_model()
+        .tool_calls()
+        .iter()
+        .find(|t| t.tool == "WebFetch" && t.ok == Some(false))
+        .map(|t| t.id.clone())
+        .expect("the research demo has a failed fetch")
+}
+
+/// Clicks the feed chip of the failed fetch ("404: show in Research").
+fn click_failed_chip(h: &mut Harness<'static, GlassBoxApp>) {
+    let chip = h
+        .query_all_by_label_contains("show in Research")
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.starts_with("404") || l.starts_with("failed"))
+        })
+        .expect("a failed fetch's chip in the feed");
+    chip.click();
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+/// The Research panel shows the failed fetch's card, whole, under its live line (so its tab
+/// is the one showing and the list scrolled to it), and the card flashes.
+fn assert_research_at_failed(h: &Harness<'static, GlassBoxApp>, what: &str) {
+    let live = h
+        .query_all_by_label_contains(" searches \u{b7} ")
+        .next()
+        .unwrap_or_else(|| panic!("{what}: the Research panel shows"))
+        .rect();
+    let card = h
+        .query_all_by_label_contains("Couldn't read blog.example.net: ")
+        .next()
+        .unwrap_or_else(|| panic!("{what}: the failed fetch's card is on screen"))
+        .rect();
+    let bottom = h.ctx.content_rect().max.y;
+    assert!(
+        card.min.x >= live.min.x - 1.0
+            && card.max.x <= live.max.x + 1.0
+            && card.min.y >= live.max.y - 1.0
+            && card.max.y <= bottom,
+        "{what}: the card {card:?} is in the panel under {live:?}"
+    );
+    assert!(
+        h.state()
+            .test_research()
+            .test_flashing()
+            .is_some_and(|l| l.contains("blog.example.net")),
+        "{what}: the card flashes"
+    );
+}
+
 /// The Research panel: live (a search running, the spinner on the live line, its tab picked on
 /// its own), then done at many window shapes; the sources view, an answer opened in full, and a
-/// feed chip jumping to the failed fetch. The HUD card shows the research line while it runs.
+/// feed chip jumping to the failed fetch, also once another chat researched since. The HUD card
+/// shows the research line while it runs.
 #[test]
 fn research_panel_renders() {
     let _gpu = gpu_lock();
@@ -5007,8 +5065,19 @@ fn research_panel_renders() {
 
     play_steps(&mut h, rest, 2);
     save(&mut h, "research_desktop_1440x900");
+    // The side strip keeps the panel behind a tab with the feed: a chip's action brings it
+    // forward on its own, at the step.
+    resize(&mut h, shape("side_strip_360x900"));
+    let failed = failed_fetch_id(&h);
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::ShowResearch(failed));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_research_at_failed(&h, "side strip");
+    save(&mut h, "research_side_strip_360x900");
     for name in [
-        "side_strip_360x900",
         "tiny_320x240",
         "4k_hidpi_3840x2160_x2",
         "tall_narrow_480x1000",
@@ -5048,19 +5117,12 @@ fn research_panel_renders() {
     }
 
     // A feed chip jumps to its step: the failed fetch.
-    let chip = h
-        .query_all_by_label_contains("show in Research")
-        .find(|n| {
-            n.accesskit_node()
-                .label()
-                .is_some_and(|l| l.starts_with("404") || l.starts_with("failed"))
-        })
-        .expect("a failed fetch's chip in the feed");
-    chip.click();
-    for _ in 0..10 {
+    click_failed_chip(&mut h);
+    assert_research_at_failed(&h, "desktop");
+    save(&mut h, "research_failed_fetch");
+    for _ in 0..6 {
         h.step();
     }
-    save(&mut h, "research_failed_fetch");
 
     // An answer opened in full (a card's, in the right column; not the feed's reply).
     let research_x = h.ctx.content_rect().center().x + 200.0;
@@ -5077,6 +5139,38 @@ fn research_panel_renders() {
         "the answer opened"
     );
     save(&mut h, "research_expanded_answer");
+
+    // Another chat searches after: the view of every chat follows it, naming it on the live
+    // line. A chip of the first chat brings that chat's trail back, at the step.
+    let t0 = h
+        .state()
+        .test_model()
+        .ts_span()
+        .map_or_else(glassbox_core::now_ms, |(_, last)| last)
+        + 1_000;
+    let call = serde_json::json!({"tool_name": "WebSearch", "tool_use_id": "other-s1",
+        "tool_input": {"query": "parser error recovery"}});
+    send_hook(&h, "other-chat", "PreToolUse", call.clone(), t0);
+    let mut end = call;
+    end["tool_response"] = serde_json::json!({"query": "parser error recovery",
+        "durationSeconds": 1.2,
+        "results": [{"tool_use_id": "x", "content": [
+            {"title": "Error recovery in parsers", "url": "https://notes.example.com/recovery"}]},
+            "Skip to a known token and carry on."]});
+    send_hook(&h, "other-chat", "PostToolUse", end, t0 + 1_200);
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(
+        h.query_all_by_label_contains("Searched \"parser error recovery\" \u{b7} in parser")
+            .next()
+            .is_some(),
+        "the Research panel follows the chat that researched last, and names it"
+    );
+    click_failed_chip(&mut h);
+    assert_research_at_failed(&h, "another chat's chip");
+    save(&mut h, "research_chip_other_chat");
     // Done, the panel asks for no frames.
     settle_idle(&mut h, "research panel");
 }

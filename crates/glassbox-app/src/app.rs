@@ -2006,6 +2006,7 @@ impl eframe::App for GlassBoxApp {
                                 .as_ref()
                                 .and_then(|_| view.ts_span().map(|(_, last)| last))
                                 .unwrap_or(now_ms),
+                            shown.running_tool.as_deref(),
                         );
                         hud::expanded_ui(ui, rect, view, shown, research.as_deref(), &look, &mut fx)
                     } else {
@@ -2356,6 +2357,11 @@ impl GlassBoxApp {
     /// Test hook: the live glance as of the last frame.
     pub(crate) fn test_glance(&self) -> &Glance {
         &self.main.glance
+    }
+
+    /// Test hook: the main view's Research panel.
+    pub(crate) fn test_research(&self) -> &crate::research_panel::ResearchView {
+        &self.main.research
     }
 
     /// Test hook: what `logic` does, as for a minimised window (no `ui` pass, no native window).

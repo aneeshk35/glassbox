@@ -1101,8 +1101,8 @@ fn capsule_row(
 }
 
 /// The expanded HUD card filling `rect` (380×260, wider when the capsule is): the capsule row,
-/// the research running now (`research`, its line, as [`crate::research_panel::research_line`]
-/// gives it), the last tool calls of the shown session (read-only), and the pending request
+/// the research running now (`research`, as [`crate::research_panel::ResearchView::hud_line`]
+/// gives it: its line, or its counts when the capsule already names the step), the last tool calls of the shown session (read-only), and the pending request
 /// (needs you), the error, the look's alert, or the turn's files and diffstat (done). Docked at
 /// a bottom corner (`look.grow_up`) the capsule row is at the bottom, where the capsule was.
 pub fn expanded_ui(
@@ -1205,8 +1205,8 @@ pub fn expanded_ui(
     out
 }
 
-/// The research running now, on a tinted line: a spinner, then what it does ("Searching
-/// "egui viewports"…").
+/// The research running now, on a tinted line: a spinner, then its line ("Searching
+/// "egui viewports"…" or "So far: 2 searches · 1 page").
 fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameCtx) {
     let r = rect.shrink2(vec2(0.0, 2.0));
     painter.rect_filled(

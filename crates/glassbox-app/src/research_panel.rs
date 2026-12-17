@@ -135,6 +135,8 @@ fn size_text(bytes: u64) -> String {
 /// "404" / "failed" (`failed` set). `None` for other calls and for calls still running.
 pub struct FeedChip {
     pub text: String,
+    /// A shorter form for tight rows ("200" for "200 · 34 KB"), when there is one.
+    pub short: Option<String>,
     pub failed: bool,
 }
 
@@ -150,7 +152,11 @@ pub fn feed_chip(t: &ToolCall) -> Option<FeedChip> {
                 let n = u32::try_from(s.links.len()).unwrap_or(u32::MAX);
                 count(n, "result", "results")
             };
-            Some(FeedChip { text, failed })
+            Some(FeedChip {
+                text,
+                short: None,
+                failed,
+            })
         }
         ToolDetail::Fetch(f) => {
             let failed = !ok || f.error.is_some() || f.code.is_some_and(|c| c >= 400);
@@ -171,10 +177,50 @@ pub fn feed_chip(t: &ToolCall) -> Option<FeedChip> {
                     parts.join(" \u{b7} ")
                 }
             };
-            Some(FeedChip { text, failed })
+            let short = (!failed && f.code.is_some() && f.bytes.is_some())
+                .then(|| f.code.map(|c| c.to_string()))
+                .flatten();
+            Some(FeedChip {
+                text,
+                short,
+                failed,
+            })
         }
         ToolDetail::Browse(_) | ToolDetail::Agent(_) => None,
     }
+}
+
+/// Longest chat name on the live line, in characters.
+const CHAT_NAME_CHARS: usize = 28;
+
+/// The name of chat `key` for the live line where several chats are shown: its title, else its
+/// folder's name, else its label. `None` while the model has a single chat.
+fn chat_name(model: &Model, key: &SessionKey) -> Option<String> {
+    if model.sessions().len() < 2 {
+        return None;
+    }
+    let s = model.sessions().get(key)?;
+    let name = s
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            s.cwd
+                .as_deref()
+                .and_then(|c| c.rsplit(['/', '\\']).find(|p| !p.is_empty()))
+        })
+        .unwrap_or(s.label.as_str());
+    let name = name.lines().next().unwrap_or_default().trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut out: String = name.chars().take(CHAT_NAME_CHARS).collect();
+    if name.chars().count() > CHAT_NAME_CHARS {
+        out.pop();
+        out.push('\u{2026}');
+    }
+    Some(out)
 }
 
 /// Whether `tool` does research (search, fetch, browse; not `Agent`).
@@ -189,9 +235,39 @@ fn step_key(s: &Step) -> u64 {
     h.finish()
 }
 
+/// Hosts whose subdomains are separate sites (`someone.github.io`), and the documentation
+/// domains (`docs.example.org`): their badge names the subdomain.
+const SHARED_HOSTS: [&str; 17] = [
+    "github.io",
+    "gitlab.io",
+    "substack.com",
+    "medium.com",
+    "wordpress.com",
+    "blogspot.com",
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+    "web.app",
+    "firebaseapp.com",
+    "herokuapp.com",
+    "readthedocs.io",
+    "notion.site",
+    "example.com",
+    "example.org",
+    "example.net",
+];
+
 /// The site name a letter badge shows: the label before the public suffix
-/// (`developer.mozilla.org` → `mozilla`, `bbc.co.uk` → `bbc`).
+/// (`developer.mozilla.org` → `mozilla`, `bbc.co.uk` → `bbc`), or before a shared host
+/// (`someone.github.io` → `someone`).
 fn site_label(domain: &str) -> &str {
+    for host in SHARED_HOSTS {
+        if let Some(sub) = domain.strip_suffix(host).and_then(|d| d.strip_suffix('.'))
+            && let Some(label) = sub.rsplit('.').find(|l| !l.is_empty())
+        {
+            return label;
+        }
+    }
     let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
     match labels.as_slice() {
         [] => "",
@@ -288,9 +364,17 @@ pub struct ResearchView {
     cache: TrailCache,
     /// The HUD card's own cache (it may show another session than the panel).
     hud: TrailCache,
-    /// Where the view shows every session: the session picked (the newest research call's) and
-    /// the model state it was picked at.
-    picked: Option<(TrailKey, SessionKey)>,
+    /// The newest research call (its session and id) as of a model state: where the view shows
+    /// every session, the trail shown is its session's.
+    picked: Option<(TrailKey, Option<(SessionKey, String)>)>,
+    /// A call whose chat the trail should show (a feed chip was clicked), resolved on the next
+    /// [`ResearchView::refresh`].
+    pin_call: Option<String>,
+    /// The chat shown instead of the newest research's, where the view shows every session: its
+    /// session and the newest research call when it was pinned (a newer one unpins it).
+    pin: Option<(SessionKey, Option<String>)>,
+    /// The chat's name, shown on the live line where the view shows every session.
+    chat: Option<String>,
     /// The session and replay cursor the trail was built for.
     built_for: Option<(SessionKey, Option<u64>)>,
     trail: Arc<ResearchTrail>,
@@ -311,7 +395,10 @@ pub struct ResearchView {
     jump: Option<String>,
     flash: Option<(u64, Instant)>,
     md: VecDeque<(MdKey, Arc<Vec<md::MdBlock>>)>,
-    heights: HashMap<u64, f32>,
+    /// Card heights by card state (not width): the width they were laid out at and the height.
+    /// Off screen, a card takes its last height even at another width (it is laid out again
+    /// once it shows), so resizing lays out only the cards in view.
+    heights: HashMap<u64, (u32, f32)>,
 }
 
 impl ResearchView {
@@ -320,15 +407,29 @@ impl ResearchView {
         *self = ResearchView::default();
     }
 
-    /// Shows the step of tool call `call_id`: the trail, scrolled to its card, which flashes.
+    /// Shows the step of tool call `call_id`: the trail of its chat (where the view shows every
+    /// session, until another chat researches or the view picks a chat), scrolled to its card,
+    /// which flashes.
     pub fn show_step(&mut self, call_id: String) {
         self.sources = false;
+        self.pin_call = Some(call_id.clone());
         self.jump = Some(call_id);
     }
 
     /// Changes whenever the trail does (steps, their states, counts).
     pub fn signature(&self) -> u64 {
         self.sig
+    }
+
+    /// Test hook: the line of the card flashing after a jump.
+    #[cfg(test)]
+    pub fn test_flashing(&self) -> Option<String> {
+        let (k, _) = self.flash?;
+        self.trail
+            .steps
+            .iter()
+            .find(|s| step_key(s) == k)
+            .map(Step::line)
     }
 
     /// The trail shown, as of the last [`ResearchView::refresh`].
@@ -338,7 +439,7 @@ impl ResearchView {
 
     /// Brings the trail up to date with `model` (the view's live model, or the replay's at
     /// cursor `replay`), for session `filter`, or, where the view shows every session, the one
-    /// that researched last. Cheap when nothing changed.
+    /// a feed chip pinned or else the one that researched last. Cheap when nothing changed.
     pub fn refresh(
         &mut self,
         model: &Model,
@@ -347,8 +448,17 @@ impl ResearchView {
         now: Instant,
     ) {
         let session = match filter {
-            Some(s) => Some(s.clone()),
-            None => self.pick(model),
+            Some(s) => {
+                self.pin = None;
+                self.pin_call = None;
+                self.chat = None;
+                Some(s.clone())
+            }
+            None => {
+                let s = self.pick(model);
+                self.chat = s.as_ref().and_then(|s| chat_name(model, s));
+                s
+            }
         };
         let Some(session) = session else {
             if self.built_for.is_some() || !self.trail.is_empty() {
@@ -374,22 +484,42 @@ impl ResearchView {
         self.built_for = Some(target);
     }
 
-    /// The session of the newest research call, re-picked when the model's tool calls change.
+    /// The session shown where the view shows every session: the one a feed chip pinned while
+    /// no newer research came, else the newest research call's.
     fn pick(&mut self, model: &Model) -> Option<SessionKey> {
+        let newest = self.newest(model);
+        let newest_id = newest.as_ref().map(|(_, id)| id.clone());
+        if let Some(id) = self.pin_call.take()
+            && let Some(t) = model.tool(&id)
+        {
+            self.pin = Some((t.session.clone(), newest_id.clone()));
+        }
+        if let Some((s, at)) = &self.pin {
+            if *at == newest_id {
+                return Some(s.clone());
+            }
+            self.pin = None;
+        }
+        newest.map(|(s, _)| s)
+    }
+
+    /// The newest research call's session and id, found again when the model's tool calls
+    /// change.
+    fn newest(&mut self, model: &Model) -> Option<(SessionKey, String)> {
         let key = trail_key(model);
-        if let Some((k, s)) = &self.picked
+        if let Some((k, n)) = &self.picked
             && *k == key
         {
-            return Some(s.clone());
+            return n.clone();
         }
-        let s = model
+        let n = model
             .tool_calls()
             .iter()
             .rev()
             .find(|t| is_research_tool(&t.tool))
-            .map(|t| t.session.clone());
-        self.picked = s.clone().map(|s| (key, s));
-        s
+            .map(|t| (t.session.clone(), t.id.clone()));
+        self.picked = Some((key, n.clone()));
+        n
     }
 
     /// Takes a rebuilt trail: steps it did not have before land (when it is the same session's),
@@ -437,15 +567,26 @@ impl ResearchView {
         self.sig = h.finish();
     }
 
-    /// The HUD card's research line for `session` at `now_ms`: the running step's
-    /// ([`research_line`]), only while research runs.
-    pub fn hud_line(&mut self, model: &Model, session: &SessionKey, now_ms: u64) -> Option<String> {
+    /// The HUD card's research line for `session` at `now_ms`, only while research runs: the
+    /// running step's line ([`research_line`]), or, when that step is the call the capsule's
+    /// headline already names (`headline_call`), what the research adds: "So far: 2 searches ·
+    /// 1 page · 3 sources".
+    pub fn hud_line(
+        &mut self,
+        model: &Model,
+        session: &SessionKey,
+        now_ms: u64,
+        headline_call: Option<&str>,
+    ) -> Option<String> {
         let t = self.hud.get(model, session);
-        if t.active_at(now_ms) {
-            research_line(&t, now_ms)
-        } else {
-            None
+        let current = t.current_at(now_ms)?;
+        if headline_call == Some(current.call_id.as_str()) {
+            let counts = rollup_text(&t.rollup);
+            if !counts.is_empty() {
+                return Some(format!("So far: {counts}"));
+            }
         }
+        research_line(&t, now_ms)
     }
 
     /// Draws the panel into `content`, its title row's free part `bar` holding the Trail /
@@ -474,7 +615,7 @@ impl ResearchView {
         if self.mode_toggle(ui, bar, scope) {
             self.sources = !self.sources;
         }
-        let strip = live_strip(ui, content, &trail, clock_ms, fx);
+        let strip = live_strip(ui, content, &trail, self.chat.as_deref(), clock_ms, fx);
         let list = Rect::from_min_max(pos2(content.min.x, content.min.y + strip), content.max);
         if list.height() < 24.0 {
             return;
@@ -780,13 +921,12 @@ impl ResearchView {
         let w = ui.available_width().max(40.0);
         let text_open = self.folds.contains(&(k, Fold::Text));
         let links_open = self.folds.contains(&(k, Fold::Links));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let wq = w.round() as u32;
         let hkey = {
             let mut h = DefaultHasher::new();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let wq = w.round() as u32;
             (
                 k,
-                wq,
                 text_open,
                 links_open,
                 step.status as u8,
@@ -799,9 +939,10 @@ impl ResearchView {
             h.finish()
         };
         let top = ui.cursor().min;
-        // Off screen with a known height: only its space.
+        // Off screen with a known height: only its space. The height may be from another width
+        // (the window is being resized); the card is laid out again once it shows.
         if env.jump != Some(k)
-            && let Some(h) = self.heights.get(&hkey).copied()
+            && let Some((_, h)) = self.heights.get(&hkey).copied()
             && !ui.is_rect_visible(Rect::from_min_size(top, vec2(w, h)))
         {
             ui.allocate_space(vec2(w, h));
@@ -889,11 +1030,12 @@ impl ResearchView {
             let blocks = self.md_blocks(&painter, k, text, iw);
             let rows: usize = blocks.iter().map(|b| b.galley.rows.len()).sum();
             let long = rows > lines;
-            let (h, fade) = if text_open || !long {
-                (md::height(&blocks), None)
+            // Folded, whole lines only: the "Show more" under them says there is more (a
+            // faded last line over the link reads as clipped).
+            let h = if text_open || !long {
+                md::height(&blocks)
             } else {
-                let (h, last) = activity::collapsed_height(&blocks, lines);
-                (h, Some(last))
+                activity::collapsed_height(&blocks, lines).0
             };
             let at = y;
             y += h + 4.0;
@@ -902,7 +1044,7 @@ impl ResearchView {
                 y += TOGGLE_H;
                 r
             });
-            (at, blocks, h, fade, toggle)
+            (at, blocks, h, toggle)
         });
         let meta = read_meta(step);
         let meta_y = (!meta.is_empty()).then(|| {
@@ -911,7 +1053,7 @@ impl ResearchView {
             r
         });
         let h = (y + CARD_PAD_Y - 4.0).max(HEAD_H + 2.0 * CARD_PAD_Y);
-        self.heights.insert(hkey, h);
+        self.heights.insert(hkey, (wq, h));
 
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         if env.jump == Some(k) {
@@ -949,6 +1091,11 @@ impl ResearchView {
         if wash > 0.0 {
             p.rect_filled(rect, radius, theme::tint(kind_c, theme::TINT_WASH * wash));
         }
+        if step.status == StepStatus::Failed {
+            p.rect_filled(rect, radius, theme::tint(theme::ERR, theme::TINT_ROW_ERR));
+        }
+        // The jump's flash: the accent, or on a failed card (already red) a neutral light, so
+        // the two tints do not mix.
         if let Some((fk, at)) = self.flash
             && fk == k
         {
@@ -956,17 +1103,19 @@ impl ResearchView {
                 - env.now.saturating_duration_since(at).as_secs_f32()
                     / motion::AFTERGLOW.as_secs_f32();
             if f > 0.0 {
-                p.rect_filled(rect, radius, theme::tint(theme::ACCENT, 0.18 * f));
+                let (c, fill) = if step.status == StepStatus::Failed {
+                    (theme::TEXT, 0.08)
+                } else {
+                    (theme::ACCENT, 0.18)
+                };
+                p.rect_filled(rect, radius, theme::tint(c, fill * f));
                 p.rect_stroke(
                     rect,
                     radius,
-                    Stroke::new(1.0, theme::tint(theme::ACCENT, f)),
+                    Stroke::new(1.0, theme::tint(c, f)),
                     egui::StrokeKind::Inside,
                 );
             }
-        }
-        if step.status == StepStatus::Failed {
-            p.rect_filled(rect, radius, theme::tint(theme::ERR, theme::TINT_ROW_ERR));
         }
         if rail {
             let c = if step.status == StepStatus::Failed {
@@ -1120,10 +1269,10 @@ impl ResearchView {
         if let Some((ey, g)) = error_g {
             p.galley(pos2(x, rect.min.y + ey), g, theme::ERR);
         }
-        if let Some((ty, blocks, th, fade, toggle)) = text_part {
+        if let Some((ty, blocks, th, toggle)) = text_part {
             let area = Rect::from_min_size(pos2(x, rect.min.y + ty), vec2(iw, th));
             let tp = p.with_clip_rect(area.intersect(p.clip_rect()));
-            activity::paint_md(&tp, area.min, iw, &blocks, fade.filter(|f| *f > 0.0));
+            activity::paint_md(&tp, area.min, iw, &blocks, None);
             for (bi, b) in blocks.iter().enumerate() {
                 for (li, (r, url)) in b.links.iter().enumerate() {
                     let r = r.translate(area.min.to_vec2() + vec2(b.text_x, b.y));
@@ -1584,26 +1733,45 @@ fn toggle_link(
     resp.clicked()
 }
 
+/// What the live line says when nothing runs: the latest step that ended, with a check (or a
+/// cross when it failed). A step whose end never came is skipped: it is not running, and saying
+/// it is would be wrong. `None` when no step ended.
+fn ended_line(trail: &ResearchTrail) -> Option<(String, bool)> {
+    trail
+        .steps
+        .iter()
+        .rev()
+        .find(|s| s.status != StepStatus::Running)
+        .map(|s| (s.line(), s.status == StepStatus::Failed))
+}
+
 /// The live line on top of the panel: a spinner and the running step ("Searching "…"…"), or the
-/// latest step, then the counts as chips (beside it when they fit, else under it). Returns its
-/// height.
+/// latest step that ended, then the chat's name (`chat`, where several are shown) and the
+/// counts as chips (beside it when they fit, else under it). Returns its height.
 fn live_strip(
     ui: &egui::Ui,
     content: Rect,
     trail: &ResearchTrail,
+    chat: Option<&str>,
     clock_ms: u64,
     fx: &mut FrameCtx,
 ) -> f32 {
     let p = ui.painter_at(content);
     let inner = content.shrink2(vec2(theme::PAD + 2.0, 0.0));
     let current = trail.current_at(clock_ms);
-    let line = current
-        .or_else(|| trail.latest())
-        .map(Step::line)
-        .unwrap_or_default();
+    let ended = ended_line(trail);
+    let line = match (current, &ended) {
+        (Some(s), _) => s.line(),
+        (None, Some((l, _))) => l.clone(),
+        (None, None) => "No step has finished".to_owned(),
+    };
+    let failed = current.is_none() && ended.as_ref().is_some_and(|(_, f)| *f);
     let r = &trail.rollup;
     let pages = r.reads + r.visits;
     let mut chips: Vec<(String, Color32)> = Vec::new();
+    if let Some(name) = chat {
+        chips.push((name.to_owned(), theme::DIM));
+    }
     if r.searches > 0 {
         chips.push((count(r.searches, "search", "searches"), theme::INFO));
     }
@@ -1649,6 +1817,10 @@ fn live_strip(
     );
     resp.widget_info(|| {
         let mut s = line.clone();
+        if let Some(name) = chat {
+            s.push_str(" \u{b7} in ");
+            s.push_str(name);
+        }
         let counts = rollup_text(r);
         if !counts.is_empty() {
             s.push_str(" \u{b7} ");
@@ -1664,7 +1836,9 @@ fn live_strip(
         if !fx.reduce_motion {
             fx.clock.want_in(Duration::ZERO, Class::Indicator);
         }
-    } else {
+    } else if failed {
+        activity::paint_cross(&p, pos2(x + 6.0, cy), theme::ERR);
+    } else if ended.is_some() {
         theme::state_glyph(
             &p,
             pos2(x + 6.0, cy),
@@ -1879,12 +2053,18 @@ mod tests {
         f.fetch("f2", "https://b.example.com/gone", 404);
         let chip =
             |m: &Model, id: &str| feed_chip(m.tool(id).expect("call")).map(|c| (c.text, c.failed));
+        let short =
+            |m: &Model, id: &str| feed_chip(m.tool(id).expect("call")).and_then(|c| c.short);
         assert_eq!(chip(&f.m, "s1"), Some(("2 results".to_owned(), false)));
         assert_eq!(
             chip(&f.m, "f1"),
             Some(("200 \u{b7} 34 KB".to_owned(), false))
         );
         assert_eq!(chip(&f.m, "f2"), Some(("404".to_owned(), true)));
+        // Tight rows: a read keeps its status code; a count and a failure have no shorter form.
+        assert_eq!(short(&f.m, "f1").as_deref(), Some("200"));
+        assert_eq!(short(&f.m, "s1"), None);
+        assert_eq!(short(&f.m, "f2"), None);
         // Still running: no chip yet.
         f.search(S, "s2", "more", &[], false);
         assert!(chip(&f.m, "s2").is_none());
@@ -1898,6 +2078,12 @@ mod tests {
         assert_eq!(site_label("localhost"), "localhost");
         assert_eq!(badge_of("developer.mozilla.org").0, 'M');
         assert_eq!(badge_of("mozilla.org"), badge_of("developer.mozilla.org"));
+        // Shared hosts: each site under them is its own.
+        assert_eq!(site_label("someone.github.io"), "someone");
+        assert_eq!(site_label("docs.example.org"), "docs");
+        assert_eq!(site_label("blog.example.net"), "blog");
+        assert_eq!(site_label("github.io"), "github");
+        assert_eq!(site_label("github.com"), "github");
         assert_eq!(url_path("https://docs.rs/egui/latest/"), "/egui/latest/");
         assert_eq!(url_path("https://docs.rs/"), "");
         assert_eq!(url_path("docs.rs"), "");
@@ -1934,6 +2120,170 @@ mod tests {
         // A chat without research: the empty trail.
         v.refresh(&f.m, Some(&SessionKey::new("quiet")), None, now);
         assert!(v.trail().is_empty());
+    }
+
+    #[test]
+    fn a_chip_shows_its_own_chat_in_the_every_chat_view() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "first", &["https://a.example.com/x"], true);
+        f.fetch("f1", "https://a.example.com/x", 404);
+        f.search("other", "o1", "something else", &[], true);
+        let mut v = ResearchView::default();
+        let now = Instant::now();
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new("other")));
+        // A chip of the first chat: its trail, at the step.
+        v.show_step("f1".to_owned());
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
+        assert!(v.trail().step_of("f1").is_some());
+        assert_eq!(v.jump.as_deref(), Some("f1"));
+        // It stays while nothing newer comes, even as the other chat's call ends.
+        f.search("other", "o2", "more", &[], false);
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(
+            v.trail().session.as_ref(),
+            Some(&SessionKey::new("other")),
+            "newer research elsewhere unpins"
+        );
+        // Pinned again, then the view picks a chat: the pin is gone for good.
+        v.show_step("f1".to_owned());
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new(S)));
+        v.refresh(&f.m, Some(&SessionKey::new("other")), None, now);
+        v.refresh(&f.m, None, None, now);
+        assert_eq!(v.trail().session.as_ref(), Some(&SessionKey::new("other")));
+        // Several chats: the live line names the one shown.
+        assert_eq!(v.chat.as_deref(), Some("w"));
+    }
+
+    #[test]
+    fn live_line_says_how_the_last_step_ended() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "first", &["https://a.example.com/x"], true);
+        f.fetch("f1", "https://a.example.com/x", 404);
+        let t = glassbox_core::research::trail(&f.m, &SessionKey::new(S));
+        assert_eq!(
+            ended_line(&t),
+            Some(("Couldn't read a.example.com".to_owned(), true))
+        );
+        // A step whose end never came is passed over.
+        f.search(S, "s2", "lost", &[], false);
+        let t = glassbox_core::research::trail(&f.m, &SessionKey::new(S));
+        assert_eq!(
+            ended_line(&t).map(|(l, _)| l),
+            Some("Couldn't read a.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn hud_line_adds_counts_when_the_capsule_names_the_step() {
+        let mut f = Feed::new();
+        f.search(S, "s1", "first", &["https://a.example.com/x"], true);
+        f.search(S, "s2", "second", &[], false);
+        let mut v = ResearchView::default();
+        let s = SessionKey::new(S);
+        let now = f.ts + 100;
+        assert_eq!(
+            v.hud_line(&f.m, &s, now, Some("s2")).as_deref(),
+            Some("So far: 2 searches \u{b7} 1 source")
+        );
+        assert_eq!(
+            v.hud_line(&f.m, &s, now, Some("agent")).as_deref(),
+            Some("Searching \"second\"\u{2026}")
+        );
+        assert_eq!(
+            v.hud_line(&f.m, &s, now + glassbox_core::model::SPIN_LIMIT_MS, None),
+            None
+        );
+    }
+
+    /// Draws `v` once into a `w`×400 window at `now`.
+    fn draw(v: &mut ResearchView, ctx: &egui::Context, w: f32, now: Instant, clock_ms: u64) {
+        let mut clock = motion::AnimClock::new(now, clock_ms);
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 400.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut fx = FrameCtx {
+                now_ms: clock_ms,
+                time_s: 0.0,
+                clock: &mut clock,
+                reduce_motion: true,
+                last_event_at: None,
+                density: crate::settings::Density::Comfortable,
+                opacity: 1.0,
+                selected: None,
+                actions: &mut actions,
+            };
+            let rect = ui.max_rect();
+            v.ui(ui, rect, Rect::NOTHING, clock_ms, &mut fx);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_jump_scrolls_to_its_card_and_flashes_it() {
+        let mut f = Feed::new();
+        for i in 0..30 {
+            f.search(
+                S,
+                &format!("s{i}"),
+                &format!("query {i}"),
+                &["https://a.example.com/x"],
+                true,
+            );
+        }
+        let mut v = ResearchView::default();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let now = Instant::now();
+        v.refresh(&f.m, None, None, now);
+        for _ in 0..3 {
+            draw(&mut v, &ctx, 600.0, now, f.ts);
+        }
+        let first = step_key(&v.trail().steps[0]);
+        v.show_step("s0".to_owned());
+        v.refresh(&f.m, None, None, now);
+        for _ in 0..3 {
+            draw(&mut v, &ctx, 600.0, now, f.ts);
+        }
+        assert!(v.jump.is_none(), "the jump was made");
+        assert_eq!(v.flash.map(|(k, _)| k), Some(first), "its card flashes");
+        assert!(!v.at_bottom, "scrolled up to the first card");
+    }
+
+    #[test]
+    fn resizing_lays_out_only_the_cards_in_view() {
+        let mut f = Feed::new();
+        for i in 0..60 {
+            f.search(
+                S,
+                &format!("s{i}"),
+                &format!("query {i}"),
+                &["https://a.example.com/x"],
+                true,
+            );
+        }
+        let mut v = ResearchView::default();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let now = Instant::now();
+        v.refresh(&f.m, None, None, now);
+        for _ in 0..3 {
+            draw(&mut v, &ctx, 600.0, now, f.ts);
+        }
+        let before: HashSet<u32> = v.md.iter().map(|(k, _)| k.width8).collect();
+        // Another width: only the cards on screen lay their text out again.
+        draw(&mut v, &ctx, 500.0, now, f.ts);
+        let at_500 =
+            v.md.iter()
+                .filter(|(k, _)| !before.contains(&k.width8))
+                .count();
+        assert!(at_500 > 0, "the cards in view are laid out");
+        assert!(at_500 < 20, "off-screen cards keep their heights: {at_500}");
     }
 
     #[test]

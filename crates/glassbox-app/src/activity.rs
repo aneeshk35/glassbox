@@ -64,6 +64,8 @@ const DUR_W: f32 = 50.0;
 const BAR_W: f32 = 48.0;
 /// Width of the compact relative-time column.
 const TIME_W: f32 = 50.0;
+/// Narrowest summary kept beside a research chip (about a dozen characters).
+const CHIP_SUMMARY_MIN_W: f32 = 80.0;
 /// Banner height, and its one-line form in short panels.
 const BANNER_H: f32 = 36.0;
 const BANNER_LINE_H: f32 = 22.0;
@@ -5250,21 +5252,51 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     }
 
     // A web search's result count or a page's status and size, which opens the Research panel
-    // at its step; only where the name and summary keep their room.
+    // at its step; only where the name and a readable summary keep their room. Short of room
+    // the chip drops its size ("200"), then gives way; a failure's chip stays and the summary
+    // goes instead (a cut-down "d…tion" says nothing).
     let mut keep_name = false;
+    let mut drop_summary = false;
     if let Some(chip) = crate::research_panel::feed_chip(t) {
         let font = FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into()));
-        let w = p
-            .layout_no_wrap(chip.text.clone(), font, theme::TEXT)
-            .size()
-            .x
-            + 12.0;
-        let left_edge = row.min.x + env.indent + 4.0 + if env.compact { 20.0 } else { 28.0 };
+        let width_of = |text: &str| {
+            p.layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT)
+                .size()
+                .x
+                + 12.0
+        };
+        let time_w = if env.compact && cols.time {
+            TIME_W + 4.0
+        } else {
+            0.0
+        };
+        let left_edge =
+            row.min.x + env.indent + 4.0 + time_w + if env.compact { 20.0 } else { 28.0 };
         let name_w = p
             .layout_no_wrap(look.name.clone(), theme::label(), theme::TEXT)
             .size()
             .x;
-        if right - w - 6.0 > left_edge + name_w + 40.0 {
+        let summary_w = if t.summary.trim().is_empty() {
+            0.0
+        } else {
+            8.0 + CHIP_SUMMARY_MIN_W
+        };
+        let fits = |w: f32, summary: f32| right - w - 6.0 > left_edge + name_w + summary;
+        let full_w = width_of(&chip.text);
+        let short_w = chip.short.as_deref().map(width_of);
+        let shown = if fits(full_w, summary_w) {
+            Some((chip.text.clone(), full_w))
+        } else if let (Some(text), Some(w)) = (&chip.short, short_w)
+            && fits(w, summary_w)
+        {
+            Some((text.clone(), w))
+        } else if chip.failed && fits(full_w, 8.0) {
+            drop_summary = true;
+            Some((chip.text.clone(), full_w))
+        } else {
+            None
+        };
+        if let Some((text, w)) = shown {
             let r = Rect::from_min_size(
                 pos2(right - w, cy - theme::CHIP_H / 2.0),
                 vec2(w, theme::CHIP_H),
@@ -5281,23 +5313,22 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                     format!("{}: show in Research", chip.text),
                 )
             });
+            let tip = if text == chip.text {
+                "Show in Research".to_owned()
+            } else {
+                format!("{}: show in Research", chip.text)
+            };
             let fg = if chip.failed { theme::ERR } else { theme::INFO };
             let strength = if chip_resp.hovered() {
                 0.26
             } else {
                 theme::TINT_CHIP
             };
-            theme::chip(
-                &p,
-                r.left_center(),
-                &chip.text,
-                fg,
-                theme::tint(fg, strength),
-            );
+            theme::chip(&p, r.left_center(), &text, fg, theme::tint(fg, strength));
             if chip_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            out.research = chip_resp.on_hover_text("Show in Research").clicked();
+            out.research = chip_resp.on_hover_text(tip).clicked();
             right = r.min.x - 8.0;
             // The chip took the summary's room, not the name's.
             keep_name = true;
@@ -5388,7 +5419,9 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 }
             });
             let avail = text_right - sx - 8.0 - if diff.is_some() { diff_w + 8.0 } else { 0.0 };
-            if !summary.is_empty() && avail > 24.0 {
+            // Beside a research chip, a summary shows only where it stays readable.
+            let summary_min = if keep_name { CHIP_SUMMARY_MIN_W } else { 24.0 };
+            if !summary.is_empty() && !drop_summary && avail > summary_min {
                 let font = theme::small();
                 let text = fit_summary(&p, &t.tool, &summary, &font, avail);
                 let g = one_line(&p, text, font, theme::DIM, avail);
