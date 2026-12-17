@@ -1672,6 +1672,8 @@ impl Model {
                 let summary = self
                     .apply_plan_tool(ev, id, tool, input)
                     .unwrap_or_else(|| summary.clone());
+                let cwd = self.sessions.get(&ev.session).and_then(|s| s.cwd.as_deref());
+                let target_key = file_tool_target(tool, input, cwd);
                 let key = (ev.session.clone(), id.clone());
                 // The end arrived first (pre and post hooks run in separate processes): complete
                 // that entry rather than adding a second, forever-running one.
@@ -1702,7 +1704,7 @@ impl Model {
                     t.kind = ToolKind::of(tool);
                     t.summary = summary;
                     t.input = truncate_value(input, MAX_TOOL_INPUT_BYTES);
-                    t.target_key = file_tool_target(tool, input);
+                    t.target_key = target_key;
                     t.started_ms = t.started_ms.min(ev.ts_ms);
                     if t.agent.is_none() {
                         t.agent.clone_from(&ev.agent);
@@ -1738,7 +1740,7 @@ impl Model {
                     output_preview: String::new(),
                     duration_ms: None,
                     diffstat: None,
-                    target_key: file_tool_target(tool, input),
+                    target_key,
                     new_file: false,
                     detail: None,
                 });
@@ -3064,9 +3066,15 @@ struct ToolEndArgs<'a> {
 
 /// [`file_key`] of the file a file tool call (`Edit`, `MultiEdit`, `Write`) targets, from its
 /// full `file_path` input (at most [`MAX_TARGET_PATH_BYTES`]).
-fn file_tool_target(tool: &str, input: &Value) -> Option<String> {
+fn file_tool_target(tool: &str, input: &Value, cwd: Option<&str>) -> Option<String> {
     if !ToolKind::of(tool).changes_files() {
         return None;
+    }
+    if tool == crate::apply_patch::TOOL {
+        // Its first file shown (resolved as the normaliser resolves it).
+        let path = crate::apply_patch::first_path(input)?;
+        let path = crate::apply_patch::resolve(cwd, &path);
+        return (!path.is_empty() && path.len() <= MAX_TARGET_PATH_BYTES).then(|| file_key(&path));
     }
     let path = input.get("file_path").and_then(Value::as_str)?;
     (!path.is_empty() && path.len() <= MAX_TARGET_PATH_BYTES).then(|| file_key(path))

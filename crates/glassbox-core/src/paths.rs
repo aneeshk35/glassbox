@@ -265,6 +265,40 @@ pub fn claude_code_user_mcp_file() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".claude.json"))
 }
 
+/// Environment variable naming Codex's home directory (as Codex itself reads it).
+pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
+
+/// Environment variable that overrides the `~/.agents` directory where agent skills live (tests).
+pub const ENV_AGENTS_DIR: &str = "GLASSBOX_AGENTS_DIR";
+
+/// Codex's home directory: `$CODEX_HOME` or `~/.codex` (shared by the Codex CLI and desktop app).
+pub fn codex_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(ENV_CODEX_HOME).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home_dir().map(|h| h.join(".codex"))
+}
+
+/// Codex's user hooks file, `$CODEX_HOME/hooks.json`.
+pub fn codex_hooks_file() -> Option<PathBuf> {
+    codex_home().map(|d| d.join("hooks.json"))
+}
+
+/// Codex's user config, `$CODEX_HOME/config.toml` (GlassBox only reads it).
+pub fn codex_config_file() -> Option<PathBuf> {
+    codex_home().map(|d| d.join("config.toml"))
+}
+
+/// Where `glassbox install --codex` writes the `glassbox` skill (`$glassbox on`):
+/// `~/.agents/skills/glassbox/SKILL.md` (`$GLASSBOX_AGENTS_DIR` replaces `~/.agents`).
+pub fn agents_skill_file() -> Option<PathBuf> {
+    let dir = match std::env::var_os(ENV_AGENTS_DIR).filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => home_dir()?.join(".agents"),
+    };
+    Some(dir.join("skills").join("glassbox").join("SKILL.md"))
+}
+
 /// Directory of the running executable (installed binaries are siblings of each other).
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()

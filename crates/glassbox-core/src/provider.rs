@@ -229,6 +229,29 @@ pub const TOOL_KINDS: &[(&str, ToolKind)] = &[
     ("Agent", ToolKind::Agent),
     ("TodoWrite", ToolKind::Plan),
     ("ExitPlanMode", ToolKind::Plan),
+    // Codex (its hooks name shell commands `Bash`, see above).
+    ("exec_command", ToolKind::Shell),
+    ("shell", ToolKind::Shell),
+    ("shell_command", ToolKind::Shell),
+    ("local_shell_call", ToolKind::Shell),
+    ("write_stdin", ToolKind::Shell),
+    ("apply_patch", ToolKind::Edit),
+    ("web_search", ToolKind::Search),
+    // The page reads of Codex's hosted web search (`web_search_call` actions).
+    ("open_page", ToolKind::Fetch),
+    ("find_in_page", ToolKind::Fetch),
+    ("view_image", ToolKind::Read),
+    ("update_plan", ToolKind::Plan),
+    ("spawn_agent", ToolKind::Agent),
+    ("send_input", ToolKind::Agent),
+    ("resume_agent", ToolKind::Agent),
+    ("wait", ToolKind::Agent),
+    ("close_agent", ToolKind::Agent),
+    ("send_message", ToolKind::Agent),
+    ("followup_task", ToolKind::Agent),
+    ("interrupt_agent", ToolKind::Agent),
+    ("list_agents", ToolKind::Agent),
+    ("tool_search", ToolKind::Other),
 ];
 
 impl ToolKind {
@@ -292,6 +315,31 @@ mod tests {
             // Names are exact: other agents' spellings get their own rows.
             ("bash", ToolKind::Other),
             ("mcp_", ToolKind::Other),
+        ];
+        for (name, kind) in cases {
+            assert_eq!(ToolKind::of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn codex_tool_names_map_to_their_kinds() {
+        let cases = [
+            ("exec_command", ToolKind::Shell),
+            ("shell", ToolKind::Shell),
+            ("shell_command", ToolKind::Shell),
+            ("local_shell_call", ToolKind::Shell),
+            ("write_stdin", ToolKind::Shell),
+            ("apply_patch", ToolKind::Edit),
+            ("web_search", ToolKind::Search),
+            ("open_page", ToolKind::Fetch),
+            ("find_in_page", ToolKind::Fetch),
+            ("view_image", ToolKind::Read),
+            ("update_plan", ToolKind::Plan),
+            ("spawn_agent", ToolKind::Agent),
+            ("wait", ToolKind::Agent),
+            ("close_agent", ToolKind::Agent),
+            ("tool_search", ToolKind::Other),
+            ("mcp__github__create_issue", ToolKind::Mcp),
         ];
         for (name, kind) in cases {
             assert_eq!(ToolKind::of(name), kind, "{name}");
