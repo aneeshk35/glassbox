@@ -69,11 +69,17 @@ pub const DSH_EVENTS: [(&str, bool); 7] = [
     ("SubagentStop", false),
 ];
 
-/// Per-hook timeout in the dsh hooks file, in seconds (the hook gives up on the app long before).
-const DSH_TIMEOUT_SECS: u64 = 5;
+/// Per-hook timeout in the dsh hooks file, in seconds. Every event but `/glassbox on` returns in
+/// milliseconds; `/glassbox on` with the app closed starts it and may wait twice
+/// [`glassbox_core::launch::APP_START_TIMEOUT`] (for it to listen, then for it to take the
+/// event). The timeout must outlast that: a hook the bridge kills is a non-blocking failure, so
+/// the prompt would go to the model instead of being dropped.
+const DSH_TIMEOUT_SECS: u64 = 10;
 
-/// Codewhale's per-hook timeout, in seconds.
-const CODEWHALE_TIMEOUT_SECS: i64 = 5;
+/// Codewhale's per-hook timeout, in seconds (as [`DSH_TIMEOUT_SECS`]: a timed-out
+/// `message_submit` hook lets the prompt through). A `[hooks] default_timeout_secs` the user set
+/// replaces it.
+const CODEWHALE_TIMEOUT_SECS: i64 = 10;
 
 /// Prefix of the `name` of GlassBox's Codewhale hooks.
 const CODEWHALE_NAME_PREFIX: &str = "glassbox:";
@@ -395,12 +401,13 @@ fn is_glassbox_codewhale_hook(t: &Table) -> bool {
         .is_some_and(|c| is_glassbox_command(c, "codewhale"))
 }
 
-/// The `[hooks]` table of a Codewhale config, created when absent; an error when the key holds
-/// something else (GlassBox never overwrites a value of an unexpected type).
+/// The `[hooks]` table of a Codewhale config, created (implicit: no header, nothing but the
+/// entries) when absent; an error when the key holds something else (GlassBox never overwrites a
+/// value of an unexpected type).
 fn hooks_table(doc: &mut DocumentMut) -> Result<&mut Table> {
     if doc.get("hooks").is_none() {
         let mut t = Table::new();
-        t["enabled"] = value(true);
+        t.set_implicit(true);
         doc["hooks"] = Item::Table(t);
     }
     match doc.get_mut("hooks").and_then(Item::as_table_mut) {
@@ -410,18 +417,13 @@ fn hooks_table(doc: &mut DocumentMut) -> Result<&mut Table> {
 }
 
 /// Adds GlassBox's hooks running `hook` to the Codewhale config `text` (replacing GlassBox's
-/// earlier ones). Returns the new text, and false when Codewhale's hooks are switched off
-/// (`[hooks] enabled = false`, left as the user set it).
-pub fn add_codewhale_hooks(text: &str, hook: &str) -> Result<(String, bool)> {
+/// earlier ones). Returns the new text and Codewhale's global hook switch (`[hooks] enabled`)
+/// as the user set it, `None` when unset: GlassBox never changes it, since it turns the user's
+/// other hooks on or off too.
+pub fn add_codewhale_hooks(text: &str, hook: &str) -> Result<(String, Option<bool>)> {
     let mut doc: DocumentMut = text.parse().context("not valid TOML")?;
     let table = hooks_table(&mut doc)?;
-    if table.get("enabled").is_none() {
-        table["enabled"] = value(true);
-    }
-    let enabled = table
-        .get("enabled")
-        .and_then(Item::as_bool)
-        .unwrap_or(false);
+    let enabled = table.get("enabled").and_then(Item::as_bool);
     if table.get("hooks").is_none() {
         table["hooks"] = Item::ArrayOfTables(ArrayOfTables::new());
     }
@@ -448,7 +450,8 @@ pub fn add_codewhale_hooks(text: &str, hook: &str) -> Result<(String, bool)> {
 }
 
 /// Removes GlassBox's hooks from the Codewhale config `text` (and the list, when that empties
-/// it). Returns the new text and how many were removed.
+/// it, and the `hooks` table, when GlassBox created it and it is left empty). Returns the new
+/// text and how many were removed.
 pub fn remove_codewhale_hooks(text: &str) -> Result<(String, usize)> {
     let mut doc: DocumentMut = text.parse().context("not valid TOML")?;
     let Some(table) = doc.get_mut("hooks").and_then(Item::as_table_mut) else {
@@ -468,6 +471,9 @@ pub fn remove_codewhale_hooks(text: &str) -> Result<(String, usize)> {
     }
     if list.is_empty() {
         table.remove("hooks");
+        if table.is_empty() && table.is_implicit() {
+            doc.remove("hooks");
+        }
     }
     Ok((doc.to_string(), removed))
 }
@@ -532,7 +538,7 @@ fn edit_text_file(
 
 /// Adds GlassBox's hooks running `hook` to the Codewhale config at `path`.
 pub fn install_codewhale(path: &Path, hook: &str, dry_run: bool) -> Result<bool> {
-    let mut enabled = true;
+    let mut enabled = None;
     let outcome = edit_text_file(path, dry_run, |text| {
         let (new, on) = add_codewhale_hooks(text, hook)
             .with_context(|| format!("{} could not be edited", path.display()))?;
@@ -540,11 +546,16 @@ pub fn install_codewhale(path: &Path, hook: &str, dry_run: bool) -> Result<bool>
         Ok(Some(new))
     })?;
     let changed = report_edit("Codewhale hooks", path, &outcome);
-    if !enabled {
-        println!(
+    match enabled {
+        Some(true) => {}
+        Some(false) => println!(
             "  ! Codewhale's hooks are switched off ([hooks] enabled = false in {}); GlassBox's run once you turn them on",
             path.display()
-        );
+        ),
+        None => println!(
+            "  ! Codewhale's global hook switch is not set in {}; if `/hooks` in Codewhale shows hooks off, set enabled = true under [hooks] (it turns on all your hooks)",
+            path.display()
+        ),
     }
     Ok(changed)
 }
@@ -707,6 +718,23 @@ mod tests {
     }
 
     #[test]
+    fn hook_timeouts_outlast_starting_the_app() {
+        // `/glassbox on` with the app closed: wait for it to listen, then for it to take the
+        // event, plus a second for the hook process itself.
+        let worst = 2 * glassbox_core::launch::APP_START_TIMEOUT.as_secs() + 1;
+        assert!(DSH_TIMEOUT_SECS > worst);
+        assert!(u64::try_from(CODEWHALE_TIMEOUT_SECS).unwrap() > worst);
+        assert!(
+            dsh_patch(Path::new("/h"))
+                .contains(&format!("defaultTimeoutMs: {}", DSH_TIMEOUT_SECS * 1000))
+        );
+        assert_eq!(
+            dsh_hooks(HOOK)["hooks"]["Stop"][0]["hooks"][0]["timeout"],
+            DSH_TIMEOUT_SECS
+        );
+    }
+
+    #[test]
     fn dsh_hooks_cover_the_bridges_events_in_shell_form() {
         let v = dsh_hooks(HOOK);
         let hooks = v["hooks"].as_object().expect("hooks");
@@ -806,7 +834,7 @@ command = "echo started"
     #[test]
     fn codewhale_hooks_round_trip_keeping_the_users_config() {
         let (added, enabled) = add_codewhale_hooks(USER_CONFIG, HOOK).unwrap();
-        assert!(enabled);
+        assert_eq!(enabled, Some(true));
         assert!(
             added.starts_with(USER_CONFIG),
             "the user's text is untouched:\n{added}"
@@ -844,24 +872,42 @@ command = "echo started"
 
     #[test]
     fn codewhale_hooks_in_a_new_or_switched_off_config() {
+        // The global switch is never written: it turns the user's other hooks on too.
         let (fresh, enabled) = add_codewhale_hooks("", HOOK).unwrap();
-        assert!(enabled);
+        assert_eq!(enabled, None);
         let doc: DocumentMut = fresh.parse().unwrap();
-        assert_eq!(doc["hooks"]["enabled"].as_bool(), Some(true));
-        assert_eq!(codewhale_hook_count(&fresh), CODEWHALE_EVENTS.len());
-        // Everything GlassBox added goes, but the switch it turned on stays (harmless).
-        let (left, _) = remove_codewhale_hooks(&fresh).unwrap();
-        assert_eq!(codewhale_hook_count(&left), 0);
+        assert!(doc["hooks"].get("enabled").is_none(), "{fresh}");
         assert!(
-            left.parse::<DocumentMut>().unwrap()["hooks"]
-                .get("hooks")
+            !fresh.contains("[hooks]\n"),
+            "no header of its own:\n{fresh}"
+        );
+        assert_eq!(codewhale_hook_count(&fresh), CODEWHALE_EVENTS.len());
+        // Everything GlassBox added goes, the table it made too.
+        assert_eq!(
+            remove_codewhale_hooks(&fresh).unwrap(),
+            (String::new(), CODEWHALE_EVENTS.len())
+        );
+
+        // The user's hooks with the switch unset: it stays unset, before and after.
+        let unset = "[[hooks.hooks]]\nevent = \"turn_end\"\ncommand = \"echo done\"\n";
+        let (added, enabled) = add_codewhale_hooks(unset, HOOK).unwrap();
+        assert_eq!(enabled, None);
+        assert!(
+            added.parse::<DocumentMut>().unwrap()["hooks"]
+                .get("enabled")
                 .is_none()
         );
+        assert_eq!(remove_codewhale_hooks(&added).unwrap().0, unset);
+        // A `[hooks]` table the user wrote stays, even when emptied.
+        let header = "[hooks]\ndefault_timeout_secs = 20\n";
+        let (added, _) = add_codewhale_hooks(header, HOOK).unwrap();
+        assert_eq!(remove_codewhale_hooks(&added).unwrap().0, header);
 
         let off = "[hooks]\nenabled = false\n";
         let (added, enabled) = add_codewhale_hooks(off, HOOK).unwrap();
-        assert!(!enabled);
+        assert_eq!(enabled, Some(false));
         assert!(added.starts_with(off), "the user's switch stays off");
+        assert_eq!(remove_codewhale_hooks(&added).unwrap().0, off);
         // A value of an unexpected type is refused, not overwritten.
         assert!(add_codewhale_hooks("hooks = 3\n", HOOK).is_err());
         assert!(add_codewhale_hooks("[hooks]\nhooks = 1\n", HOOK).is_err());

@@ -10,11 +10,14 @@
 //!
 //! * **Subagents run as sessions of their own.** The bridge reports `SubagentStart` /
 //!   `SubagentStop` with the child's session id (Claude Code reports the parent's, plus an
-//!   `agent_id`), and the child's tool hooks carry the child's id. The child is mapped to the
-//!   parent chat: the dsh session most recently active in the same folder (else the most recently
-//!   active one). Its events are then the parent's, with `agent_id` = the child's id, so they show
-//!   as a subagent of the chat; the child's own `Stop`, `SessionStart` and prompts are dropped
-//!   (they would end or restart the parent's turn).
+//!   `agent_id`), and the child's tool hooks carry the child's id, with no link to the parent.
+//!   The child is mapped to the parent chat only when that is certain: the one open dsh chat in
+//!   the child's folder, else the one open dsh chat at all. Its events are then the parent's,
+//!   with `agent_id` = the child's id, so they show as a subagent of the chat; the child's own
+//!   `Stop`, `SessionStart` and prompts are dropped (they would end or restart the parent's
+//!   turn). With two candidates the child stays a chat of its own: guessing could show one
+//!   chat's subagent under another, past the per-chat opt-in (a chat not turned on is tracked
+//!   here too, and its child would be shown under the chat that is).
 //! * **There is no `SessionEnd`.** A chat with no event for [`HARNESS_IDLE_CLOSE_MS`] is closed
 //!   with a synthetic `SessionEnd` (reason `idle`). Nothing polls for it: the ingest thread waits
 //!   for the earliest deadline ([`HarnessSessions::next_deadline`]) only while a dsh chat is
@@ -201,19 +204,24 @@ impl HarnessSessions {
         out
     }
 
-    /// The parent chat of a new child session: the open chat most recently active in the
-    /// child's folder, else the most recently active one.
+    /// The parent chat of a new child session: the one open chat in the child's folder, else
+    /// (none there) the one open chat. `None` when there are two or more: nothing tells which.
     fn pick_parent(&self, child: &str, cwd: Option<&str>) -> Option<String> {
-        let latest = |same_cwd: bool| {
-            self.open
-                .iter()
-                .filter(|(s, o)| {
-                    s.as_str() != child && (!same_cwd || (cwd.is_some() && o.cwd.as_deref() == cwd))
-                })
-                .max_by_key(|(_, o)| o.last_ms)
-                .map(|(s, _)| s.clone())
+        let only = |same_cwd: bool| {
+            let mut found = self.open.iter().filter(|(s, o)| {
+                s.as_str() != child && (!same_cwd || (cwd.is_some() && o.cwd.as_deref() == cwd))
+            });
+            match (found.next(), found.next()) {
+                (Some((s, _)), None) => Ok(Some(s.clone())),
+                (None, _) => Ok(None),
+                _ => Err(()),
+            }
         };
-        latest(true).or_else(|| latest(false))
+        match only(true) {
+            Ok(Some(parent)) => Some(parent),
+            Ok(None) => only(false).ok().flatten(),
+            Err(()) => None,
+        }
     }
 
     fn touch(&mut self, session: &str, cwd: Option<&str>, ts_ms: u64) {
@@ -326,9 +334,15 @@ pub fn codewhale_payload(
             }
             "PreToolUse"
         }
+        "on_error" if call_id.is_some() => {
+            // A tool's failure: `tool_call_after` for the same call already reported it (it
+            // fires for every settled result, with DEEPSEEK_TOOL_SUCCESS=false), so this one
+            // would count the error twice.
+            return None;
+        }
         "tool_call_after" | "on_error" => {
             let failed_tool = var("DEEPSEEK_TOOL_SUCCESS").is_some_and(|s| s.trim() == "false");
-            if event == "on_error" && call_id.is_none() {
+            if event == "on_error" {
                 // Not a tool failure: a transport or capacity error, shown as a status line.
                 p.insert(
                     "message".into(),
@@ -345,7 +359,7 @@ pub fn codewhale_payload(
                 p.insert("tool_use_id".into(), Value::String(id));
             }
             let result = var("DEEPSEEK_TOOL_RESULT").unwrap_or_default();
-            if failed_tool || event == "on_error" {
+            if failed_tool {
                 let error = var("DEEPSEEK_ERROR").unwrap_or(result);
                 p.insert("error".into(), Value::String(error));
                 "PostToolUseFailure"
@@ -481,17 +495,58 @@ mod tests {
         // The child kept the parent awake; it is not a chat of its own.
         assert_eq!(h.open_count(), 2);
         assert_eq!(h.next_deadline(), Some(2 + HARNESS_IDLE_CLOSE_MS));
-        // A child in an unknown folder goes to the most recent chat.
-        let Route::Replace(e) = h.route(&dsh(
-            7,
-            json!({"hook_event_name": "SubagentStart", "session_id": "kid2", "cwd": "/z"}),
-        )) else {
-            panic!("mapped");
-        };
+        // A child in another folder could be either chat's: it stays a chat of its own.
         assert_eq!(
-            e.payload["session_id"], "a",
-            "a was touched last by its child"
+            h.route(&dsh(
+                7,
+                json!({"hook_event_name": "SubagentStart", "session_id": "kid2", "cwd": "/z"})
+            )),
+            Route::Keep
         );
+        assert_eq!(h.parent_of("kid2"), None);
+    }
+
+    #[test]
+    fn a_child_is_never_guessed_into_another_chat() {
+        // Two chats in one folder, "on" (turned on) the most recently active: a child there may
+        // be "off"'s, which was never turned on, so it is nobody's subagent.
+        let mut h = HarnessSessions::new();
+        h.route(&dsh(
+            1,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "off", "cwd": "/w"}),
+        ));
+        h.route(&dsh(
+            2,
+            json!({"hook_event_name": "PostToolUse", "session_id": "on", "cwd": "/w"}),
+        ));
+        let start = json!({"hook_event_name": "SubagentStart", "session_id": "kid", "cwd": "/w"});
+        assert_eq!(h.route(&dsh(3, start)), Route::Keep);
+        assert_eq!(h.parent_of("kid"), None);
+        let tool = json!({"hook_event_name": "PreToolUse", "session_id": "kid", "cwd": "/w",
+                          "tool_name": "bash", "tool_input": {"command": "ls"}});
+        assert_eq!(
+            h.route(&dsh(4, tool)),
+            Route::Keep,
+            "its calls stay its own"
+        );
+        // Without a folder, likewise.
+        assert_eq!(
+            h.route(&dsh(
+                5,
+                json!({"hook_event_name": "SubagentStart", "session_id": "kid2"})
+            )),
+            Route::Keep
+        );
+        // The one chat in a folder is certain, however many are open elsewhere.
+        h.route(&dsh(
+            6,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "solo", "cwd": "/s"}),
+        ));
+        assert!(matches!(
+            h.route(&dsh(7, json!({"hook_event_name": "SubagentStart", "session_id": "kid3",
+                                   "cwd": "/s"}))),
+            Route::Replace(e) if e.payload["session_id"] == "solo"
+        ));
     }
 
     #[test]
@@ -687,7 +742,11 @@ mod tests {
         assert_eq!(p["hook_event_name"], "PostToolUseFailure");
         assert_eq!(p["error"], "no such file");
 
-        // Errors: a tool's is its failure, any other a status line.
+        // Errors: a tool's was reported by `tool_call_after` (not twice), any other is a status
+        // line.
+        let mut tool_err = failed.clone();
+        tool_err.push(("DEEPSEEK_ERROR", "no such file"));
+        assert_eq!(codewhale_payload("on_error", &vars(&tool_err), None), None);
         let mut err = base.to_vec();
         err.push(("DEEPSEEK_ERROR", "rate limited"));
         let p = codewhale_payload("on_error", &vars(&err), None).unwrap();

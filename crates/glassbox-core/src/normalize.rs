@@ -51,7 +51,8 @@
 //!   the same file and shell events: their kinds come from [`crate::provider::TOOL_KINDS`], and
 //!   their inputs' other field names (`path`, `file_text`, `old_str`/`new_str`) are read too.
 //!   `str_replace_editor`'s `command` says whether a call writes (`create`), edits
-//!   (`str_replace`) or changes nothing.
+//!   (`str_replace`, `insert`, `undo_edit`) or changes nothing. Its `apply_patch` names the
+//!   files it changes in the patch text: each is re-read from disk after the call.
 //! * [`Source::Demo`]: hook-shaped payloads (with `hook_event_name`) or MCP-shaped payloads
 //!   (with `tool`), normalised like the real thing with [`Origin::Demo`].
 //! * [`Source::Otel`]: OTLP/HTTP JSON `ExportLogsServiceRequest`; Claude Code `api_request`
@@ -554,6 +555,12 @@ impl Normalizer {
         response: &Value,
         out: &mut Out,
     ) {
+        if tool == "apply_patch"
+            && str_field(obj, provider::PROVIDER_KEY) == Some(Provider::DeepSeekHarness.wire())
+        {
+            self.reread_patched_files(obj, out);
+            return;
+        }
         let input = obj.get("tool_input").and_then(Value::as_object);
         let harness_change = input.is_some_and(|i| {
             matches!(
@@ -590,6 +597,36 @@ impl Normalizer {
                 language: language_for_path(path).to_string(),
                 preview_root: None,
             });
+        }
+    }
+
+    /// After DeepSeek Harness's `apply_patch`, emits the real content of each file its patch
+    /// names (relative paths are the session folder's), when a file reader is set.
+    fn reread_patched_files(&self, obj: &Map<String, Value>, out: &mut Out) {
+        let Some(reader) = &self.file_reader else {
+            return;
+        };
+        if obj.get("glassbox_replay").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let Some(patch) = obj.get("tool_input").and_then(patch_text) else {
+            return;
+        };
+        let cwd = str_field(obj, "cwd");
+        for path in patch_paths(patch) {
+            let path = match cwd {
+                _ if is_absolute_path(path) => path.to_string(),
+                Some(cwd) => format!("{}/{path}", cwd.trim_end_matches(['/', '\\'])),
+                None => continue,
+            };
+            if let Some(content) = reader(&path) {
+                out.push(EventKind::FileWrite {
+                    language: language_for_path(&path).to_string(),
+                    path,
+                    content,
+                    preview_root: None,
+                });
+            }
         }
     }
 
@@ -1254,14 +1291,74 @@ fn input_kind(tool: &str, input: &Map<String, Value>) -> ToolKind {
     }
     match str_field(input, "command") {
         Some("create") => ToolKind::Write,
-        Some("str_replace") => ToolKind::Edit,
+        // `insert` and `undo_edit` carry no old/new pair: the file is only re-read afterwards.
+        Some("str_replace" | "insert" | "undo_edit") => ToolKind::Edit,
         _ => ToolKind::Other,
     }
+}
+
+/// Input fields that may hold an `apply_patch` call's patch text (or the input is the text).
+const PATCH_KEYS: [&str; 5] = ["patch", "input", "patchText", "patch_text", "diff"];
+/// Most files read back after one `apply_patch`.
+const MAX_PATCH_FILES: usize = 32;
+
+/// The patch text of an `apply_patch` input.
+fn patch_text(input: &Value) -> Option<&str> {
+    match input {
+        Value::String(s) => Some(s),
+        Value::Object(o) => first_str(o, &PATCH_KEYS),
+        _ => None,
+    }
+}
+
+/// The files a patch adds or changes (not those it deletes), in order, each once: from the
+/// `*** Add File:` / `*** Update File:` / `*** Move to:` headers of the `*** Begin Patch` format,
+/// or a unified diff's `+++` lines.
+fn patch_paths(patch: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for line in patch.lines() {
+        let line = line.trim_end();
+        let path = ["*** Add File: ", "*** Update File: ", "*** Move to: "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+            .or_else(|| {
+                let p = line.strip_prefix("+++ ")?.split('\t').next()?.trim();
+                (p != "/dev/null").then(|| p.strip_prefix("b/").unwrap_or(p))
+            })
+            .map(str::trim);
+        if let Some(path) = path.filter(|p| !p.is_empty())
+            && !out.contains(&path)
+        {
+            out.push(path);
+            if out.len() == MAX_PATCH_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `path` is absolute on Unix or Windows (`/x`, `\\server`, `C:\x`, `C:/x`).
+fn is_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || (b.len() > 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
 }
 
 /// The one-line summary of a DeepSeek Harness tool call (lowercase names, see
 /// [`crate::provider::TOOL_KINDS`]).
 fn harness_summary(tool: &str, input: &Value) -> String {
+    if tool == "apply_patch" {
+        let paths = patch_text(input).map(patch_paths).unwrap_or_default();
+        return match paths.as_slice() {
+            [] => String::new(),
+            [one] => short_path(one),
+            [first, rest @ ..] => format!("{} +{} more", short_path(first), rest.len()),
+        };
+    }
     let Some(o) = input.as_object() else {
         return String::new();
     };
@@ -2398,6 +2495,88 @@ mod tests {
                 |e| matches!(&e.kind, EventKind::CommandOutput { stdout, .. } if stdout == "ok")
             )
         );
+    }
+
+    #[test]
+    fn deepseek_harness_patches_and_inserts_are_read_back() {
+        let disk = |p: &str| {
+            matches!(p, "/w/a.rs" | "/w/src/b.rs" | "/w/new.md" | "C:/x/c.rs")
+                .then(|| format!("now {p}"))
+        };
+        let mut n = Normalizer::new().with_file_reader(Box::new(disk));
+        let call = |n: &mut Normalizer, event: &str, tool: &str, input: Value| {
+            n.normalize(&env(
+                Source::Hook,
+                json!({"hook_event_name": event, "session_id": "h", "cwd": "/w/",
+                       "tool_name": tool, "tool_input": input, "tool_use_id": "c1",
+                       "tool_response": "done", "error": "failed",
+                       "glassbox_provider": "deepseek_harness"}),
+            ))
+            .into_iter()
+            .map(|e| e.kind)
+            .collect::<Vec<_>>()
+        };
+        let written = |ev: &[EventKind]| {
+            ev.iter()
+                .filter_map(|k| match k {
+                    EventKind::FileWrite { path, content, .. } => {
+                        Some((path.clone(), content.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // `str_replace_editor insert` / `undo_edit` change the file: it is read back.
+        for command in ["insert", "undo_edit"] {
+            let input =
+                json!({"command": command, "path": "/w/a.rs", "insert_line": 1, "new_str": "x"});
+            let pre = call(&mut n, "PreToolUse", "str_replace_editor", input.clone());
+            assert!(written(&pre).is_empty(), "nothing to show before it runs");
+            let post = call(&mut n, "PostToolUse", "str_replace_editor", input);
+            assert_eq!(
+                written(&post),
+                [("/w/a.rs".to_string(), "now /w/a.rs".to_string())],
+                "{command}"
+            );
+        }
+        // `apply_patch`: every file it adds, changes or moves to, relative to the session folder.
+        let patch = "*** Begin Patch\n*** Update File: src/b.rs\n@@\n-a\n+b\n\
+                     *** Add File: new.md\n+hi\n*** Delete File: old.rs\n\
+                     *** Update File: C:/x/c.rs\n*** Move to: src/b.rs\n*** End Patch\n";
+        let pre = call(&mut n, "PreToolUse", "apply_patch", json!({"patch": patch}));
+        assert!(pre.iter().any(
+            |k| matches!(k, EventKind::ToolStart { summary, .. } if summary == "src/b.rs +2 more")
+        ));
+        assert!(written(&pre).is_empty());
+        let want = [
+            ("/w/src/b.rs".to_string(), "now /w/src/b.rs".to_string()),
+            ("/w/new.md".to_string(), "now /w/new.md".to_string()),
+            ("C:/x/c.rs".to_string(), "now C:/x/c.rs".to_string()),
+        ];
+        let post = call(
+            &mut n,
+            "PostToolUse",
+            "apply_patch",
+            json!({"patch": patch}),
+        );
+        assert_eq!(written(&post), want);
+        // A failed patch may have applied in part: read back too.
+        let failed = call(
+            &mut n,
+            "PostToolUseFailure",
+            "apply_patch",
+            json!({"input": patch}),
+        );
+        assert_eq!(written(&failed), want);
+        // A unified diff names its files on `+++` lines.
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n--- a/gone\n+++ /dev/null\n";
+        let post = call(&mut n, "PostToolUse", "apply_patch", json!(diff));
+        assert_eq!(
+            written(&post),
+            [("/w/a.rs".to_string(), "now /w/a.rs".to_string())]
+        );
+        assert_eq!(patch_paths(diff), ["a.rs"]);
+        assert!(is_absolute_path(r"C:\x") && is_absolute_path("/x") && !is_absolute_path("x/y"));
     }
 
     #[test]
