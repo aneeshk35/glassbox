@@ -67,12 +67,15 @@ hooks do not carry (web searches, messages, token use).
 |---|---|---|---|
 | Claude Code | exec form, every event `async: true`, 5 s timeout | forwarded only; the `/glassbox` skill makes Claude answer with one line. Nothing is printed. | always 0 |
 | Codex | shell form (`cmd /C` / `sh -c`), `async` except `UserPromptSubmit` (synchronous, 10 s timeout, so the hook can start the app) and `SessionEnd` (always synchronous in Codex, 1 s) | the hook prints `{"decision":"block","reason":"GlassBox: ..."}` on stdout; Codex shows the reason and does not send the prompt to the model | always 0 |
-| DeepSeek Harness (`dsh`) | Claude Code-style hooks file read by dsh's hook bridge, 10 s timeout | a one-line reply on stderr, then exit 2: dsh drops the prompt | 2 on the chat command, else 0 |
+| DeepSeek Harness (`dsh`) | Claude Code-style hooks file read by dsh's hook bridge, 10 s timeout; no handler is marked `async`, so dsh waits for every event | a one-line reply on stderr, then exit 2: dsh drops the prompt | 2 on the chat command, else 0 |
 | Codewhale | `[[hooks.hooks]]` in `~/.codewhale/config.toml`, 10 s timeout; `message_submit` in the foreground, the rest in the background | a one-line reply on stdout, then exit 2: Codewhale drops the prompt | 2 on the chat command, else 0 |
 
-So the hook can hold up exactly one thing: a prompt under Codex, dsh or Codewhale, for as long
-as it takes to answer (it never blocks any other event, and never blocks Claude Code). Codex
-runs none of GlassBox's hooks until the user trusts them; GlassBox never writes that trust.
+So what each agent waits for: Claude Code, nothing; Codex, `UserPromptSubmit` and `SessionEnd`;
+Codewhale, `message_submit`; dsh, every event. A wait on any other event than prompt submit
+ends at the hook's deadline (150 ms by default). A prompt-submit hook can take longer: it
+answers the chat command, and on `/glassbox on` it may first start the app (up to 3 s), always
+within the agent's own timeout. Codex runs none of GlassBox's hooks until the user trusts
+them; GlassBox never writes that trust.
 
 ## Data flow
 
@@ -103,7 +106,7 @@ GlassBox must never slow Claude down. Every stage prefers dropping to waiting:
 
 | Stage | Policy |
 |---|---|
-| Hook | Sends on a helper thread and exits after its deadline whether or not the send finished. Configured `async: true` for Claude Code, so Claude Code does not wait for it at all; the same for Codex's events except its synchronous `UserPromptSubmit` and `SessionEnd`. Under Codex, dsh and Codewhale the prompt-submit hook is waited for (see "The hook's contract per agent"). |
+| Hook | Sends on a helper thread and exits after its deadline whether or not the send finished. Configured `async: true` for Claude Code, so Claude Code does not wait for it at all. Codex waits for its synchronous `UserPromptSubmit` and `SessionEnd`, Codewhale for `message_submit`, and dsh for every event (its hooks file marks nothing `async`); apart from prompt submit, each wait ends at the hook's deadline (see "The hook's contract per agent"). |
 | MCP server / proxy | `BackgroundSender::send` only enqueues into a bounded queue; when full, the envelope is dropped and counted. The worker reconnects at most every 750 ms. The proxy's stdio pass-through never waits on GlassBox. |
 | App IPC | At most 64 concurrent connections; frames over 32 MiB are skipped; decoded envelopes go to the ingest channel with `try_send` (dropped and counted when full). |
 | Model | Ring buffer of 5,000 events; at most 2,000 tool calls, 200 terminal entries, 400 transcript entries, 500 files (2 MiB of content each). Oldest entries are evicted. |

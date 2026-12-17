@@ -31,7 +31,7 @@ use crate::glance::{self, Glance};
 use crate::hotkeys::HotkeyAction;
 use crate::motion::{self, Class, FrameCtx};
 use crate::settings::QualitySetting;
-use crate::settings_ui::SettingsSection;
+use crate::settings_ui::{Os, SettingsSection, zen_key};
 use crate::theme::{self, icon};
 
 /// Read-only inputs for the header.
@@ -1733,8 +1733,10 @@ fn keys_of(action: HotkeyAction) -> Vec<&'static str> {
 
 /// The zen button's tooltip.
 pub const ZEN_TIP: &str = "Zen mode: no 3D scene";
-/// The zen key, as its key caps.
-const ZEN_KEYS: [&str; 3] = ["Ctrl", "Shift", "Z"];
+/// The zen key on `os`, as its key caps (Cmd on macOS, Ctrl elsewhere, like `app::ZEN_KEY`).
+fn zen_keys(os: Os) -> Vec<&'static str> {
+    zen_key(os).split('+').collect()
+}
 
 /// The toolbar: [Pin][HUD][Zen] | [Preview] [⋯], right-aligned.
 fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
@@ -1755,7 +1757,7 @@ fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
         actions.push(UiAction::Hotkey(HotkeyAction::ToggleHud));
     }
     let zen = theme::icon_button(ui, icon::CUBE_TRANSPARENT, info.zen, true, ZEN_TIP)
-        .on_hover_ui(|ui| shortcut_keys(ui, &ZEN_KEYS));
+        .on_hover_ui(|ui| shortcut_keys(ui, &zen_keys(Os::CURRENT)));
     if zen.clicked() {
         actions.push(UiAction::ToggleZen);
     }
@@ -2013,6 +2015,14 @@ fn quality_segments(ui: &mut egui::Ui, current: QualitySetting) -> Option<Qualit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zen_tooltip_names_the_key_of_each_os() {
+        assert_eq!(zen_keys(Os::Mac), ["Cmd", "Shift", "Z"]);
+        for os in [Os::Windows, Os::Linux, Os::Other] {
+            assert_eq!(zen_keys(os), ["Ctrl", "Shift", "Z"], "{os:?}");
+        }
+    }
 
     #[test]
     fn monograms() {

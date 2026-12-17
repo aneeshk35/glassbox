@@ -167,7 +167,7 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 
 /// The OS a platform caveat is written for (a parameter, so every OS's text is tested on any).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Os {
+pub(crate) enum Os {
     Windows,
     Mac,
     Linux,
@@ -177,7 +177,7 @@ enum Os {
 
 impl Os {
     /// The OS this build runs on.
-    const CURRENT: Os = if cfg!(windows) {
+    pub(crate) const CURRENT: Os = if cfg!(windows) {
         Os::Windows
     } else if cfg!(target_os = "macos") {
         Os::Mac
@@ -209,9 +209,18 @@ fn sound_hint(os: Os) -> Option<&'static str> {
 fn os_dnd_hint(os: Os) -> Option<&'static str> {
     match os {
         Os::Windows => None,
-        _ => Some(
+        Os::Linux => Some(
+            "Read on Windows only for now: GlassBox does not detect the system's Do Not Disturb \
+             here. Its alerts use the system notification, so the notification server decides \
+             whether they show and sound.",
+        ),
+        Os::Mac => Some(
             "Read on Windows only for now: here the system's Do Not Disturb is not detected, so \
              alerts still sound.",
+        ),
+        Os::Other => Some(
+            "Read on Windows only for now; GlassBox sends no notifications or sounds on this \
+             system anyway.",
         ),
     }
 }
@@ -229,7 +238,7 @@ fn jump_hint(os: Os) -> Option<&'static str> {
 }
 
 /// The Zen mode key on `os` (egui's Command modifier: Cmd on macOS, Ctrl elsewhere).
-fn zen_key(os: Os) -> &'static str {
+pub(crate) fn zen_key(os: Os) -> &'static str {
     match os {
         Os::Mac => "Cmd+Shift+Z",
         _ => "Ctrl+Shift+Z",
@@ -237,7 +246,7 @@ fn zen_key(os: Os) -> &'static str {
 }
 
 /// The Zen mode checkbox's label on `os`, naming its key.
-fn zen_label(os: Os) -> &'static str {
+pub(crate) fn zen_label(os: Os) -> &'static str {
     match os {
         Os::Mac => "Zen mode: no 3D scene (Cmd+Shift+Z)",
         _ => "Zen mode: no 3D scene (Ctrl+Shift+Z)",
@@ -1181,6 +1190,9 @@ mod tests {
         // Linux: the notification's sound only, no Do Not Disturb, Jump through links only.
         assert!(sound_hint(Os::Linux).is_some_and(|h| h.contains("notification")));
         assert!(os_dnd_hint(Os::Linux).is_some_and(|h| h.contains("Windows only")));
+        // Linux's only sound is the notification's, which the notification server may silence.
+        assert!(os_dnd_hint(Os::Linux).is_some_and(|h| !h.contains("still sound")));
+        assert!(os_dnd_hint(Os::Mac).is_some_and(|h| h.contains("still sound")));
         assert!(jump_hint(Os::Linux).is_some_and(|h| h.contains("links")));
         // Elsewhere nothing reaches the OS.
         assert!(sound_hint(Os::Other).is_some());
