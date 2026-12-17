@@ -66,11 +66,23 @@ const fn ev(name: &'static str, label: &'static str, r#async: bool, timeout: u64
     }
 }
 
+/// The `UserPromptSubmit` timeout in seconds. `glassbox-hook` answers `$glassbox on` only after
+/// starting a missing app, waiting up to [`glassbox_core::launch::APP_START_TIMEOUT`] for it to
+/// listen and as long again for it to take the command: Codex must not give up before then, or
+/// the prompt reaches the model.
+pub const PROMPT_TIMEOUT_SECS: u64 = 10;
+
 /// The events GlassBox registers, in order.
 pub const EVENTS: [CodexEvent; 9] = [
     ev("SessionStart", "session_start", true, 5),
-    // Synchronous: its reply blocks `$glassbox on|off`; long enough to start the app.
-    ev("UserPromptSubmit", "user_prompt_submit", false, 5),
+    // Synchronous: its reply blocks `$glassbox on|off`. Long enough for the hook to start the
+    // app, wait for it and hand it the command (see `PROMPT_TIMEOUT_SECS`).
+    ev(
+        "UserPromptSubmit",
+        "user_prompt_submit",
+        false,
+        PROMPT_TIMEOUT_SECS,
+    ),
     ev("PreToolUse", "pre_tool_use", true, 5),
     ev("PostToolUse", "post_tool_use", true, 5),
     ev("Stop", "stop", true, 5),
@@ -83,7 +95,19 @@ pub const EVENTS: [CodexEvent; 9] = [
 
 /// The hook command for the `glassbox-hook` at `hook_path`.
 pub fn hook_command(hook_path: &str) -> String {
-    format!("\"{hook_path}\" {CLIENT_ARGS}")
+    format!("{} {CLIENT_ARGS}", shell_quoted(hook_path, cfg!(windows)))
+}
+
+/// `path` as one word of a shell command line (`cmd /C` when `windows`, else `sh -c`): in double
+/// quotes, the same on every install. A Unix path that double quotes would not keep as it is
+/// (one with `"`, `$`, `` ` `` or `\`) goes in single quotes instead. (Windows paths cannot
+/// hold `"`.)
+fn shell_quoted(path: &str, windows: bool) -> String {
+    if windows || !path.contains(['"', '$', '`', '\\']) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
 }
 
 /// GlassBox's handler for `event`.
@@ -380,6 +404,32 @@ mod tests {
     const HOOK: &str = "C:\\Program Files\\GlassBox\\glassbox-hook.exe";
 
     #[test]
+    fn hook_paths_are_quoted_for_the_shell() {
+        assert_eq!(
+            shell_quoted("C:\\Program Files\\gb\\glassbox-hook.exe", true),
+            "\"C:\\Program Files\\gb\\glassbox-hook.exe\""
+        );
+        assert_eq!(
+            shell_quoted("/opt/my gb/glassbox-hook", false),
+            "\"/opt/my gb/glassbox-hook\""
+        );
+        assert_eq!(
+            shell_quoted("/home/a$b/it's/glassbox-hook", false),
+            "'/home/a$b/it'\\''s/glassbox-hook'"
+        );
+        assert_eq!(shell_quoted("/x/\"q\"/h", false), "'/x/\"q\"/h'");
+    }
+
+    #[test]
+    fn the_command_prompt_outlasts_the_hooks_longest_wait() {
+        // Starting the app, waiting for it, then handing it the command, plus the hook's own
+        // start-up.
+        let longest =
+            glassbox_core::launch::APP_START_TIMEOUT * 2 + std::time::Duration::from_secs(2);
+        assert!(std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS) >= longest);
+    }
+
+    #[test]
     fn install_adds_one_group_per_event_and_keeps_others() {
         let mut doc = json!({
             "description": "mine",
@@ -408,6 +458,10 @@ mod tests {
             "the command prompt is answered synchronously"
         );
         assert_eq!(doc["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 1);
+        assert_eq!(
+            doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            PROMPT_TIMEOUT_SECS
+        );
         assert_eq!(
             doc["hooks"]["Notification"],
             original["hooks"]["Notification"]

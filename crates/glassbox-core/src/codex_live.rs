@@ -60,6 +60,9 @@ struct Tail {
     busy: bool,
     /// When the last hook event or new line came.
     last_news_ms: u64,
+    /// This chat's tool events, for showing each once (one per chat: another chat's calls are
+    /// never merged into its own).
+    merge: Merger,
 }
 
 /// What [`LiveTail::on_hook`] says of a hook event.
@@ -75,7 +78,6 @@ pub struct HookMerge {
 pub struct LiveTail {
     logs: CodexLogs,
     tails: HashMap<String, Tail>,
-    merge: Merger,
 }
 
 impl Default for LiveTail {
@@ -90,7 +92,6 @@ impl LiveTail {
         Self {
             logs,
             tails: HashMap::new(),
-            merge: Merger::default(),
         }
     }
 
@@ -143,7 +144,10 @@ impl LiveTail {
         }
         let mut before = Vec::new();
         self.read(session, now_ms, &mut before);
-        let drop_hook = !self.merge.admit(payload, now_ms, Side::Hook);
+        let drop_hook = self
+            .tails
+            .get_mut(session)
+            .is_some_and(|t| !t.merge.admit(payload, now_ms, Side::Hook));
         HookMerge { before, drop_hook }
     }
 
@@ -168,7 +172,7 @@ impl LiveTail {
                 .or_else(|| self.logs.find(session));
             let offset = path.as_deref().map_or(0, file_len);
             if let Some(p) = &path {
-                self.logs.start_at_end(p);
+                self.logs.start_at(p, offset);
             }
             self.tails.insert(
                 session.to_string(),
@@ -179,6 +183,7 @@ impl LiveTail {
                     skipping: false,
                     busy: false,
                     last_news_ms: now_ms,
+                    merge: Merger::default(),
                 },
             );
             return;
@@ -189,8 +194,12 @@ impl LiveTail {
                 && t.path.as_deref() != Some(h)
             {
                 // A rollout named now (or a new one): follow it from its current end.
+                if let Some(old) = t.path.take() {
+                    let mut sink = Vec::new();
+                    self.logs.finish(&old, &mut sink);
+                }
                 t.offset = file_len(h);
-                self.logs.start_at_end(h);
+                self.logs.start_at(h, t.offset);
                 t.path = Some(h.to_path_buf());
                 t.partial.clear();
                 t.skipping = false;
@@ -230,6 +239,7 @@ impl LiveTail {
             // Compressed: an old chat's, not written to any more.
             return;
         }
+        let from = t.offset;
         let Some(bytes) = read_from(&path, &mut t.offset) else {
             return;
         };
@@ -258,10 +268,17 @@ impl LiveTail {
                 t.skipping = true;
             }
         }
+        if !self.logs.is_tailing(&path) {
+            // Its converter was forgotten: start again where this read began.
+            self.logs.start_at(&path, from);
+        }
         let mut converted = Vec::new();
         for line in lines {
             self.logs.convert_line(&path, &line, &mut converted);
         }
+        let Some(t) = self.tails.get_mut(session) else {
+            return;
+        };
         for env in converted {
             if !forwarded(&env.payload) {
                 continue;
@@ -271,7 +288,7 @@ impl LiveTail {
             if let Some(o) = env.payload.as_object_mut() {
                 o.insert("session_id".into(), Value::String(session.to_string()));
             }
-            if self.merge.admit_log(&mut env.payload, now_ms) {
+            if t.merge.admit_log(&mut env.payload, now_ms) {
                 out.push(env);
             }
         }
@@ -331,7 +348,7 @@ struct Shown {
     paired: bool,
 }
 
-/// Shows each tool event both sides report once (see the module docs).
+/// Shows each tool event both sides report once (see the module docs); one per chat.
 #[derive(Default)]
 pub struct Merger {
     shown: VecDeque<Shown>,
@@ -713,6 +730,107 @@ mod tests {
         assert_eq!(m.before[1].payload["input_tokens"], 60);
         assert_eq!(m.before[1].payload["cache_read_tokens"], 40);
         assert!(!m.drop_hook);
+    }
+
+    fn usage_line(input: u64, output: u64) -> Value {
+        json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":
+                {"input_tokens":input,"cached_input_tokens":0,"output_tokens":output}}}})
+    }
+
+    fn usage_of(envs: &[Envelope]) -> Vec<(u64, u64)> {
+        envs.iter()
+            .filter(|e| e.payload["hook_event_name"] == USAGE_EVENT)
+            .map(|e| {
+                (
+                    e.payload["input_tokens"].as_u64().unwrap_or(0),
+                    e.payload["output_tokens"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn usage_after_turn_on_counts_only_what_was_used_since() {
+        let dir = home();
+        let p = rollout(dir.path());
+        // History (the backfill's): 1000 tokens in, 10 out.
+        append(&p, &usage_line(400, 4));
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"token_usage_record",
+                "payload":{"thread_token_usage":
+                    {"input_tokens":1000,"cached_input_tokens":0,"output_tokens":10}}}),
+        );
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.follow(ID, Some(&p), 1);
+        append(&p, &usage_line(1050, 12));
+        let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 2);
+        assert_eq!(usage_of(&m.before), [(50, 2)]);
+
+        // A rollout named anew is counted from its own last total.
+        let q = p.with_file_name(format!("rollout-2026-12-17T11-00-00-{ID}.jsonl"));
+        std::fs::copy(&p, &q).unwrap();
+        live.on_hook(ID, &hook("UserPromptSubmit", Some(&q), json!({})), 3);
+        append(&q, &usage_line(1100, 20));
+        assert_eq!(usage_of(&live.poll(4)), [(50, 8)]);
+    }
+
+    #[test]
+    fn the_usage_baseline_is_found_beyond_the_scan_window() {
+        let dir = home();
+        let p = rollout(dir.path());
+        append(&p, &usage_line(700, 7));
+        // More than the window of lines without a total after it.
+        let filler = json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+            "payload":{"type":"agent_message","message":"x".repeat(64 * 1024)}});
+        for _ in 0..20 {
+            append(&p, &filler);
+        }
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.follow(ID, Some(&p), 1);
+        append(&p, &usage_line(750, 9));
+        let m = live.on_hook(ID, &hook("Stop", Some(&p), json!({})), 2);
+        assert_eq!(usage_of(&m.before), [(50, 2)]);
+    }
+
+    #[test]
+    fn a_tool_event_of_one_chat_is_never_merged_into_another_chats() {
+        const OTHER: &str = "0199a213-81c0-7800-8aa1-bbab2a035a54";
+        let dir = home();
+        let pa = rollout(dir.path());
+        let pb = pa.with_file_name(format!("rollout-2026-12-17T10-00-00-{OTHER}.jsonl"));
+        let meta = std::fs::read_to_string(&pa).unwrap().replace(ID, OTHER);
+        std::fs::write(&pb, meta).unwrap();
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        let in_b = |event: &str, extra: Value| {
+            let mut v = hook(event, Some(&pb), extra);
+            v["session_id"] = json!(OTHER);
+            v
+        };
+        live.on_hook(OTHER, &in_b("UserPromptSubmit", json!({})), 1000);
+        live.on_hook(ID, &hook("UserPromptSubmit", Some(&pa), json!({})), 1000);
+        // Chat B's rollout records "cargo test" first.
+        append(
+            &pb,
+            &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+            "payload":{"type":"function_call","name":"exec_command","call_id":"call_b",
+                "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        );
+        assert_eq!(events(&live.poll(1100)), ["PreToolUse:exec_command"]);
+        // Chat A's own "cargo test" is its own call.
+        let pre_a = hook(
+            "PreToolUse",
+            Some(&pa),
+            json!({"tool_name":"Bash","tool_use_id":"call_a","tool_input":{"command":"cargo test"}}),
+        );
+        assert!(!live.on_hook(ID, &pre_a, 1200).drop_hook);
+        // Chat B's hook repeats its logged call.
+        let pre_b = in_b(
+            "PreToolUse",
+            json!({"tool_name":"Bash","tool_use_id":"call_b","tool_input":{"command":"cargo test"}}),
+        );
+        assert!(live.on_hook(OTHER, &pre_b, 1300).drop_hook);
     }
 
     #[test]

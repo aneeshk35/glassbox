@@ -425,7 +425,12 @@ pub struct Pipeline {
     clears: VecDeque<ClearNote>,
     /// The rollouts of turned-on Codex chats being followed.
     live: LiveTail,
+    /// Codex chats' backends, read once from their rollouts (at most [`MAX_CODEX_BACKENDS`]).
+    codex_backends: HashMap<String, Option<String>>,
 }
+
+/// Most Codex chats whose backend [`Pipeline`] remembers.
+const MAX_CODEX_BACKENDS: usize = 256;
 
 impl Pipeline {
     /// A pipeline normalising with `normalizer` behind `gate`.
@@ -443,7 +448,29 @@ impl Pipeline {
             filled: HashSet::new(),
             clears: VecDeque::new(),
             live: LiveTail::default(),
+            codex_backends: HashMap::new(),
         }
+    }
+
+    /// The backend of the Codex chat a hook payload names but does not say the backend of
+    /// (Codex's hooks never do): read from its rollout's first line, once per chat.
+    fn codex_backend(&mut self, info: &ChatInfo<'_>, env: &Envelope) -> Option<String> {
+        if info.provider != Provider::Codex
+            || info.backend.is_some()
+            || !codex_live::is_codex_hook(&env.payload)
+        {
+            return None;
+        }
+        if let Some(b) = self.codex_backends.get(info.session) {
+            return b.clone();
+        }
+        let found = glassbox_core::codex::rollout_backend(Path::new(info.transcript_path?))?;
+        if self.codex_backends.len() >= MAX_CODEX_BACKENDS {
+            self.codex_backends.clear();
+        }
+        self.codex_backends
+            .insert(info.session.to_string(), found.clone());
+        found
     }
 
     /// Reads Codex chats' rollouts with `logs` (tests: a temporary Codex home).
@@ -525,7 +552,17 @@ impl Pipeline {
             return self.control(env);
         }
         let mut out = Vec::new();
-        let chat = watch::chat_info(env).map(|info| (info.session.to_string(), info));
+        let mut chat = watch::chat_info(env).map(|info| (info.session.to_string(), info));
+        // A Codex chat's backend is in its rollout, not its hooks: so the chat lists and the
+        // history name it before the chat is turned on.
+        let backend = chat
+            .as_ref()
+            .and_then(|(_, info)| self.codex_backend(info, env));
+        if let Some((_, info)) = &mut chat
+            && backend.is_some()
+        {
+            info.backend = backend.as_deref();
+        }
         if let Some((session, info)) = &chat {
             let opt_in = watch::needs_opt_in(env);
             if let Some((cmd, _)) = watch::chat_command(env) {
@@ -1945,6 +1982,35 @@ mod tests {
             .open(p)
             .expect("open");
         writeln!(f, "{line}").expect("append");
+    }
+
+    #[test]
+    fn a_seen_codex_chat_is_named_with_its_rollouts_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rollout = codex_home(dir.path());
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let backend = |g: &Arc<Gate>| {
+            g.lock()
+                .seen()
+                .get(CODEX_ID)
+                .and_then(|c| c.backend.clone())
+        };
+        // No rollout yet: nothing known, and asked again on the next event.
+        let mut early = codex("SessionStart", json!({}));
+        early.payload["transcript_path"] = json!(dir.path().join("none.jsonl").to_string_lossy());
+        assert!(p.handle(&early).is_empty());
+        assert_eq!(backend(&g), None);
+        // Its hooks never name the backend; its rollout's `session_meta` does.
+        let mut pre = codex("PreToolUse", json!({"tool_name": "Bash"}));
+        pre.payload["transcript_path"] = json!(rollout.to_string_lossy());
+        assert!(p.handle(&pre).is_empty());
+        assert_eq!(backend(&g).as_deref(), Some("DeepSeek"));
+        assert_eq!(
+            p.codex_backends.get(CODEX_ID),
+            Some(&Some("DeepSeek".to_string())),
+            "read once"
+        );
     }
 
     #[test]

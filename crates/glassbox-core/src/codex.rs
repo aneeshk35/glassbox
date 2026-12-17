@@ -151,6 +151,27 @@ pub fn backend_of(model_provider: Option<&str>) -> Option<String> {
     Some(out).filter(|b| b.len() <= crate::provider::MAX_BACKEND_BYTES)
 }
 
+/// The backend of the chat whose rollout is at `path`, from its first line (`session_meta`):
+/// `Some(None)` for OpenAI's own, `None` when that line cannot be read (no rollout yet).
+pub fn rollout_backend(path: &Path) -> Option<Option<String>> {
+    let r = open_rollout(path).ok()?;
+    let mut buf = Vec::new();
+    let total = read_line_capped(&mut BufReader::new(r), MAX_LINE_BYTES, &mut buf).ok()??;
+    if total > buf.len() as u64 {
+        return None;
+    }
+    let line = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf);
+    let v: Value = serde_json::from_slice(line).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let provider = v
+        .get("payload")
+        .and_then(|p| p.get("model_provider"))
+        .and_then(Value::as_str);
+    Some(backend_of(provider))
+}
+
 /// The name the user gave the chat `session_id`: the last `thread_name` for it in
 /// `<home>/session_index.jsonl` (its last [`MAX_INDEX_BYTES`] only).
 pub fn session_title(home: &Path, session_id: &str) -> Option<String> {
@@ -317,9 +338,17 @@ impl CodexLogs {
         }
     }
 
-    /// Starts converting `log` from its end rather than its start: reads its first line (the
-    /// chat's `session_meta`: who it is, its folder and backend) and nothing after.
+    /// Starts converting `log` from its end rather than its start (see [`Self::start_at`]).
     pub fn start_at_end(&mut self, log: &Path) {
+        let end = std::fs::metadata(log).map_or(0, |m| m.len());
+        self.start_at(log, end);
+    }
+
+    /// Starts converting `log` from byte `offset` (a line start) rather than its start: reads
+    /// its first line (the chat's `session_meta`: who it is, its folder and backend), and takes
+    /// the token total its lines before `offset` last reported as already counted (they are the
+    /// backfill's), so the next total is reported as what was used since.
+    pub fn start_at(&mut self, log: &Path, offset: u64) {
         let mut out = Vec::new();
         self.finish(log, &mut out);
         let Ok(r) = open_rollout(log) else { return };
@@ -329,6 +358,15 @@ impl CodexLogs {
         {
             self.convert_line(log, &buf, &mut out);
         }
+        if !log.extension().is_some_and(|e| e == "zst") {
+            let counted = last_usage_total(log, offset);
+            self.tail(log).usage = counted;
+        }
+    }
+
+    /// Whether `log` is being converted line by line (it was started and not forgotten since).
+    pub fn is_tailing(&self, log: &Path) -> bool {
+        self.tails.iter().any(|(p, _)| p == log)
     }
 
     /// The converter of `log`, created (and the least recently used forgotten) if needed.
@@ -347,6 +385,88 @@ impl CodexLogs {
         let last = self.tails.len() - 1;
         &mut self.tails[last].1
     }
+}
+
+/// Most bytes [`last_usage_total`] reads back from where a tail starts before it reads the
+/// rollout from its start.
+const USAGE_SCAN_BYTES: u64 = 1024 * 1024;
+
+/// The cumulative token total (input, cached input, output) the complete lines of the plain
+/// rollout `path` before byte `upto` last reported; zeros when none did. Reads the last
+/// [`USAGE_SCAN_BYTES`] before `upto` first, and everything before it only when those name none.
+fn last_usage_total(path: &Path, upto: u64) -> (u64, u64, u64) {
+    let Ok(mut f) = File::open(path) else {
+        return (0, 0, 0);
+    };
+    let start = upto.saturating_sub(USAGE_SCAN_BYTES);
+    if io::Seek::seek(&mut f, io::SeekFrom::Start(start)).is_err() {
+        return (0, 0, 0);
+    }
+    let mut window = Vec::new();
+    if (&mut f)
+        .take(upto - start)
+        .read_to_end(&mut window)
+        .is_err()
+    {
+        return (0, 0, 0);
+    }
+    // The last piece has no `\n` yet: not a complete line. The first is cut off when the
+    // window does not start the file.
+    let mut lines: Vec<&[u8]> = window.split(|b| *b == b'\n').collect();
+    lines.pop();
+    let skip = usize::from(start > 0);
+    if let Some(t) = lines
+        .iter()
+        .skip(skip)
+        .rev()
+        .find_map(|l| usage_total_of(l))
+    {
+        return t;
+    }
+    if start == 0 || io::Seek::seek(&mut f, io::SeekFrom::Start(0)).is_err() {
+        return (0, 0, 0);
+    }
+    drop(window);
+    let mut reader = BufReader::with_capacity(64 * 1024, f.take(start));
+    let mut buf = Vec::new();
+    let mut last = (0, 0, 0);
+    while let Ok(Some(total)) = read_line_capped(&mut reader, MAX_LINE_BYTES, &mut buf) {
+        if total <= buf.len() as u64
+            && let Some(t) = usage_total_of(&buf)
+        {
+            last = t;
+        }
+    }
+    last
+}
+
+/// The cumulative token total a rollout line reports (a `token_count` event or a
+/// `token_usage_record`), if it is one.
+fn usage_total_of(line: &[u8]) -> Option<(u64, u64, u64)> {
+    let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+    if !has(b"token_count") && !has(b"token_usage_record") {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let p = v.get("payload")?;
+    let total = match v.get("type").and_then(Value::as_str)? {
+        "event_msg" if p.get("type").and_then(Value::as_str) == Some("token_count") => {
+            p.get("info")?.get("total_token_usage")?
+        }
+        "token_usage_record" => p.get("thread_token_usage")?,
+        _ => return None,
+    };
+    token_totals(total.as_object()?)
+}
+
+/// Input, cached input and output tokens of a cumulative `TokenUsage`.
+fn token_totals(t: &Map<String, Value>) -> Option<(u64, u64, u64)> {
+    let n = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Some((
+        n("input_tokens"),
+        n("cached_input_tokens"),
+        n("output_tokens"),
+    ))
 }
 
 /// Walks `dir` (newest names first) to [`MAX_DEPTH`], calling `f` for each rollout.
@@ -1224,15 +1344,9 @@ impl Converter {
 
     /// Reports the tokens used since the last report, from a cumulative total (`TokenUsage`).
     fn usage(&mut self, total: Option<&Value>, out: &mut Vec<Envelope>) {
-        let Some(t) = total.and_then(Value::as_object) else {
+        let Some(now) = total.and_then(Value::as_object).and_then(token_totals) else {
             return;
         };
-        let n = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let now = (
-            n("input_tokens"),
-            n("cached_input_tokens"),
-            n("output_tokens"),
-        );
         let (pi, pc, po) = self.usage;
         if now.0 < pi || now.1 < pc || now.2 < po {
             // A total that went down started over (a resumed chat): count from it.
