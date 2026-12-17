@@ -2129,9 +2129,11 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        // Esc clears a selection first (the feed's keys); only then does it leave fullscreen.
-        if f11 || (esc && fullscreen && self.main.selected.is_none()) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+        // Esc cancels a tile's or a panel's drag first (see `overview` and `dock_ui`), then clears
+        // a selection (the feed's keys); only then does it leave fullscreen.
+        let dragging = self.overview_state.busy() || self.main.docking.dragging();
+        if f11 || (esc && fullscreen && !dragging && self.main.selected.is_none()) {
+            self.send(ctx, ViewportCommand::Fullscreen(!fullscreen));
         }
         // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
         let zoom = ctx.input_mut(|i| {

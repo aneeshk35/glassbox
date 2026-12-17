@@ -26,6 +26,7 @@ use glassbox_core::layout::{self as core_layout, Layout, PanelId};
 use glassbox_core::tiles::TileSize;
 
 use crate::motion::{self, Class, FrameCtx};
+use crate::overview::LineMemo;
 use crate::theme::{self, icon};
 use crate::ui_state::{self, UiState};
 
@@ -339,6 +340,14 @@ impl Motion {
     }
 }
 
+/// A header bar's icon, title and live line, laid out once ([`LineMemo`]).
+#[derive(Debug, Default)]
+struct BarText {
+    icon: LineMemo,
+    title: LineMemo,
+    line: LineMemo,
+}
+
 /// What a view remembers for arranging its panels.
 #[derive(Debug, Default)]
 pub struct Docking {
@@ -352,6 +361,8 @@ pub struct Docking {
     drag: Option<Drag>,
     /// Each collapsed panel's live line, with the signature it was made from.
     lines: [Option<(u64, String)>; N],
+    /// Each header bar's text as laid out last frame.
+    bar_text: [BarText; N],
     /// What the user changed this frame, for the app.
     change: Option<PanelChange>,
 }
@@ -393,13 +404,12 @@ impl Docking {
         empty
     }
 
-    /// The live line of `p` for its header bar, made again only when `sig` changes.
-    fn line(&mut self, p: PanelId, sig: u64, make: impl FnOnce() -> String) -> &str {
+    /// Makes the live line of `p` for its header bar again when `sig` changed.
+    fn refresh_line(&mut self, p: PanelId, sig: u64, make: impl FnOnce() -> String) {
         let slot = &mut self.lines[dock::index(p)];
         if slot.as_ref().is_none_or(|(s, _)| *s != sig) {
             *slot = Some((sig, make()));
         }
-        slot.as_ref().map_or("", |(_, l)| l.as_str())
     }
 
     /// The title row of the slot at `rect` showing `active`: a drag handle and a right-click
@@ -485,28 +495,43 @@ impl Docking {
         }
         let cy = rect.center().y;
         let x = rect.min.x + theme::PAD;
-        let g = painter.text(
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            theme::panel_icon(p),
-            theme::icon_font(),
-            theme::with_opacity(theme::panel_color(p), opacity),
-        );
-        let t = painter.text(
-            g.right_center() + vec2(7.0, 0.0),
-            Align2::LEFT_CENTER,
-            p.title(),
-            theme::label(),
-            theme::with_opacity(theme::DIM, opacity),
-        );
         let (sig, make) = line;
-        let line = self.line(p, sig, make);
+        self.refresh_line(p, sig, make);
+        let i = dock::index(p);
+        let text = &mut self.bar_text[i];
+        // Laid out once (no text is made per frame), placed like `Painter::text` would.
+        let place = |galley: std::sync::Arc<egui::Galley>, left: f32| {
+            let r = Align2::LEFT_CENTER.anchor_size(pos2(left, cy), galley.size());
+            painter.galley(r.min, galley, *theme::TEXT);
+            r
+        };
+        let g = place(
+            text.icon.line(
+                &painter,
+                theme::panel_icon(p),
+                &theme::icon_font(),
+                theme::with_opacity(theme::panel_color(p), opacity),
+                f32::INFINITY,
+            ),
+            x,
+        );
+        let t = place(
+            text.title.line(
+                &painter,
+                p.title(),
+                &theme::label(),
+                theme::with_opacity(theme::DIM, opacity),
+                f32::INFINITY,
+            ),
+            g.max.x + 7.0,
+        );
+        let line = self.lines[i].as_ref().map_or("", |(_, l)| l.as_str());
         let room = rect.max.x - theme::PAD - (t.max.x + 10.0);
         if room > 24.0 && !line.is_empty() {
-            let gal = crate::activity::one_line(
+            let gal = text.line.line(
                 &painter,
-                line.to_owned(),
-                theme::small(),
+                line,
+                &theme::small(),
                 theme::with_opacity(theme::TEXT, opacity),
                 room,
             );
@@ -531,11 +556,12 @@ impl Docking {
     /// `slots` are the slots' rects on screen.
     pub fn drag_ui(&mut self, ctx: &egui::Context, area: Rect, lay: &Layout, slots: &[Rect]) {
         let Some(d) = self.drag else { return };
-        let (pos, released, esc, down) = ctx.input(|i| {
+        // Esc is the drag's alone (consumed, so the feed keeps its selection).
+        let (pos, released, esc, down) = ctx.input_mut(|i| {
             (
                 i.pointer.latest_pos(),
                 i.pointer.any_released(),
-                i.key_pressed(egui::Key::Escape),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 i.pointer.any_down(),
             )
         });

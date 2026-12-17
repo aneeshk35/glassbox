@@ -114,10 +114,30 @@ fn overview_tiles_sized_dragged_and_kept() {
     assert!(order.contains(&(0, Size::Large)), "sizes kept: {order:?}");
     settle_idle(&mut h, "after a tile drop");
     assert!(tile(&h, 4).min.y <= tile(&h, 0).min.y + 1.0);
-    // Esc cancels a drag.
+    // Esc cancels a drag, and only that: in fullscreen it does not leave it too, nor the
+    // overview.
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .fullscreen = Some(true);
+    h.step();
+    h.state_mut().test_clear_commands();
     let (from, to) = (tile(&h, 3).center(), tile(&h, 1).center());
     drag(&mut h, from, to, true);
     assert_eq!(saved_tiles(&h), order, "a cancelled drag changes nothing");
+    let cmds = h.state().test_viewport_commands().to_vec();
+    assert!(
+        !cmds.contains(&ViewportCommand::Fullscreen(false)),
+        "Esc was the drag's: {cmds:?}"
+    );
+    assert!(h.state().test_overview(), "still the overview");
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .fullscreen = Some(false);
+    h.step();
 
     // The grip snaps a Small tile to Large.
     let small = tile(&h, 2);
@@ -226,6 +246,39 @@ fn panels_docked_small_and_collapsed() {
     settle_idle(&mut h, "after docking a panel");
     let code = slot(&mut h, PanelId::Code).expect("code shown");
     assert!(code.x.abs() < 2.0, "docked at the left edge: {code:?}");
+
+    // Esc cancels a panel's drag, and only that: the feed keeps its selection.
+    h.state_mut().test_main_view_mut().selected = Some("toolu_0_read".into());
+    for _ in 0..3 {
+        h.step();
+    }
+    let code = slot(&mut h, PanelId::Code).expect("code shown");
+    let area = h
+        .state_mut()
+        .test_main_view_mut()
+        .docking
+        .area
+        .expect("laid out");
+    let header = area.min + vec2(code.x + code.w * 0.5 + 40.0, code.y + 12.0);
+    let right = pos2(area.max.x - 16.0, area.center().y);
+    drag(&mut h, header, right, true);
+    assert_eq!(
+        h.state()
+            .test_ui_state()
+            .state()
+            .panels
+            .get("code")
+            .and_then(|p| p.dock.clone()),
+        Some(Dock::Left(0.25)),
+        "a cancelled drag changes nothing"
+    );
+    assert_eq!(
+        h.state().test_selected(),
+        Some("toolu_0_read"),
+        "Esc was the drag's"
+    );
+    h.state_mut().test_main_view_mut().selected = None;
+    settle_idle(&mut h, "after a cancelled panel drag");
 
     // The activity Small: a header bar with its live line; a click opens it again.
     h.state_mut().test_update_ui_state(|s| {

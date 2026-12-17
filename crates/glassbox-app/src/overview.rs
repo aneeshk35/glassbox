@@ -18,16 +18,22 @@
 //! `state.json` (`overview.tiles`): the app takes them from [`OverviewState::take_commit`].
 //!
 //! Up to three rows share the height, and more scroll. Drawing allocates no buffers per frame
-//! (the order, sizes and packing are reused), and each tile's glance is built again only when its
-//! chat changed or a quarter second passed.
+//! (the order, sizes and packing are reused), each tile's glance, research line, footer and
+//! preview are built again only when its chat changed or a quarter second passed, and its own
+//! lines of text are laid out again only when they or their look change ([`LineMemo`]).
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{CornerRadius, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2};
+use egui::{
+    Color32, CornerRadius, FontId, Galley, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2,
+    vec2,
+};
 use glassbox_core::event::SessionKey;
-use glassbox_core::model::{Model, RunKind};
+use glassbox_core::model::{Model, RunKind, ToolCall};
 use glassbox_core::research::{ResearchTrail, TrailCache};
 use glassbox_core::tiles::{self, Cell, TileSize};
 
@@ -59,6 +65,8 @@ const ROW_H: f32 = 20.0;
 const GRIP: f32 = 14.0;
 /// Most lines a Large tile's preview shows.
 const PREVIEW_LINES: usize = 12;
+/// The distance between the preview's lines.
+const PREVIEW_LINE_H: f32 = 14.0;
 /// A research step shows on its tile for this long after it happened.
 pub const RESEARCH_RECENT_MS: u64 = 5 * 60 * 1000;
 /// Most chats whose research trail or glance is cached at once: more than the tiles a window
@@ -96,7 +104,85 @@ struct Settle {
     from: HashMap<SessionKey, Rect>,
 }
 
-/// A tile's glance and preview, with when they were made.
+/// Text laid out once and drawn again while what it is made of stays the same, so a frame that
+/// changes nothing lays out (and allocates) nothing for it.
+#[derive(Debug, Default)]
+pub(crate) struct LineMemo {
+    /// What `galley` was made from (text, look, width, scale and [`theme::epoch`]).
+    key: u64,
+    galley: Option<Arc<Galley>>,
+}
+
+impl LineMemo {
+    /// `text` on one line in `font` and `color`, cut with `…` to `max_w` (see [`one_line`]).
+    pub(crate) fn line(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        font: &FontId,
+        color: Color32,
+        max_w: f32,
+    ) -> Arc<Galley> {
+        self.get(painter, (text, font, color, max_w.to_bits(), 1u8), || {
+            one_line(painter, text.to_owned(), font.clone(), color, max_w)
+        })
+    }
+
+    /// `text` as it is, line after line `line_h` apart, in `font` and `color`.
+    fn block(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        font: &FontId,
+        color: Color32,
+        line_h: f32,
+    ) -> Arc<Galley> {
+        self.get(painter, (text, font, color, line_h.to_bits(), 2u8), || {
+            let mut format = egui::TextFormat::simple(font.clone(), color);
+            format.line_height = Some(line_h);
+            painter.layout_job(egui::text::LayoutJob::single_section(
+                text.to_owned(),
+                format,
+            ))
+        })
+    }
+
+    /// The galley made by `make` from what `what` says, made again only when that or the scale or
+    /// the palette changed.
+    fn get(
+        &mut self,
+        painter: &egui::Painter,
+        what: impl Hash,
+        make: impl FnOnce() -> Arc<Galley>,
+    ) -> Arc<Galley> {
+        let mut h = DefaultHasher::new();
+        what.hash(&mut h);
+        painter.pixels_per_point().to_bits().hash(&mut h);
+        theme::epoch().hash(&mut h);
+        let key = h.finish();
+        if self.key != key {
+            self.key = key;
+            self.galley = None;
+        }
+        Arc::clone(self.galley.get_or_insert_with(make))
+    }
+}
+
+/// A tile's lines of text, laid out once ([`LineMemo`]).
+#[derive(Default)]
+struct TileLines {
+    word: LineMemo,
+    title: LineMemo,
+    project: LineMemo,
+    headline: LineMemo,
+    research_icon: LineMemo,
+    research: LineMemo,
+    footer: LineMemo,
+    preview: LineMemo,
+}
+
+/// A tile's glance, research line, footer and preview, with when they were made, and its laid
+/// out text.
 struct TileCache {
     /// When it was last asked for ([`OverviewState::uses`]).
     used: u64,
@@ -107,6 +193,13 @@ struct TileCache {
     glance: Glance,
     /// The Large tile's preview (`Some(None)`: nothing to preview), made when first asked for.
     preview: Option<Option<String>>,
+    /// The Medium and Large tile's research line ([`research_line`]), made when first asked for
+    /// in this time slot.
+    research: Option<Option<(String, bool)>>,
+    /// The footer ([`footer_text`]) and whether the chat's history was loading when it was made.
+    footer: String,
+    loading: bool,
+    lines: TileLines,
 }
 
 /// What the overview remembers between frames: each chat's research trail and glance (rebuilt
@@ -183,61 +276,82 @@ impl OverviewState {
             self.trails.remove(&oldest);
         }
         self.uses += 1;
+        if let Some(entry) = self.trails.get_mut(key) {
+            entry.0 = self.uses;
+            return entry.1.get(model, key);
+        }
         let entry = self.trails.entry(key.clone()).or_default();
         entry.0 = self.uses;
         entry.1.get(model, key)
     }
 
-    /// The glance of `key` in `model` at `now_ms`, built again only when the model changed or
-    /// [`GLANCE_EVERY_MS`] passed; with its Large tile's preview when `preview` (made again only
-    /// when the model changed).
-    fn glance(
-        &mut self,
-        model: &Model,
-        key: &SessionKey,
-        now_ms: u64,
-        preview: bool,
-    ) -> (&Glance, Option<&str>) {
+    /// Brings the cache of `row`'s tile up to date at `now_ms`: its glance and footer, built
+    /// again only when the model changed or [`GLANCE_EVERY_MS`] passed (or, for the footer, when
+    /// its history started or stopped loading); its research line when `size` shows one, and its
+    /// Large tile's preview (made again only when the model changed). The key is cloned only for
+    /// a chat not cached yet.
+    fn refresh(&mut self, model: &Model, row: &ChatRow, now_ms: u64, size: TileSize) {
+        let key = &row.key;
         let (seq, slot) = (model.last_seq(), now_ms / GLANCE_EVERY_MS);
-        if !self.glances.contains_key(key)
-            && self.glances.len() >= MAX_TRAILS
-            && let Some(oldest) = self
-                .glances
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| k.clone())
-        {
-            self.glances.remove(&oldest);
+        let fresh = self
+            .glances
+            .get(key)
+            .is_some_and(|e| e.seq == seq && e.slot == slot);
+        // The research line goes with the glance's time slot.
+        let research = (size != TileSize::Small
+            && !(fresh && self.glances.get(key).is_some_and(|e| e.research.is_some())))
+        .then(|| research_line(self, model, key, now_ms));
+        if !self.glances.contains_key(key) {
+            if self.glances.len() >= MAX_TRAILS
+                && let Some(oldest) = self
+                    .glances
+                    .iter()
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.glances.remove(&oldest);
+            }
+            let glance = glance::build(model, Some(key), now_ms);
+            self.glances.insert(
+                key.clone(),
+                TileCache {
+                    used: 0,
+                    seq,
+                    slot,
+                    footer: footer_text(&glance, row),
+                    loading: row.loading,
+                    glance,
+                    preview: None,
+                    research: None,
+                    lines: TileLines::default(),
+                },
+            );
         }
         self.uses += 1;
-        let used = self.uses;
-        let e = self
-            .glances
-            .entry(key.clone())
-            .or_insert_with(|| TileCache {
-                used,
-                seq,
-                slot,
-                glance: glance::build(model, Some(key), now_ms),
-                preview: None,
-            });
+        let Some(e) = self.glances.get_mut(key) else {
+            return;
+        };
+        e.used = self.uses;
         if e.seq != seq {
             e.preview = None;
         }
         if e.seq != seq || e.slot != slot {
-            *e = TileCache {
-                used,
-                seq,
-                slot,
-                glance: glance::build(model, Some(key), now_ms),
-                preview: e.preview.take(),
-            };
+            e.seq = seq;
+            e.slot = slot;
+            e.glance = glance::build(model, Some(key), now_ms);
+            e.research = None;
+            e.footer = footer_text(&e.glance, row);
+            e.loading = row.loading;
+        } else if e.loading != row.loading {
+            e.footer = footer_text(&e.glance, row);
+            e.loading = row.loading;
         }
-        e.used = used;
-        if preview && e.preview.is_none() {
+        if let Some(r) = research {
+            e.research = Some(r);
+        }
+        if size == TileSize::Large && e.preview.is_none() {
             e.preview = Some(preview_text(model, key));
         }
-        (&e.glance, e.preview.as_ref().and_then(Option::as_deref))
     }
 
     /// The tiles' new order and sizes, once (after a drop, a resize or a size picked).
@@ -349,11 +463,13 @@ pub fn overview_ui(
     let ch = cell_h(rect, rows);
     #[allow(clippy::cast_precision_loss)]
     let content_h = rows as f32 * ch + GAP * (rows as f32 - 1.0);
-    let (pointer, released, esc) = ui.input(|i| {
+    // Esc during a drag or a resize is theirs alone (consumed, so nothing else acts on it).
+    let busy = st.busy();
+    let (pointer, released, esc) = ui.input_mut(|i| {
         (
             i.pointer.latest_pos(),
             i.pointer.any_released() || !i.pointer.any_down(),
-            i.key_pressed(egui::Key::Escape),
+            busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
         )
     });
     if esc {
@@ -608,13 +724,29 @@ fn tile_ui(
             }
         }
     });
-    // Its research when recent (Medium and Large), then its glance (cached).
-    let research = if tile.size == TileSize::Small {
-        None
-    } else {
-        research_line(st, tile.model, key, fx.now_ms)
+    // Its glance, research line (Medium and Large, when recent), footer and preview (Large),
+    // cached, and its text as laid out last frame.
+    st.refresh(tile.model, row, fx.now_ms, tile.size);
+    let Some(TileCache {
+        glance: g,
+        preview,
+        research,
+        footer,
+        lines,
+        ..
+    }) = st.glances.get_mut(key)
+    else {
+        return out;
     };
-    let (g, preview) = st.glance(tile.model, key, fx.now_ms, tile.size == TileSize::Large);
+    let g = &*g;
+    let research = research
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|_| tile.size != TileSize::Small);
+    let preview = preview
+        .as_ref()
+        .and_then(Option::as_deref)
+        .filter(|_| tile.size == TileSize::Large);
     let kind = g.shown_kind();
     if row.needs_you || kind == RunKind::NeedsYou {
         painter.rect_stroke(
@@ -693,21 +825,22 @@ fn tile_ui(
             right = left - 8.0;
         }
     }
-    let word = state_word(kind);
-    let wg = painter.layout_no_wrap(
-        word,
-        theme::small(),
+    let wg = lines.word.line(
+        &painter,
+        state_word(kind),
+        &theme::small(),
         theme::with_opacity(state_ink(kind), opacity),
+        f32::INFINITY,
     );
     if right - x > wg.size().x + 60.0 {
         let ww = wg.size().x;
         painter.galley(pos2(x, cy - wg.size().y / 2.0), wg, *theme::TEXT);
         x += ww + 8.0;
     }
-    let title = one_line(
+    let title = lines.title.line(
         &painter,
-        row.title.clone(),
-        theme::label(),
+        &row.title,
+        &theme::label(),
         theme::with_opacity(theme::TEXT, opacity),
         (right - x).max(1.0),
     );
@@ -716,10 +849,10 @@ fn tile_ui(
     if let Some(p) = &row.project {
         let px = x + tw + 8.0;
         if right - px >= 40.0 {
-            let pg = one_line(
+            let pg = lines.project.line(
                 &painter,
-                p.clone(),
-                theme::caption(),
+                p,
+                &theme::caption(),
                 theme::with_opacity(theme::FAINT, opacity),
                 right - px,
             );
@@ -734,10 +867,10 @@ fn tile_ui(
     } else {
         theme::TEXT
     };
-    let line = one_line(
+    let line = lines.headline.line(
         &painter,
-        g.headline.clone(),
-        theme::small(),
+        &g.headline,
+        &theme::small(),
         theme::with_opacity(ink, opacity),
         inner.width(),
     );
@@ -748,17 +881,19 @@ fn tile_ui(
     }
     // Its research, when recent.
     if let Some((text, running)) = research {
-        let ig = painter.layout_no_wrap(
-            icon::MAGNIFYING_GLASS.to_owned(),
-            egui::FontId::proportional(12.0),
+        let ig = lines.research_icon.line(
+            &painter,
+            icon::MAGNIFYING_GLASS,
+            &FontId::proportional(12.0),
             theme::with_opacity(theme::INFO, opacity),
+            f32::INFINITY,
         );
         painter.galley(pos2(inner.min.x, y + 1.0), ig, *theme::TEXT);
-        let rg = one_line(
+        let rg = lines.research.line(
             &painter,
             text,
-            theme::small(),
-            theme::with_opacity(if running { theme::INFO } else { theme::DIM }, opacity),
+            &theme::small(),
+            theme::with_opacity(if *running { theme::INFO } else { theme::DIM }, opacity),
             inner.width() - 18.0,
         );
         painter.galley(pos2(inner.min.x + 18.0, y), rg, *theme::TEXT);
@@ -766,13 +901,12 @@ fn tile_ui(
     }
 
     // The footer: time and cost.
-    let footer = footer_text(g, row);
     let footer_h = if footer.is_empty() { 0.0 } else { 18.0 };
     if !footer.is_empty() {
-        let fg = one_line(
+        let fg = lines.footer.line(
             &painter,
             footer,
-            theme::num(11.0),
+            &theme::num(11.0),
             theme::with_opacity(theme::FAINT, opacity),
             inner.width() - GRIP,
         );
@@ -784,7 +918,7 @@ fn tile_ui(
     }
     let mut bottom = inner.max.y - footer_h;
     // A Large tile's preview takes the lower part.
-    if let Some(lines) = preview {
+    if let Some(text) = preview {
         let h = ((bottom - y) * 0.5).max(0.0);
         let r = Rect::from_min_max(
             pos2(inner.min.x, bottom - h),
@@ -796,21 +930,16 @@ fn tile_ui(
                 CornerRadius::same(6),
                 theme::with_opacity(theme::BG, opacity),
             );
+            // Its lines (at most [`PREVIEW_LINES`], see `preview_text`), cut at the bottom.
             let clip = painter.with_clip_rect(r.shrink(4.0));
-            let mut ly = r.min.y + 6.0;
-            for l in lines.lines().take(PREVIEW_LINES) {
-                if ly + 14.0 > r.max.y {
-                    break;
-                }
-                clip.text(
-                    pos2(r.min.x + 8.0, ly),
-                    egui::Align2::LEFT_TOP,
-                    l,
-                    egui::FontId::monospace(11.0),
-                    theme::with_opacity(theme::DIM, opacity),
-                );
-                ly += 14.0;
-            }
+            let pg = lines.preview.block(
+                &painter,
+                text,
+                &FontId::monospace(11.0),
+                theme::with_opacity(theme::DIM, opacity),
+                PREVIEW_LINE_H,
+            );
+            clip.galley(pos2(r.min.x + 8.0, r.min.y + 6.0), pg, *theme::TEXT);
             bottom = r.min.y - 4.0;
         }
     }
@@ -823,11 +952,25 @@ fn tile_ui(
     };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let fit = ((rows_rect.height() / ROW_H).floor().max(0.0) as usize).min(most);
-    if fit > 0 {
-        let calls = hud::recent_calls(tile.model, g, fit);
-        if !calls.is_empty() {
-            hud::tool_rows(&painter, rows_rect, ROW_H, &calls, fx);
+    // The newest `fit` of the chat's calls, oldest first (into a buffer on the stack).
+    let mut calls = tile
+        .model
+        .tool_calls()
+        .iter()
+        .rev()
+        .take(hud::ROW_SEARCH)
+        .filter(|t| t.session == g.view.session)
+        .take(fit);
+    if let Some(first) = calls.next() {
+        let mut buf: [&ToolCall; LARGE_ROWS] = [first; LARGE_ROWS];
+        let mut n = 1;
+        for (slot, t) in buf.iter_mut().skip(1).zip(calls) {
+            *slot = t;
+            n += 1;
         }
+        let shown = &mut buf[..n];
+        shown.reverse();
+        hud::tool_rows(&painter, rows_rect, ROW_H, shown, fx);
     }
     out
 }
@@ -873,11 +1016,16 @@ fn footer_text(g: &Glance, row: &ChatRow) -> String {
     parts.join(" \u{b7} ")
 }
 
-fn state_word(kind: RunKind) -> String {
-    let w = glance::kind_words(kind);
-    let mut c = w.chars();
-    c.next()
-        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+/// The tile's word for `kind` ([`glance::kind_words`], capitalised).
+fn state_word(kind: RunKind) -> &'static str {
+    match kind {
+        RunKind::Working => "Working",
+        RunKind::NeedsYou => "Needs you",
+        RunKind::Done => "Done",
+        RunKind::Error => "Error",
+        RunKind::Quiet => "Quiet",
+        RunKind::Idle => "Idle",
+    }
 }
 
 fn state_ink(kind: RunKind) -> egui::Color32 {
@@ -917,6 +1065,55 @@ mod tests {
         assert_eq!(r.size(), vec2(200.0 + GAP, 100.0 + GAP));
     }
 
+    /// A chat row for `id`.
+    fn row(id: &str) -> ChatRow {
+        ChatRow {
+            key: SessionKey::new(id.to_owned()),
+            title: id.to_owned(),
+            project: None,
+            origin: None,
+            state: RunKind::Idle,
+            state_since_ms: 0,
+            needs_you: false,
+            last_ms: 0,
+            live_shard: false,
+            loading: false,
+            watched: false,
+            provider: None,
+            backend: None,
+        }
+    }
+
+    /// A tile drawn again at once finds its glance, research line, footer and preview cached;
+    /// they are made again when the time slot passes or the history starts loading.
+    #[test]
+    fn tile_text_is_made_once_per_slot() {
+        let mut st = OverviewState::default();
+        let model = Model::new(10);
+        let mut r = row("c1");
+        st.refresh(&model, &r, 1_000, TileSize::Large);
+        let e = &st.glances[&r.key];
+        assert!(e.research.is_some() && e.preview.is_some());
+        let footer = e.footer.clone();
+        let ptr = e.footer.as_ptr();
+        st.refresh(&model, &r, 1_100, TileSize::Large);
+        assert_eq!(st.glances[&r.key].footer.as_ptr(), ptr, "not made again");
+        r.loading = true;
+        st.refresh(&model, &r, 1_100, TileSize::Large);
+        assert_ne!(st.glances[&r.key].footer, footer, "loading shows");
+        // The research line is kept for the slot, then made again.
+        let stale = Some(Some(("stale".to_owned(), false)));
+        st.glances.get_mut(&r.key).expect("cached").research = stale.clone();
+        st.refresh(&model, &r, 1_100, TileSize::Medium);
+        assert_eq!(st.glances[&r.key].research, stale);
+        st.refresh(&model, &r, 1_000 + GLANCE_EVERY_MS, TileSize::Medium);
+        assert_eq!(st.glances[&r.key].research, Some(None));
+        assert_eq!(state_word(RunKind::NeedsYou), "Needs you");
+        for k in [RunKind::Working, RunKind::Done, RunKind::Idle] {
+            assert_eq!(state_word(k).to_lowercase(), glance::kind_words(k));
+        }
+    }
+
     /// Many tiles drawn every frame, the model unchanged: no trail is built again.
     #[test]
     fn trails_of_many_tiles_are_built_once() {
@@ -936,7 +1133,7 @@ mod tests {
         assert_eq!(st.trails.len(), MAX_TRAILS);
         assert!(!st.trails.contains_key(&keys[0]));
         for i in 0..(MAX_TRAILS + 10) {
-            st.glance(&model, &SessionKey::new(format!("g{i}")), 0, true);
+            st.refresh(&model, &row(&format!("g{i}")), 0, TileSize::Large);
         }
         assert_eq!(st.glances.len(), MAX_TRAILS);
     }
