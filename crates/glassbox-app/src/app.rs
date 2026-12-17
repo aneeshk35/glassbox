@@ -2185,10 +2185,12 @@ impl GlassBoxApp {
                     session,
                     focus,
                     loading,
+                    auto,
                 }) => {
                     // It counts again in the status bar, the header and the alerts.
                     self.model.restore_session(&session);
-                    self.chats.turned_on(session, focus, loading, &self.model);
+                    self.chats
+                        .turned_on(session, focus, loading, auto, &self.model);
                 }
                 UiMsg::Chat(ChatMsg::Off { session }) => {
                     // Its events stay until a clear, but it no longer counts anywhere: the

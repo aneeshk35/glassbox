@@ -110,11 +110,13 @@ pub enum UiMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatMsg {
     /// Show the chat: make it the main view's chat and, with `focus`, bring the window forward.
-    /// `loading`: its history is being read (a [`ShardFill`] follows).
+    /// `loading`: its history is being read (a [`ShardFill`] follows). `auto`: turned on by
+    /// auto-watch, not by the user: it gets a chip, but the main view keeps its chat.
     On {
         session: SessionKey,
         focus: bool,
         loading: bool,
+        auto: bool,
     },
     /// Stop showing the chat.
     Off { session: SessionKey },
@@ -697,7 +699,7 @@ impl Pipeline {
                     Admit::TurnOn => {
                         let cwd = info.cwd.map(str::to_string);
                         let path = info.transcript_path.map(str::to_string);
-                        out.extend(self.turn(
+                        let mut on = self.turn(
                             session,
                             true,
                             false,
@@ -708,7 +710,14 @@ impl Pipeline {
                                 agent: Some((info.provider, info.backend)),
                             },
                             env.ts_ms,
-                        ));
+                        );
+                        // Nobody asked to look at it: it must not take over the main view.
+                        for m in &mut on {
+                            if let UiMsg::Chat(ChatMsg::On { auto, .. }) = m {
+                                *auto = true;
+                            }
+                        }
+                        out.extend(on);
                     }
                 }
             }
@@ -984,6 +993,7 @@ impl Pipeline {
                 session: key,
                 focus,
                 loading,
+                auto: false,
             })]
         } else {
             // An agent chat is remembered as turned off (auto-watch leaves it alone).
@@ -1517,6 +1527,17 @@ mod tests {
             session: SessionKey::new(session),
             focus,
             loading,
+            auto: false,
+        }
+    }
+
+    /// What auto-watch sends for a new chat.
+    fn auto_on(session: &str) -> ChatMsg {
+        ChatMsg::On {
+            session: SessionKey::new(session),
+            focus: false,
+            loading: false,
+            auto: true,
         }
     }
 
@@ -1653,12 +1674,12 @@ mod tests {
         // A new chat's start: turned on as `/glassbox on` would (without taking focus), and
         // its event is shown.
         let out = p.handle(&hook("fresh", "SessionStart", json!({})));
-        assert_eq!(chat_msgs(&out), vec![&on("fresh", false, false)]);
+        assert_eq!(chat_msgs(&out), vec![&auto_on("fresh")]);
         assert!(!events(&out).is_empty());
         assert!(g.lock().watched().contains("fresh"));
         // So is a new chat's first prompt.
         let out = p.handle(&prompt("typed", "fix the build"));
-        assert_eq!(chat_msgs(&out), vec![&on("typed", false, false)]);
+        assert_eq!(chat_msgs(&out), vec![&auto_on("typed")]);
 
         // A chat seen before it was turned on (or turned off since) is not new.
         assert!(p.handle(&prompt("before", "again")).is_empty());
@@ -1674,7 +1695,7 @@ mod tests {
         assert!(p2.handle(&prompt("fresh", "after a restart")).is_empty());
         assert!(!g2.lock().watched().contains("fresh"));
         let out = p2.handle(&prompt("other", "a new one"));
-        assert_eq!(chat_msgs(&out), vec![&on("other", false, false)]);
+        assert_eq!(chat_msgs(&out), vec![&auto_on("other")]);
         // Turned on again by the user: no longer remembered as off.
         p2.handle(&prompt("fresh", "/glassbox on"));
         assert!(g2.lock().watched().contains("fresh") && !g2.lock().watched().is_off("fresh"));

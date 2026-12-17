@@ -315,19 +315,28 @@ impl Gate {
     }
 
     /// Takes the events of `provider` (`on`) or drops them as they arrive (`[providers]` in
-    /// `config.toml`).
+    /// `config.toml`). The agent's chats leave the list (and the alerts) while it is off, so a
+    /// change bumps the revision.
     pub fn set_provider_enabled(&self, provider: Provider, on: bool) {
         let bit = provider_bit(provider);
-        if on {
-            self.providers_off.fetch_and(!bit, Ordering::AcqRel);
+        let before = if on {
+            self.providers_off.fetch_and(!bit, Ordering::AcqRel)
         } else {
-            self.providers_off.fetch_or(bit, Ordering::AcqRel);
+            self.providers_off.fetch_or(bit, Ordering::AcqRel)
+        };
+        if (before & bit == 0) != on {
+            self.bump();
         }
     }
 
     /// Whether the events of `provider` are taken (no lock: checked for every envelope).
     pub fn provider_enabled(&self, provider: Provider) -> bool {
         self.providers_off.load(Ordering::Acquire) & provider_bit(provider) == 0
+    }
+
+    /// The agents turned off, one [`provider_bit`] each (see [`listed_session`]).
+    fn providers_off(&self) -> u8 {
+        self.providers_off.load(Ordering::Acquire)
     }
 
     /// The state (a panicked holder leaves usable data behind).
@@ -915,11 +924,22 @@ impl Chats {
 
     /// A chat was turned on (`/glassbox on`, `glassbox chat on`, a "Show" button): it becomes the
     /// main view's chat, with a shard, and (`focus`) the window is asked to come forward.
-    /// `loading`: the ingest thread already reads its history.
-    pub fn turned_on(&mut self, key: SessionKey, focus: bool, loading: bool, global: &Model) {
+    /// `loading`: the ingest thread already reads its history. `auto` (auto-watch, nobody asked
+    /// to look at it): it only gets a shard and a chip; the main view keeps its chat (or
+    /// "every chat"), and [`Chats::settle`] picks it only when there is none.
+    pub fn turned_on(
+        &mut self,
+        key: SessionKey,
+        focus: bool,
+        loading: bool,
+        auto: bool,
+        global: &Model,
+    ) {
         self.gate.bump();
-        self.active = Some(key.clone());
-        self.chose_all = false;
+        if !auto {
+            self.active = Some(key.clone());
+            self.chose_all = false;
+        }
         self.start_shard(&key, loading, global);
         if focus {
             self.focus = Some(key);
@@ -1086,6 +1106,7 @@ impl Chats {
         // chats turned on only) closes its window, as one turned off does: its events no longer
         // arrive. One merely missing from the global model (a clear) keeps it.
         let gone: Vec<SessionKey> = {
+            let off = self.gate.providers_off();
             let g = self.gate.lock();
             self.kept
                 .iter()
@@ -1094,7 +1115,7 @@ impl Chats {
                     global
                         .sessions()
                         .get(*k)
-                        .is_some_and(|s| !listed_session(&g, mode, s))
+                        .is_some_and(|s| !listed_session(&g, mode, off, s))
                 })
                 .cloned()
                 .collect()
@@ -1120,17 +1141,21 @@ impl Chats {
     /// The chats shown, most recently active first: the watched chats (also those silent this
     /// run) and every chat with events in `global` that is shown without the list.
     pub fn list(&self, global: &Model, now_ms: u64) -> Vec<ChatRow> {
+        let off = self.gate.providers_off();
         let g = self.gate.lock();
         let mode = g.mode();
         let mut rows: Vec<ChatRow> = Vec::new();
         for s in global.sessions().values() {
-            if listed_session(&g, mode, s) {
+            if listed_session(&g, mode, off, s) {
                 rows.push(self.row(&s.key, global, &g, now_ms));
             }
         }
         for e in g.watched().entries() {
             let key = SessionKey::new(e.session.clone());
-            if global.sessions().contains_key(&key) || g.is_hidden(&e.session) {
+            if global.sessions().contains_key(&key)
+                || g.is_hidden(&e.session)
+                || provider_off(off, e.provider)
+            {
                 continue;
             }
             rows.push(self.row(&key, global, &g, now_ms));
@@ -1291,12 +1316,13 @@ impl Chats {
     /// the attention ladder and an "every chat" view's glance only count these, so a chat turned
     /// off (its events stay in the global model until a clear) neither shows nor alerts.
     pub fn shown_keys(&self, global: &Model) -> HashSet<SessionKey> {
+        let off = self.gate.providers_off();
         let g = self.gate.lock();
         let mode = g.mode();
         global
             .sessions()
             .values()
-            .filter(|s| listed_session(&g, mode, s))
+            .filter(|s| listed_session(&g, mode, off, s))
             .map(|s| s.key.clone())
             .collect()
     }
@@ -1317,12 +1343,13 @@ impl Chats {
             return false;
         }
         let changes: Vec<(SessionKey, bool)> = {
+            let off = self.gate.providers_off();
             let g = self.gate.lock();
             let mode = g.mode();
             global
                 .sessions()
                 .values()
-                .map(|s| (s, retired_session(&g, mode, s)))
+                .map(|s| (s, retired_session(&g, mode, off, s)))
                 .filter(|(s, retire)| global.is_retired(&s.key) != *retire)
                 .map(|(s, retire)| (s.key.clone(), retire))
                 .collect()
@@ -1387,12 +1414,21 @@ impl Chats {
     }
 }
 
-/// Whether the session `s` of the global model is listed: never a hidden chat nor a usage
-/// pseudo-session; Claude Code chats once turned on (replays are noted as auto, and under
-/// [`ChatsSetting::Every`] all are); demos, MCP clients and proxies always.
-fn listed_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
+/// Whether `provider` is among the agents turned off (`off`: [`Gate::providers_off`]).
+fn provider_off(off: u8, provider: Provider) -> bool {
+    off & provider_bit(provider) != 0
+}
+
+/// Whether the session `s` of the global model is listed: never a hidden chat, a usage
+/// pseudo-session nor a chat of an agent turned off (`off`: [`Gate::providers_off`], whose
+/// events no longer arrive); Claude Code chats once turned on (replays are noted as auto, and
+/// under [`ChatsSetting::Every`] all are); demos, MCP clients and proxies always.
+fn listed_session(g: &GateState, mode: ChatsSetting, off: u8, s: &Session) -> bool {
     let k = s.key.as_str();
-    if g.is_hidden(k) || s.origin == Origin::Telemetry {
+    if g.is_hidden(k)
+        || s.origin == Origin::Telemetry
+        || s.hook_agent().is_some_and(|p| provider_off(off, p))
+    {
         return false;
     }
     s.hook_agent().is_none()
@@ -1403,16 +1439,18 @@ fn listed_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
 
 /// Whether `s` is left out of the global model's aggregates ([`Chats::sync_retired`]): a chat
 /// not listed; a usage-only (telemetry) session, which is never listed, only when the gate drops
-/// its chat's usage too (hidden, or turned off: see [`GateState::shows_event`]).
-fn retired_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
+/// its chat's usage too (hidden, or turned off: see [`GateState::shows_event`]) or Claude Code,
+/// whose telemetry it is, is turned off under `[providers]`.
+fn retired_session(g: &GateState, mode: ChatsSetting, off: u8, s: &Session) -> bool {
     let k = s.key.as_str();
     if s.origin == Origin::Telemetry {
         return g.is_hidden(k)
+            || provider_off(off, Provider::ClaudeCode)
             || (mode == ChatsSetting::TurnedOn
                 && !g.watched().contains(k)
                 && g.seen().get(k).is_some());
     }
-    !listed_session(g, mode, s)
+    !listed_session(g, mode, off, s)
 }
 
 /// The events of `early` (live events a backfill did not buffer) that `history` (what it read
@@ -1521,7 +1559,10 @@ mod tests {
                     session,
                     focus,
                     loading,
-                }) => self.chats.turned_on(session, focus, loading, &self.global),
+                    auto,
+                }) => self
+                    .chats
+                    .turned_on(session, focus, loading, auto, &self.global),
                 UiMsg::Chat(ChatMsg::Off { session }) => {
                     self.chats.turned_off(&session, &self.global, self.ts);
                 }
@@ -2111,6 +2152,73 @@ mod tests {
             RunKind::NeedsYou
         );
         assert_eq!(r.keys(), ["beta"]);
+    }
+
+    /// A chat auto-watch turns on gets a chip but never takes over the main view: neither the
+    /// chat the user looks at nor an "every chat" choice. With none shown, it is picked.
+    #[test]
+    fn an_auto_watched_chat_keeps_out_of_the_main_view() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        let alpha = SessionKey::new("alpha");
+        assert_eq!(r.chats.active(), Some(&alpha));
+        r.chats.gate().set_auto_watch(true);
+        r.send(Source::Hook, "fresh", "SessionStart", json!({}));
+        r.chats.settle(&r.global, r.ts);
+        assert_eq!(r.chats.active(), Some(&alpha), "the user's chat stays");
+        assert!(r.keys().contains(&"fresh".to_string()), "it has a chip");
+
+        r.chats.set_active(None, &r.global);
+        r.send(Source::Hook, "later", "SessionStart", json!({}));
+        r.chats.settle(&r.global, r.ts);
+        assert_eq!(r.chats.active(), None, "every chat stays chosen");
+
+        // With no chat shown (and none chosen on purpose), settle picks one as before.
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.chats.gate().set_auto_watch(true);
+        r.send(Source::Hook, "solo", "SessionStart", json!({}));
+        r.chats.settle(&r.global, r.ts);
+        assert_eq!(r.chats.active(), Some(&SessionKey::new("solo")));
+    }
+
+    /// The chats of an agent turned off under `[providers]` leave the list, the alerts and the
+    /// aggregates at once (their later events, `Stop` included, are dropped), and come back
+    /// when it is turned on again.
+    #[test]
+    fn chats_of_an_agent_turned_off_neither_show_nor_alert() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        r.send(
+            Source::Hook,
+            "alpha",
+            "PermissionRequest",
+            json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+        );
+        let alpha = SessionKey::new("alpha");
+        assert!(r.chats.shown_keys(&r.global).contains(&alpha));
+        let gate = Arc::clone(r.chats.gate());
+        let rev = gate.revision();
+        gate.set_provider_enabled(Provider::Codex, true);
+        assert_eq!(gate.revision(), rev, "no change, no news");
+
+        gate.set_provider_enabled(Provider::ClaudeCode, false);
+        assert!(gate.revision() > rev, "the UI hears of it");
+        let shown = r.chats.shown_keys(&r.global);
+        assert!(!shown.contains(&alpha));
+        let g = crate::glance::build_among(&r.global, &shown, r.ts);
+        assert_ne!(g.view.kind, RunKind::NeedsYou);
+        assert_eq!(g.urgent, 0);
+        assert!(r.keys().is_empty());
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(r.global.is_retired(&alpha));
+
+        let rev = gate.revision();
+        gate.set_provider_enabled(Provider::ClaudeCode, true);
+        assert!(gate.revision() > rev);
+        assert!(r.chats.shown_keys(&r.global).contains(&alpha));
+        assert_eq!(r.keys(), ["alpha"]);
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(!r.global.is_retired(&alpha));
     }
 
     /// A chat turned off is retired from the global model's aggregates (the status bar, the
