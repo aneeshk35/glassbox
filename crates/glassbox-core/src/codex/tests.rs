@@ -29,52 +29,136 @@ fn meta(id: &str, provider: &str) -> String {
 fn legacy() -> Vec<String> {
     vec![
         meta(ID, "openai"),
-        line(1, "turn_context", json!({"cwd": "/w/app", "model": "gpt-5.5", "approval_policy": "never"})),
-        line(1, "event_msg", json!({"type": "task_started", "turn_id": "t1"})),
+        line(
+            1,
+            "turn_context",
+            json!({"cwd": "/w/app", "model": "gpt-5.5", "approval_policy": "never"}),
+        ),
+        line(
+            1,
+            "event_msg",
+            json!({"type": "task_started", "turn_id": "t1"}),
+        ),
         // Injected context and the prompt, as response items: not prompts.
-        line(1, "response_item", json!({"type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": "<environment_context>...</environment_context>"}]})),
-        line(1, "event_msg", json!({"type": "user_message", "message": "fix the bug", "images": []})),
-        line(2, "response_item", json!({"type": "reasoning", "summary": [],
-            "encrypted_content": "gAAAAB-secret"})),
-        line(2, "response_item", json!({"type": "function_call", "name": "exec_command",
-            "call_id": "call_ls", "arguments": "{\"cmd\":\"ls -la\",\"workdir\":\"/w/app\"}"})),
-        line(3, "response_item", json!({"type": "function_call_output", "call_id": "call_ls",
-            "output": "Chunk ID: 1\nProcess exited with code 0\nOutput:\nsrc\n"})),
-        line(3, "response_item", json!({"type": "function_call", "name": "exec_command",
-            "call_id": "call_fail", "arguments": "{\"cmd\":[\"bash\",\"-lc\",\"cargo test\"]}"})),
-        line(4, "response_item", json!({"type": "function_call_output", "call_id": "call_fail",
-            "output": "Process exited with code 101\nOutput:\nfailed\n"})),
-        line(4, "response_item", json!({"type": "custom_tool_call", "status": "completed",
+        line(
+            1,
+            "response_item",
+            json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "<environment_context>...</environment_context>"}]}),
+        ),
+        line(
+            1,
+            "event_msg",
+            json!({"type": "user_message", "message": "fix the bug", "images": []}),
+        ),
+        line(
+            2,
+            "response_item",
+            json!({"type": "reasoning", "summary": [],
+            "encrypted_content": "gAAAAB-secret"}),
+        ),
+        line(
+            2,
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command",
+            "call_id": "call_ls", "arguments": "{\"cmd\":\"ls -la\",\"workdir\":\"/w/app\"}"}),
+        ),
+        line(
+            3,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "call_ls",
+            "output": "Chunk ID: 1\nProcess exited with code 0\nOutput:\nsrc\n"}),
+        ),
+        line(
+            3,
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command",
+            "call_id": "call_fail", "arguments": "{\"cmd\":[\"bash\",\"-lc\",\"cargo test\"]}"}),
+        ),
+        line(
+            4,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "call_fail",
+            "output": "Process exited with code 101\nOutput:\nfailed\n"}),
+        ),
+        line(
+            4,
+            "response_item",
+            json!({"type": "custom_tool_call", "status": "completed",
             "call_id": "call_patch", "name": "apply_patch",
-            "input": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n fn a() {}\n-fn b() {}\n+fn c() {}\n*** Add File: src/new.rs\n+pub fn n() {}\n*** End Patch\n"})),
-        line(5, "event_msg", json!({"type": "patch_apply_end", "call_id": "call_patch",
+            "input": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n fn a() {}\n-fn b() {}\n+fn c() {}\n*** Add File: src/new.rs\n+pub fn n() {}\n*** End Patch\n"}),
+        ),
+        line(
+            5,
+            "event_msg",
+            json!({"type": "patch_apply_end", "call_id": "call_patch",
             "turn_id": "t1", "stdout": "Success.", "stderr": "", "success": true,
-            "changes": {}, "status": "completed"})),
-        line(5, "response_item", json!({"type": "custom_tool_call_output", "call_id": "call_patch",
-            "output": "Success. Updated the following files:\nM src/lib.rs\n"})),
-        line(6, "response_item", json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
-            "action": {"type": "search", "query": "rust zstd", "queries": ["rust zstd", "ruzstd docs"]}})),
-        line(6, "event_msg", json!({"type": "web_search_end", "call_id": "ws_1", "query": "rust zstd",
-            "action": {"type": "search", "query": "rust zstd"}})),
-        line(7, "response_item", json!({"type": "web_search_call", "status": "completed",
-            "action": {"type": "open_page", "url": "https://docs.rs/ruzstd"}})),
-        line(7, "response_item", json!({"type": "web_search_call", "status": "completed",
-            "action": {"type": "find_in_page", "url": "https://docs.rs/ruzstd", "pattern": "StreamingDecoder"}})),
-        line(8, "event_msg", json!({"type": "mcp_tool_call_end", "call_id": "call_mcp",
+            "changes": {}, "status": "completed"}),
+        ),
+        line(
+            5,
+            "response_item",
+            json!({"type": "custom_tool_call_output", "call_id": "call_patch",
+            "output": "Success. Updated the following files:\nM src/lib.rs\n"}),
+        ),
+        line(
+            6,
+            "response_item",
+            json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {"type": "search", "query": "rust zstd", "queries": ["rust zstd", "ruzstd docs"]}}),
+        ),
+        line(
+            6,
+            "event_msg",
+            json!({"type": "web_search_end", "call_id": "ws_1", "query": "rust zstd",
+            "action": {"type": "search", "query": "rust zstd"}}),
+        ),
+        line(
+            7,
+            "response_item",
+            json!({"type": "web_search_call", "status": "completed",
+            "action": {"type": "open_page", "url": "https://docs.rs/ruzstd"}}),
+        ),
+        line(
+            7,
+            "response_item",
+            json!({"type": "web_search_call", "status": "completed",
+            "action": {"type": "find_in_page", "url": "https://docs.rs/ruzstd", "pattern": "StreamingDecoder"}}),
+        ),
+        line(
+            8,
+            "event_msg",
+            json!({"type": "mcp_tool_call_end", "call_id": "call_mcp",
             "invocation": {"server": "docs", "tool": "lookup", "arguments": {"q": "x"}},
-            "duration": {"secs": 0, "nanos": 5}, "result": {"Ok": {"content": []}}})),
-        line(8, "response_item", json!({"type": "message", "role": "assistant",
-            "content": [{"type": "output_text", "text": "Fixed it."}]})),
-        line(8, "event_msg", json!({"type": "agent_message", "message": "Fixed it."})),
-        line(9, "event_msg", json!({"type": "token_count", "info": {
+            "duration": {"secs": 0, "nanos": 5}, "result": {"Ok": {"content": []}}}),
+        ),
+        line(
+            8,
+            "response_item",
+            json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Fixed it."}]}),
+        ),
+        line(
+            8,
+            "event_msg",
+            json!({"type": "agent_message", "message": "Fixed it."}),
+        ),
+        line(
+            9,
+            "event_msg",
+            json!({"type": "token_count", "info": {
             "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50,
                 "reasoning_output_tokens": 20, "total_tokens": 1050},
             "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50,
                 "reasoning_output_tokens": 20, "total_tokens": 1050},
-            "model_context_window": 200000}, "rate_limits": null})),
-        line(9, "event_msg", json!({"type": "turn_complete", "turn_id": "t1",
-            "last_agent_message": "Fixed it."})),
+            "model_context_window": 200000}, "rate_limits": null}),
+        ),
+        line(
+            9,
+            "event_msg",
+            json!({"type": "turn_complete", "turn_id": "t1",
+            "last_agent_message": "Fixed it."}),
+        ),
         line(10, "some_future_type", json!({"x": 1})),
         "not json at all".to_string(),
         String::new(),
@@ -85,41 +169,97 @@ fn legacy() -> Vec<String> {
 fn paginated() -> Vec<String> {
     vec![
         meta(ID, "deepseek"),
-        line(1, "turn_context", json!({"cwd": "/w/app", "model": "deepseek-v4"})),
-        line(1, "event_msg", json!({"type": "turn_started", "turn_id": "t1"})),
-        line(1, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+        line(
+            1,
+            "turn_context",
+            json!({"cwd": "/w/app", "model": "deepseek-v4"}),
+        ),
+        line(
+            1,
+            "event_msg",
+            json!({"type": "turn_started", "turn_id": "t1"}),
+        ),
+        line(
+            1,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "UserMessage", "id": "u1",
-                "content": [{"type": "text", "text": "list files", "text_elements": []}]}})),
-        line(1, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                "content": [{"type": "text", "text": "list files", "text_elements": []}]}}),
+        ),
+        line(
+            1,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "UserMessage", "id": "u0",
-                "content": [{"type": "text", "text": "$glassbox on", "text_elements": []}]}})),
-        line(2, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                "content": [{"type": "text", "text": "$glassbox on", "text_elements": []}]}}),
+        ),
+        line(
+            2,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "CommandExecution", "id": "call_ls", "command": "ls", "cwd": "/w/app",
-                "status": "completed", "aggregated_output": "a\nb\n", "exit_code": 0}})),
-        line(3, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                "status": "completed", "aggregated_output": "a\nb\n", "exit_code": 0}}),
+        ),
+        line(
+            3,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "FileChange", "id": "call_fc", "status": "completed",
                 "changes": {"src/main.rs": {"type": "update", "move_path": null,
-                    "unified_diff": "@@ -1 +1 @@\n-old\n+new\n"}}}})),
-        line(4, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                    "unified_diff": "@@ -1 +1 @@\n-old\n+new\n"}}}}),
+        ),
+        line(
+            4,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "McpToolCall", "id": "call_m", "server": "gh", "tool": "search",
-                "status": "failed", "arguments": {"q": "x"}, "error": {"message": "boom"}}})),
-        line(5, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                "status": "failed", "arguments": {"q": "x"}, "error": {"message": "boom"}}}),
+        ),
+        line(
+            5,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "WebSearch", "id": "ws_9", "query": "deepseek api",
-                "action": {"type": "search", "query": "deepseek api"}}})),
-        line(5, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                "action": {"type": "search", "query": "deepseek api"}}}),
+        ),
+        line(
+            5,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "Extension", "id": "ext_1", "kind": "web.search", "query": "other",
-                "action": {"type": "open_page", "url": "https://api-docs.deepseek.com"}}})),
-        line(5, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
-            "item": {"type": "Extension", "id": "ext_2", "kind": "something.else"}})),
-        line(6, "event_msg", json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+                "action": {"type": "open_page", "url": "https://api-docs.deepseek.com"}}}),
+        ),
+        line(
+            5,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
+            "item": {"type": "Extension", "id": "ext_2", "kind": "something.else"}}),
+        ),
+        line(
+            6,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t1",
             "item": {"type": "AgentMessage", "id": "a1",
-                "content": [{"type": "Text", "text": "Two files."}]}})),
-        line(7, "token_usage_record", json!({"model": "deepseek-v4",
+                "content": [{"type": "Text", "text": "Two files."}]}}),
+        ),
+        line(
+            7,
+            "token_usage_record",
+            json!({"model": "deepseek-v4",
             "usage": {"input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 30, "total_tokens": 330},
-            "thread_token_usage": {"input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 30, "total_tokens": 330}})),
-        line(7, "token_usage_record", json!({"model": "deepseek-v4",
-            "thread_token_usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 40, "total_tokens": 540}})),
-        line(8, "event_msg", json!({"type": "turn_complete", "turn_id": "t1"})),
+            "thread_token_usage": {"input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 30, "total_tokens": 330}}),
+        ),
+        line(
+            7,
+            "token_usage_record",
+            json!({"model": "deepseek-v4",
+            "thread_token_usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 40, "total_tokens": 540}}),
+        ),
+        line(
+            8,
+            "event_msg",
+            json!({"type": "turn_complete", "turn_id": "t1"}),
+        ),
     ]
 }
 
@@ -149,8 +289,14 @@ fn names(envs: &[Envelope]) -> Vec<String> {
 #[test]
 fn file_names_give_session_ids() {
     let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
-    assert_eq!(session_id_of(&format!("rollout-2026-12-17T10-00-00-{id}.jsonl")), Some(id));
-    assert_eq!(session_id_of(&format!("rollout-2026-12-17T10-00-00-{id}.jsonl.zst")), Some(id));
+    assert_eq!(
+        session_id_of(&format!("rollout-2026-12-17T10-00-00-{id}.jsonl")),
+        Some(id)
+    );
+    assert_eq!(
+        session_id_of(&format!("rollout-2026-12-17T10-00-00-{id}.jsonl.zst")),
+        Some(id)
+    );
     assert_eq!(
         session_id_of(&format!("rollout-2026-12-17T10-00-00-{id}_{CHILD}.jsonl")),
         Some(id),
@@ -216,7 +362,10 @@ fn a_legacy_rollout_converts_to_hook_payloads() {
         assert_eq!(p[LOG_KEY], true, "convert_line is the live form");
         assert_eq!(p["cwd"], "/w/app");
         assert!(e.ts_ms > 0);
-        assert!(!p.to_string().contains("gAAAAB-secret"), "reasoning never shown");
+        assert!(
+            !p.to_string().contains("gAAAAB-secret"),
+            "reasoning never shown"
+        );
         assert!(!p.to_string().contains("environment_context"));
     }
     let p = |i: usize| &out[i].payload;
@@ -224,9 +373,18 @@ fn a_legacy_rollout_converts_to_hook_payloads() {
     assert_eq!(p(2)["tool_input"]["command"], "ls -la");
     assert_eq!(p(2)["tool_use_id"], "call_ls");
     assert_eq!(p(3)["tool_response"]["exit_code"], 0);
-    assert_eq!(p(4)["tool_input"]["command"], "cargo test", "a shell wrapper is its script");
+    assert_eq!(
+        p(4)["tool_input"]["command"],
+        "cargo test",
+        "a shell wrapper is its script"
+    );
     assert!(p(5)["error"].as_str().unwrap().starts_with("Exit code 101"));
-    assert!(p(6)["tool_input"].as_str().unwrap().starts_with("*** Begin Patch"));
+    assert!(
+        p(6)["tool_input"]
+            .as_str()
+            .unwrap()
+            .starts_with("*** Begin Patch")
+    );
     assert_eq!(p(6)["tool_use_id"], "call_patch");
     assert_eq!(p(8)["tool_input"]["query"], "rust zstd");
     assert_eq!(p(8)["tool_use_id"], "ws_1#0");
@@ -271,7 +429,11 @@ fn a_paginated_rollout_converts_to_hook_payloads() {
         assert_eq!(e.payload["glassbox_backend"], "DeepSeek");
     }
     let p = |i: usize| &out[i].payload;
-    assert_eq!(p(1)["prompt"], "list files", "a $glassbox command is no prompt");
+    assert_eq!(
+        p(1)["prompt"],
+        "list files",
+        "a $glassbox command is no prompt"
+    );
     assert_eq!(p(3)["tool_response"]["stdout"], "a\nb\n");
     let patch = p(4)["tool_input"].as_str().unwrap();
     assert_eq!(
@@ -279,7 +441,10 @@ fn a_paginated_rollout_converts_to_hook_payloads() {
         vec![crate::apply_patch::FileChange::Update {
             path: "src/main.rs".into(),
             move_to: None,
-            hunks: vec![crate::apply_patch::Hunk { old: "old".into(), new: "new".into() }],
+            hunks: vec![crate::apply_patch::Hunk {
+                old: "old".into(),
+                new: "new".into()
+            }],
         }]
     );
     assert_eq!(p(7)["error"], "boom");
@@ -287,8 +452,20 @@ fn a_paginated_rollout_converts_to_hook_payloads() {
     assert_eq!(p(10)["tool_input"]["url"], "https://api-docs.deepseek.com");
     assert_eq!(p(12)["delta"], "Two files.");
     // Usage is reported as it grows: 200 fresh + 100 cached, then 200 more fresh.
-    assert_eq!((p(13)["input_tokens"].as_u64(), p(13)["cache_read_tokens"].as_u64()), (Some(200), Some(100)));
-    assert_eq!((p(14)["input_tokens"].as_u64(), p(14)["output_tokens"].as_u64()), (Some(200), Some(10)));
+    assert_eq!(
+        (
+            p(13)["input_tokens"].as_u64(),
+            p(13)["cache_read_tokens"].as_u64()
+        ),
+        (Some(200), Some(100))
+    );
+    assert_eq!(
+        (
+            p(14)["input_tokens"].as_u64(),
+            p(14)["output_tokens"].as_u64()
+        ),
+        (Some(200), Some(10))
+    );
     assert_eq!(p(14)["model"], "deepseek-v4");
     assert_eq!(p(15)["last_assistant_message"], "Two files.");
 }
@@ -296,33 +473,65 @@ fn a_paginated_rollout_converts_to_hook_payloads() {
 #[test]
 fn raw_items_and_completed_items_of_one_call_show_once() {
     let mut lines = vec![meta(ID, "openai")];
-    lines.push(line(1, "response_item", json!({"type": "function_call", "name": "exec_command",
-        "call_id": "c1", "arguments": "{\"cmd\":\"ls\"}"})));
-    lines.push(line(2, "response_item", json!({"type": "function_call_output", "call_id": "c1",
-        "output": "Process exited with code 0\nOutput:\n"})));
+    lines.push(line(
+        1,
+        "response_item",
+        json!({"type": "function_call", "name": "exec_command",
+        "call_id": "c1", "arguments": "{\"cmd\":\"ls\"}"}),
+    ));
+    lines.push(line(
+        2,
+        "response_item",
+        json!({"type": "function_call_output", "call_id": "c1",
+        "output": "Process exited with code 0\nOutput:\n"}),
+    ));
     // Both forms of the same call, and of the same search.
-    lines.push(line(2, "event_msg", json!({"type": "item_completed", "turn_id": "t",
+    lines.push(line(
+        2,
+        "event_msg",
+        json!({"type": "item_completed", "turn_id": "t",
         "item": {"type": "CommandExecution", "id": "c1", "command": "ls", "status": "completed",
-            "aggregated_output": "", "exit_code": 0}})));
-    lines.push(line(3, "response_item", json!({"type": "web_search_call", "id": "w1",
-        "action": {"type": "search", "query": "q"}})));
-    lines.push(line(3, "event_msg", json!({"type": "web_search_end", "call_id": "w1", "query": "q",
-        "action": {"type": "search", "query": "q"}})));
+            "aggregated_output": "", "exit_code": 0}}),
+    ));
+    lines.push(line(
+        3,
+        "response_item",
+        json!({"type": "web_search_call", "id": "w1",
+        "action": {"type": "search", "query": "q"}}),
+    ));
+    lines.push(line(
+        3,
+        "event_msg",
+        json!({"type": "web_search_end", "call_id": "w1", "query": "q",
+        "action": {"type": "search", "query": "q"}}),
+    ));
     lines.push(line(3, "event_msg", json!({"type": "item_completed",
         "item": {"type": "WebSearch", "id": "w1", "query": "q", "action": {"type": "search", "query": "q"}}})));
     // A search without an id, repeated in its turn: once.
     for _ in 0..2 {
-        lines.push(line(4, "response_item", json!({"type": "web_search_call",
-            "action": {"type": "search", "query": "same"}})));
+        lines.push(line(
+            4,
+            "response_item",
+            json!({"type": "web_search_call",
+            "action": {"type": "search", "query": "same"}}),
+        ));
     }
     // A completed item whose raw call had another id: paired by its command.
-    lines.push(line(5, "response_item", json!({"type": "function_call", "name": "exec_command",
-        "call_id": "raw_2", "arguments": "{\"cmd\":\"pwd\"}"})));
+    lines.push(line(
+        5,
+        "response_item",
+        json!({"type": "function_call", "name": "exec_command",
+        "call_id": "raw_2", "arguments": "{\"cmd\":\"pwd\"}"}),
+    ));
     lines.push(line(6, "event_msg", json!({"type": "item_completed",
         "item": {"type": "CommandExecution", "id": "item_2", "command": "pwd", "status": "completed",
             "aggregated_output": "/w", "exit_code": 0}})));
-    lines.push(line(6, "response_item", json!({"type": "function_call_output", "call_id": "raw_2",
-        "output": "Process exited with code 0\nOutput:\n/w\n"})));
+    lines.push(line(
+        6,
+        "response_item",
+        json!({"type": "function_call_output", "call_id": "raw_2",
+        "output": "Process exited with code 0\nOutput:\n/w\n"}),
+    ));
     let out = convert(&lines);
     assert_eq!(
         names(&out),
@@ -344,16 +553,27 @@ fn raw_items_and_completed_items_of_one_call_show_once() {
 #[test]
 fn a_subagents_rollout_belongs_to_its_root_chat() {
     let lines = vec![
-        line(0, "session_meta", json!({"id": CHILD, "session_id": ID, "parent_thread_id": ID,
+        line(
+            0,
+            "session_meta",
+            json!({"id": CHILD, "session_id": ID, "parent_thread_id": ID,
             "timestamp": "t", "cwd": "/w", "originator": "o", "cli_version": "1",
             "source": {"subagent": {"thread_spawn": {"parent_thread_id": ID, "depth": 1}}},
-            "agent_role": "explorer", "model_provider": "openai"})),
-        line(1, "response_item", json!({"type": "function_call", "name": "exec_command",
-            "call_id": "c", "arguments": "{\"cmd\":\"ls\"}"})),
+            "agent_role": "explorer", "model_provider": "openai"}),
+        ),
+        line(
+            1,
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command",
+            "call_id": "c", "arguments": "{\"cmd\":\"ls\"}"}),
+        ),
         line(2, "event_msg", json!({"type": "turn_complete"})),
     ];
     let out = convert(&lines);
-    assert_eq!(names(&out), ["SubagentStart", "PreToolUse:exec_command", "SubagentStop"]);
+    assert_eq!(
+        names(&out),
+        ["SubagentStart", "PreToolUse:exec_command", "SubagentStop"]
+    );
     for e in &out {
         assert_eq!(e.payload["session_id"], ID);
         assert_eq!(e.payload["agent_id"], CHILD);
@@ -366,15 +586,31 @@ fn lines_before_the_chat_is_known_and_oversized_lines_are_skipped() {
     let mut logs = CodexLogs::new(None);
     let mut out = Vec::new();
     let path = Path::new("/c/r.jsonl");
-    logs.convert_line(path, line(1, "event_msg", json!({"type": "user_message", "message": "x"})).as_bytes(), &mut out);
+    logs.convert_line(
+        path,
+        line(
+            1,
+            "event_msg",
+            json!({"type": "user_message", "message": "x"}),
+        )
+        .as_bytes(),
+        &mut out,
+    );
     assert!(out.is_empty(), "no session_meta yet");
     logs.convert_line(path, meta(ID, "openai").as_bytes(), &mut out);
-    let big = format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"{}\"}}}}", "x".repeat(MAX_LINE_BYTES));
+    let big = format!(
+        "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"{}\"}}}}",
+        "x".repeat(MAX_LINE_BYTES)
+    );
     logs.convert_line(path, big.as_bytes(), &mut out);
     assert_eq!(names(&out), ["SessionStart"]);
     // `finish` forgets the log: a new meta line starts it over.
     logs.finish(path, &mut out);
-    logs.convert_line(path, b"{\"type\":\"turn_context\",\"payload\":{}}\r\n", &mut out);
+    logs.convert_line(
+        path,
+        b"{\"type\":\"turn_context\",\"payload\":{}}\r\n",
+        &mut out,
+    );
     assert_eq!(out.len(), 1);
 }
 
@@ -397,16 +633,37 @@ fn converted_events_fill_the_model_without_cost() {
     // The patch became an edit and a write, with paths resolved against the chat's folder.
     assert!(kinds.iter().any(|k| matches!(k, EventKind::FileEdit { path, edits, .. }
         if path == "/w/app/src/lib.rs" && edits.len() == 1 && edits[0].new == "fn a() {}\nfn c() {}")));
-    assert!(kinds.iter().any(|k| matches!(k, EventKind::FileWrite { path, content, .. }
-        if path == "/w/app/src/new.rs" && content == "pub fn n() {}\n")));
-    assert!(kinds.iter().any(|k| matches!(k, EventKind::Usage { input_tokens: 400, cache_read_tokens: 600,
-        output_tokens: 50, cost_usd, .. } if *cost_usd == 0.0)));
-    let patch = m.tool_calls().iter().find(|t| t.tool == "apply_patch").expect("patch call");
-    assert!(patch.target_key.is_some(), "the patch's first file is its target");
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::FileWrite { path, content, .. }
+        if path == "/w/app/src/new.rs" && content == "pub fn n() {}\n"))
+    );
+    assert!(kinds.iter().any(
+        |k| matches!(k, EventKind::Usage { input_tokens: 400, cache_read_tokens: 600,
+        output_tokens: 50, cost_usd, .. } if *cost_usd == 0.0)
+    ));
+    let patch = m
+        .tool_calls()
+        .iter()
+        .find(|t| t.tool == "apply_patch")
+        .expect("patch call");
+    assert!(
+        patch.target_key.is_some(),
+        "the patch's first file is its target"
+    );
     assert!(patch.ok == Some(true));
-    let searches = m.tool_calls().iter().filter(|t| t.tool == "web_search").count();
+    let searches = m
+        .tool_calls()
+        .iter()
+        .filter(|t| t.tool == "web_search")
+        .count();
     assert_eq!(searches, 2);
-    assert!(m.tool_calls().iter().any(|t| t.tool == "exec_command" && t.ok == Some(false)));
+    assert!(
+        m.tool_calls()
+            .iter()
+            .any(|t| t.tool == "exec_command" && t.ok == Some(false))
+    );
 }
 
 fn write_rollout(dir: &Path, sub: &str, id: &str, lines: &[String]) -> PathBuf {
@@ -429,8 +686,16 @@ fn backfill_reads_history_with_a_title() {
     assert_eq!(bf.title, None);
     assert_eq!(bf.display_title().as_deref(), Some("fix the bug"));
     assert_eq!(bf.envelopes.len(), 21);
-    assert!(bf.envelopes.iter().all(|e| e.payload["glassbox_replay"] == true));
-    assert!(bf.envelopes.iter().all(|e| e.payload.get(LOG_KEY).is_none()));
+    assert!(
+        bf.envelopes
+            .iter()
+            .all(|e| e.payload["glassbox_replay"] == true)
+    );
+    assert!(
+        bf.envelopes
+            .iter()
+            .all(|e| e.payload.get(LOG_KEY).is_none())
+    );
     assert_eq!(bf.stats.malformed, 1);
 
     // A name the user gave it wins: the last one for its id.
@@ -445,7 +710,10 @@ fn backfill_reads_history_with_a_title() {
     std::fs::write(dir.path().join("session_index.jsonl"), index + "\nbroken\n").unwrap();
     let bf = logs.backfill(&p, 1000).unwrap();
     assert_eq!(bf.title.as_deref(), Some("Bug hunt"));
-    assert_eq!(session_title(dir.path(), other).as_deref(), Some("not this"));
+    assert_eq!(
+        session_title(dir.path(), other).as_deref(),
+        Some("not this")
+    );
     assert_eq!(session_title(dir.path(), "nope"), None);
 
     // Bounded: the newest events only.
@@ -454,7 +722,10 @@ fn backfill_reads_history_with_a_title() {
     assert_eq!(bf.dropped, 16);
     assert_eq!(bf.envelopes[4].payload["hook_event_name"], "Stop");
 
-    assert!(logs.backfill(&dir.path().join("missing.jsonl"), 10).is_err());
+    assert!(
+        logs.backfill(&dir.path().join("missing.jsonl"), 10)
+            .is_err()
+    );
 }
 
 #[test]
@@ -466,20 +737,31 @@ fn compressed_rollouts_are_read_streaming() {
     let text = paginated().join("\n") + "\n";
     // Two frames, as a rewritten file may hold.
     let (a, b) = text.split_at(text.len() / 2);
-    let mut z = ruzstd::encoding::compress_to_vec(a.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
-    z.extend(ruzstd::encoding::compress_to_vec(b.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest));
+    let mut z = ruzstd::encoding::compress_to_vec(
+        a.as_bytes(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    z.extend(ruzstd::encoding::compress_to_vec(
+        b.as_bytes(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    ));
     std::fs::write(&p, &z).unwrap();
     let logs = CodexLogs::new(Some(dir.path().to_path_buf()));
     let bf = logs.backfill(&p, 1000).unwrap();
     assert_eq!(bf.envelopes.len(), 16);
     assert_eq!(bf.first_prompt.as_deref(), Some("list files"));
     let mut plain = String::new();
-    open_rollout(&p).unwrap().read_to_string(&mut plain).unwrap();
+    open_rollout(&p)
+        .unwrap()
+        .read_to_string(&mut plain)
+        .unwrap();
     assert_eq!(plain, text);
     // A corrupt file fails softly.
     let bad = day.join(format!("rollout-2026-12-01T11-00-00-{CHILD}.jsonl.zst"));
     std::fs::write(&bad, b"not zstd").unwrap();
-    assert!(logs.backfill(&bad, 10).is_err() || logs.backfill(&bad, 10).unwrap().envelopes.is_empty());
+    assert!(
+        logs.backfill(&bad, 10).is_err() || logs.backfill(&bad, 10).unwrap().envelopes.is_empty()
+    );
 }
 
 #[test]
@@ -491,7 +773,11 @@ fn discover_lists_rollouts_by_metadata() {
     let logs = CodexLogs::new(Some(dir.path().to_path_buf()));
     let found = logs.discover(10);
     assert_eq!(found.len(), 2);
-    assert!(found.iter().all(|l| l.provider == Provider::Codex && l.len > 0));
+    assert!(
+        found
+            .iter()
+            .all(|l| l.provider == Provider::Codex && l.len > 0)
+    );
     let ids: Vec<&str> = found.iter().map(|l| l.session_id.as_str()).collect();
     assert!(ids.contains(&ID) && ids.contains(&CHILD));
     assert_eq!(logs.discover(1).len(), 1);
@@ -499,7 +785,11 @@ fn discover_lists_rollouts_by_metadata() {
     assert_eq!(logs.find(CHILD), Some(b));
     assert_eq!(logs.find("0199a213-81c0-7800-8aa1-000000000000"), None);
     assert!(CodexLogs::new(None).discover(10).is_empty());
-    assert!(CodexLogs::new(Some(dir.path().join("none"))).discover(10).is_empty());
+    assert!(
+        CodexLogs::new(Some(dir.path().join("none")))
+            .discover(10)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -512,4 +802,13 @@ fn capped_lines_are_read_whole_or_cut() {
     assert_eq!(buf, b"def");
     assert_eq!(read_line_capped(&mut r, 3, &mut buf).unwrap(), Some(1));
     assert_eq!(read_line_capped(&mut r, 3, &mut buf).unwrap(), None);
+}
+
+#[test]
+fn a_rollouts_home_is_the_folder_of_its_sessions() {
+    let p = Path::new("/h/.codex/sessions/2026/12/17/rollout.jsonl");
+    assert_eq!(home_of(p), Some(PathBuf::from("/h/.codex")));
+    let p = Path::new("/h/.codex/archived_sessions/rollout.jsonl.zst");
+    assert_eq!(home_of(p), Some(PathBuf::from("/h/.codex")));
+    assert_eq!(home_of(Path::new("/tmp/rollout.jsonl")), None);
 }

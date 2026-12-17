@@ -405,7 +405,12 @@ fn codex_events_are_stamped_and_its_command_is_blocked() {
         &[
             (ENV_SOCKET, nowhere.as_str()),
             ("GLASSBOX_HOOK_TIMEOUT_MS", "100"),
-            (glassbox_core::paths::ENV_DATA_DIR, &std::env::temp_dir().join(nowhere.as_str()).to_string_lossy()),
+            (
+                glassbox_core::paths::ENV_DATA_DIR,
+                &std::env::temp_dir()
+                    .join(nowhere.as_str())
+                    .to_string_lossy(),
+            ),
         ],
         &["--client", "codex"],
     );

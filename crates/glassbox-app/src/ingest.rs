@@ -20,6 +20,11 @@
 //! then the buffered live envelopes it did not already have, normalised in that order by the
 //! backfill's own normaliser. Messages keep their order, so live events after the fill come
 //! after it. A failed backfill only ends the loading.
+//!
+//! A turned-on Codex chat also has its rollout followed ([`codex_live::LiveTail`]) for what only
+//! the rollout records (web searches, messages, token use): read before each of the chat's hook
+//! events is handled, and polled every second only while one of its turns is under way. At idle
+//! the ingest thread waits on its channels alone.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -27,8 +32,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use glassbox_core::codex_live::{self, LiveTail};
 use glassbox_core::event::{Event, SessionKey};
 use glassbox_core::logs;
 use glassbox_core::normalize::{FileReader, Normalizer};
@@ -233,6 +240,7 @@ fn run_ingest(
     wake: &Waker,
 ) {
     let done_rx = pipeline.done_rx.clone();
+    let mut last_poll = Instant::now();
     loop {
         let revision = pipeline.gate.revision();
         let mut sent = 0usize;
@@ -245,7 +253,19 @@ fn run_ingest(
             }
             true
         };
+        // A turned-on Codex chat mid-turn is polled; otherwise nothing wakes the thread but its
+        // channels.
+        let tick = match pipeline.live_wait() {
+            Some(every) => crossbeam_channel::after(every.saturating_sub(last_poll.elapsed())),
+            None => crossbeam_channel::never(),
+        };
         crossbeam_channel::select! {
+            recv(tick) -> _ => {
+                last_poll = Instant::now();
+                if !send(pipeline.poll_live()) {
+                    return;
+                }
+            }
             recv(env_rx) -> first => {
                 let Ok(first) = first else { return };
                 let mut pending = Some(first);
@@ -403,6 +423,8 @@ pub struct Pipeline {
     filled: HashSet<String>,
     /// Halves of a `/clear` waiting for the other (at most [`MAX_CLEAR_NOTES`]).
     clears: VecDeque<ClearNote>,
+    /// The rollouts of turned-on Codex chats being followed.
+    live: LiveTail,
 }
 
 impl Pipeline {
@@ -420,7 +442,63 @@ impl Pipeline {
             done_rx,
             filled: HashSet::new(),
             clears: VecDeque::new(),
+            live: LiveTail::default(),
         }
+    }
+
+    /// Reads Codex chats' rollouts with `logs` (tests: a temporary Codex home).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tests point the pipeline at a temporary Codex home"
+        )
+    )]
+    pub fn set_codex_logs(&mut self, logs: glassbox_core::codex::CodexLogs) {
+        self.live = LiveTail::new(logs);
+    }
+
+    /// How long until the followed Codex chats are polled; `None` when none is mid-turn.
+    pub fn live_wait(&self) -> Option<Duration> {
+        self.live.poll_interval()
+    }
+
+    /// Reads what the followed Codex chats' rollouts added (see [`codex_live`]).
+    pub fn poll_live(&mut self) -> Vec<UiMsg> {
+        let mut out = Vec::new();
+        for env in self.live.poll(glassbox_core::now_ms()) {
+            let Some(session) = env
+                .payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if !self.gate.lock().watched().contains(&session) {
+                self.live.forget(&session);
+                continue;
+            }
+            self.pass(Some(&session), &env, &mut out);
+        }
+        out
+    }
+
+    /// Buffers `env` for its chat's backfill when one runs, and normalises it into `out`.
+    fn pass(&mut self, session: Option<&str>, env: &Envelope, out: &mut Vec<UiMsg>) {
+        if let Some(session) = session
+            && let Some(job) = self.jobs.get_mut(session)
+        {
+            job.buffer(env);
+        }
+        let events = normalize_guarded(&mut self.normalizer, env);
+        let g = self.gate.lock();
+        out.extend(
+            events
+                .into_iter()
+                .filter(|e| g.shows_event(e))
+                .map(|e| UiMsg::Event(Box::new(e))),
+        );
     }
 
     /// Where finished backfills arrive (hand each to [`Pipeline::finish_backfill`]).
@@ -478,19 +556,25 @@ impl Pipeline {
                 }
             }
         }
-        if let Some((session, _)) = &chat
-            && let Some(job) = self.jobs.get_mut(session)
+        // A turned-on Codex chat: what its rollout added first, and a tool event both report
+        // once.
+        if let Some((session, info)) = &chat
+            && info.provider == Provider::Codex
+            && codex_live::is_codex_hook(&env.payload)
+            && watch::chat_command(env).is_none()
+            && self.gate.lock().watched().contains(session)
         {
-            job.buffer(env);
+            let merged = self
+                .live
+                .on_hook(session, &env.payload, glassbox_core::now_ms());
+            for log_env in &merged.before {
+                self.pass(Some(session), log_env, &mut out);
+            }
+            if merged.drop_hook {
+                return out;
+            }
         }
-        let events = normalize_guarded(&mut self.normalizer, env);
-        let g = self.gate.lock();
-        out.extend(
-            events
-                .into_iter()
-                .filter(|e| g.shows_event(e))
-                .map(|e| UiMsg::Event(Box::new(e))),
-        );
+        self.pass(chat.as_ref().map(|(s, _)| s.as_str()), env, &mut out);
         out
     }
 
@@ -689,6 +773,19 @@ impl Pipeline {
                     .watched()
                     .get(session)
                     .and_then(|e| e.transcript_path.clone());
+                // A Codex chat known by id alone: its rollout, found by name.
+                let codex = g
+                    .watched()
+                    .get(session)
+                    .is_some_and(|e| e.provider == Provider::Codex);
+                if path.is_none()
+                    && codex
+                    && let Some(found) = self.live.find(session)
+                {
+                    let found = found.to_string_lossy().into_owned();
+                    g.watched_mut().set_info(session, None, Some(&found), None);
+                    path = Some(found);
+                }
             } else {
                 g.note_auto(session);
             }
@@ -726,6 +823,7 @@ impl Pipeline {
             self.gate.bump();
             self.cancel_backfill(session);
             self.filled.remove(session);
+            self.live.forget(session);
             vec![UiMsg::Chat(ChatMsg::Off { session: key })]
         }
     }
@@ -1148,7 +1246,10 @@ mod tests {
     }
 
     fn pipeline(gate: &Arc<Gate>) -> Pipeline {
-        Pipeline::new(Normalizer::new(), Arc::clone(gate))
+        let mut p = Pipeline::new(Normalizer::new(), Arc::clone(gate));
+        // Never the real Codex home.
+        p.set_codex_logs(glassbox_core::codex::CodexLogs::new(None));
+        p
     }
 
     /// A Claude Code hook envelope of `session`, in the folder `/work/<session>`.
@@ -1792,5 +1893,181 @@ mod tests {
             g.lock().watched().get("cx").map(|e| e.provider),
             Some(Provider::Codex)
         );
+    }
+    const CODEX_ID: &str = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+
+    /// A Codex home in `dir` with one rollout of [`CODEX_ID`]; returns the rollout's path.
+    fn codex_home(dir: &Path) -> std::path::PathBuf {
+        let day = dir.join("sessions/2026/12/17");
+        std::fs::create_dir_all(&day).expect("mkdir");
+        let p = day.join(format!("rollout-2026-12-17T10-00-00-{CODEX_ID}.jsonl"));
+        let lines = [
+            json!({"timestamp": "2026-12-17T10:00:00.000Z", "type": "session_meta",
+                "payload": {"id": CODEX_ID, "session_id": CODEX_ID, "timestamp": "t",
+                    "cwd": "/w/app", "originator": "codex_cli_rs", "cli_version": "1",
+                    "source": "cli", "model_provider": "deepseek"}}),
+            json!({"timestamp": "2026-12-17T10:00:01.000Z", "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Earlier work"}}),
+            json!({"timestamp": "2026-12-17T10:00:02.000Z", "type": "event_msg",
+                "payload": {"type": "turn_complete", "last_agent_message": "Done before."}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&p, text).expect("write");
+        std::fs::write(
+            dir.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                json!({"id": CODEX_ID, "thread_name": "Parser port", "updated_at": "t"})
+            ),
+        )
+        .expect("write");
+        p
+    }
+
+    fn codex(event: &str, extra: Value) -> Envelope {
+        let mut env = hook(CODEX_ID, event, extra);
+        env.payload["glassbox_provider"] = json!("codex");
+        env
+    }
+
+    fn append(p: &Path, line: &Value) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(p)
+            .expect("open");
+        writeln!(f, "{line}").expect("append");
+    }
+
+    #[test]
+    fn a_turned_on_codex_chat_gets_its_history_and_its_rollouts_live_events_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rollout = codex_home(dir.path());
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.set_codex_logs(glassbox_core::codex::CodexLogs::new(Some(
+            dir.path().to_path_buf(),
+        )));
+        // A Codex chat not turned on: noted, never followed, nothing to poll.
+        assert!(
+            p.handle(&codex("PreToolUse", json!({"tool_name": "Bash"})))
+                .is_empty()
+        );
+        assert_eq!(p.live_wait(), None);
+
+        // `$glassbox on` without a transcript path: the rollout is found by its id.
+        let out = p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox on"}),
+        ));
+        assert_eq!(chat_msgs(&out), vec![&on(CODEX_ID, true, true)]);
+        assert_eq!(p.live_wait(), None, "a command is no turn");
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backfill finishes");
+        let fill = match p.finish_backfill(done).as_slice() {
+            [UiMsg::Shard(f)] => f.clone(),
+            other => panic!("one shard fill, got {other:?}"),
+        };
+        assert_eq!(fill.title.as_deref(), Some("Parser port"));
+        assert!(fill.events.iter().any(|e| matches!(&e.kind,
+            EventKind::SessionStart { backend: Some(b), .. } if b == "DeepSeek")));
+        assert!(fill.events.iter().any(|e| matches!(&e.kind,
+            EventKind::UserPrompt { text } if text == "Earlier work")));
+
+        // A turn: the hook's prompt, then a search only the rollout records.
+        let out = p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "Find the zstd crate"}),
+        ));
+        assert_eq!(events(&out).len(), 1);
+        assert_eq!(
+            p.live_wait(),
+            Some(Duration::from_millis(codex_live::POLL_MS))
+        );
+        append(
+            &rollout,
+            &json!({"timestamp": "2026-12-17T10:01:00.000Z", "type": "response_item",
+            "payload": {"type": "web_search_call", "id": "ws_1",
+                "action": {"type": "search", "query": "rust zstd"}}}),
+        );
+        let polled = p.poll_live();
+        let starts: Vec<&str> = events(&polled)
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ToolStart { tool, .. } => Some(tool.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["web_search"]);
+        assert!(p.poll_live().is_empty(), "read once");
+
+        // A shell call both report: shown once.
+        let pre = codex(
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "call_1",
+            "tool_input": {"command": "ls"}}),
+        );
+        let out = p.handle(&pre);
+        assert_eq!(
+            events(&out)
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ToolStart { .. }))
+                .count(),
+            1
+        );
+        append(
+            &rollout,
+            &json!({"timestamp": "2026-12-17T10:01:01.000Z", "type": "response_item",
+            "payload": {"type": "function_call", "name": "exec_command", "call_id": "call_1",
+                "arguments": "{\"cmd\":\"ls\"}"}}),
+        );
+        append(
+            &rollout,
+            &json!({"timestamp": "2026-12-17T10:01:02.000Z", "type": "event_msg",
+            "payload": {"type": "agent_message", "message": "Found it."}}),
+        );
+        append(
+            &rollout,
+            &json!({"timestamp": "2026-12-17T10:01:02.000Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage":
+                {"input_tokens": 50, "cached_input_tokens": 0, "output_tokens": 5}}}}),
+        );
+        let out = p.handle(&codex(
+            "Stop",
+            json!({"last_assistant_message": "Found it."}),
+        ));
+        let kinds: Vec<&EventKind> = events(&out).iter().map(|e| &e.kind).collect();
+        assert!(
+            !kinds
+                .iter()
+                .any(|k| matches!(k, EventKind::ToolStart { .. })),
+            "{kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| matches!(k, EventKind::AssistantText { .. }))
+                .count(),
+            1,
+            "the rollout's message, not the Stop's copy: {kinds:?}"
+        );
+        assert!(kinds.iter().any(
+            |k| matches!(k, EventKind::Usage { input_tokens: 50, cost_usd, .. } if *cost_usd == 0.0)
+        ));
+        assert!(kinds.iter().any(|k| matches!(k, EventKind::TurnEnd { .. })));
+        assert_eq!(p.live_wait(), None, "idle: no polling");
+
+        // Off: no longer followed.
+        p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox off"}),
+        ));
+        p.handle(&codex(
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "c9"}),
+        ));
+        assert_eq!(p.live_wait(), None);
     }
 }

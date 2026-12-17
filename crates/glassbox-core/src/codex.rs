@@ -92,7 +92,7 @@ const MAX_SEEN_IDS: usize = 4096;
 const MAX_QUERIES: usize = 8;
 
 /// Largest `session_index.jsonl` tail read for titles.
-const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Longest title kept, in characters.
 const MAX_TITLE_CHARS: usize = 200;
@@ -178,12 +178,24 @@ pub fn session_title(home: &Path, session_id: &str) -> Option<String> {
     title
 }
 
+/// The Codex home a rollout at `log` belongs to: the folder holding its `sessions` (or
+/// `archived_sessions`) folder.
+pub fn home_of(log: &Path) -> Option<PathBuf> {
+    log.ancestors()
+        .find(|a| {
+            a.file_name()
+                .is_some_and(|n| n == "sessions" || n == "archived_sessions")
+        })
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
 /// Opens a rollout for reading, decompressing a `.zst` one as it is read.
 pub fn open_rollout(path: &Path) -> io::Result<Box<dyn Read + Send>> {
     let f = File::open(path)?;
     if path.extension().is_some_and(|e| e == "zst") {
-        let dec = ruzstd::decoding::StreamingDecoder::new(BufReader::new(f))
-            .map_err(io::Error::other)?;
+        let dec =
+            ruzstd::decoding::StreamingDecoder::new(BufReader::new(f)).map_err(io::Error::other)?;
         Ok(Box::new(ZstReader { dec: Some(dec) }))
     } else {
         Ok(Box::new(f))
@@ -284,7 +296,9 @@ impl CodexLogs {
         let mut best: Option<SessionLog> = None;
         self.walk(&mut |log| {
             if log.session_id == session_id
-                && best.as_ref().is_none_or(|b| log.modified_ms > b.modified_ms)
+                && best
+                    .as_ref()
+                    .is_none_or(|b| log.modified_ms > b.modified_ms)
             {
                 best = Some(log);
             }
@@ -459,7 +473,7 @@ impl LogAdapter for CodexLogs {
         bf.title = conv
             .session
             .as_deref()
-            .and_then(|s| self.home.as_deref().and_then(|h| session_title(h, s)));
+            .and_then(|s| home_of(log).and_then(|h| session_title(&h, s)));
         stats.title.clone_from(&bf.title);
         bf.first_prompt = conv.first_prompt.take();
         bf.cwd = conv.cwd.take();
@@ -628,10 +642,11 @@ impl Converter {
         let id = str_of(p, "id");
         if self.meta_seen {
             // A later meta line (a fork copies its parent's): only the folder may move.
-            if id.is_some() && id == self.agent.as_deref().or(self.session.as_deref()) {
-                if let Some(c) = str_of(p, "cwd") {
-                    self.cwd = Some(c.to_string());
-                }
+            if id.is_some()
+                && id == self.agent.as_deref().or(self.session.as_deref())
+                && let Some(c) = str_of(p, "cwd")
+            {
+                self.cwd = Some(c.to_string());
             }
             return;
         }
@@ -787,7 +802,11 @@ impl Converter {
                 if ok {
                     self.end(&id, Ok(Value::String(stdout)), out);
                 } else {
-                    self.end(&id, Err(if stderr.is_empty() { stdout } else { stderr }), out);
+                    self.end(
+                        &id,
+                        Err(if stderr.is_empty() { stdout } else { stderr }),
+                        out,
+                    );
                 }
             }
             "mcp_tool_call_end" => {
@@ -801,10 +820,9 @@ impl Converter {
                 let args = inv.get("arguments").cloned().unwrap_or(Value::Null);
                 self.completed(&id, &name, args, None, out);
                 let result = match p.remove("result") {
-                    Some(Value::Object(mut r)) if r.contains_key("Err") => Err(r
-                        .remove("Err")
-                        .map(|e| value_text(&e))
-                        .unwrap_or_default()),
+                    Some(Value::Object(mut r)) if r.contains_key("Err") => {
+                        Err(r.remove("Err").map(|e| value_text(&e)).unwrap_or_default())
+                    }
                     Some(Value::Object(mut r)) if r.contains_key("Ok") => {
                         Ok(r.remove("Ok").unwrap_or(Value::Null))
                     }
@@ -879,7 +897,11 @@ impl Converter {
                 let failed = str_of(&it, "status") == Some("failed") || it.contains_key("error");
                 if failed {
                     let e = it.get("error").map(value_text).unwrap_or_default();
-                    self.end(&id, Err(if e.is_empty() { "failed".into() } else { e }), out);
+                    self.end(
+                        &id,
+                        Err(if e.is_empty() { "failed".into() } else { e }),
+                        out,
+                    );
                 } else {
                     let r = it.remove("result").unwrap_or(Value::Null);
                     self.end(&id, Ok(r), out);
@@ -957,7 +979,10 @@ impl Converter {
         let mut extra = Map::new();
         extra.insert("delta".into(), json!(text));
         extra.insert("final".into(), json!(true));
-        extra.insert("message_id".into(), json!(format!("codex-msg-{}", self.next_id)));
+        extra.insert(
+            "message_id".into(),
+            json!(format!("codex-msg-{}", self.next_id)),
+        );
         self.emit("MessageDisplay", extra, out);
     }
 
@@ -987,7 +1012,12 @@ impl Converter {
             return;
         }
         let command = (ToolKind::of(tool) == ToolKind::Shell)
-            .then(|| input.get("command").and_then(Value::as_str).map(str::to_string))
+            .then(|| {
+                input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .flatten();
         let mut extra = Map::new();
         extra.insert("tool_name".into(), json!(tool));
@@ -1025,10 +1055,7 @@ impl Converter {
             return id.to_string();
         }
         if let Some(cmd) = command.filter(|c| !c.is_empty())
-            && let Some(c) = self
-                .open
-                .iter()
-                .find(|c| c.command.as_deref() == Some(cmd))
+            && let Some(c) = self.open.iter().find(|c| c.command.as_deref() == Some(cmd))
         {
             return c.id.clone();
         }
@@ -1201,7 +1228,11 @@ impl Converter {
             return;
         };
         let n = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let now = (n("input_tokens"), n("cached_input_tokens"), n("output_tokens"));
+        let now = (
+            n("input_tokens"),
+            n("cached_input_tokens"),
+            n("output_tokens"),
+        );
         let (pi, pc, po) = self.usage;
         if now.0 < pi || now.1 < pc || now.2 < po {
             // A total that went down started over (a resumed chat): count from it.
@@ -1391,9 +1422,11 @@ fn output_text(output: &Value) -> String {
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        Value::Object(o) if o.get("message").is_some_and(Value::is_string) => {
-            o.get("message").and_then(Value::as_str).unwrap_or("").to_string()
-        }
+        Value::Object(o) if o.get("message").is_some_and(Value::is_string) => o
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         other => output_text(other),
     }
 }

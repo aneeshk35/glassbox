@@ -1672,7 +1672,10 @@ impl Model {
                 let summary = self
                     .apply_plan_tool(ev, id, tool, input)
                     .unwrap_or_else(|| summary.clone());
-                let cwd = self.sessions.get(&ev.session).and_then(|s| s.cwd.as_deref());
+                let cwd = self
+                    .sessions
+                    .get(&ev.session)
+                    .and_then(|s| s.cwd.as_deref());
                 let target_key = file_tool_target(tool, input, cwd);
                 let key = (ev.session.clone(), id.clone());
                 // The end arrived first (pre and post hooks run in separate processes): complete

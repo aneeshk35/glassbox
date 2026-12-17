@@ -6,6 +6,7 @@ use anyhow::Result;
 
 use crate::bins::{self, BinDir};
 use crate::claude_cli;
+use crate::codex;
 use crate::desktop;
 use crate::hooks;
 use crate::jsonfile::read_doc;
@@ -507,6 +508,8 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         r.advise(a);
     }
 
+    let codex_ok = check_codex(&mut r);
+
     // Data.
     {
         let data = glassbox_core::paths::data_dir();
@@ -530,7 +533,8 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         ));
     }
 
-    r.connected = desktop_registered || desktop_extension || hooks_ok || plugin || code_mcp;
+    r.connected =
+        desktop_registered || desktop_extension || hooks_ok || plugin || code_mcp || codex_ok;
     if !r.connected {
         let s = r.section("Summary");
         s.push(check(
@@ -543,6 +547,131 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         r.advise("Run `glassbox demo` to see the app in action.");
     }
     r
+}
+
+/// The Codex section: GlassBox's hooks in `$CODEX_HOME/hooks.json`, whether Codex trusts them
+/// (read only from `config.toml`; GlassBox never writes that trust), and the `$glassbox` skill.
+/// Returns whether GlassBox's Codex hooks are installed.
+fn check_codex(r: &mut Report) -> bool {
+    let Some(home) = glassbox_core::paths::codex_home() else {
+        return false;
+    };
+    let mut advice: Vec<String> = Vec::new();
+    let s = r.section("Codex");
+    if !home.is_dir() {
+        s.push(check(
+            Level::Info,
+            format!("Codex not found ({} does not exist)", home.display()),
+        ));
+        return false;
+    }
+    let file = home.join("hooks.json");
+    let doc = match read_doc(&file) {
+        Ok(d) => d,
+        Err(e) => {
+            s.push(check(Level::Warn, format!("{}: {e:#}", file.display())));
+            advice.push(
+                "Fix or remove the Codex hooks file, then run `glassbox install --codex`.".into(),
+            );
+            for a in advice {
+                r.advise(a);
+            }
+            return false;
+        }
+    };
+    let (slots, commands) = codex::hook_slots(&doc.value);
+    let present = slots.iter().filter(|(_, slot)| slot.is_some()).count();
+    if present == 0 {
+        s.push(check(
+            Level::Warn,
+            format!("GlassBox hooks not installed ({})", file.display()),
+        ));
+        advice.push("Run `glassbox install --codex` to show Codex chats in GlassBox.".into());
+    } else {
+        let missing: Vec<&str> = slots
+            .iter()
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(e, _)| e.name)
+            .collect();
+        if missing.is_empty() {
+            s.push(check(
+                Level::Ok,
+                format!("{present} GlassBox hooks in {}", file.display()),
+            ));
+        } else {
+            s.push(check(
+                Level::Warn,
+                format!("GlassBox hooks missing for: {}", missing.join(", ")),
+            ));
+            advice.push("Run `glassbox install --codex` to restore the Codex hooks.".into());
+        }
+        for c in &commands {
+            let exe = codex::command_executable(c);
+            if !path_exists(exe) {
+                s.push(check(Level::Fail, format!("  hook binary missing: {exe}")));
+                advice.push("Run `glassbox install --codex` again to point the Codex hooks at the installed binary.".into());
+            }
+        }
+        let config = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+        let (mut trusted, mut disabled) = (0usize, 0usize);
+        for (event, slot) in &slots {
+            let Some(slot) = slot else { continue };
+            match codex::trust(&config, &file, event, *slot) {
+                codex::Trust::Trusted => trusted += 1,
+                codex::Trust::Disabled => disabled += 1,
+                codex::Trust::Untrusted => {}
+            }
+        }
+        if disabled > 0 {
+            s.push(check(
+                Level::Warn,
+                format!("  {disabled} GlassBox hook(s) turned off in Codex"),
+            ));
+            advice.push(
+                "Turn GlassBox's hooks back on in Codex: Settings -> Hooks (or /hooks).".into(),
+            );
+        } else if trusted == present {
+            s.push(check(Level::Ok, "  Codex trusts GlassBox's hooks"));
+        } else {
+            s.push(check(
+                Level::Warn,
+                format!(
+                    "  Codex has not trusted GlassBox's hooks yet ({trusted}/{present} trusted)"
+                ),
+            ));
+            advice.push(
+                "Open Codex -> Settings -> Hooks (or type /hooks) and trust GlassBox once.".into(),
+            );
+        }
+    }
+    if let Some(path) = glassbox_core::paths::agents_skill_file() {
+        match skill::skill_state_of(&path, &codex::skill_text()) {
+            SkillState::Current => s.push(check(
+                Level::Ok,
+                format!("  $glassbox skill installed ({})", path.display()),
+            )),
+            SkillState::Outdated => {
+                s.push(check(
+                    Level::Warn,
+                    "  $glassbox skill is from another GlassBox version",
+                ));
+                advice.push("Run `glassbox install --codex` to update the $glassbox skill.".into());
+            }
+            SkillState::Foreign => s.push(check(
+                Level::Warn,
+                format!("  {} is not GlassBox's", path.display()),
+            )),
+            SkillState::Missing if present > 0 => {
+                s.push(check(Level::Warn, "  $glassbox skill not installed"));
+                advice.push("Run `glassbox install --codex` to add the $glassbox skill.".into());
+            }
+            SkillState::Missing => {}
+        }
+    }
+    for a in advice {
+        r.advise(a);
+    }
+    present > 0
 }
 
 /// Reports the `/glassbox` skill that goes with the settings hooks.

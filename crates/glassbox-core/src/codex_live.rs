@@ -94,6 +94,11 @@ impl LiveTail {
         }
     }
 
+    /// The rollout of the Codex chat `session`, found by its file name.
+    pub fn find(&self, session: &str) -> Option<PathBuf> {
+        self.logs.find(session)
+    }
+
     /// Whether `session` is being followed.
     pub fn follows(&self, session: &str) -> bool {
         self.tails.contains_key(session)
@@ -359,7 +364,11 @@ impl Merger {
         now_ms: u64,
         side: Side,
     ) -> Option<String> {
-        let canon = self.alias.get(id).cloned().unwrap_or_else(|| id.to_string());
+        let canon = self
+            .alias
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string());
         if self.shown.iter().any(|s| s.start == start && s.id == canon) {
             return None;
         }
@@ -491,7 +500,11 @@ mod tests {
         let p = rollout(dir.path());
         append(&p, &search_line("ws_old", "before turn-on"));
         let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
-        let m = live.on_hook(ID, &hook("UserPromptSubmit", Some(&p), json!({"prompt":"hi"})), 1);
+        let m = live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"hi"})),
+            1,
+        );
         assert!(m.before.is_empty(), "history is the backfill's");
         assert!(!m.drop_hook);
         assert!(live.poll_interval().is_some(), "mid-turn: polled");
@@ -504,7 +517,10 @@ mod tests {
         write!(f, "{a}").unwrap();
         drop(f);
         let out = live.poll(2);
-        assert_eq!(events(&out), ["PreToolUse:web_search", "PostToolUse:web_search"]);
+        assert_eq!(
+            events(&out),
+            ["PreToolUse:web_search", "PostToolUse:web_search"]
+        );
         assert_eq!(out[0].payload["tool_input"]["query"], "rust zstd");
         assert_eq!(out[0].payload[LOG_KEY], true);
         assert_eq!(out[0].payload["session_id"], ID);
@@ -548,7 +564,11 @@ mod tests {
         let dir = home();
         let p = rollout(dir.path());
         let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
-        live.on_hook(ID, &hook("UserPromptSubmit", None, json!({"prompt":"x"})), 1);
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", None, json!({"prompt":"x"})),
+            1,
+        );
         append(&p, &search_line("ws_1", "found"));
         assert_eq!(live.poll(2).len(), 2);
     }
@@ -558,7 +578,11 @@ mod tests {
         let dir = home();
         let p = rollout(dir.path());
         let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
-        live.on_hook(ID, &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})), 1000);
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})),
+            1000,
+        );
 
         // Same call id on both sides: the hook's PreToolUse first, the log's is dropped.
         let pre = hook(
@@ -567,14 +591,24 @@ mod tests {
             json!({"tool_name":"Bash","tool_use_id":"call_1","tool_input":{"command":"ls"}}),
         );
         assert!(!live.on_hook(ID, &pre, 1100).drop_hook);
-        append(&p, &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
             "payload":{"type":"function_call","name":"exec_command","call_id":"call_1",
-                "arguments":"{\"cmd\":\"ls\"}"}}));
-        append(&p, &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+                "arguments":"{\"cmd\":\"ls\"}"}}),
+        );
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
             "payload":{"type":"function_call_output","call_id":"call_1",
-                "output":"Process exited with code 0\nOutput:\na\n"}}));
+                "output":"Process exited with code 0\nOutput:\na\n"}}),
+        );
         let out = live.poll(1200);
-        assert_eq!(events(&out), ["PostToolUse:exec_command"], "the log's end came first");
+        assert_eq!(
+            events(&out),
+            ["PostToolUse:exec_command"],
+            "the log's end came first"
+        );
         // The hook's own PostToolUse is then a repeat.
         let post = hook(
             "PostToolUse",
@@ -591,12 +625,18 @@ mod tests {
             json!({"tool_name":"Bash","tool_use_id":"hook_9","tool_input":{"command":"cargo test"}}),
         );
         assert!(!live.on_hook(ID, &pre, 5000).drop_hook);
-        append(&p, &json!({"timestamp":"2026-12-17T10:00:07.000Z","type":"response_item",
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:07.000Z","type":"response_item",
             "payload":{"type":"function_call","name":"exec_command","call_id":"call_9",
-                "arguments":"{\"cmd\":\"cargo test\"}"}}));
-        append(&p, &json!({"timestamp":"2026-12-17T10:00:08.000Z","type":"response_item",
+                "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        );
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:08.000Z","type":"response_item",
             "payload":{"type":"function_call_output","call_id":"call_9",
-                "output":"Process exited with code 0\nOutput:\nok\n"}}));
+                "output":"Process exited with code 0\nOutput:\nok\n"}}),
+        );
         let out = live.poll(5500);
         assert_eq!(events(&out), ["PostToolUse:exec_command"]);
         assert_eq!(out[0].payload["tool_use_id"], "hook_9");
@@ -608,9 +648,12 @@ mod tests {
         assert!(live.on_hook(ID, &post, 5600).drop_hook);
 
         // The same command again much later is a new call.
-        append(&p, &json!({"timestamp":"2026-12-17T10:01:00.000Z","type":"response_item",
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:01:00.000Z","type":"response_item",
             "payload":{"type":"function_call","name":"exec_command","call_id":"call_10",
-                "arguments":"{\"cmd\":\"cargo test\"}"}}));
+                "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        );
         assert_eq!(events(&live.poll(60_000)), ["PreToolUse:exec_command"]);
     }
 
@@ -619,7 +662,11 @@ mod tests {
         let dir = home();
         let p = rollout(dir.path());
         let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
-        live.on_hook(ID, &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})), 1);
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})),
+            1,
+        );
         for line in [
             json!({"timestamp":"2026-12-17T10:00:01.000Z","type":"event_msg",
                 "payload":{"type":"user_message","message":"x"}}),

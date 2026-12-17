@@ -62,6 +62,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::apply_patch;
 use crate::event::{
     AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
     language_for_path,
@@ -71,7 +72,6 @@ use crate::mcp_tools::{
     CodeShowArgs, PreviewWriteArgs, SceneApplyArgs, StatusNoteArgs, TOOL_CODE_SHOW,
     TOOL_PREVIEW_WRITE, TOOL_SCENE_APPLY, TOOL_STATUS_NOTE,
 };
-use crate::apply_patch;
 use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Source};
 use crate::provider::{self, Provider, ToolKind};
 use crate::tool_detail;
@@ -2705,6 +2705,95 @@ mod tests {
         assert!(
             matches!(&ev[1].kind, EventKind::SessionEnd { reason: Some(r) } if r == "exit code 1")
         );
+    }
+
+    #[test]
+    fn codex_apply_patch_becomes_file_events_and_is_reread_live() {
+        let patch = "*** Begin Patch\n*** Add File: src/new.rs\n+fn n() {}\n*** Update File: src/lib.rs\n@@\n a\n-b\n+c\n*** Delete File: old.rs\n*** End Patch\n";
+        let mut n = Normalizer::new().with_file_reader(Box::new(|p| {
+            (p == "/w/src/lib.rs").then(|| "a\nc\n".to_string())
+        }));
+        let pre = json!({"session_id":"s","hook_event_name":"PreToolUse","tool_name":"apply_patch",
+            "cwd":"/w","tool_input":{"command":patch},"tool_use_id":"call_p",
+            "glassbox_provider":"codex"});
+        let ev = n.normalize(&env(Source::Hook, pre));
+        let k = kinds(&ev);
+        assert!(
+            k.iter()
+                .any(|e| matches!(e, EventKind::FileWrite { path, content, .. }
+                if path == "/w/src/new.rs" && content == "fn n() {}\n")),
+            "{ev:?}"
+        );
+        assert!(
+            k.iter().any(|e| matches!(e, EventKind::FileEdit { path, edits, .. }
+                if path == "/w/src/lib.rs" && edits.len() == 1 && edits[0].old == "a\nb" && edits[0].new == "a\nc")),
+            "{ev:?}"
+        );
+        assert!(k.iter().any(
+            |e| matches!(e, EventKind::ToolStart { summary, .. } if summary == "new.rs +2 more")
+        ));
+        // After it ran, live: each changed file as it is on disk (unreadable ones are skipped).
+        let post = json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"apply_patch",
+            "cwd":"/w","tool_input":patch,"tool_use_id":"call_p","tool_response":"Success."});
+        let ev = n.normalize(&env(Source::Hook, post.clone()));
+        let writes: Vec<&str> = ev
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::FileWrite { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, ["/w/src/lib.rs"]);
+        // Replayed: not reread.
+        let mut replay = post;
+        replay["glassbox_replay"] = json!(true);
+        let ev = n.normalize(&env(Source::Hook, replay));
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::FileWrite { .. }))
+        );
+    }
+
+    #[test]
+    fn usage_read_from_a_log_has_no_cost_unless_given() {
+        let mut n = Normalizer::new();
+        let u = json!({"session_id":"s","hook_event_name":USAGE_EVENT,"model":"gpt-5.5",
+            "input_tokens":10,"output_tokens":2,"cache_read_tokens":30});
+        let ev = n.normalize(&env(Source::Hook, u));
+        assert!(
+            ev.iter().any(|e| matches!(&e.kind, EventKind::Usage { model: Some(m), input_tokens: 10,
+                output_tokens: 2, cache_read_tokens: 30, cost_usd } if m == "gpt-5.5" && *cost_usd == 0.0)),
+            "{ev:?}"
+        );
+        let u = json!({"session_id":"s","hook_event_name":USAGE_EVENT,"cost_usd":-1.0});
+        let ev = n.normalize(&env(Source::Hook, u));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(&e.kind, EventKind::Usage { cost_usd, .. } if *cost_usd == 0.0))
+        );
+    }
+
+    #[test]
+    fn codex_tool_summaries() {
+        let s = |tool: &str, input: Value| summarize_tool_input(tool, &input);
+        assert_eq!(
+            s("exec_command", json!({"cmd": "cargo test"})),
+            "cargo test"
+        );
+        assert_eq!(
+            s("exec_command", json!({"command": "ls -la\nmore"})),
+            "ls -la"
+        );
+        assert_eq!(s("web_search", json!({"query": "rust zstd"})), "rust zstd");
+        assert_eq!(
+            s("open_page", json!({"url": "https://x.dev"})),
+            "https://x.dev"
+        );
+        assert_eq!(
+            s("find_in_page", json!({"url": "u", "prompt": "needle"})),
+            "needle"
+        );
+        assert_eq!(s("update_plan", json!({"plan": [{}, {}]})), "2 steps");
     }
 
     #[test]

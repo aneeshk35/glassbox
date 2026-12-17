@@ -50,12 +50,18 @@ pub enum SkillState {
 
 /// The state of the skill file at `path`.
 pub fn skill_state(path: &Path) -> SkillState {
+    skill_state_of(path, &skill_text())
+}
+
+/// The state of the skill file at `path`, `wanted` being the text this version writes there
+/// (the Claude Code skill, or Codex's, see [`crate::codex::SKILL_MD`]).
+pub fn skill_state_of(path: &Path, wanted: &str) -> SkillState {
     if !path.exists() {
         return SkillState::Missing;
     }
     match fs::read_to_string(path) {
         Ok(text) if !is_ours(&text) => SkillState::Foreign,
-        Ok(text) if text.replace("\r\n", "\n") == skill_text() => SkillState::Current,
+        Ok(text) if text.replace("\r\n", "\n") == wanted => SkillState::Current,
         Ok(_) => SkillState::Outdated,
         Err(_) => SkillState::Foreign,
     }
@@ -81,8 +87,13 @@ pub enum SkillInstall {
 
 /// Writes the skill to `path` unless a foreign file is there.
 pub fn install_skill(path: &Path, dry_run: bool) -> Result<SkillInstall> {
-    let new = skill_text();
-    let state = skill_state(path);
+    install_skill_text(path, &skill_text(), dry_run)
+}
+
+/// Writes the skill text `new` (with GlassBox's marker) to `path` unless a foreign file is there.
+pub fn install_skill_text(path: &Path, new: &str, dry_run: bool) -> Result<SkillInstall> {
+    let new = new.to_string();
+    let state = skill_state_of(path, &new);
     match state {
         SkillState::Current => return Ok(SkillInstall::Unchanged),
         SkillState::Foreign => return Ok(SkillInstall::Foreign),

@@ -389,15 +389,29 @@ mod tests {
         assert_eq!(launch_wanted(&env, None), LaunchWant::Yes);
         assert_eq!(launch_wanted(&env, Some("1")), LaunchWant::Disabled);
         for p in ["  $GlassBox   OFF ", "/glassbox off", "glassbox off"] {
-            assert_eq!(launch_wanted(&codex_prompt(p), None), LaunchWant::Off, "{p}");
+            assert_eq!(
+                launch_wanted(&codex_prompt(p), None),
+                LaunchWant::Off,
+                "{p}"
+            );
         }
-        assert_eq!(launch_wanted(&codex_prompt("glassbox on"), None), LaunchWant::Yes);
+        assert_eq!(
+            launch_wanted(&codex_prompt("glassbox on"), None),
+            LaunchWant::Yes
+        );
         // Claude Code reads a bare `glassbox on` as an ordinary prompt.
         assert_eq!(launch_wanted(&prompt("glassbox on"), None), LaunchWant::No);
         assert_eq!(launch_wanted(&prompt("$glassbox on"), None), LaunchWant::No);
         // `$glassbox` alone turns the chat on, as `/glassbox` does in Claude Code.
-        assert_eq!(launch_wanted(&codex_prompt("$glassbox"), None), LaunchWant::Yes);
-        for p in ["glassbox", "what does glassbox on do?", "$glassbox on\nmore"] {
+        assert_eq!(
+            launch_wanted(&codex_prompt("$glassbox"), None),
+            LaunchWant::Yes
+        );
+        for p in [
+            "glassbox",
+            "what does glassbox on do?",
+            "$glassbox on\nmore",
+        ] {
             assert_eq!(launch_wanted(&codex_prompt(p), None), LaunchWant::No, "{p}");
         }
         // A payload that is no object is left alone.
