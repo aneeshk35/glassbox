@@ -295,6 +295,7 @@ pub fn header_ui(
         if resp.clicked() {
             fx.actions.push(UiAction::PillClicked);
         }
+        glance::jump_menu(&resp, g, fx);
     }
     // The gaps below match the widths reserved above.
     x = pill_rect.max.x;

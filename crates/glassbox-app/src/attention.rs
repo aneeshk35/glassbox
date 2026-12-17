@@ -3,8 +3,8 @@
 //!
 //! The [`Ladder`] is a pure timeline over the [`Glance`]: a permission prompt (or an idle prompt
 //! mid-turn) gets an amber glow around the window at once and a taskbar flash if the window is
-//! not focused; after 20 seconds still unfocused, a critical flash and (only if enabled) a
-//! sound. A long turn that finishes gets one short green glow. Do-not-disturb silences it all.
+//! not focused; after 20 seconds still unfocused, a critical flash and (only if enabled) the
+//! chime ([`crate::notify::Notifier::remind`]). A long turn that finishes gets one short green glow. Do-not-disturb silences it all.
 //! Nothing here ever takes focus. [`badge_icon`] renders the taskbar icon with a state dot, and
 //! [`WindowIcon`] puts it on the window.
 
@@ -16,7 +16,7 @@ use glassbox_core::event::{AttentionKind, SessionKey};
 use glassbox_core::model::RunKind;
 
 use crate::glance::{Glance, state_color};
-use crate::settings::Settings;
+use crate::settings::{ChimeSetting, Settings};
 use crate::theme;
 
 /// The escalation step: a critical flash (and the optional sound) this long into a wait.
@@ -154,7 +154,7 @@ impl Ladder {
                     e.critical = true;
                     e.informed = true;
                     out.attention = Some(UserAttentionType::Critical);
-                    out.beep = s.alert_sound;
+                    out.beep = s.chime != ChimeSetting::Off;
                 } else if unfocused && !e.informed {
                     e.informed = true;
                     out.attention = Some(UserAttentionType::Informational);
@@ -234,11 +234,6 @@ fn alert_for(g: &Glance, now_ms: u64, s: &Settings) -> Option<Alert> {
     }
 }
 
-/// Plays the system "asterisk" sound (Windows; a no-op elsewhere).
-pub fn beep() {
-    imp::beep();
-}
-
 /// The window's icon (title bar and taskbar): the badge of the state shown, set only when it
 /// or the palette changes.
 #[derive(Debug, Default)]
@@ -276,19 +271,11 @@ mod imp {
     use glassbox_core::model::RunKind;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, MB_ICONASTERISK, SendMessageW,
-        WM_SETICON,
+        CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON,
     };
 
     use super::{SMALL_BADGE, badge_icon, render_badge};
-
-    pub fn beep() {
-        // SAFETY: MessageBeep takes a sound type by value and touches no caller memory; it
-        // queues the sound and returns at once.
-        let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
-    }
 
     /// The icons this app made and set on its window (as `HICON` addresses), freed once
     /// replaced. winit only sets the small icon, so the taskbar's big one is set here.
@@ -381,8 +368,6 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use glassbox_core::model::RunKind;
-
-    pub fn beep() {}
 
     /// No native icons outside Windows: egui sets the window icon.
     #[derive(Debug, Default)]
@@ -621,7 +606,7 @@ mod tests {
     fn steps_at_zero_and_twenty_seconds() {
         let mut l = Ladder::default();
         let s = Settings {
-            alert_sound: true,
+            chime: ChimeSetting::Subtle,
             ..Settings::default()
         };
         let g = permission(T0);
@@ -639,7 +624,7 @@ mod tests {
         assert_eq!(held.next_wake_ms, Some(T0 + CRITICAL_AFTER_MS));
         let critical = l.step(&g, T0 + CRITICAL_AFTER_MS, false, &s);
         assert_eq!(critical.attention, Some(UserAttentionType::Critical));
-        assert!(critical.beep, "alert_sound is on");
+        assert!(critical.beep, "the chime is on");
         assert_eq!(critical.next_wake_ms, None);
         let after = l.step(&g, T0 + 30_000, false, &s);
         assert_eq!(after.attention, None);
@@ -649,8 +634,10 @@ mod tests {
 
     #[test]
     fn no_sound_unless_enabled_and_no_flash_when_focused() {
-        let s = Settings::default();
-        assert!(!s.alert_sound);
+        let s = Settings {
+            chime: ChimeSetting::Off,
+            ..Settings::default()
+        };
         let mut l = Ladder::default();
         let g = permission(T0);
         let _ = l.step(&g, T0, false, &s);
@@ -740,7 +727,7 @@ mod tests {
     fn dnd_suppresses_everything() {
         let s = Settings {
             dnd: true,
-            alert_sound: true,
+            chime: ChimeSetting::System,
             alert_error: true,
             flash_done_after_s: 0,
             ..Settings::default()
@@ -770,7 +757,11 @@ mod tests {
 
     #[test]
     fn done_flashes_only_after_long_turns() {
-        let s = Settings::default();
+        // `notifications.done` is off by default (0.3); turned on here.
+        let s = Settings {
+            alert_done: true,
+            ..Settings::default()
+        };
         assert_eq!(s.flash_done_after_s, 60);
         let mut l = Ladder::default();
         assert_eq!(

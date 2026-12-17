@@ -10,8 +10,8 @@ use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
 use crate::settings::{
-    ChatOrder, ChatsSetting, Corner, Density, GraphicsSetting, HexColor, ReduceMotionSetting,
-    Settings, ThemeSetting,
+    ChatOrder, ChatsSetting, ChimeSetting, Corner, Density, GraphicsSetting, HexColor,
+    ReduceMotionSetting, Settings, ThemeSetting,
 };
 use crate::theme;
 
@@ -116,6 +116,8 @@ pub enum SettingsAction {
     Redock,
     /// Forget the arranged layout (tiles, panels, windows) and go back to the automatic one.
     ResetLayout,
+    /// Show a notification and play the chime as an alert would.
+    TestNotification,
 }
 
 /// Section heading; scrolls itself into view when it is the requested section.
@@ -301,10 +303,14 @@ pub fn settings_window(
                         changed |= ui
                             .checkbox(
                                 &mut settings.auto_watch_new,
-                                "Turn on new Claude Code chats by themselves",
+                                "Turn on new chats by themselves (auto-watch)",
                             )
                             .changed();
-                        hint(ui, "Takes effect in a later version (with the tray).");
+                        hint(
+                            ui,
+                            "Also in the tray menu. A chat you turn off stays off; chats of \
+                             agents switched off under [providers] never turn on.",
+                        );
                     });
 
                     heading(ui, theme::icon::SQUARES_FOUR, "Layout", false);
@@ -326,50 +332,8 @@ pub fn settings_window(
                         }
                     });
 
-                    heading(ui, theme::icon::BELL, "Alerts", false);
-                    group(ui, |ui| {
-                        changed |= ui
-                            .checkbox(&mut settings.dnd, "Do not disturb (no alerts at all)")
-                            .changed();
-                        ui.add_enabled_ui(!settings.dnd, |ui| {
-                            changed |= ui
-                                .checkbox(
-                                    &mut settings.alert_permission,
-                                    "When Claude needs permission or your input",
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut settings.alert_done, "When a long turn finishes")
-                                .changed();
-                            ui.add_enabled_ui(settings.alert_done, |ui| {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut settings.flash_done_after_s,
-                                            0..=600,
-                                        )
-                                        .step_by(5.0)
-                                        .custom_formatter(|v, _| fmt_secs(v))
-                                        .text("Long means at least"),
-                                    )
-                                    .changed();
-                            });
-                            changed |= ui
-                                .checkbox(&mut settings.alert_error, "When a turn ends in an error")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut settings.alert_sound, "Play a sound")
-                                .changed();
-                        });
-                        hint(
-                            ui,
-                            if cfg!(windows) {
-                                "Alerts glow the window edge and flash the taskbar; they never take focus."
-                            } else {
-                                "Alerts glow the window edge; taskbar flashes and sounds are Windows-only for now."
-                            },
-                        );
-                    });
+                    heading(ui, theme::icon::BELL, "Notifications", false);
+                    group(ui, |ui| changed |= notifications(ui, settings, &mut out));
 
                     heading(ui, theme::icon::PICTURE_IN_PICTURE, "HUD overlay", false);
                     group(ui, |ui| {
@@ -923,6 +887,82 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
 /// A colour dragged in the picker is held until the pointer is released and only then set: every
 /// new colour rebuilds the palettes (which live for the rest of the process), so a drag sets one,
 /// not one per frame.
+/// The notifications section: when to alert, how (a system notification, the chime), and
+/// quiet times. Returns whether a setting changed.
+fn notifications(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    out: &mut Vec<SettingsAction>,
+) -> bool {
+    let mut changed = ui
+        .checkbox(&mut settings.dnd, "Do not disturb (no alerts at all)")
+        .changed();
+    ui.add_enabled_ui(!settings.dnd, |ui| {
+        changed |= ui
+            .checkbox(
+                &mut settings.alert_permission,
+                "When a chat needs you (a permission or a question)",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(&mut settings.alert_done, "When a long turn finishes")
+            .changed();
+        ui.add_enabled_ui(settings.alert_done, |ui| {
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut settings.flash_done_after_s, 0..=600)
+                        .step_by(5.0)
+                        .custom_formatter(|v, _| fmt_secs(v))
+                        .text("Long means at least"),
+                )
+                .changed();
+        });
+        changed |= ui
+            .checkbox(
+                &mut settings.alert_error,
+                "When a turn ends in an error (in GlassBox)",
+            )
+            .changed();
+        let native_label = if cfg!(target_os = "macos") {
+            "System notification (not on macOS yet)"
+        } else {
+            "Show a system notification"
+        };
+        changed |= ui
+            .checkbox(&mut settings.notify_native, native_label)
+            .changed();
+        egui::ComboBox::from_label("Sound")
+            .selected_text(settings.chime.label())
+            .show_ui(ui, |ui| {
+                for c in ChimeSetting::ALL {
+                    changed |= ui
+                        .selectable_value(&mut settings.chime, c, c.label())
+                        .changed();
+                }
+            });
+        changed |= ui
+            .checkbox(
+                &mut settings.respect_os_dnd,
+                "Stay quiet while the system's Do Not Disturb is on",
+            )
+            .changed();
+        if ui
+            .button("Test notification")
+            .on_hover_text("Shows a notification and plays the sound as an alert would")
+            .clicked()
+        {
+            out.push(SettingsAction::TestNotification);
+        }
+    });
+    hint(
+        ui,
+        "Alerts glow the window edge and flash the taskbar; they never take focus. A \
+         notification says only the chat's name and its state, and none comes for the chat \
+         you are looking at in GlassBox.",
+    );
+    changed
+}
+
 fn color_row(
     ui: &mut egui::Ui,
     label: &str,

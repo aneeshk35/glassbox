@@ -587,6 +587,41 @@ pub fn uninstall(opts: &UninstallOptions) -> Result<()> {
     }
 }
 
+/// Removes the app's Windows notification registration (the AppUserModelID under HKCU and its
+/// marker), only when the app's marker says it registered one: nothing is touched otherwise.
+pub fn remove_notifications(dry_run: bool) {
+    let marker = glassbox_core::paths::notifications_marker();
+    if !marker.is_file() {
+        return;
+    }
+    let key = format!(
+        r"HKCU\Software\Classes\AppUserModelId\{}",
+        glassbox_core::paths::NOTIFICATIONS_AUMID
+    );
+    println!("\nNotifications");
+    if dry_run {
+        println!("  ~ would remove {key}");
+        return;
+    }
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let removed = std::process::Command::new(root.join("System32").join("reg.exe"))
+            .args(["delete", &key, "/f"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if removed {
+            println!("  + removed {key}");
+        } else {
+            println!("  = {key} was not there");
+        }
+    }
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(glassbox_core::paths::data_dir().join("glassbox.ico"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

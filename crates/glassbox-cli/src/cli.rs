@@ -258,6 +258,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                 targets: Targets::from_flags(a.desktop, a.code, a.codex, true),
                 dry_run: a.dry_run,
             })?;
+            // A full uninstall also takes back what the app registered for its notifications.
+            if !(a.desktop || a.code || a.codex) {
+                install::remove_notifications(a.dry_run);
+            }
             Ok(0)
         }
         Command::Wrap(a) => {

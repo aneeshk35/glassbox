@@ -288,6 +288,61 @@ impl ChatOrder {
     }
 }
 
+/// The sound alerts make (`notifications.chime`).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChimeSetting {
+    /// No sound.
+    Off,
+    /// GlassBox's own soft two-tone chime (the default).
+    #[default]
+    Subtle,
+    /// The system's notification sound.
+    System,
+}
+
+impl ChimeSetting {
+    /// Every option, in menu order.
+    pub const ALL: [ChimeSetting; 3] = [Self::Off, Self::Subtle, Self::System];
+
+    /// Parses `off` / `subtle` / `system` (case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "subtle" => Some(Self::Subtle),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    /// Shown in the settings window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Subtle => "Subtle chime",
+            Self::System => "System sound",
+        }
+    }
+}
+
+/// A word, or the 0.2 `alert_sound` switch: `true` was the system sound.
+impl<'de> Deserialize<'de> for ChimeSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ChimeSetting, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Switch(bool),
+            Word(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Switch(true) => Ok(Self::System),
+            Raw::Switch(false) => Ok(Self::Off),
+            Raw::Word(w) => ChimeSetting::parse(&w)
+                .ok_or_else(|| serde::de::Error::custom(format!("not a chime: {w:?}"))),
+        }
+    }
+}
+
 /// An opaque colour, written `"#RRGGBB"` in the config file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HexColor(pub [u8; 3]);
@@ -360,14 +415,15 @@ pub struct Settings {
     pub reduce_motion: ReduceMotionSetting,
     /// Row density.
     pub density: Density,
-    /// Alert when Claude needs permission.
+    /// Alert when Claude needs permission or input (`notifications.needs_you`).
     pub alert_permission: bool,
-    /// Alert when a turn is done.
+    /// Alert when a long turn is done (`notifications.done`).
     pub alert_done: bool,
     /// Alert when a turn fails.
     pub alert_error: bool,
-    /// Play a sound with alerts.
-    pub alert_sound: bool,
+    /// The sound alerts make (`notifications.chime`; the 0.2 `alert_sound` switch).
+    #[serde(rename = "alert_sound")]
+    pub chime: ChimeSetting,
     /// Flash the taskbar for a finished turn only if it ran at least this long (seconds).
     pub flash_done_after_s: u32,
     /// Do not disturb: no alerts.
@@ -452,9 +508,9 @@ impl Default for Settings {
             reduce_motion: ReduceMotionSetting::Auto,
             density: Density::Comfortable,
             alert_permission: true,
-            alert_done: true,
+            alert_done: false,
             alert_error: false,
-            alert_sound: false,
+            chime: ChimeSetting::Subtle,
             flash_done_after_s: 60,
             dnd: false,
             ui_scale: 1.0,
@@ -724,7 +780,7 @@ mod tests {
             alert_permission: false,
             alert_done: false,
             alert_error: true,
-            alert_sound: true,
+            chime: ChimeSetting::System,
             flash_done_after_s: 15,
             dnd: true,
             ui_scale: 1.3,
@@ -795,7 +851,9 @@ mod tests {
         assert!(s.read_files_from_disk, "missing fields take defaults");
         assert_eq!(s.reduce_motion, ReduceMotionSetting::Auto);
         assert_eq!(s.hud_corner, Corner::TopRight);
-        assert!(s.alert_permission && s.alert_done && !s.alert_error && !s.dnd);
+        assert!(s.alert_permission && !s.alert_done && !s.alert_error && !s.dnd);
+        assert_eq!(s.chime, ChimeSetting::Subtle);
+        assert!(s.notify_native && s.respect_os_dnd);
         assert_eq!(s.flash_done_after_s, 60);
         assert_eq!(
             s.chats,

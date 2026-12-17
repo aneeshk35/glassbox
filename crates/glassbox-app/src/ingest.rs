@@ -47,6 +47,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use glassbox_core::codex_live::{self, LiveTail};
 use glassbox_core::deepseek::{HarnessSessions, Route};
 use glassbox_core::event::{Event, SessionKey};
+use glassbox_core::jump::ChatOrigin;
 use glassbox_core::logs;
 use glassbox_core::normalize::{FileReader, Normalizer};
 use glassbox_core::protocol::{ControlPayload, Envelope, Source};
@@ -446,6 +447,8 @@ struct ClearNote {
 enum Admit {
     Pass,
     Drop,
+    /// A new chat while auto-watch is on: turn it on (as `/glassbox on` would), then pass.
+    TurnOn,
 }
 
 /// The ingest thread's work, one envelope or command at a time (see the module docs). Pure
@@ -657,6 +660,12 @@ impl Pipeline {
         {
             info.backend = backend.as_deref();
         }
+        if let Some((session, _)) = &chat
+            && env.src == Source::Hook
+            && let Some(origin) = ChatOrigin::of_payload(&env.payload)
+        {
+            self.gate.lock().note_origin(session, origin);
+        }
         if let Some((session, info)) = &chat {
             let opt_in = watch::needs_opt_in(env);
             if let Some((cmd, _)) = watch::chat_command(env) {
@@ -682,8 +691,25 @@ impl Pipeline {
                 if opt_in {
                     out.extend(self.follow_clear(env, info));
                 }
-                if let Admit::Drop = self.admit(info, opt_in, env.ts_ms) {
-                    return out;
+                match self.admit(info, opt_in, env.ts_ms) {
+                    Admit::Drop => return out,
+                    Admit::Pass => {}
+                    Admit::TurnOn => {
+                        let cwd = info.cwd.map(str::to_string);
+                        let path = info.transcript_path.map(str::to_string);
+                        out.extend(self.turn(
+                            session,
+                            true,
+                            false,
+                            true,
+                            Known {
+                                cwd: cwd.as_deref(),
+                                transcript_path: path.as_deref(),
+                                agent: Some((info.provider, info.backend)),
+                            },
+                            env.ts_ms,
+                        ));
+                    }
                 }
             }
         }
@@ -751,6 +777,16 @@ impl Pipeline {
             return Admit::Pass;
         }
         let every = g.mode() == ChatsSetting::Every;
+        // Auto-watch: a chat's first start or prompt, never seen before (a chat turned off is
+        // noted as seen, so it stays off), is turned on by itself.
+        let new_chat = matches!(info.event, "SessionStart" | "UserPromptSubmit")
+            && !info.in_subagent
+            && !every
+            && !g.is_hidden(s)
+            && g.seen().get(s).is_none();
+        if new_chat && self.gate.auto_watch() {
+            return Admit::TurnOn;
+        }
         let shown = every && !g.is_hidden(s);
         // Seen chats are the ones `glassbox chat on` and the "Show" buttons can turn on; under
         // "every chat" they are shown all the same.
@@ -1590,6 +1626,86 @@ mod tests {
         // A command in a subagent's prompt, or a sentence mentioning it, is not a command.
         let out = p.handle(&prompt("beta", "what does /glassbox on do?"));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn auto_watch_turns_new_chats_on_by_themselves() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+
+        // Off (the default): a new chat waits for `/glassbox on`.
+        assert!(
+            p.handle(&hook("before", "SessionStart", json!({})))
+                .is_empty()
+        );
+        assert!(!g.lock().watched().contains("before"));
+
+        g.set_auto_watch(true);
+        // A new chat's start: turned on as `/glassbox on` would (without taking focus), and
+        // its event is shown.
+        let out = p.handle(&hook("fresh", "SessionStart", json!({})));
+        assert_eq!(chat_msgs(&out), vec![&on("fresh", false, false)]);
+        assert!(!events(&out).is_empty());
+        assert!(g.lock().watched().contains("fresh"));
+        // So is a new chat's first prompt.
+        let out = p.handle(&prompt("typed", "fix the build"));
+        assert_eq!(chat_msgs(&out), vec![&on("typed", false, false)]);
+
+        // A chat seen before it was turned on (or turned off since) is not new.
+        assert!(p.handle(&prompt("before", "again")).is_empty());
+        let out = p.handle(&prompt("fresh", "/glassbox off"));
+        assert_eq!(chat_msgs(&out), vec![&off("fresh")]);
+        assert!(p.handle(&prompt("fresh", "next")).is_empty(), "stays off");
+        // A tool call is not a chat's start; a subagent's start is not a new chat.
+        assert!(p.handle(&tool("mid", "PreToolUse", "m1")).is_empty());
+        let sub = hook("sub", "SessionStart", json!({"agent_id": "a1"}));
+        assert!(chat_msgs(&p.handle(&sub)).is_empty());
+
+        // An agent turned off under `[providers]` is never turned on.
+        g.set_provider_enabled(Provider::Codex, false);
+        let mut codex = hook("codex-new", "SessionStart", json!({}));
+        codex.payload[PROVIDER_KEY] = json!("codex");
+        assert!(p.handle(&codex).is_empty());
+        assert!(!g.lock().watched().contains("codex-new"));
+
+        // Back off: opt-in again.
+        g.set_auto_watch(false);
+        assert!(p.handle(&prompt("later", "hi")).is_empty());
+    }
+
+    #[test]
+    fn origin_blocks_are_kept_per_chat_from_hooks_only() {
+        use glassbox_core::jump::{ChatOrigin, ORIGIN_KEY, Proc};
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let block = ChatOrigin {
+            procs: vec![Proc {
+                pid: 4,
+                created: 9,
+                exe: "pwsh.exe".into(),
+            }],
+            ..ChatOrigin::default()
+        };
+        // Kept even for a chat not shown yet (it may be turned on later).
+        p.handle(&hook(
+            "o1",
+            "SessionStart",
+            json!({ ORIGIN_KEY: block.to_json() }),
+        ));
+        assert_eq!(g.lock().origin("o1"), Some(&block));
+        // A demo's block is not trusted.
+        let demo = Envelope::new(
+            Source::Demo,
+            json!({"hook_event_name": "SessionStart", "session_id": "d1", ORIGIN_KEY: block.to_json()}),
+        );
+        p.handle(&demo);
+        assert_eq!(g.lock().origin("d1"), None);
+        // Bounded.
+        for i in 0..crate::chats::MAX_ORIGINS + 5 {
+            let env = hook(&format!("x{i}"), "SessionStart", json!({ ORIGIN_KEY: {} }));
+            p.handle(&env);
+        }
+        assert_eq!(g.lock().origin("o1"), None, "the oldest went");
     }
 
     #[test]

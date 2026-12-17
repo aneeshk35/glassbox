@@ -6728,3 +6728,102 @@ fn research_panel_renders() {
     // Done, the panel asks for no frames.
     settle_idle(&mut h, "research panel");
 }
+
+/// Sets whether the main window has focus (kittest leaves it unknown, which reads as "away").
+fn set_focused(h: &mut Harness<'static, GlassBoxApp>, on: bool) {
+    if let Some(v) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
+        v.focused = Some(on);
+    }
+}
+
+/// The tray costs nothing while quiet: no frames are asked for. Its menu then flips
+/// auto-watch (which the gate follows at once, and which is saved) and zen mode, and mirrors
+/// the settings back, whoever changed them.
+#[test]
+fn a_quiet_tray_costs_no_frames_and_its_menu_mirrors_the_settings() {
+    use crate::tray::{Tray, TrayAction, TrayState};
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let (tray, tx) = Tray::fake(TrayState::default());
+    h.state_mut().test_set_tray(tray);
+    assert!(h.run_ok().is_some(), "the app settles");
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(
+            h.state().test_pending_frame(),
+            None,
+            "a quiet tray wants no frame"
+        );
+    }
+
+    tx.send(TrayAction::ToggleAutoWatch).unwrap();
+    h.step();
+    assert!(h.state().test_settings().auto_watch_new);
+    assert!(
+        h.state().test_auto_watch(),
+        "new chats are turned on from now"
+    );
+    assert!(h.state().test_settings_dirty(), "saved to config.toml");
+    assert!(h.state().test_tray_shown().auto_watch);
+
+    tx.send(TrayAction::ToggleZen).unwrap();
+    h.step();
+    assert!(h.state().test_settings().zen);
+    assert!(h.state().test_tray_shown().zen);
+
+    // Changed elsewhere (the settings window, config.toml): the menu follows.
+    h.state_mut().test_settings_mut().auto_watch_new = false;
+    h.step();
+    assert!(!h.state().test_tray_shown().auto_watch);
+    assert!(!h.state().test_auto_watch());
+}
+
+/// A shown chat that starts to wait on the user while GlassBox is in the background raises one
+/// notification (its name and "Needs you") and the chime; the chat GlassBox shows in its
+/// focused window raises none.
+#[test]
+fn a_chat_that_needs_you_notifies_unless_it_is_in_front() {
+    use crate::desktop::fake::Call;
+    use serde_json::json;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    let (desk, log) = crate::desktop::fake::desktop();
+    h.state_mut().test_set_desktop(desk);
+    set_focused(&mut h, false);
+    turn_on_chats(&mut h, 0..2, &[], &[0, 1]);
+    assert!(
+        log.borrow().calls.is_empty(),
+        "turning chats on is not news"
+    );
+
+    let ask = |h: &mut Harness<'static, GlassBoxApp>, i: usize| {
+        let input = json!({"command": "git push --force", "description": "Push"});
+        send_claude_hook(
+            h,
+            &chat_id(i),
+            CHATS[i].1,
+            "PermissionRequest",
+            json!({"tool_name": "Bash", "tool_input": input, "permission_suggestions": []}),
+        );
+        wait_ingest(h);
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+    ask(&mut h, 0);
+    let calls = log.borrow().calls.clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let Call::Toast(text, _) = &calls[0] else {
+        panic!("a notification first: {calls:?}");
+    };
+    assert_eq!(text.body, "Needs you");
+    assert_eq!(text.title, CHATS[0].0, "the chat's name, nothing else");
+    assert!(matches!(calls[1], Call::Chime(_)));
+
+    // In front: the focused main window shows chat 1 (the last turned on).
+    log.borrow_mut().calls.clear();
+    set_focused(&mut h, true);
+    h.step();
+    ask(&mut h, 1);
+    assert!(log.borrow().calls.is_empty(), "{:?}", log.borrow().calls);
+}

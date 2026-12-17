@@ -272,7 +272,13 @@ fn glassbox_on_is_forwarded_to_a_running_app() {
     assert!(out.stdout.is_empty());
     let got = wait_for(pid, 1, Duration::from_secs(5));
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].payload, payload);
+    // `/glassbox on` also says where the chat runs (for "Jump to chat").
+    let mut got = got[0].payload.clone();
+    let origin = got
+        .as_object_mut()
+        .and_then(|o| o.remove(glassbox_core::jump::ORIGIN_KEY));
+    assert!(origin.is_some_and(|o| o.is_object()));
+    assert_eq!(got, payload);
 }
 
 /// With no app and launching turned off, `/glassbox on` costs no more than any other event:
@@ -593,4 +599,35 @@ fn codewhale_hooks_are_built_from_its_variables() {
     );
     assert_eq!(out.status.code(), Some(0));
     assert!(wait_for(pid, 1, Duration::from_millis(500)).is_empty());
+}
+
+#[test]
+fn session_start_carries_the_origin_block_and_other_events_do_not() {
+    sink();
+    let start = json!({"hook_event_name": "SessionStart", "session_id": "origin-a", "cwd": "/w"});
+    let (pid, out, _) = run_hook(
+        serde_json::to_vec(&start).unwrap(),
+        &[("TERM_PROGRAM", "vscode"), ("WT_SESSION", "")],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    let origin = glassbox_core::jump::ChatOrigin::of_payload(&got[0].payload).expect("origin");
+    assert_eq!(origin.env("TERM_PROGRAM"), Some("vscode"));
+    assert_eq!(origin.env("WT_SESSION"), None, "empty markers are left out");
+    // The test runner is the hook's parent: the chain starts there, and is bounded.
+    assert!(!origin.procs.is_empty() && origin.procs.len() <= glassbox_core::jump::MAX_PROCS);
+    assert_eq!(got[0].payload["session_id"], "origin-a");
+
+    let tool =
+        json!({"hook_event_name": "PreToolUse", "session_id": "origin-b", "tool_name": "Read"});
+    let (pid, _, _) = run_hook(serde_json::to_vec(&tool).unwrap(), &[], &[]);
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert!(
+        got[0]
+            .payload
+            .get(glassbox_core::jump::ORIGIN_KEY)
+            .is_none()
+    );
 }

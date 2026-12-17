@@ -141,7 +141,9 @@ fn read_envelope(client: &Client) -> Option<(Envelope, usize, bool)> {
             .flatten();
         let var = |k: &str| std::env::var(k).ok();
         let payload = glassbox_core::deepseek::codewhale_payload(event, &var, doc.as_ref())?;
-        return Some((Envelope::new(Source::Hook, payload), 0, false));
+        let mut env = Envelope::new(Source::Hook, payload);
+        add_origin(&mut env);
+        return Some((env, 0, false));
     }
     if stdin.is_terminal() {
         usage();
@@ -161,10 +163,32 @@ fn read_envelope(client: &Client) -> Option<(Envelope, usize, bool)> {
             std::env::var(ENV_ANTHROPIC_BASE_URL).ok().as_deref(),
         ),
     }
+    add_origin(&mut env);
     let out = (env, input.data.len(), input.truncated);
     // Free the input buffer before the send: it can be tens of MiB for a large `Write`.
     drop(input);
     Some(out)
+}
+
+/// Whether `env` gets the origin block that "Jump to chat" uses: a chat's `SessionStart`, and a
+/// `/glassbox on` (a chat started before the app ran has had no `SessionStart` it saw).
+fn wants_origin(env: &Envelope) -> bool {
+    let event = env.payload.get("hook_event_name").and_then(|v| v.as_str());
+    event == Some("SessionStart")
+        || glassbox_core::watch::chat_command(env).is_some_and(|(c, _)| c.is_on())
+}
+
+/// Adds the origin block ([`glassbox_core::jump`]) when [`wants_origin`]: the parent processes,
+/// the console's window and the terminal markers. Bounded work, a few milliseconds.
+fn add_origin(env: &mut Envelope) {
+    if wants_origin(env)
+        && let Some(obj) = env.payload.as_object_mut()
+    {
+        obj.insert(
+            glassbox_core::jump::ORIGIN_KEY.to_string(),
+            glassbox_core::jump::capture().to_json(),
+        );
+    }
 }
 
 /// Whether an envelope asks for the app to be started when it is not running.

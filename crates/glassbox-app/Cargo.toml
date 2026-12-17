@@ -34,14 +34,27 @@ raw-window-handle = "0.6.2"
 # Icon font; the `subset` feature embeds only the glyphs the UI uses (see theme.rs).
 egui-phosphor = { version = "0.15.0", default-features = false, features = ["subset"] }
 
+# The tray icon and its menu (muda, re-exported as `tray_icon::menu`). Windows and macOS here;
+# Linux below, without GTK.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+
+# Linux: the StatusNotifierItem tray over D-Bus (ksni), so no GTK is linked.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+# Notifications over D-Bus (org.freedesktop.Notifications): the zbus ksni already brings.
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Native toasts ("GlassBox" in the Notification Center).
+tauri-winrt-notification = "0.8"
 
 # The monitor's visible frame (less the menu bar and the Dock), for docking the HUD. The versions
 # and features winit already uses: no new crates.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSArray", "NSGeometry"] }
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSResponder", "NSRunningApplication", "NSScreen", "NSSound", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
 
 [dev-dependencies]
 tempfile.workspace = true

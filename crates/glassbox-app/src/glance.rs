@@ -680,6 +680,24 @@ pub fn fitted_width(painter: &egui::Painter, g: &Glance, width: f32, compact: bo
     fit(g, &p, width, compact).width(&p).min(width)
 }
 
+/// The state pill's right-click menu while its chat waits on the user: "Jump to chat" (the
+/// attention alert's way to the chat's own window).
+pub fn jump_menu(resp: &Response, g: &Glance, fx: &mut FrameCtx) {
+    if g.shown_kind() != RunKind::NeedsYou || g.view.session.as_str().is_empty() {
+        return;
+    }
+    resp.context_menu(|ui| {
+        if ui
+            .button(crate::strip::JUMP_TO_CHAT)
+            .on_hover_text(crate::strip::JUMP_TIP)
+            .clicked()
+        {
+            fx.actions
+                .push(crate::actions::UiAction::JumpToChat(g.view.session.clone()));
+        }
+    });
+}
+
 /// Paints the state pill into `rect` (a [`theme::PILL_H`] capsule centred vertically) and
 /// returns its response (click: [`crate::actions::UiAction::PillClicked`], hover: details).
 /// `compact` shows the glyph, the short headline and the timer's digits only.

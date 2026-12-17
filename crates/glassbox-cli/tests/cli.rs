@@ -951,3 +951,27 @@ fn codex_hooks_and_skill_round_trip() {
         trusted
     );
 }
+
+/// A full uninstall offers to take back the app's notification registration only when the
+/// app's marker says it made one (dry run only: a test never touches the registry).
+#[test]
+fn uninstall_takes_back_the_notification_registration_only_when_made() {
+    let sb = Sandbox::new();
+    let out = sb.run_ok(&["uninstall", "--dry-run"]);
+    assert!(!out.contains("AppUserModelId"), "{out}");
+    let data = sb.root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("notifications-registered"), "GlassBox.App").unwrap();
+    let out = sb.run_ok(&["uninstall", "--dry-run"]);
+    assert!(
+        out.contains(r"would remove HKCU\Software\Classes\AppUserModelId\GlassBox.App"),
+        "{out}"
+    );
+    assert!(
+        data.join("notifications-registered").exists(),
+        "a dry run keeps it"
+    );
+    // An uninstall of one agent leaves it.
+    let out = sb.run_ok(&["uninstall", "--code", "--dry-run"]);
+    assert!(!out.contains("AppUserModelId"), "{out}");
+}

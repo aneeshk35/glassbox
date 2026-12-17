@@ -799,7 +799,26 @@ fn tile_ui(
             theme::icon_button(ui, icon::PICTURE_IN_PICTURE, tile.popped, true, tip).clicked()
         })
         .inner;
-    if popped {
+    // A chat that waits on the user: "Jump to chat" left of it.
+    let jumped = (row.needs_you || kind == RunKind::NeedsYou)
+        && ui
+            .scope_builder(
+                UiBuilder::new().max_rect(btn.translate(vec2(-btn.width() - 2.0, 0.0))),
+                |ui| {
+                    theme::icon_button(
+                        ui,
+                        icon::ARROW_SQUARE_OUT,
+                        false,
+                        true,
+                        crate::strip::JUMP_TIP,
+                    )
+                    .clicked()
+                },
+            )
+            .inner;
+    if jumped {
+        fx.actions.push(UiAction::JumpToChat(key.clone()));
+    } else if popped {
         fx.actions.push(UiAction::PopOut(key.clone()));
     } else if resp.clicked() {
         fx.actions.push(UiAction::ShowChat(Some(key.clone())));

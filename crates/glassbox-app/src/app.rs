@@ -47,6 +47,7 @@ use crate::strip::{StripCx, StripState};
 use crate::switcher::{Slide, Swipe, Switch};
 use crate::theme;
 use crate::toasts::{NoticeAction, Toasts};
+use crate::tray::{Tray, TrayAction, TrayState};
 use crate::view::{KeyFocus, SceneCx, ViewCx, ViewId, ViewSpot, ViewState, view_ui};
 
 /// The live dot turns idle after this long without events.
@@ -294,6 +295,15 @@ pub struct GlassBoxApp {
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
+    /// The tray icon and its menu (none in headless renders and tests).
+    tray: Tray,
+    /// Native notifications and the chime, and the OS for "Jump to chat" (disabled in headless
+    /// renders and tests).
+    notifier: crate::notify::Notifier,
+    /// The shown chats' states, handed to the notifier (kept to reuse its allocation).
+    notify_buf: Vec<crate::notify::ChatNow>,
+    /// The chats a focused GlassBox window shows (kept to reuse its allocation).
+    notify_front: Vec<SessionKey>,
     wake: Waker,
     wake_pending: Arc<AtomicBool>,
     preview: Option<PreviewServer>,
@@ -453,6 +463,7 @@ impl GlassBoxApp {
             .unwrap_or_default();
         let gate = Arc::new(Gate::new(opts.settings.chats, watched));
         opts.settings.apply_providers(&gate);
+        gate.set_auto_watch(opts.settings.auto_watch_new);
         let (early_queue, ipc) = match opts.ipc {
             Ok(early) => {
                 // Envelopes that came before the UI are drained with the first frame.
@@ -508,6 +519,23 @@ impl GlassBoxApp {
             let text = format!("hotkey: {e}");
             log::warn!("{text}");
             toasts.push(text, Level::Warning, Some(NoticeAction::ChangeShortcut));
+        }
+        // Headless renders (tests) never create a tray icon, show a notification or play a
+        // sound.
+        let tray_state = TrayState {
+            auto_watch: opts.settings.auto_watch_new,
+            zen: opts.settings.zen,
+        };
+        let (tray, desk) = if opts.headless {
+            (Tray::disabled(), crate::desktop::disabled())
+        } else {
+            (
+                Tray::create(Arc::clone(&wake), tray_state),
+                crate::desktop::system(),
+            )
+        };
+        if let Some(e) = &tray.error {
+            log::warn!("no tray icon: {e}");
         }
 
         let config = crate::config::ConfigFile::new(opts.settings_path, opts.settings.clone());
@@ -565,6 +593,10 @@ impl GlassBoxApp {
             viewport,
             gpu_name,
             hotkeys,
+            tray,
+            notifier: crate::notify::Notifier::new(desk),
+            notify_buf: Vec::new(),
+            notify_front: Vec::new(),
             wake,
             wake_pending,
             preview: None,
@@ -1369,6 +1401,8 @@ impl GlassBoxApp {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
         self.icon.update(ctx, frame, self.glance_all.shown_kind());
+        self.tray.set_kind(self.glance_all.shown_kind());
+        self.notify(ctx, &shown, now, now_ms);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.ladder.reduce_motion = self.reduce_motion(now);
         let out = self
@@ -1376,6 +1410,94 @@ impl GlassBoxApp {
             .step(&self.glance_all, now_ms, focused, &self.settings);
         self.apply_ladder(ctx, &out, now, now_ms);
         self.glow = out.glow;
+    }
+
+    /// Notifications for the shown chats (see [`crate::notify`]): never for a chat a focused
+    /// GlassBox window shows. Asks for a wake when notices wait for the end of a burst.
+    fn notify(
+        &mut self,
+        ctx: &egui::Context,
+        shown: &HashSet<SessionKey>,
+        now: Instant,
+        now_ms: u64,
+    ) {
+        let mut chats = std::mem::take(&mut self.notify_buf);
+        chats.clear();
+        for key in shown {
+            let v = self.model.run_state(key, now_ms);
+            chats.push(crate::notify::ChatNow {
+                key: key.clone(),
+                kind: v.kind,
+                since_ms: v.since_ms,
+            });
+        }
+        let main_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        let mut in_front = std::mem::take(&mut self.notify_front);
+        in_front.clear();
+        in_front.extend(
+            self.popouts
+                .list
+                .iter()
+                .filter(|p| ctx.input_for(p.id, |i| i.viewport().focused.unwrap_or(false)))
+                .map(|p| p.key.clone()),
+        );
+        let all = main_focused && (self.overview || self.main.session.is_none());
+        if main_focused && let Some(k) = &self.main.session {
+            in_front.push(k.clone());
+        }
+        let focus = if all {
+            crate::notify::Focus::All
+        } else if in_front.is_empty() {
+            crate::notify::Focus::Away
+        } else {
+            crate::notify::Focus::Chats(&in_front)
+        };
+        let (chats_ref, model, settings) = (&self.chats, &self.model, &self.settings);
+        let wake = self.notifier.step(&chats, focus, now_ms, settings, |key| {
+            chats_ref
+                .list(model, now_ms)
+                .into_iter()
+                .find(|r| &r.key == key)
+                .map_or_else(|| key.as_str().to_string(), |r| r.title)
+        });
+        self.notify_buf = chats;
+        self.notify_front = in_front;
+        if let Some(at) = wake {
+            let wait = Duration::from_millis(at.saturating_sub(now_ms));
+            self.clock.want(now + wait, Class::Indicator);
+        }
+    }
+
+    /// Applies what the tray asks for.
+    fn apply_tray(&mut self, ctx: &egui::Context, action: TrayAction) {
+        match action {
+            TrayAction::ToggleAutoWatch => {
+                self.settings.auto_watch_new = !self.settings.auto_watch_new;
+                self.chats
+                    .gate()
+                    .set_auto_watch(self.settings.auto_watch_new);
+                self.mark_settings_dirty();
+            }
+            TrayAction::Show => Self::focus_window(ctx),
+            TrayAction::ToggleZen => self.set_zen(!self.settings.zen),
+            TrayAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+        }
+    }
+
+    /// Brings `key`'s chat forward where it runs (a direct click in GlassBox; see
+    /// [`glassbox_core::jump`]). When nothing can be raised, GlassBox shows the chat itself.
+    fn jump_to_chat(&mut self, key: &SessionKey) {
+        let target = self.chats.jump_target(key, &self.model);
+        let steps = glassbox_core::jump::plan(&target.chat(key.as_str()));
+        if crate::desktop::jump(self.notifier.desk(), &steps).is_none() {
+            self.overview = false;
+            self.show_chat(Some(key.clone()));
+            self.notice(
+                "Couldn't find that chat's window: it is shown here instead",
+                Level::Info,
+                None,
+            );
+        }
     }
 
     /// When (Unix ms) the glance changes on its own with no event and no timer: a done or error
@@ -1413,9 +1535,11 @@ impl GlassBoxApp {
         if let Some(kind) = out.attention {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(kind));
         }
-        // Headless renders (tests) never make a sound.
-        if out.beep && !self.headless {
-            attention::beep();
+        // The escalation's sound, unless this wait already chimed (headless renders and tests
+        // have a desktop that plays nothing).
+        if out.beep {
+            let v = &self.glance_all.view;
+            self.notifier.remind(&v.session, v.since_ms, &self.settings);
         }
         if let Some(at) = out.next_wake_ms {
             let wait = Duration::from_millis(at.saturating_sub(now_ms));
@@ -1663,6 +1787,7 @@ impl GlassBoxApp {
                 self.chats.set_nickname(&key, &name);
             }
             UiAction::ToggleZen => self.set_zen(!self.settings.zen),
+            UiAction::JumpToChat(key) => self.jump_to_chat(&key),
             UiAction::SetOverview(on) => {
                 if on {
                     // The overview shows every chat live: a replay in the main view ends.
@@ -2071,6 +2196,9 @@ impl GlassBoxApp {
         for action in self.hotkeys.poll() {
             self.apply_action(ctx, action);
         }
+        for action in self.tray.poll() {
+            self.apply_tray(ctx, action);
+        }
 
         // Preview updates from the model.
         if let Some(p) = self.model.preview()
@@ -2102,6 +2230,14 @@ impl GlassBoxApp {
             }
         }
         self.reload_settings(ctx, now);
+        // The tray's checkboxes and auto-watch follow the settings, whoever changed them.
+        self.chats
+            .gate()
+            .set_auto_watch(self.settings.auto_watch_new);
+        self.tray.sync(TrayState {
+            auto_watch: self.settings.auto_watch_new,
+            zen: self.settings.zen,
+        });
         if let Some(due) = self.ui_state.due() {
             match self.ui_state.tick(now) {
                 Some(Err(e)) => log::warn!("cannot save the layout state: {e}"),
@@ -2527,6 +2663,7 @@ impl GlassBoxApp {
                     self.set_usage_receiver(on);
                     self.mark_settings_dirty();
                 }
+                SettingsAction::TestNotification => self.notifier.test(&self.settings),
             }
         }
     }
@@ -3290,6 +3427,31 @@ impl GlassBoxApp {
     /// Test hook: the settings as edited so far.
     pub(crate) fn test_settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Test hook: a tray of the test's own (a fake whose events the test sends).
+    pub(crate) fn test_set_tray(&mut self, tray: Tray) {
+        self.tray = tray;
+    }
+
+    /// Test hook: what the tray's menu shows.
+    pub(crate) fn test_tray_shown(&self) -> TrayState {
+        self.tray.shown()
+    }
+
+    /// Test hook: notifications, the chime and jumps go to `desk` (a recording fake).
+    pub(crate) fn test_set_desktop(&mut self, desk: Box<dyn crate::desktop::Desktop>) {
+        self.notifier = crate::notify::Notifier::new(desk);
+    }
+
+    /// Test hook: new chats are turned on by themselves.
+    pub(crate) fn test_auto_watch(&self) -> bool {
+        self.chats.gate().auto_watch()
+    }
+
+    /// Test hook: a settings save is pending.
+    pub(crate) fn test_settings_dirty(&self) -> bool {
+        self.settings_dirty.is_some()
     }
 
     /// Test hook: the work area of the window's monitor, as the platform would report it at the

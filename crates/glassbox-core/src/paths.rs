@@ -62,6 +62,16 @@ pub fn app_state_file() -> PathBuf {
     data_dir().join("state.json")
 }
 
+/// The AppUserModelID GlassBox's Windows notifications are attributed to (registered under
+/// `HKCU\Software\Classes\AppUserModelId\<id>` the first time one is shown).
+pub const NOTIFICATIONS_AUMID: &str = "GlassBox.App";
+
+/// The marker the app writes once it registered [`NOTIFICATIONS_AUMID`]: `glassbox uninstall`
+/// removes the registration only when it is there.
+pub fn notifications_marker() -> PathBuf {
+    data_dir().join("notifications-registered")
+}
+
 /// The list of Claude Code chats shown with `/glassbox on` (see [`crate::watch::WatchList`]).
 pub fn watch_list_file() -> PathBuf {
     data_dir().join("watched-chats.json")

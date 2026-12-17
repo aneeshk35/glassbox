@@ -90,6 +90,8 @@ pub enum UiAction {
     RenameChat(SessionKey, String),
     /// Turn zen mode (no 3D scene) on or off.
     ToggleZen,
+    /// Bring a chat's own window (terminal, editor, app) forward: only from a click in GlassBox.
+    JumpToChat(SessionKey),
 }
 
 impl UiAction {

@@ -69,9 +69,9 @@ codewhale = false
 
 [notifications]
 needs_you = true
-done = true                 # when a long turn finishes
+done = false                # when a long turn finishes
 native = true               # OS notification
-chime = "off"               # off | subtle | system
+chime = "subtle"            # off | subtle | system
 respect_do_not_disturb = true
 failed = false              # when a turn ends in an error
 done_after_s = 60           # "done" only for turns that ran at least this long (seconds)
@@ -107,7 +107,8 @@ zoom_hint_shown = false     # set by GlassBox
 enum Form {
     /// As serde writes the [`Settings`] field (bool, number, snake_case word, colour).
     Plain,
-    /// `alert_sound` as the `chime` word: `off` is false, `subtle` and `system` are true.
+    /// The `chime` word (`off`, `subtle`, `system`); the 0.2 switch is read too (`true` is
+    /// `system`).
     Chime,
 }
 
@@ -252,11 +253,8 @@ fn lookup<'a>(doc: &'a DocumentMut, slot: &Slot) -> Option<&'a Item> {
 fn from_toml(form: Form, v: &Toml) -> Option<Json> {
     match form {
         Form::Chime => match v {
-            Toml::String(s) => match s.value().trim().to_ascii_lowercase().as_str() {
-                "off" => Some(Json::Bool(false)),
-                "subtle" | "system" => Some(Json::Bool(true)),
-                _ => None,
-            },
+            Toml::String(s) => crate::settings::ChimeSetting::parse(s.value())
+                .and_then(|c| serde_json::to_value(c).ok()),
             Toml::Boolean(b) => Some(Json::Bool(*b.value())),
             _ => None,
         },
@@ -274,6 +272,7 @@ fn from_toml(form: Form, v: &Toml) -> Option<Json> {
 /// shortest form, `0.55` rather than `0.550000011920929`.
 fn to_toml(form: Form, v: &Json) -> Option<Toml> {
     match (form, v) {
+        (Form::Chime, Json::String(s)) => Some(Toml::from(s.as_str())),
         (Form::Chime, Json::Bool(b)) => Some(Toml::from(if *b { "system" } else { "off" })),
         (Form::Chime, _) => None,
         (Form::Plain, Json::Bool(b)) => Some(Toml::from(*b)),
@@ -622,8 +621,8 @@ impl ConfigFile {
 mod tests {
     use super::*;
     use crate::settings::{
-        ChatOrder, ChatsSetting, Corner, Density, GraphicsSetting, HexColor, QualitySetting,
-        ReduceMotionSetting, ThemeSetting,
+        ChatOrder, ChatsSetting, ChimeSetting, Corner, Density, GraphicsSetting, HexColor,
+        QualitySetting, ReduceMotionSetting, ThemeSetting,
     };
 
     /// Every field set away from its default.
@@ -642,7 +641,7 @@ mod tests {
             alert_permission: false,
             alert_done: false,
             alert_error: true,
-            alert_sound: true,
+            chime: ChimeSetting::System,
             flash_done_after_s: 15,
             dnd: true,
             ui_scale: 1.3,
@@ -890,7 +889,7 @@ x = 1
         assert!(out.contains("[plugins.thing]      # a table we know nothing about\nx = 1\n"));
         // Keys the file lacked are added, with the template's comments.
         assert!(line(&out, "pinned = true ").ends_with(" # keep the window above others"));
-        assert!(line(&out, "chime = \"off\" ").ends_with(" # off | subtle | system"));
+        assert!(line(&out, "chime = \"subtle\" ").ends_with(" # off | subtle | system"));
         assert_eq!(load(&path), Some(changed.clone()));
         // A second save with nothing new leaves the file alone.
         file.save(&changed).unwrap();
@@ -899,22 +898,30 @@ x = 1
 
     #[test]
     fn chime_words() {
-        let s = parse("[notifications]\nchime = \"subtle\"\n");
-        assert!(s.alert_sound);
-        assert!(!parse("[notifications]\nchime = \"off\"\n").alert_sound);
-        assert!(!parse("[notifications]\nchime = \"loud\"\n").alert_sound);
-        // "subtle" stays "subtle" while the sound stays on.
-        let mut doc: DocumentMut = "[notifications]\nchime = \"subtle\"\n".parse().unwrap();
+        let chime = |text: &str| parse(&format!("[notifications]\nchime = {text}\n")).chime;
+        assert_eq!(chime("\"subtle\""), ChimeSetting::Subtle);
+        assert_eq!(chime("\" System \""), ChimeSetting::System);
+        assert_eq!(chime("\"off\""), ChimeSetting::Off);
+        // An unknown word keeps the default; the 0.2 switch still reads.
+        assert_eq!(chime("\"loud\""), ChimeSetting::Subtle);
+        assert_eq!(chime("true"), ChimeSetting::System);
+        assert_eq!(chime("false"), ChimeSetting::Off);
+        let mut doc: DocumentMut = "[notifications]\nchime = \"system\"\n".parse().unwrap();
+        write_settings(&mut doc, &Settings::default());
+        assert!(doc.to_string().contains("chime = \"subtle\""));
         write_settings(
             &mut doc,
             &Settings {
-                alert_sound: true,
+                chime: ChimeSetting::Off,
                 ..Settings::default()
             },
         );
-        assert!(doc.to_string().contains("chime = \"subtle\""));
-        write_settings(&mut doc, &Settings::default());
         assert!(doc.to_string().contains("chime = \"off\""));
+        // A 0.2 `settings.json` said `alert_sound: true`: the system sound.
+        let v2: Settings =
+            serde_json::from_str(r#"{"alert_sound": true, "alert_done": true}"#).unwrap();
+        assert_eq!(v2.chime, ChimeSetting::System);
+        assert!(v2.alert_done, "kept as the user had it");
     }
 
     #[test]
@@ -1070,7 +1077,7 @@ quality = { tier = "high" }
             let mut file = ConfigFile::new(path.clone(), loaded.clone());
             let changed = Settings {
                 translucency: 0.5,
-                alert_sound: true,
+                chime: ChimeSetting::System,
                 zen: true,
                 ..loaded
             };

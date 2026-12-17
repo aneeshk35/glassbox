@@ -68,12 +68,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use glassbox_core::event::{Event, EventKind, Origin, SessionKey};
+use glassbox_core::jump::ChatOrigin;
 use glassbox_core::model::{Model, RunKind, Session};
 use glassbox_core::provider::Provider;
 use glassbox_core::transcript;
@@ -104,6 +105,8 @@ const MAX_CLEARED: usize = 256;
 pub const MAX_HIDDEN: usize = 64;
 /// Most demo and replay chats remembered as shown this run.
 pub const MAX_AUTO: usize = 64;
+/// Most chats whose origin block ("Jump to chat") is kept.
+pub const MAX_ORIGINS: usize = 128;
 /// Most turned-off chats waiting for [`Chats::take_closed`].
 pub const MAX_CLOSED: usize = 16;
 /// The watch list is saved this long after the last change to it.
@@ -136,6 +139,9 @@ pub struct GateState {
     touch_dirty: bool,
     /// A live Claude Code hook event arrived (shown or not).
     hook_seen: bool,
+    /// Where chats run, as their hooks saw it ("Jump to chat"), most recent first (at most
+    /// [`MAX_ORIGINS`]; kept for the run only).
+    origins: VecDeque<(String, ChatOrigin)>,
 }
 
 impl GateState {
@@ -167,6 +173,21 @@ impl GateState {
     /// A live Claude Code hook event arrived this run.
     pub fn hook_seen(&self) -> bool {
         self.hook_seen
+    }
+
+    /// Where `session` runs, when its hook said (see [`glassbox_core::jump`]).
+    pub fn origin(&self, session: &str) -> Option<&ChatOrigin> {
+        self.origins
+            .iter()
+            .find(|(s, _)| s == session)
+            .map(|(_, o)| o)
+    }
+
+    /// Notes where `session` runs (a newer block replaces an older one).
+    pub(crate) fn note_origin(&mut self, session: &str, origin: ChatOrigin) {
+        self.origins.retain(|(s, _)| s != session);
+        self.origins.push_front((session.to_string(), origin));
+        self.origins.truncate(MAX_ORIGINS);
     }
 
     pub(crate) fn set_mode(&mut self, mode: ChatsSetting) -> bool {
@@ -263,6 +284,8 @@ pub struct Gate {
     /// One bit per [`Provider::ALL`] entry whose events are dropped (`[providers]` in
     /// `config.toml`); none by default.
     providers_off: AtomicU8,
+    /// New chats are turned on by themselves (`chats.auto_watch_new`, the tray's checkbox).
+    auto_watch: AtomicBool,
 }
 
 impl Gate {
@@ -276,7 +299,19 @@ impl Gate {
             }),
             revision: AtomicU64::new(1),
             providers_off: AtomicU8::new(0),
+            auto_watch: AtomicBool::new(false),
         }
+    }
+
+    /// Turns new chats on by themselves (`on`), or only with `/glassbox on` (see
+    /// [`crate::ingest::Pipeline`]).
+    pub fn set_auto_watch(&self, on: bool) {
+        self.auto_watch.store(on, Ordering::Release);
+    }
+
+    /// Whether new chats are turned on by themselves.
+    pub fn auto_watch(&self) -> bool {
+        self.auto_watch.load(Ordering::Acquire)
     }
 
     /// Takes the events of `provider` (`on`) or drops them as they arrive (`[providers]` in
@@ -367,6 +402,32 @@ impl ChatRow {
     pub fn badge(&self) -> Option<std::borrow::Cow<'static, str>> {
         self.provider
             .map(|p| glassbox_core::provider::badge_text(p, self.backend.as_deref()))
+    }
+}
+
+/// What "Jump to chat" knows of a chat (see [`glassbox_core::jump`]).
+#[derive(Clone, Debug, Default)]
+pub struct JumpTarget {
+    /// Its agent.
+    pub provider: Option<Provider>,
+    /// Its working folder.
+    pub cwd: Option<String>,
+    /// Where its hook ran, when it said.
+    pub origin: Option<ChatOrigin>,
+    /// It runs in Claude Desktop (an MCP client or a proxied server's chat).
+    pub desktop: bool,
+}
+
+impl JumpTarget {
+    /// The planner's view of the chat `session`.
+    pub fn chat<'a>(&'a self, session: &'a str) -> glassbox_core::jump::JumpChat<'a> {
+        glassbox_core::jump::JumpChat {
+            provider: self.provider,
+            session,
+            cwd: self.cwd.as_deref(),
+            origin: self.origin.as_ref(),
+            desktop: self.desktop,
+        }
     }
 }
 
@@ -1143,6 +1204,28 @@ impl Chats {
             backend,
             pinned: entry.is_some_and(|e| e.pinned),
             turned_on_ms: entry.map_or(0, |e| e.since_ms),
+        }
+    }
+
+    /// What "Jump to chat" needs of `key`'s chat: its agent and folder (from its events, else
+    /// the watch list) and where its hook ran.
+    pub fn jump_target(&self, key: &SessionKey, global: &Model) -> JumpTarget {
+        let g = self.gate.lock();
+        let entry = g.watched().get(key.as_str());
+        let session = self
+            .shards
+            .get(key)
+            .and_then(|s| s.model.sessions().get(key))
+            .or_else(|| global.sessions().get(key));
+        JumpTarget {
+            provider: session
+                .and_then(|s| s.provider)
+                .or(entry.map(|e| e.provider)),
+            cwd: session
+                .and_then(|s| s.cwd.clone())
+                .or_else(|| entry.and_then(|e| e.cwd.clone())),
+            origin: g.origin(key.as_str()).cloned(),
+            desktop: session.is_some_and(|s| matches!(s.origin, Origin::McpClient | Origin::Proxy)),
         }
     }
 

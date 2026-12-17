@@ -25,7 +25,7 @@ use egui::{
     WindowLevel, pos2, vec2,
 };
 use glassbox_core::event::SessionKey;
-use glassbox_core::model::Model;
+use glassbox_core::model::{Model, RunKind};
 
 use crate::actions::UiAction;
 use crate::glance;
@@ -337,6 +337,9 @@ pub fn popout_ui(
             if ui.button(POP_IN_TIP).clicked() {
                 actions.push(UiAction::PopIn(p.key.clone()));
             }
+            if ui.button(crate::strip::JUMP_TO_CHAT).clicked() {
+                actions.push(UiAction::JumpToChat(p.key.clone()));
+            }
         });
     }
     if matches!(tier, Tier::Full | Tier::Strip) {
@@ -436,6 +439,26 @@ fn header_ui(
         if clicked {
             fx.actions.push(UiAction::PopIn(p.key.clone()));
         }
+        // The chat waits on the user: "Jump to chat" left of the pin, room permitting.
+        let jump = pin.translate(vec2(-btn_w - 2.0, 0.0));
+        if g.shown_kind() == RunKind::NeedsYou && jump.min.x > inner.min.x + 120.0 {
+            right = jump.min.x - theme::GAP;
+            let clicked = ui
+                .scope_builder(UiBuilder::new().max_rect(jump), |ui| {
+                    theme::icon_button(
+                        ui,
+                        icon::ARROW_SQUARE_OUT,
+                        false,
+                        true,
+                        crate::strip::JUMP_TIP,
+                    )
+                    .clicked()
+                })
+                .inner;
+            if clicked {
+                fx.actions.push(UiAction::JumpToChat(p.key.clone()));
+            }
+        }
     }
     let room = (right - inner.min.x).max(0.0);
     let pill_w = glance::pill_width(&painter, g, true)
@@ -450,6 +473,7 @@ fn header_ui(
         if resp.clicked() {
             fx.actions.push(UiAction::PillClicked);
         }
+        glance::jump_menu(&resp, g, fx);
     }
     let x = pill.max.x + theme::GAP + 2.0;
     if let Some(b) = cx.badge {

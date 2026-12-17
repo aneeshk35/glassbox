@@ -51,6 +51,7 @@ pub mod event;
 pub mod highlight;
 pub mod ipc;
 mod ipc_auth;
+pub mod jump;
 pub mod launch;
 pub mod layout;
 pub mod logs;

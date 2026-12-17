@@ -521,9 +521,9 @@ fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan 
     });
     let pin_w = if row.pinned { PIN_W } else { 0.0 };
     let pad = if compact { 7.0 } else { 9.0 };
-    // Room for the two hover buttons at least.
+    // Room for the hover buttons at least.
     let w = (pad + 12.0 + 6.0 + pin_w + title.size().x + project_w + badge_w + pad + 2.0)
-        .max(2.0 * HOVER_BTN + 40.0);
+        .max(hover_buttons(row) * HOVER_BTN + 40.0);
     ChipPlan {
         key: row.key.clone(),
         made,
@@ -1128,7 +1128,7 @@ fn paint_chip(
     }
     // The hover buttons take the chip's right end; else the provider badge does.
     let mut right = if look.over {
-        rect.max.x - 2.0 * HOVER_BTN - 6.0
+        rect.max.x - hover_buttons(row) * HOVER_BTN - 6.0
     } else {
         rect.max.x - pad
     };
@@ -1262,6 +1262,19 @@ fn chip(
         if hover_button(ui, b2, icon::X, "Turn off", &row.key, fx.opacity) {
             fx.actions.push(UiAction::UnwatchChat(row.key.clone()));
         }
+        // A chat that waits on the user: straight to where it runs.
+        if row.needs_you
+            && hover_button(
+                ui,
+                b1.translate(vec2(-HOVER_BTN - 1.0, 0.0)),
+                icon::ARROW_SQUARE_OUT,
+                JUMP_TIP,
+                &row.key,
+                fx.opacity,
+            )
+        {
+            fx.actions.push(UiAction::JumpToChat(row.key.clone()));
+        }
     }
     let resp = resp.on_hover_ui(|ui| {
         let tip = match &row.project {
@@ -1292,6 +1305,9 @@ fn chip(
         if ui.button(pop).clicked() {
             fx.actions.push(UiAction::PopOut(row.key.clone()));
         }
+        if ui.button(JUMP_TO_CHAT).clicked() {
+            fx.actions.push(UiAction::JumpToChat(row.key.clone()));
+        }
         if ui.button("Turn off").clicked() {
             fx.actions.push(UiAction::UnwatchChat(row.key.clone()));
         }
@@ -1306,6 +1322,16 @@ fn chip(
 
 /// The chip menu's rename item.
 pub const RENAME: &str = "Rename\u{2026}";
+/// "Jump to chat": the menu item, and the tip of its buttons.
+pub const JUMP_TO_CHAT: &str = "Jump to chat";
+/// The tip of the "Jump to chat" buttons.
+pub const JUMP_TIP: &str = "Jump to chat: bring its terminal or app forward";
+
+/// How many hover buttons a chip shows: pop out and turn off, and "Jump to chat" when the chat
+/// waits on the user.
+fn hover_buttons(row: &ChatRow) -> f32 {
+    if row.needs_you { 3.0 } else { 2.0 }
+}
 
 /// A chat that started to need the user sends one wave out of its chip (for
 /// [`motion::PULSE_PERIOD`] after it started; none with Reduce Motion).

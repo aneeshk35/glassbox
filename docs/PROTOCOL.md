@@ -159,6 +159,22 @@ The top-level string fields that could be recovered from the raw bytes (such as
 `hook_event_name`, `session_id`, `tool_name`) are copied in, so the event still lands in the right
 session. Input that is not valid JSON at all is forwarded as a JSON string.
 
+### 9. Chat origin
+
+At `SessionStart` (and on `/glassbox on`), `glassbox-hook` adds where the chat runs, for "Jump to
+chat" (`glassbox_core::jump`):
+
+```json
+{"glassbox_origin": {"procs": [[4242, 133500000000000000, "pwsh.exe"]], "window": [65810, 4242, 133500000000000000],
+                     "env": {"TERM_PROGRAM": "vscode"}}}
+```
+
+`procs` is the hook's parent chain (at most 8; pid, start time, executable name), `window` the
+console window's root owner (Windows only), and `env` the terminal markers present (`WT_SESSION`,
+`TERM_PROGRAM`, `TMUX_PANE`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`, `ITERM_SESSION_ID`,
+`CLAUDE_CODE_ENTRYPOINT`; values capped). The app keeps it per chat in memory only, trusts it only
+from the hook, and checks a process's start time again before raising one of its windows.
+
 ## Examples
 
 A hook envelope:
