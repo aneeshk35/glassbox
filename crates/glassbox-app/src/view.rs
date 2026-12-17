@@ -54,6 +54,80 @@ pub fn scope(ui: &egui::Ui) -> egui::Id {
         .map_or_else(|| egui::Id::unique("gb_view_none"), |s| s.scope_id)
 }
 
+/// Where a view was drawn in its window, for [`KeyFocus`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewSpot {
+    pub id: ViewId,
+    pub rect: Rect,
+    /// The egui layer it was drawn on (a pop-out embedded in the main window is a window
+    /// above the main view).
+    pub layer: egui::LayerId,
+}
+
+/// Most views tracked in one window.
+const MAX_SPOTS: usize = 16;
+
+/// Which view of a window takes its selection keys, now that several can be on screen: the view
+/// under the pointer, else the view clicked last, else the window's own (main) view. A pop-out
+/// in its own native window reads its own input, so this only matters where views share one
+/// window's input (the main window with pop-outs embedded in it, as in tests or on platforms
+/// without native windows).
+#[derive(Debug, Default)]
+pub struct KeyFocus {
+    /// Where the views were drawn last frame.
+    spots: Vec<ViewSpot>,
+    /// The views drawn this frame so far.
+    next: Vec<ViewSpot>,
+    /// The view clicked last.
+    last_clicked: Option<ViewId>,
+}
+
+impl KeyFocus {
+    /// The view that takes this frame's keys (call before drawing the views): a press on a view
+    /// makes it the one clicked last. `default` is the window's own view.
+    pub fn target(&mut self, ctx: &egui::Context, default: ViewId) -> ViewId {
+        self.spots = std::mem::take(&mut self.next);
+        let (hover, press) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer
+                    .any_pressed()
+                    .then(|| i.pointer.press_origin())
+                    .flatten(),
+            )
+        });
+        let top = |p| ctx.layer_id_at(p);
+        if let Some(p) = press
+            && let Some(id) = pick_at(&self.spots, p, top(p))
+        {
+            self.last_clicked = Some(id);
+        }
+        let under = hover.and_then(|p| pick_at(&self.spots, p, top(p)));
+        under
+            .or(self
+                .last_clicked
+                .filter(|id| self.spots.iter().any(|s| s.id == *id)))
+            .unwrap_or(default)
+    }
+
+    /// Notes where a view is drawn this frame.
+    pub fn note(&mut self, spot: ViewSpot) {
+        if self.next.len() < MAX_SPOTS {
+            self.next.push(spot);
+        }
+    }
+}
+
+/// The view at `p`: the one on the top layer there (`top`), else the last drawn that contains it.
+pub fn pick_at(spots: &[ViewSpot], p: egui::Pos2, top: Option<egui::LayerId>) -> Option<ViewId> {
+    let mut under = spots.iter().filter(|s| s.rect.contains(p));
+    let all: Vec<&ViewSpot> = under.by_ref().collect();
+    all.iter()
+        .find(|s| Some(s.layer) == top)
+        .or(all.last())
+        .map(|s| s.id)
+}
+
 /// What one view remembers between frames.
 pub struct ViewState {
     /// Which view this is.
@@ -226,6 +300,9 @@ pub struct ViewCx<'a> {
     pub dialog_open: bool,
     /// The scene, where this view shows it.
     pub scene: Option<SceneCx<'a>>,
+    /// The view takes the selection keys (j/k, Enter, o, c, Esc) this frame: it is the one its
+    /// window's keys go to ([`KeyFocus::target`]).
+    pub keys: bool,
 }
 
 /// What a view asks of the app after drawing.
@@ -237,6 +314,9 @@ pub struct ViewOut {
     pub inspector_w: Option<f32>,
     /// The panels' area, less the docked inspector (toasts keep to it).
     pub panels: Rect,
+    /// Where its panels scroll sideways (code, diffs): a sideways swipe there scrolls them
+    /// rather than switching chats.
+    pub h_scroll: Vec<Rect>,
     /// Test hook: the view's egui id scope ([`scope`] inside it), its egui memory keyed under it.
     #[cfg(test)]
     pub scope: egui::Id,
@@ -278,6 +358,7 @@ pub fn view_ui(
     } = view;
     let mut actions = Vec::new();
     let mut out_w = None;
+    let mut h_scroll = Vec::new();
     let now_ms = fx.now_ms;
     let opacity = fx.opacity;
     let mut fx = FrameCtx {
@@ -394,6 +475,9 @@ pub fn view_ui(
         if content.height() < 4.0 {
             continue;
         }
+        if matches!(active, PanelId::Code | PanelId::Files) {
+            h_scroll.push(content);
+        }
         match active {
             PanelId::Code => {
                 code.ui(ui, content, bar, shown, replay_seq.is_some(), &mut fx);
@@ -472,6 +556,8 @@ pub fn view_ui(
     let blocked = cx.dialog_open
         || egui::Popup::is_any_open(&ctx)
         || ctx.memory(|m| m.top_modal_layer().is_some());
+    // Only the view the window's keys go to takes them (the others still forget their hover).
+    let blocked = blocked || !cx.keys;
     activity.selection_keys(&ctx, shown, fx.selected, blocked, fx.actions);
     // A panel to focus that is not on screen at this size: forget it.
     *focus_panel = None;
@@ -479,6 +565,7 @@ pub fn view_ui(
         actions,
         inspector_w: out_w,
         panels: central,
+        h_scroll,
         #[cfg(test)]
         scope: view_scope,
     }
@@ -572,6 +659,8 @@ mod tests {
         asked: [Vec<UiAction>; 2],
         /// Each view's id scope, as of the last frame.
         scopes: [egui::Id; 2],
+        /// Which view takes the keys.
+        focus: KeyFocus,
     }
 
     fn rects() -> [Rect; 2] {
@@ -583,6 +672,7 @@ mod tests {
 
     fn draw(ui: &mut egui::Ui, st: &mut Two) {
         let time_s = ui.input(|i| i.time);
+        let keys_to = st.focus.target(ui.ctx(), st.views[0].id);
         for (i, rect) in rects().into_iter().enumerate() {
             let mut actions = Vec::new();
             let mut fx = FrameCtx {
@@ -604,7 +694,13 @@ mod tests {
                 margin: theme::GAP,
                 dialog_open: false,
                 scene: None,
+                keys: keys_to == st.views[i].id,
             };
+            st.focus.note(ViewSpot {
+                id: st.views[i].id,
+                rect,
+                layer: ui.layer_id(),
+            });
             let out = view_ui(ui, rect, &mut st.views[i], cx, &mut fx);
             st.asked[i].extend(out.actions);
             st.scopes[i] = out.scope;
@@ -625,6 +721,7 @@ mod tests {
             now_ms,
             asked: [Vec::new(), Vec::new()],
             scopes: [egui::Id::NULL; 2],
+            focus: KeyFocus::default(),
         };
         let builder = Harness::builder()
             .with_size(vec2(2.0 * VIEW_W, VIEW_H))
@@ -906,5 +1003,136 @@ mod tests {
         let (gpu, mut h) = harness([ViewId(7), ViewId(7)]);
         save(gpu.as_ref(), &mut h, "two_views_one_id");
         assert!(!clashes(&h).is_empty());
+    }
+
+    /// Both views have a selection: j moves the one under the pointer only; with the pointer
+    /// gone, the one clicked last; with neither, the main (first) one.
+    #[test]
+    fn selection_keys_go_to_the_view_under_the_pointer() {
+        let (_gpu, mut h) = harness([ViewId(1), ViewId(2)]);
+        let first = |m: &Model| {
+            m.tool_calls()
+                .iter()
+                .find(|c| c.tool == "Bash")
+                .map(|c| c.id.clone())
+                .expect("a command")
+        };
+        let ids = h.state().models.each_ref().map(first);
+        for (v, id) in h.state_mut().views.iter_mut().zip(ids.clone()) {
+            v.selected = Some(id);
+        }
+        for _ in 0..3 {
+            h.step();
+        }
+        let press_j = |h: &mut Harness<'_, Two>| {
+            h.state_mut().asked = [Vec::new(), Vec::new()];
+            h.key_press(egui::Key::J);
+            h.step();
+            std::mem::take(&mut h.state_mut().asked)
+                .map(|a| a.iter().any(|x| matches!(x, UiAction::SelectTool(_))))
+        };
+        // Over the right view's terminal: the right one moves.
+        h.hover_at(slot_rect(1, PanelId::Terminal).center());
+        h.step();
+        assert_eq!(press_j(&mut h), [false, true]);
+        // Over the left one's: the left one.
+        h.hover_at(slot_rect(0, PanelId::Terminal).center());
+        h.step();
+        assert_eq!(press_j(&mut h), [true, false]);
+        // The pointer leaves the window: the main view (none was clicked yet).
+        h.event(egui::Event::PointerGone);
+        h.step();
+        assert_eq!(press_j(&mut h), [true, false]);
+    }
+
+    /// A press on a view makes it the one the keys go to once the pointer is gone.
+    #[test]
+    fn the_view_clicked_last_keeps_the_keys() {
+        let ctx = egui::Context::default();
+        let rect = |x: f32| Rect::from_min_size(pos2(x, 0.0), vec2(100.0, 100.0));
+        let mut focus = KeyFocus::default();
+        let layer = egui::LayerId::background();
+        let frame = |focus: &mut KeyFocus, events: Vec<egui::Event>| {
+            let mut out = ViewId(99);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 100.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                out = focus.target(ui.ctx(), ViewId(1));
+                for (id, x) in [(1, 0.0), (2, 150.0)] {
+                    focus.note(ViewSpot {
+                        id: ViewId(id),
+                        rect: rect(x),
+                        layer,
+                    });
+                }
+            });
+            output.textures_delta.clear();
+            out
+        };
+        assert_eq!(frame(&mut focus, vec![]), ViewId(1), "the main view");
+        let at = pos2(170.0, 50.0);
+        let press = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(&mut focus, vec![egui::Event::PointerMoved(at), press]),
+            ViewId(2)
+        );
+        let release = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(&mut focus, vec![release, egui::Event::PointerGone]),
+            ViewId(2),
+            "clicked last"
+        );
+        // Between the two views: still the one clicked last.
+        assert_eq!(
+            frame(
+                &mut focus,
+                vec![egui::Event::PointerMoved(pos2(125.0, 50.0))]
+            ),
+            ViewId(2)
+        );
+        assert_eq!(
+            frame(
+                &mut focus,
+                vec![egui::Event::PointerMoved(pos2(50.0, 50.0))]
+            ),
+            ViewId(1),
+            "under the pointer"
+        );
+    }
+
+    #[test]
+    fn the_top_layer_wins_where_views_overlap() {
+        let main = ViewSpot {
+            id: ViewId::MAIN,
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            layer: egui::LayerId::background(),
+        };
+        let pop_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pop"));
+        let pop = ViewSpot {
+            id: ViewId(3),
+            rect: Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 200.0)),
+            layer: pop_layer,
+        };
+        let p = pos2(150.0, 150.0);
+        assert_eq!(pick_at(&[main, pop], p, Some(pop_layer)), Some(ViewId(3)));
+        assert_eq!(pick_at(&[pop, main], p, Some(pop_layer)), Some(ViewId(3)));
+        assert_eq!(
+            pick_at(&[main, pop], pos2(500.0, 500.0), None),
+            Some(ViewId::MAIN)
+        );
+        assert_eq!(pick_at(&[main, pop], pos2(900.0, 10.0), None), None);
     }
 }

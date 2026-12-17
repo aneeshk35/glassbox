@@ -355,6 +355,31 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   pick one. The window title, the taskbar icon and the alerts follow every chat shown; a chat
   turned off no longer counts. **Clear** clears the chats' histories too: they do not come back
   from their transcripts, unless you undo the clear.
+- **The chat strip** under the header has a chip per chat shown: its state (working, needs you,
+  done...), its title and its folder. The chip of the chat in the main window is raised; a chat
+  that starts to need you gets an amber outline and one short pulse. Click a chip to show its
+  chat. Hover it (or right-click) to **Pop out** the chat, **Turn off** the chat or **Copy
+  session id**. The strip holds still while the pointer is on it, scrolls sideways with a
+  trackpad or Shift+wheel, and counts the chips out of view ("+3", a click lists them). **+**
+  lists the chats GlassBox has seen but does not show (**Show this chat**) and says how to add
+  one. A tall, narrow window shows a smaller strip under its state card.
+- **Switching chats.** Ctrl+Tab and Ctrl+Shift+Tab go to the next and previous chat in the
+  strip, Alt+Right and Alt+Left too, and Ctrl+1 to Ctrl+9 pick one (Ctrl+9 the last). A
+  deliberate sideways swipe on a trackpad over the main view switches to the next or previous
+  chat, once per swipe (not over the code and files panels, which scroll sideways themselves).
+  The new chat slides in, unless Reduce Motion is on. Selection keys (J, K, Enter...) go to the
+  view under the pointer, else the one you clicked last, else the main view.
+- **Overview.** The **Overview** chip at the left of the strip shows every chat at once, each as
+  a live tile: its state, title and folder, what it is doing, its last tool calls and, when it
+  researched in the last few minutes, its latest research step. Click a tile to show that chat;
+  each tile has a pop-out button. Narrow windows get fewer columns; past three rows the
+  overview scrolls. Esc leaves it.
+- **Pop-outs.** **Pop out** gives a chat a window of its own (560 x 720 the first time, then the
+  size it last had) with a compact header: the chat's state, its title, a pin that keeps the
+  window on top of other windows, and **Pop back in**, which closes it and shows the chat in the
+  main window. A small pop-out shows the HUD's compact card or ticker. At most 6 chats can pop
+  out at once; turning a chat off closes its window. Pop-outs are not reopened after a restart
+  (in this version).
 - **Remembered.** Chats you turned on stay on across app restarts: the app keeps up to 50 of
   them in `watched-chats.json` in its data folder and forgets a chat after 14 days without
   activity. When a chat is turned on, its history so far is read from its transcript (subagents
@@ -434,6 +459,9 @@ also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are n
 | Ctrl+Alt+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
 | Ctrl+Alt+R | Reset (clear sessions and the scene) |
 | F11 | Fullscreen on / off (only while GlassBox has focus; Esc also leaves fullscreen) |
+
+In the main window (when it has focus): Ctrl+Tab / Ctrl+Shift+Tab, Alt+Right / Alt+Left and
+Ctrl+1..9 switch chats (see [Watching a chat](#watching-a-chat-glassbox-on)).
 
 The hotkeys are global, so they work while Claude Desktop or your editor has focus. On macOS use
 the same keys with Ctrl and Option. On Linux they need X11. If another app already owns a

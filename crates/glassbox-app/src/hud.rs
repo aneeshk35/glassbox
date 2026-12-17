@@ -1200,7 +1200,7 @@ pub fn expanded_ui(
 }
 
 /// The newest `n` tool calls of the glance's session, oldest first.
-fn recent_calls<'a>(view: &'a Model, g: &Glance, n: usize) -> Vec<&'a ToolCall> {
+pub(crate) fn recent_calls<'a>(view: &'a Model, g: &Glance, n: usize) -> Vec<&'a ToolCall> {
     let mut calls: Vec<_> = view
         .tool_calls()
         .iter()
@@ -1215,7 +1215,7 @@ fn recent_calls<'a>(view: &'a Model, g: &Glance, n: usize) -> Vec<&'a ToolCall> 
 
 /// The tool calls in `rect`, newest at the bottom, `row_h` apart: icon, name, summary, and their
 /// status (spinner, duration, or a cross and the duration when they failed).
-fn tool_rows(
+pub(crate) fn tool_rows(
     painter: &egui::Painter,
     rect: Rect,
     row_h: f32,

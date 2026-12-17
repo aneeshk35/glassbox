@@ -31,6 +31,24 @@ All notable changes to GlassBox are documented here. The format follows
   history read from its transcript on a background thread. The window title, taskbar icon and
   alerts follow every chat shown (not one turned off). The header's session picker lists the
   chats by title.
+- **A chat strip under the header**: a chip per chat shown (state, title, folder), the main
+  window's raised, a pulse and an amber outline when a chat starts to need you, a "+N" count of
+  the chips out of view, and Pop out / Turn off / Copy session id on hover or right-click. It
+  holds its order while the pointer is on it. **+** lists the chats seen but not shown (Show
+  this chat) and how to add one. Tall, narrow windows get a compact strip.
+- **Switching chats**: click a chip; Ctrl+Tab / Ctrl+Shift+Tab, Alt+Right / Alt+Left and
+  Ctrl+1..9 (9 = the last); or a deliberate sideways trackpad swipe over the main view (more
+  than 120 points, mostly sideways, once per swipe, not over panels that scroll sideways). The
+  new chat slides in unless Reduce Motion is on. Selection keys go to the view under the
+  pointer, else the one clicked last, else the main view.
+- **Overview**: every chat as a live tile (state, what it is doing, its last calls and its
+  latest research step); a click shows the chat, each tile can pop out; fewer columns in narrow
+  windows, scrolling past three rows.
+- **Pop-outs**: a chat in a window of its own (560 x 720 first, then the size it last had this
+  run), with its state, title, a pin to keep it on top and Pop back in. Small pop-outs show the
+  HUD's compact card or ticker. At most 6; turning a chat off closes its window. They share the
+  app's frame clock, so an idle app still draws nothing. Pop-outs are not reopened after a
+  restart in this version.
 - **Settings > Chats**: *Only chats turned on with /glassbox on* (the default) or *Every Claude
   Code chat* (the 0.1 behavior: the main window shows every chat at once until you pick one).
 - **An empty state** when no chat is turned on: how to turn one on, and the chats GlassBox has
