@@ -158,8 +158,11 @@ fn fs_grid(in: GridOut) -> @location(0) vec4<f32> {
     let fade_a = smoothstep(0.02, 0.2, abs(view_dir.y));
     let fade = fade_d * fade_e * mix(0.35, 1.0, fade_a);
 
-    let minor_c = vec3<f32>(0.030, 0.032, 0.037);
-    let major_c = vec3<f32>(0.052, 0.056, 0.064);
+    // Lines lighten a dark background and darken a light one (linear luminance above ~0.18 is
+    // light; the HUD's transparent background counts as dark).
+    let light_bg = dot(frame.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) > 0.18;
+    let minor_c = select(vec3<f32>(0.030, 0.032, 0.037), vec3<f32>(0.55, 0.58, 0.63), light_bg);
+    let major_c = select(vec3<f32>(0.052, 0.056, 0.064), vec3<f32>(0.42, 0.45, 0.50), light_bg);
     let x_axis_c = vec3<f32>(0.62, 0.07, 0.09);
     let z_axis_c = vec3<f32>(0.10, 0.25, 0.68);
 

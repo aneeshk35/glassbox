@@ -1377,6 +1377,8 @@ struct MdKey {
     ppp: u32,
     /// HUD mode (code chips are translucent).
     hud: bool,
+    /// The colours and font atlas it was laid out with ([`theme::epoch`]).
+    epoch: u64,
 }
 
 impl MdKey {
@@ -1394,6 +1396,7 @@ impl MdKey {
             full,
             ppp: ppp.to_bits(),
             hud,
+            epoch: theme::epoch(),
         }
     }
 }

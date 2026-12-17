@@ -435,8 +435,9 @@ fn json_job(json: &str) -> LayoutJob {
 
 /// What is cached of the inspected call (rebuilt when it is another call, or it finished).
 struct Cached {
-    /// (call id, outcome, end time, the model's first retained sequence number).
-    key: (String, Option<bool>, Option<u64>, u64),
+    /// (call id, outcome, end time, the model's first retained sequence number, the colours'
+    /// [`theme::epoch`]).
+    key: (String, Option<bool>, Option<u64>, u64, u64),
     body: DetailBody,
     /// The edit's diff rows.
     diff: Vec<DiffRow>,
@@ -808,7 +809,13 @@ impl Inspector {
 
     /// The cached facts of `call`, rebuilt when it is another call or it changed.
     fn cached(&mut self, model: &Model, call: &ToolCall) -> Option<&Cached> {
-        let key = (call.id.clone(), call.ok, call.ended_ms, model.first_seq());
+        let key = (
+            call.id.clone(),
+            call.ok,
+            call.ended_ms,
+            model.first_seq(),
+            theme::epoch(),
+        );
         if self.cache.as_ref().is_none_or(|c| c.key != key) {
             let body = DetailBody::from(model, &call.id)?;
             let diff = match &body {

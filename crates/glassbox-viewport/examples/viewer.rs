@@ -189,6 +189,7 @@ impl eframe::App for DemoApp {
                 animate: self.animate,
                 show_grid: self.show_grid,
                 transparent_background: self.hud,
+                ..ViewportOptions::default()
             };
             let resp = viewport.ui(ui, &self.scene, &opts);
             self.hovered = resp.hovered;

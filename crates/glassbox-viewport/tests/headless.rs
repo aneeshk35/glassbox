@@ -65,6 +65,7 @@ fn renders_scene_tiers_selection_and_hud() {
             animate: true,
             show_grid: false,
             transparent_background: false,
+            ..ViewportOptions::default()
         };
         let req = RenderRequest {
             scene: &s,
@@ -114,6 +115,7 @@ fn renders_scene_tiers_selection_and_hud() {
         animate: false,
         show_grid: true,
         transparent_background: true,
+        ..ViewportOptions::default()
     };
     r.render(&RenderRequest {
         scene: &s,
@@ -147,6 +149,7 @@ fn renders_scene_tiers_selection_and_hud() {
         animate: true,
         show_grid: true,
         transparent_background: false,
+        ..ViewportOptions::default()
     };
     let out = r.render(&RenderRequest {
         scene: &anim,

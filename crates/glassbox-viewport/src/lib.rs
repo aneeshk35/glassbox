@@ -4,7 +4,8 @@
 //! ```text
 //! pub enum Quality { Low, Medium, High }                 // Clone, Copy, PartialEq, Eq, Debug, Default(=Medium)
 //! pub struct ViewportOptions { pub quality: Quality, pub now_ms: u64, pub animate: bool,
-//!                              pub show_grid: bool, pub transparent_background: bool }
+//!                              pub show_grid: bool, pub transparent_background: bool,
+//!                              pub background_srgb: [u8; 3] }
 //! pub struct ViewportResponse { pub needs_repaint: bool, pub hovered: Option<String>,
 //!                               pub user_moved_camera: bool, pub fit_requested: bool }
 //! pub struct Viewport;
@@ -92,8 +93,11 @@ pub struct ViewportOptions {
     pub animate: bool,
     /// Draw the ground grid (the scene's own grid settings can also hide it).
     pub show_grid: bool,
-    /// HUD mode: clear to transparent instead of the dark background.
+    /// HUD mode: clear to transparent instead of the background.
     pub transparent_background: bool,
+    /// Background (clear and fog) colour, sRGB, from the app's palette. The grid lines darken a
+    /// light background instead of lightening it.
+    pub background_srgb: [u8; 3],
 }
 
 impl Default for ViewportOptions {
@@ -104,6 +108,7 @@ impl Default for ViewportOptions {
             animate: true,
             show_grid: true,
             transparent_background: false,
+            background_srgb: renderer::BACKGROUND_SRGB,
         }
     }
 }

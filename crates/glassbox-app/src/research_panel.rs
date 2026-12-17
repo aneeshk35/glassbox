@@ -398,6 +398,8 @@ struct MdKey {
     len: usize,
     width8: u32,
     ppp: u32,
+    /// The colours and font atlas it was laid out with ([`theme::epoch`]).
+    epoch: u64,
 }
 
 /// What one view's Research panel remembers.
@@ -963,6 +965,7 @@ impl ResearchView {
             len: text.len(),
             width8,
             ppp: painter.pixels_per_point().to_bits(),
+            epoch: theme::epoch(),
         };
         if let Some(pos) = self.md.iter().position(|(mk, _)| *mk == key)
             && let Some(hit) = self.md.remove(pos)

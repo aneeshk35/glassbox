@@ -74,7 +74,7 @@ const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
-/// Background colour `#1d1f23` (sRGB).
+/// Default background colour `#1d1f23` (sRGB); the app passes its palette's.
 pub const BACKGROUND_SRGB: [u8; 3] = [0x1d, 0x1f, 0x23];
 /// Selection colour `#ff8c1a` (sRGB).
 pub const SELECTION_SRGB: [u8; 3] = [0xff, 0x8c, 0x1a];
@@ -857,7 +857,7 @@ impl SceneRenderer {
             Quality::Medium => 1,
             Quality::High => 2,
         };
-        let bg = srgb8_to_linear(BACKGROUND_SRGB);
+        let bg = srgb8_to_linear(opts.background_srgb);
         let background = if opts.transparent_background {
             [0.0; 4]
         } else {

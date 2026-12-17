@@ -14,6 +14,8 @@ use glassbox_cli::demo::{DemoOptions, Scenario, Step, build_timeline};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod light;
+
 /// One window shape to render: `w`×`h` physical pixels at `ppp` pixels per point.
 struct Shape {
     name: &'static str,

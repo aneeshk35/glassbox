@@ -2,8 +2,10 @@
 //! small painted components (cards, pills, chips, glyphs, icon buttons) every panel is built from.
 //!
 //! Palette: a cool near-black base with three surface elevations, one warm accent that means
-//! "live/now", a distinct hue per panel and state colours that are always paired with a shape.
-//! Every text token reaches WCAG AA (4.5:1) on every surface (see the tests).
+//! "live/now", a distinct hue per panel and state colours that are always paired with a shape;
+//! and a light twin with the same hues. The colour tokens read the current palette at runtime:
+//! it follows the OS light/dark setting (or a fixed [`Mode`]) and the user's [`Overrides`].
+//! Every text token reaches WCAG AA (4.5:1) on every surface in every palette (see the tests).
 //!
 //! Type: the system UI font (Segoe UI Variable, SF, Inter/Cantarell/Noto) in three weights and
 //! the system monospace font, read once at startup; egui's bundled fonts are the fallback.
@@ -390,6 +392,8 @@ pub const INFO: Token = Token(|p| &p.info);
 pub const AGENT: Token = Token(|p| &p.agent);
 /// 3D scene (teal).
 pub const SCENE: Token = Token(|p| &p.scene);
+/// Clear colour of the 3D viewport.
+pub const SCENE_BG: Token = Token(|p| &p.scene_bg);
 
 design_api! {
     /// File edits (Edit/Write/MultiEdit tool looks, file dots): a muted sand.
@@ -511,6 +515,8 @@ thread_local! {
     /// The palette the tokens read. Thread-local so it is lock-free and each test thread can pin
     /// its own; the UI is painted on one thread (eframe's), which [`sync`] keeps current.
     static CURRENT: Cell<&'static Palette> = const { Cell::new(&DARK) };
+    /// See [`epoch`].
+    static EPOCH: Cell<u64> = const { Cell::new(0) };
     /// The appearance [`set_appearance`] chose for this thread.
     static APPEARANCE: RefCell<Appearance> = const {
         RefCell::new(Appearance {
@@ -536,10 +542,25 @@ pub fn palette() -> &'static Palette {
     CURRENT.with(Cell::get)
 }
 
+/// Changes whenever laid-out text goes stale: the palette changed (its colours are baked into
+/// galleys), or egui switched between its dark and light styles (which rebuilds the font atlas
+/// galleys point into). Caches of laid-out text keep it in their keys.
+pub fn epoch() -> u64 {
+    EPOCH.with(Cell::get)
+}
+
+/// Marks every cached text layout stale (see [`epoch`]).
+fn bump_epoch() {
+    EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
 /// Paints this thread with `p` until the next [`sync`] or [`set_appearance`] (tests pin a
 /// palette with it).
 pub fn set_palette(p: &'static Palette) {
-    CURRENT.with(|c| c.set(p));
+    if !std::ptr::eq(palette(), p) {
+        CURRENT.with(|c| c.set(p));
+        bump_epoch();
+    }
 }
 
 /// Sets the theme mode and the user's colour overrides (from config). The current palette
@@ -596,11 +617,20 @@ impl Appearance {
 
 /// Where a context keeps the appearance generation its styles were built for.
 const STYLED_ID: &str = "glassbox-theme-generation";
+/// Where a context keeps the theme its last pass began with.
+const FONTS_THEME_ID: &str = "glassbox-theme-fonts";
 
 /// Keeps `ctx` and the palette in step with the appearance and the OS theme. Call it once at
 /// the start of every frame: it only compares unless something changed (egui reports an OS
 /// light/dark change with a repaint, so this needs no polling).
 pub fn sync(ctx: &egui::Context) {
+    // The theme this pass began with: egui rebuilt its font atlas if it changed.
+    let begun = ctx.theme();
+    let fonts = egui::Id::unique(FONTS_THEME_ID);
+    if ctx.data_mut(|d| d.get_temp::<egui::Theme>(fonts)) != Some(begun) {
+        ctx.data_mut(|d| d.insert_temp(fonts, begun));
+        bump_epoch();
+    }
     let (pref, generation) = APPEARANCE.with_borrow(|a| (a.mode.preference(), a.generation));
     if ctx.options(|o| o.theme_preference) != pref {
         ctx.set_theme(pref);
@@ -617,9 +647,7 @@ pub fn sync(ctx: &egui::Context) {
         a.theme = theme;
         a.palette_for(theme)
     });
-    if !std::ptr::eq(palette(), p) {
-        set_palette(p);
-    }
+    set_palette(p);
 }
 
 /// The relative luminance at or below which a tint counts as dark, and at or above which it
@@ -628,6 +656,8 @@ const TINT_DARK_MAX: f32 = 0.03;
 const TINT_LIGHT_MIN: f32 = 0.6;
 /// Text needs this much contrast on every surface (WCAG AA, with room for 8-bit rounding).
 const AA: f32 = 4.6;
+/// Code comments are muted on purpose, but keep this much contrast on the code surfaces.
+const COMMENT_MIN: f32 = 2.8;
 
 impl Palette {
     /// The surfaces text is drawn on.
@@ -675,9 +705,26 @@ impl Palette {
             &mut p.state_error,
             &mut p.state_quiet,
         ] {
-            *c = readable(*c, toward, &surfaces);
+            *c = readable(*c, toward, &surfaces, AA);
         }
         p.state_quiet = p.state_needs;
+        let code = [p.panel, p.surface_2];
+        let s = &mut p.syntax;
+        for c in [
+            &mut s.plain,
+            &mut s.keyword,
+            &mut s.ty,
+            &mut s.string,
+            &mut s.number,
+            &mut s.punct,
+            &mut s.function,
+            &mut s.tag,
+            &mut s.attribute,
+            &mut s.macro_,
+        ] {
+            *c = readable(*c, toward, &code, AA);
+        }
+        s.comment = readable(s.comment, toward, &code, COMMENT_MIN);
         p
     }
 
@@ -734,15 +781,15 @@ impl Palette {
     }
 }
 
-/// `c`, moved toward `toward` (the palette's text colour) just far enough to reach [`AA`]
+/// `c`, moved toward `toward` (the palette's text colour) just far enough to reach `min`
 /// contrast on every surface in `surfaces`.
-fn readable(c: Color32, toward: Color32, surfaces: &[Color32]) -> Color32 {
-    let ok = |c: Color32| surfaces.iter().all(|s| contrast_ratio(c, *s) >= AA);
+fn readable(c: Color32, toward: Color32, surfaces: &[Color32], min: f32) -> Color32 {
+    let ok = |c: Color32| surfaces.iter().all(|s| contrast_ratio(c, *s) >= min);
     if ok(c) {
         return c;
     }
     (1..=20)
-        .map(|i| lerp_color(c, toward, 0.05 * i as f32))
+        .map(|i: u8| lerp_color(c, toward, 0.05 * f32::from(i)))
         .find(|c| ok(*c))
         .unwrap_or(toward)
 }
@@ -1089,6 +1136,8 @@ pub fn font_definitions() -> egui::FontDefinitions {
 /// preference of this thread's [`Mode`] and the matching palette (see [`sync`]).
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
+    // New fonts: text laid out before is stale.
+    bump_epoch();
     ctx.data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(STYLED_ID)));
     sync(ctx);
 }
@@ -1132,7 +1181,9 @@ fn style(style: &mut egui::Style, p: &Palette) {
     w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     w.inactive.bg_fill = p.surface_2;
     w.inactive.weak_bg_fill = p.surface_2;
-    w.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    // Light controls sit on near-white surfaces: they need their outline to show.
+    let control_edge = if p.dark { p.border } else { p.border_strong };
+    w.inactive.bg_stroke = Stroke::new(1.0, control_edge);
     w.inactive.fg_stroke = Stroke::new(1.0, p.text);
     w.hovered.bg_fill = p.surface_3;
     w.hovered.weak_bg_fill = p.surface_3;
@@ -1905,7 +1956,11 @@ mod tests {
                 TokenKind::Attribute,
                 TokenKind::Macro,
             ] {
-                let min = if kind == TokenKind::Comment { 2.8 } else { 4.5 };
+                let min = if kind == TokenKind::Comment {
+                    COMMENT_MIN
+                } else {
+                    4.5
+                };
                 for (surface, bg) in [("PANEL", p.panel), ("SURFACE_2", p.surface_2)] {
                     let r = contrast_ratio(p.token(kind), bg);
                     assert!(r >= min, "{pal}: {kind:?} on {surface}: {r:.2}:1");
@@ -2009,6 +2064,162 @@ mod tests {
         // ERR and OK are close for deuteranopes (ΔE about 4 dark, 9 light), which is why every
         // state colour is paired with a StateGlyph shape and diffstat draws removed squares
         // hollow.
+    }
+
+    /// The dark palette is the look GlassBox always had.
+    #[test]
+    fn dark_palette_keeps_the_original_colours() {
+        assert_eq!(DARK.bg, Color32::from_rgb(0x0e, 0x10, 0x14));
+        assert_eq!(DARK.panel, Color32::from_rgb(0x18, 0x1b, 0x22));
+        assert_eq!(DARK.text, Color32::from_rgb(0xe7, 0xea, 0xf0));
+        assert_eq!(DARK.accent, Color32::from_rgb(0xff, 0x8f, 0x40));
+        assert_eq!(DARK.scene_bg, Color32::from_rgb(0x1d, 0x1f, 0x23));
+        for p in [&DARK, &LIGHT] {
+            assert_eq!(p.state_working, p.accent);
+            assert_eq!(p.state_needs, p.warn);
+            assert_eq!(p.state_done, p.ok);
+            assert_eq!(p.state_error, p.err);
+            assert_eq!(p.state_quiet, p.warn);
+            assert_eq!(p.state_idle, p.faint_decor);
+        }
+        assert!(DARK.dark && !LIGHT.dark);
+    }
+
+    /// Tokens read whatever palette is current, and the palette id tells caches it changed.
+    #[test]
+    fn tokens_follow_the_current_palette() {
+        set_palette(&DARK);
+        let before = epoch();
+        assert_eq!(*TEXT, DARK.text);
+        assert_eq!(STATE_WORKING, DARK.accent);
+        assert_eq!(ELEV_OVERLAY.color, DARK.elev_overlay.color);
+        assert_eq!(token_color(TokenKind::Keyword), DARK.syntax.keyword);
+        set_palette(&LIGHT);
+        assert_ne!(epoch(), before, "cached text is stale");
+        assert_eq!(*TEXT, LIGHT.text);
+        assert_eq!(Color32::from(BG), LIGHT.bg);
+        assert_eq!(*ELEV_RAISED, LIGHT.elev_raised);
+        assert_eq!(token_color(TokenKind::Keyword), LIGHT.syntax.keyword);
+        assert_eq!(heat_color(0), ACCENT);
+        assert_eq!(tint(OK, 1.0), LIGHT.ok);
+        set_palette(&DARK);
+    }
+
+    /// One frame of `ctx` with the OS in `os` mode, syncing the theme first as the app does.
+    fn frame(ctx: &egui::Context, os: Option<egui::Theme>) {
+        let input = egui::RawInput {
+            system_theme: os,
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| sync(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    /// Mode System follows the OS each frame (no polling: the theme egui reports); a fixed mode
+    /// ignores it. egui's own visuals switch with the palette.
+    #[test]
+    fn sync_follows_the_mode_and_the_os() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::System
+        );
+        // No OS answer: dark, as before.
+        frame(&ctx, None);
+        assert!(std::ptr::eq(palette(), &DARK));
+        frame(&ctx, Some(egui::Theme::Light));
+        assert!(std::ptr::eq(palette(), &LIGHT));
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        let v = ctx.global_style().visuals.clone();
+        assert!(!v.dark_mode);
+        assert_eq!(v.panel_fill, LIGHT.bg);
+        assert_eq!(v.override_text_color, Some(LIGHT.text));
+        frame(&ctx, Some(egui::Theme::Dark));
+        assert!(std::ptr::eq(palette(), &DARK));
+        assert_eq!(ctx.global_style().visuals.panel_fill, DARK.bg);
+        // Nothing changed: the styles are not rebuilt.
+        let before = ctx.global_style();
+        frame(&ctx, Some(egui::Theme::Dark));
+        assert!(Arc::ptr_eq(&before, &ctx.global_style()));
+
+        // A fixed mode switches the palette at once and wins over the OS from the next frame.
+        set_appearance(Mode::Light, &Overrides::default());
+        assert!(std::ptr::eq(palette(), &LIGHT));
+        frame(&ctx, Some(egui::Theme::Dark));
+        assert!(std::ptr::eq(palette(), &LIGHT));
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        set_appearance(Mode::Dark, &Overrides::default());
+        frame(&ctx, Some(egui::Theme::Light));
+        assert!(std::ptr::eq(palette(), &DARK));
+        set_appearance(Mode::System, &Overrides::default());
+        frame(&ctx, Some(egui::Theme::Light));
+        assert!(std::ptr::eq(palette(), &LIGHT));
+        set_appearance(Mode::System, &Overrides::default());
+        set_palette(&DARK);
+    }
+
+    /// The user's accent, tint and state colours reach both palettes (and egui's visuals);
+    /// colours that would be unreadable are adjusted; setting the same again builds nothing.
+    #[test]
+    fn overrides_reach_both_palettes() {
+        let accent = Color32::from_rgb(0xe8, 0x83, 0x3a);
+        let tint = Color32::from_rgb(0x0e, 0x11, 0x16);
+        let done = Color32::from_rgb(0x3d, 0xba, 0x7a);
+        let o = Overrides {
+            accent: Some(accent),
+            background_tint: Some(tint),
+            done: Some(done),
+            ..Overrides::default()
+        };
+        let dark = DARK.with_overrides(&o);
+        // Readable as given on dark: kept exactly; the tint is the dark background, and the
+        // other surfaces keep their steps from it.
+        assert_eq!(dark.accent, accent);
+        assert_eq!(dark.state_working, accent);
+        assert_eq!(dark.state_done, done);
+        assert_eq!(dark.bg, tint);
+        let step = |p: &Palette| i16::from(p.panel.b()) - i16::from(p.bg.b());
+        assert_eq!(step(&dark), step(&DARK));
+        // On light the accent is deepened until it reads, the light background stays light
+        // and only takes the tint's hue.
+        let light = LIGHT.with_overrides(&o);
+        assert_ne!(light.accent, accent);
+        assert!(contrast_ratio(light.accent, light.bg) >= 4.5);
+        assert!(relative_luminance(light.bg) > 0.6);
+        assert!(light.bg.b() >= light.bg.r(), "a cool tint stays cool");
+        // A state colour of its own wins over the accent.
+        let working = Color32::from_rgb(0x40, 0x90, 0xff);
+        let p = DARK.with_overrides(&Overrides {
+            accent: Some(accent),
+            working: Some(working),
+            ..Overrides::default()
+        });
+        assert_eq!((p.accent, p.state_working), (accent, working));
+        // A light tint is the light palette's background.
+        let paper = Color32::from_rgb(0xf6, 0xf0, 0xe6);
+        let p = LIGHT.with_overrides(&Overrides {
+            background_tint: Some(paper),
+            ..Overrides::default()
+        });
+        assert_eq!(p.bg, paper);
+
+        // Through the API: egui's visuals use them too, and the same overrides build nothing.
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        set_appearance(Mode::Dark, &o);
+        let (id, at) = (std::ptr::from_ref(palette()).addr(), epoch());
+        assert_eq!(*ACCENT, accent);
+        frame(&ctx, None);
+        assert_eq!(ctx.global_style().visuals.hyperlink_color, accent);
+        set_appearance(Mode::Dark, &o);
+        assert_eq!(std::ptr::from_ref(palette()).addr(), id);
+        assert_eq!(epoch(), at);
+        // Back to the defaults: the built-in palettes again.
+        set_appearance(Mode::System, &Overrides::default());
+        frame(&ctx, None);
+        assert!(std::ptr::eq(palette(), &DARK));
+        assert_eq!(ctx.global_style().visuals.hyperlink_color, DARK.accent);
     }
 
     #[test]

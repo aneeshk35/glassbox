@@ -141,6 +141,7 @@ fn run() -> anyhow_free::Result<()> {
             animate,
             show_grid: true,
             transparent_background: hud,
+            ..ViewportOptions::default()
         };
         let started = std::time::Instant::now();
         let outcome = renderer.render(&RenderRequest {
@@ -213,6 +214,7 @@ fn stress(device: &wgpu::Device, queue: &wgpu::Queue, out_dir: &Path) -> anyhow_
         animate: false,
         show_grid: true,
         transparent_background: false,
+        ..ViewportOptions::default()
     };
     for frame in 0..4 {
         let started = std::time::Instant::now();

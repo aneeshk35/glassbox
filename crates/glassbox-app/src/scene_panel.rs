@@ -279,6 +279,7 @@ fn stage(
         skipped_chip(ui, inner, summary, fx.opacity);
         return false;
     }
+    let bg = *theme::SCENE_BG;
     let opts = ViewportOptions {
         quality: quality.to_viewport(),
         now_ms: fx.now_ms,
@@ -286,6 +287,7 @@ fn stage(
         animate: animate && !fx.reduce_motion,
         show_grid: view.scene().grid().visible,
         transparent_background: see_through,
+        background_srgb: [bg.r(), bg.g(), bg.b()],
     };
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     child.set_clip_rect(clip);

@@ -299,7 +299,7 @@ struct RevCache {
     /// Changed words of rewritten lines (see [`intra_line_changes`]).
     words: HashMap<usize, Vec<Range<usize>>>,
     /// Colour of the afterglow: accent for a whole-file write, green for an edit.
-    glow: Color32,
+    glow: theme::Token,
     /// The current-content lines the removed lines sit above, sorted (empty: none removed).
     ghost_lines: Vec<usize>,
     /// The rows with the ghost rows in place, built the first time they show.
@@ -320,7 +320,7 @@ impl RevCache {
             revision: file.revision,
             markers: gutter_markers(file),
             words: intra_line_changes(file),
-            glow: if write { *theme::ACCENT } else { *theme::OK },
+            glow: if write { theme::ACCENT } else { theme::OK },
             ghost_lines: ghost_slots(file, n_lines)
                 .into_iter()
                 .map(|(line, _)| line)
@@ -1022,7 +1022,7 @@ impl CodeView {
         } else {
             self.live
                 .as_ref()
-                .map(|l| (rev.glow, afterglow_alpha(now_s - l.done_s)))
+                .map(|l| (*rev.glow, afterglow_alpha(now_s - l.done_s)))
         }
         .filter(|(_, a)| *a > 0.0)
         .map(|(color, alpha)| Glow {
