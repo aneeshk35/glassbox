@@ -176,8 +176,8 @@ impl Vitals {
     }
 }
 
-/// The session the vitals describe: the filtered one, else the most recently active one. The
-/// header's files stat counts the same one.
+/// The session the vitals describe: the filtered one, else the most recently active one not
+/// retired (a chat turned off no longer counts). The header's files stat counts the same one.
 pub fn shown_session<'m>(model: &'m Model, filter: Option<&SessionKey>) -> Option<&'m Session> {
     match filter {
         Some(k) => model.sessions().get(k),
@@ -310,9 +310,10 @@ pub struct StatusBar {
     ring: ActivityRing,
     /// Sequence number of the newest event already counted.
     last_seq: Option<u64>,
-    /// The vitals, and the model state (newest seq, event count, filter) they were derived from.
+    /// The vitals, and the model state (newest seq, event count, retired sessions' revision,
+    /// filter) they were derived from.
     vitals: Vitals,
-    vitals_of: Option<(u64, usize, Option<SessionKey>)>,
+    vitals_of: Option<(u64, usize, u64, Option<SessionKey>)>,
     /// Wall clock (Unix ms) and frame rate as of the last [`StatusBar::observe`].
     now_ms: u64,
     fps: Option<usize>,
@@ -353,12 +354,13 @@ impl StatusBar {
             clock.want_in(Duration::ZERO, Class::Ticker);
         }
         let last = newest.unwrap_or(0);
-        let fresh = self.vitals_of.as_ref().is_some_and(|(seq, len, f)| {
-            *seq == last && *len == events.len() && f.as_ref() == filter
+        let retired = model.retired_rev();
+        let fresh = self.vitals_of.as_ref().is_some_and(|(seq, len, rev, f)| {
+            *seq == last && *len == events.len() && *rev == retired && f.as_ref() == filter
         });
         if !fresh {
             self.vitals = Vitals::of(model, filter);
-            self.vitals_of = Some((last, events.len(), filter.cloned()));
+            self.vitals_of = Some((last, events.len(), retired, filter.cloned()));
         }
     }
 

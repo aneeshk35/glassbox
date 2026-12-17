@@ -2567,9 +2567,12 @@ impl Timeline {
                 )
             } else if has_events {
                 // Not when a chat runs on another backend: its Anthropic-priced cost is wrong.
-                let priced = model.sessions().values().all(Session::anthropic_priced);
-                let cost =
-                    (priced && !model.usage_series().is_empty()).then(|| model.usage().cost_usd);
+                let priced = model
+                    .sessions()
+                    .values()
+                    .filter(|s| !model.is_retired(&s.key))
+                    .all(Session::anthropic_priced);
+                let cost = (priced && !model.usage_series().is_empty()).then(|| model.cost_shown());
                 live_label(t1 - t0, events.len(), cost)
             } else {
                 String::new()

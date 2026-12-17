@@ -30,7 +30,10 @@
 //! chat" view draw it) and to its chat's shard, so the panels of a view are exact per chat. The
 //! window title, the taskbar icon and the attention ladder read the global model's sessions that
 //! are still listed ([`Chats::shown_keys`]): a chat turned off keeps its events there until a
-//! clear, but no longer shows in them nor alerts. A shard keeps at most [`SHARD_CAPACITY`]
+//! clear, but no longer shows in them nor alerts. It is also retired from the global model's
+//! aggregates ([`Chats::sync_retired`], [`Model::retire_session`]), so the status bar, the
+//! header's cost and stats and the loop alerts drop it in the same frame, and count it again
+//! once it is turned on. A shard keeps at most [`SHARD_CAPACITY`]
 //! events, [`SHARD_EVENT_BYTES`] of event log and [`SHARD_FILE_BYTES`] of file contents; at most
 //! [`MAX_LIVE_SHARDS`] are live at once, holding at most [`SHARDS_EVENT_BUDGET`] of event log
 //! together. A chat beyond that keeps its place in [`Chats::list`] (and the global model keeps
@@ -396,6 +399,9 @@ pub struct Chats {
     dirty_since: Option<Instant>,
     /// The gate revision and global model state [`Chats::settle`] last looked at.
     settled: Option<(u64, u64, ChatsSetting)>,
+    /// The gate revision and global model state (first and last seq, retired revision)
+    /// [`Chats::sync_retired`] last looked at.
+    retired_for: Option<(u64, u64, u64, u64)>,
     /// When the chats shown were last cleared: a backfill brings back nothing older.
     cleared: ClearMarks,
     /// Chats whose shard went to make room under [`SHARDS_EVENT_BUDGET`], oldest first (at most
@@ -431,6 +437,7 @@ impl Chats {
             save_due: None,
             dirty_since: None,
             settled: None,
+            retired_for: None,
             cleared: ClearMarks::default(),
             budget_evicted: VecDeque::new(),
             moved: VecDeque::new(),
@@ -1112,6 +1119,43 @@ impl Chats {
             .collect()
     }
 
+    /// Retires from `global`'s aggregates ([`Model::retire_session`]) the sessions no longer
+    /// shown and restores those shown again, so a chat turned off (or no longer listed since the
+    /// setting changed) leaves the status bar, the header's cost and stats and the loop alerts at
+    /// once, and comes back when it is turned on. A usage-only (telemetry) session goes only with
+    /// its chat. Cheap when nothing changed; returns whether any session was retired or restored.
+    pub fn sync_retired(&mut self, global: &mut Model) -> bool {
+        let key = (
+            self.gate.revision(),
+            global.first_seq(),
+            global.last_seq(),
+            global.retired_rev(),
+        );
+        if self.retired_for == Some(key) {
+            return false;
+        }
+        let changes: Vec<(SessionKey, bool)> = {
+            let g = self.gate.lock();
+            let mode = g.mode();
+            global
+                .sessions()
+                .values()
+                .map(|s| (s, retired_session(&g, mode, s)))
+                .filter(|(s, retire)| global.is_retired(&s.key) != *retire)
+                .map(|(s, retire)| (s.key.clone(), retire))
+                .collect()
+        };
+        for (k, retire) in &changes {
+            if *retire {
+                global.retire_session(k);
+            } else {
+                global.restore_session(k);
+            }
+        }
+        self.retired_for = Some((key.0, key.1, key.2, global.retired_rev()));
+        !changes.is_empty()
+    }
+
     /// The Claude Code chats seen but not on the watch list, most recently active first (the
     /// empty state and the strip's "+" menu offer to show them).
     pub fn seen(&self) -> Vec<SeenChat> {
@@ -1173,6 +1217,20 @@ fn listed_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
         || g.watched().contains(k)
         || g.is_auto(k)
         || mode == ChatsSetting::Every
+}
+
+/// Whether `s` is left out of the global model's aggregates ([`Chats::sync_retired`]): a chat
+/// not listed; a usage-only (telemetry) session, which is never listed, only when the gate drops
+/// its chat's usage too (hidden, or turned off: see [`GateState::shows_event`]).
+fn retired_session(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
+    let k = s.key.as_str();
+    if s.origin == Origin::Telemetry {
+        return g.is_hidden(k)
+            || (mode == ChatsSetting::TurnedOn
+                && !g.watched().contains(k)
+                && g.seen().get(k).is_some());
+    }
+    !listed_session(g, mode, s)
 }
 
 /// The events of `early` (live events a backfill did not buffer) that `history` (what it read
@@ -1871,6 +1929,60 @@ mod tests {
             RunKind::NeedsYou
         );
         assert_eq!(r.keys(), ["beta"]);
+    }
+
+    /// A chat turned off is retired from the global model's aggregates (the status bar, the
+    /// header, the loop alerts), and counts again once turned on or listed again.
+    #[test]
+    fn a_chat_no_longer_shown_is_retired_from_the_global_model() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Hook, "beta", "/glassbox on");
+        r.prompt(Source::Hook, "beta", "Ship it");
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        r.prompt(Source::Hook, "alpha", "Fix the build");
+        let alpha = SessionKey::new("alpha");
+        assert!(!r.chats.sync_retired(&mut r.global), "every chat is shown");
+        assert_eq!(
+            r.global.active_session().map(|s| s.key.as_str()),
+            Some("alpha")
+        );
+
+        r.prompt(Source::Hook, "alpha", "/glassbox off");
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(r.global.is_retired(&alpha));
+        assert_eq!(
+            r.global.active_session().map(|s| s.key.as_str()),
+            Some("beta")
+        );
+        assert!(
+            !r.chats.sync_retired(&mut r.global),
+            "cheap when nothing changed"
+        );
+
+        // Every chat shows under the other setting: it counts again, until the setting is back.
+        r.chats.set_mode(ChatsSetting::Every);
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(!r.global.is_retired(&alpha));
+        r.chats.set_mode(ChatsSetting::TurnedOn);
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(r.global.is_retired(&alpha));
+
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(!r.global.is_retired(&alpha));
+        assert!(!r.global.has_retired());
+
+        // Under "every chat", chats count without being turned on; one turned off is hidden and
+        // retired.
+        let mut r = Rig::new(ChatsSetting::Every);
+        r.prompt(Source::Hook, "alpha", "Hi");
+        r.prompt(Source::Hook, "beta", "Hi");
+        assert!(!r.chats.sync_retired(&mut r.global));
+        assert!(!r.global.has_retired());
+        r.prompt(Source::Hook, "alpha", "/glassbox off");
+        assert!(r.chats.sync_retired(&mut r.global));
+        assert!(r.global.is_retired(&alpha));
+        assert!(!r.global.is_retired(&SessionKey::new("beta")));
     }
 
     const DEFAULT_TEST_CAPACITY: usize = 5_000;

@@ -325,6 +325,26 @@ impl Toasts {
         }
     }
 
+    /// Dismisses the toasts saying `text` (they fade out), when what they report is over (a loop
+    /// alert of a chat turned off).
+    pub fn dismiss_text(&mut self, text: &str, now: Instant) {
+        for t in &mut self.toasts {
+            if t.closing.is_none() && t.text == text {
+                t.closing = Some(now);
+            }
+        }
+    }
+
+    /// The texts of the toasts up (shown or waiting, and not dismissed), oldest first.
+    #[cfg(test)]
+    pub fn live_texts(&self) -> Vec<&str> {
+        self.toasts
+            .iter()
+            .filter(|t| t.closing.is_none())
+            .map(|t| t.text.as_str())
+            .collect()
+    }
+
     /// The newest plain info notice (one that did not show as a toast).
     pub fn status_line(&self) -> Option<(&str, Level)> {
         self.recent()

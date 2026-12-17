@@ -5591,6 +5591,234 @@ fn the_overview_ends_a_replay() {
     );
 }
 
+/// Two chats for [`turned_off_chats_clear_at_once`]: `chat-b` finished a Read and spent $0.50;
+/// `chat-a`, the latest, failed `npm test` three times (a loop), spent $1.25 and waits on a
+/// permission.
+fn send_retire_chats(h: &mut Harness<'static, GlassBoxApp>, opt_in: bool) {
+    use serde_json::json;
+    let now = glassbox_core::now_ms();
+    for (id, folder, prompt) in [
+        ("chat-b", "handbook", "Tidy up the install guide"),
+        ("chat-a", "parser", "Make the parser accept trailing commas"),
+    ] {
+        let hook = |event: &str, extra: serde_json::Value| {
+            send_claude_hook(h, id, folder, event, extra);
+        };
+        if opt_in {
+            hook("UserPromptSubmit", json!({"prompt": "/glassbox on"}));
+        }
+        hook("UserPromptSubmit", json!({"prompt": prompt}));
+        if id == "chat-b" {
+            let read = json!({"tool_name": "Read", "tool_use_id": "toolu_b_read",
+                              "tool_input": {"file_path": "/work/handbook/README.md"}});
+            hook("PreToolUse", read.clone());
+            let mut done = read;
+            done["tool_response"] = json!("ok");
+            hook("PostToolUse", done);
+            h.state()
+                .test_send(usage_report(id, now, 0.5, "claude-opus-4-5"));
+            hook(
+                "Stop",
+                json!({"stop_hook_active": false, "last_assistant_message": "Done."}),
+            );
+        } else {
+            for i in 0..3 {
+                let call = json!({"tool_name": "Bash", "tool_use_id": format!("toolu_a_{i}"),
+                                  "tool_input": {"command": "npm test"}});
+                hook("PreToolUse", call.clone());
+                let mut failed = call;
+                failed["error"] = json!("Exit code 1\nnpm ERR! Test failed.");
+                hook("PostToolUseFailure", failed);
+            }
+            h.state()
+                .test_send(usage_report(id, now, 1.25, "claude-opus-4-5"));
+            let input = json!({"command": "git push --force"});
+            hook(
+                "PermissionRequest",
+                json!({"tool_name": "Bash", "tool_input": input, "permission_suggestions": []}),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    wait_ingest(h);
+    for _ in 0..6 {
+        h.step();
+    }
+}
+
+/// Waits until the ingest thread answered a request of the app (a chat turned on or off from
+/// inside it) without drawing a frame, then draws exactly one.
+fn step_once_answered(h: &mut Harness<'static, GlassBoxApp>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().test_ingest_idle() {
+        assert!(
+            Instant::now() < deadline,
+            "the ingest thread never answered"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    h.step();
+    assert!(h.state().test_ingest_idle(), "drained in that one frame");
+}
+
+/// The loop alert toasts up for `npm test`.
+fn loop_toasts(h: &Harness<'static, GlassBoxApp>) -> usize {
+    h.state()
+        .test_toast_texts()
+        .iter()
+        .filter(|t| t.contains("npm test"))
+        .count()
+}
+
+/// A "Needs you" chat turned off clears in the same frame: the window title, the taskbar badge,
+/// the attention count, the status bar, the header's cost in the overview and its loop alert.
+/// Turned on again, it all comes back. Under "every chat", chats count without being turned on.
+/// Runs without a graphics device.
+#[test]
+fn turned_off_chats_clear_at_once() {
+    use crate::actions::UiAction;
+    use egui::{ViewportCommand, ViewportId};
+    use glassbox_core::event::SessionKey;
+    use glassbox_core::model::RunKind;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    send_retire_chats(&mut h, true);
+    let ctx = h.ctx.clone();
+    // Every chat at once, in the overview: the header's cost and the status bar are of them all.
+    h.state_mut().test_apply(&ctx, UiAction::ShowChat(None));
+    h.state_mut().test_apply(&ctx, UiAction::SetOverview(true));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().test_overview());
+    assert_eq!(h.state().test_main_session(), None);
+    let g = h.state().test_glance_all();
+    assert_eq!((g.view.kind, g.urgent), (RunKind::NeedsYou, 1));
+    assert!(
+        h.query_by_label_contains("Cost ~$1.75").is_some(),
+        "both chats' cost"
+    );
+    assert!(
+        h.query_by_label("Failed tool calls").is_some(),
+        "the status bar describes chat-a"
+    );
+    assert_eq!(loop_toasts(&h), 1, "the loop alert");
+
+    // Turned off: everything lets it go in the very next frame.
+    let a = SessionKey::new("chat-a");
+    h.state_mut()
+        .test_apply(&ctx, UiAction::UnwatchChat(a.clone()));
+    step_once_answered(&mut h);
+    let commands = &h.output().viewport_output[&ViewportId::ROOT].commands;
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Title(t) if !t.contains("Needs you"))),
+        "title: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Icon(Some(_)))),
+        "badge: {commands:?}"
+    );
+    let g = h.state().test_glance_all();
+    assert_ne!(g.view.kind, RunKind::NeedsYou);
+    assert_eq!(g.urgent, 0, "the attention count");
+    assert!(h.state().test_model().is_retired(&a));
+    assert!(
+        h.query_by_label_contains("Cost ~$0.50").is_some(),
+        "the header's cost is chat-b's alone"
+    );
+    assert!(h.query_by_label_contains("Cost ~$1.75").is_none());
+    assert!(
+        h.query_by_label("Failed tool calls").is_none(),
+        "the status bar describes chat-b"
+    );
+    assert_eq!(loop_toasts(&h), 0, "its loop alert went with it");
+    assert!(
+        h.state_mut()
+            .test_main_view_mut()
+            .problems
+            .active_loop()
+            .is_none(),
+        "nor does the header's problems chip count it"
+    );
+
+    // Turned on again: it all comes back.
+    h.state_mut()
+        .test_apply(&ctx, UiAction::WatchChat(a.clone()));
+    step_once_answered(&mut h);
+    let commands = &h.output().viewport_output[&ViewportId::ROOT].commands;
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Title(t) if t.contains("Needs you"))),
+        "title: {commands:?}"
+    );
+    assert!(!h.state().test_model().is_retired(&a));
+    let g = h.state().test_glance_all();
+    assert_eq!((g.view.kind, g.urgent), (RunKind::NeedsYou, 1));
+    assert!(h.query_by_label_contains("Cost ~$1.75").is_some());
+    assert!(h.query_by_label("Failed tool calls").is_some());
+    assert_eq!(loop_toasts(&h), 1, "its loop alert is back");
+    drop(h);
+
+    // Every chat: none needs turning on, and all of them count.
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        seen_first_event: true,
+        chats: crate::settings::ChatsSetting::Every,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data.path(), settings, false);
+    h.step();
+    send_retire_chats(&mut h, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(&ctx, UiAction::SetOverview(true));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!h.state().test_model().has_retired());
+    let g = h.state().test_glance_all();
+    assert_eq!((g.view.kind, g.urgent), (RunKind::NeedsYou, 1));
+    assert!(h.query_by_label_contains("Cost ~$1.75").is_some());
+    assert!(h.query_by_label("Failed tool calls").is_some());
+}
+
+/// A chat turned on from the app has its history in its shard alone (a backfill), so the global
+/// model never retires it: its loop alert still goes the frame it is turned off. Runs without a
+/// graphics device.
+#[test]
+fn a_chat_unknown_to_the_global_model_takes_its_loop_alert_back() {
+    use crate::actions::UiAction;
+    use glassbox_core::event::SessionKey;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    let ctx = h.ctx.clone();
+    let x = SessionKey::new("chat-x");
+    h.state_mut()
+        .test_apply(&ctx, UiAction::WatchChat(x.clone()));
+    step_once_answered(&mut h);
+    assert!(!h.state().test_model().sessions().contains_key(&x));
+    let text = "npm test failed 3 times in a row";
+    h.state_mut().test_loop_alert(x.clone(), text);
+    h.state_mut()
+        .test_loop_alert(SessionKey::new("chat-y"), "cargo build failed 3 times");
+    h.step();
+    assert!(h.state().test_toast_texts().contains(&text));
+
+    h.state_mut().test_apply(&ctx, UiAction::UnwatchChat(x));
+    step_once_answered(&mut h);
+    let up = h.state().test_toast_texts();
+    assert!(!up.contains(&text), "{up:?}");
+    assert!(
+        up.contains(&"cargo build failed 3 times"),
+        "another chat's alert stays: {up:?}"
+    );
+}
+
 /// Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9 and Alt+arrows switch the main view through the strip's
 /// chats; a dialog keeps them.
 #[test]

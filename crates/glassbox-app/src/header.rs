@@ -572,7 +572,8 @@ fn cost_tier(c: &CostWidths, width: f32, compact: bool, room: f32) -> Option<(Co
 /// Usage of the shown sessions, as the meter draws it.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct CostSummary {
-    /// Totals: everything reported for all sessions, else the session's retained reports.
+    /// Totals: everything reported for all sessions not retired ([`Model::usage_shown`]), else
+    /// the session's retained reports.
     totals: UsageTotals,
     /// Spend per minute (USD), oldest first; the last is the current minute.
     per_minute: Vec<f64>,
@@ -586,7 +587,7 @@ struct CostSummary {
 }
 
 impl CostSummary {
-    /// Summarises the usage of `filter` (all sessions when `None`) as of `now_ms`.
+    /// Summarises the usage of `filter` (all sessions not retired when `None`) as of `now_ms`.
     fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> CostSummary {
         // A chat on another backend than Anthropic's: its Anthropic-priced cost is not its cost.
         if filter.is_some_and(|f| !view.anthropic_priced(f)) {
@@ -594,24 +595,26 @@ impl CostSummary {
         }
         let series = view.usage_series();
         let mut totals = match filter {
-            None => view.usage().clone(),
+            None => view.usage_shown().into_owned(),
             Some(f) => view.usage_between(0, u64::MAX, Some(f)),
         };
         // All chats: the cost of those on another backend is left out (their tokens count).
         let priced = |p: &&UsagePoint| filter.is_some() || view.anthropic_priced(&p.session);
         let mut unpriced_requests = 0u64;
-        for p in series.iter().filter(|p| !priced(p)) {
+        for p in series
+            .iter()
+            .filter(|p| view.counts_session(filter, &p.session) && !priced(p))
+        {
             totals.cost_usd = (totals.cost_usd - p.cost_usd).max(0.0);
             unpriced_requests = unpriced_requests.saturating_add(1);
         }
-        let last_ts = series
+        let counted = series
             .iter()
-            .rev()
-            .find(|p| filter.is_none_or(|f| *f == p.session))
-            .map(|p| p.ts_ms);
+            .filter(|p| view.counts_session(filter, &p.session));
+        let last_ts = counted.clone().next_back().map(|p| p.ts_ms);
         CostSummary {
             totals,
-            per_minute: minute_buckets(series.iter().filter(priced), filter, now_ms, SPARK_MINUTES),
+            per_minute: minute_buckets(counted.filter(priced), None, now_ms, SPARK_MINUTES),
             last_ts,
             capped: filter.is_some() && series.len() >= MAX_USAGE_POINTS,
             unpriced_requests,
@@ -691,12 +694,13 @@ fn hourly_rate(per_minute: &[f64], minutes: usize) -> f64 {
     sum * 60.0 / n
 }
 
-/// The meter's summary, rebuilt only when the model or the session filter changed, or a minute
-/// passed.
+/// The meter's summary, rebuilt only when the model (or the sessions it retired) or the session
+/// filter changed, or a minute passed.
 #[derive(Clone, Debug, Default)]
 struct CostCache {
-    /// (last sequence number, usage reports, filter, minute) the summary was built for.
-    key: Option<(u64, usize, Option<SessionKey>, u64)>,
+    /// (last sequence number, usage reports, retired sessions' revision, filter, minute) the
+    /// summary was built for.
+    key: Option<(u64, usize, u64, Option<SessionKey>, u64)>,
     summary: CostSummary,
 }
 
@@ -706,6 +710,7 @@ impl CostCache {
         let key = (
             view.last_seq(),
             view.usage_series().len(),
+            view.retired_rev(),
             filter.cloned(),
             now_ms / MINUTE_MS,
         );
@@ -1032,7 +1037,7 @@ fn turn_costs(view: &Model, filter: Option<&SessionKey>, n: usize) -> Vec<TurnCo
     let shown: Vec<&Turn> = view
         .turns()
         .iter()
-        .filter(|t| filter.is_none_or(|f| *f == t.session) && view.anthropic_priced(&t.session))
+        .filter(|t| view.counts_session(filter, &t.session) && view.anthropic_priced(&t.session))
         .collect();
     let first = shown.len().saturating_sub(n);
     shown
@@ -1086,7 +1091,7 @@ fn models_used(view: &Model, filter: Option<&SessionKey>, n: usize) -> Vec<Strin
         .usage_series()
         .iter()
         .rev()
-        .filter(|p| filter.is_none_or(|f| *f == p.session));
+        .filter(|p| view.counts_session(filter, &p.session));
     for p in shown {
         if let Some(m) = p.model.as_deref()
             && !out.iter().any(|o| o == m)
@@ -1481,7 +1486,7 @@ fn header_stats(
     for t in view
         .tool_calls()
         .iter()
-        .filter(|t| f.is_none_or(|k| *k == t.session))
+        .filter(|t| view.counts_session(f, &t.session))
     {
         tools += 1;
         if t.is_running(now_ms) {
@@ -1491,7 +1496,7 @@ fn header_stats(
     let agents: usize = view
         .sessions()
         .iter()
-        .filter(|(k, _)| f.is_none_or(|sel| sel == *k))
+        .filter(|(k, _)| view.counts_session(f, k))
         .map(|(_, s)| s.agents.len())
         .sum();
     let mut stats: Vec<(String, Color32, String)> = Vec::new();
@@ -2140,6 +2145,44 @@ mod tests {
         assert_ne!(cache.key, key);
         let other = cache.get(&m, Some(&SessionKey::new("z")), at(6, 0));
         assert!(!other.has_data(), "nothing reported for that session");
+    }
+
+    /// A chat turned off (retired from the model) leaves the cost meter, its breakdown and the
+    /// stats of every chat at once, and comes back when it is turned on again.
+    #[test]
+    fn a_retired_chat_leaves_the_cost_and_stats() {
+        let mut m = Model::new(1_000);
+        m.push(prompt_ev(at(5, 0), "a", "tidy"));
+        m.push(usage_ev(at(5, 1), "a", 0.5, "opus"));
+        m.push(prompt_ev(at(5, 2), "b", "ship"));
+        m.push(usage_ev(at(5, 3), "b", 2.0, "sonnet"));
+        let now = at(5, 30);
+        let mut cache = CostCache::default();
+        let all = cache.get(&m, None, now).clone();
+        assert!((all.totals.cost_usd - 2.5).abs() < 1e-9);
+        assert!(!all.capped);
+
+        let b = SessionKey::new("b");
+        assert!(m.retire_session(&b));
+        let shown = cache.get(&m, None, now).clone();
+        assert!(
+            (shown.totals.cost_usd - 0.5).abs() < 1e-9,
+            "rebuilt at once"
+        );
+        assert!((shown.per_minute.iter().sum::<f64>() - 0.5).abs() < 1e-9);
+        assert_eq!(shown.last_ts, Some(at(5, 1)));
+        assert_eq!(models_used(&m, None, 4), ["opus"]);
+        let turns = turn_costs(&m, None, 10);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].label, "tidy");
+        // Picked by name, it still answers (its own view).
+        let only_b = cache.get(&m, Some(&b), now).clone();
+        assert!((only_b.totals.cost_usd - 2.0).abs() < 1e-9);
+
+        assert!(m.restore_session(&b));
+        let back = cache.get(&m, None, now).clone();
+        assert!((back.totals.cost_usd - 2.5).abs() < 1e-9);
+        assert_eq!(turn_costs(&m, None, 10).len(), 2);
     }
 
     #[test]
