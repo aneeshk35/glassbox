@@ -485,19 +485,19 @@ impl Toasts {
             job.append(
                 &format!("{:>4}", fmt_age(now.saturating_duration_since(d.at))),
                 0.0,
-                fmt(theme::num(theme::FONT_CAPTION), theme::FAINT),
+                fmt(theme::num(theme::FONT_CAPTION), *theme::FAINT),
             );
             job.append(
                 level_glyph(d.level),
                 8.0,
                 fmt(theme::small(), level_color(d.level)),
             );
-            job.append(&d.text, 6.0, fmt(theme::small(), theme::DIM));
+            job.append(&d.text, 6.0, fmt(theme::small(), *theme::DIM));
             if d.count > 1 {
                 job.append(
                     &format!("\u{d7}{}", d.count),
                     6.0,
-                    fmt(theme::num(theme::FONT_CAPTION), theme::TEXT),
+                    fmt(theme::num(theme::FONT_CAPTION), *theme::TEXT),
                 );
             }
             ui.add(egui::Label::new(job).wrap());
@@ -578,12 +578,13 @@ impl ToastLayout {
             valign: egui::Align::Center,
             ..TextFormat::default()
         };
-        let mut job = LayoutJob::single_section(t.text.clone(), format(theme::body(), theme::TEXT));
+        let mut job =
+            LayoutJob::single_section(t.text.clone(), format(theme::body(), *theme::TEXT));
         if t.count > 1 {
             job.append(
                 &format!("\u{d7}{}", t.count),
                 8.0,
-                format(theme::num(theme::FONT_CAPTION), theme::DIM),
+                format(theme::num(theme::FONT_CAPTION), *theme::DIM),
             );
         }
         job.wrap = TextWrapping {
@@ -596,7 +597,7 @@ impl ToastLayout {
         let button = t.action.as_ref().map(|a| {
             let mut job = LayoutJob::single_section(
                 a.label().to_owned(),
-                format(theme::label(), theme::ACCENT),
+                format(theme::label(), *theme::ACCENT),
             );
             job.wrap = TextWrapping::truncate_at_width(text_w - 20.0);
             painter.layout_job(job)
@@ -628,7 +629,7 @@ impl ToastLayout {
         let edge = if t.level == Level::Error {
             theme::tint(theme::ERR, 0.45)
         } else {
-            theme::BORDER_STRONG
+            *theme::BORDER_STRONG
         };
         painter.rect_stroke(r, radius, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         painter.line_segment(
@@ -649,7 +650,7 @@ impl ToastLayout {
             c,
         );
         let text_x = r.min.x + theme::PAD + 22.0;
-        painter.galley(pos2(text_x, top), self.text.clone(), theme::TEXT);
+        painter.galley(pos2(text_x, top), self.text.clone(), *theme::TEXT);
 
         let mut clicked = None;
         let close = Rect::from_center_size(
@@ -674,9 +675,9 @@ impl ToastLayout {
             theme::icon::X,
             theme::icon_font(),
             if resp.hovered() {
-                theme::TEXT
+                *theme::TEXT
             } else {
-                theme::DIM
+                *theme::DIM
             },
         );
         if resp.on_hover_text("Dismiss").clicked() {
@@ -701,7 +702,7 @@ impl ToastLayout {
                 },
             );
             painter.rect_filled(br, CornerRadius::same(theme::CONTROL_ROUNDING), bg);
-            painter.galley(br.center() - g.size() / 2.0, g.clone(), theme::ACCENT);
+            painter.galley(br.center() - g.size() / 2.0, g.clone(), *theme::ACCENT);
             if resp.clicked() {
                 clicked = Some(ToastClick::Action);
             }
@@ -727,7 +728,7 @@ fn more_chip(ui: &egui::Ui, area: Rect, y: f32, more: usize) -> bool {
     let text = format!("+{more} more");
     let galley = ui
         .painter()
-        .layout_no_wrap(text.clone(), theme::caption(), theme::DIM);
+        .layout_no_wrap(text.clone(), theme::caption(), *theme::DIM);
     let size = vec2(galley.size().x + 14.0, MORE_CHIP_H);
     let r = Rect::from_min_size(pos2(area.max.x - INSET - size.x, y), size);
     if r.max.y > area.max.y || r.min.x < area.min.x {
@@ -750,7 +751,7 @@ fn more_chip(ui: &egui::Ui, area: Rect, y: f32, more: usize) -> bool {
             ui.painter().add(theme::ELEV_OVERLAY.as_shape(rect, radius));
             ui.painter().rect_filled(rect, radius, bg);
             ui.painter()
-                .galley(rect.center() - galley.size() / 2.0, galley, theme::DIM);
+                .galley(rect.center() - galley.size() / 2.0, galley, *theme::DIM);
             resp.on_hover_text("Show all recent notices in Diagnostics")
                 .clicked()
         })
@@ -770,10 +771,10 @@ fn level_glyph(level: Level) -> &'static str {
 /// Colour of a toast's glyph and timer line (plain info is blue here, not body text).
 fn level_color(level: Level) -> Color32 {
     match level {
-        Level::Error => theme::ERR,
-        Level::Warning => theme::WARN,
-        Level::Success => theme::OK,
-        Level::Info => theme::INFO,
+        Level::Error => *theme::ERR,
+        Level::Warning => *theme::WARN,
+        Level::Success => *theme::OK,
+        Level::Info => *theme::INFO,
     }
 }
 

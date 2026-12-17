@@ -64,9 +64,9 @@ pub fn list_rows(n: usize, max_h: f32) -> usize {
 /// Colour of a status's segment in the progress bar.
 pub fn segment_color(status: PlanStatus) -> Color32 {
     match status {
-        PlanStatus::Completed => theme::OK,
-        PlanStatus::InProgress => theme::ACCENT,
-        PlanStatus::Pending => theme::SURFACE_3,
+        PlanStatus::Completed => *theme::OK,
+        PlanStatus::InProgress => *theme::ACCENT,
+        PlanStatus::Pending => *theme::SURFACE_3,
     }
 }
 
@@ -170,11 +170,15 @@ pub fn plan_strip(
             &p,
             compact_caption(plan),
             theme::small(),
-            theme::DIM,
+            *theme::DIM,
             rect.width() - 4.0,
         );
         let cy = rect.min.y + COMPACT_H / 2.0;
-        p.galley(pos2(rect.min.x + 2.0, cy - g.size().y / 2.0), g, theme::DIM);
+        p.galley(
+            pos2(rect.min.x + 2.0, cy - g.size().y / 2.0),
+            g,
+            *theme::DIM,
+        );
         return COMPACT_H;
     }
 
@@ -205,21 +209,21 @@ pub fn plan_strip(
         egui::Align2::CENTER_CENTER,
         caret,
         FontId::proportional(12.0),
-        theme::FAINT,
+        *theme::FAINT,
     );
     let mut x = head.min.x + 2.0;
     if current(plan).is_none() {
-        paint_check_progress(&p, pos2(x + 6.0, cy), 5.0, 1.0, theme::OK);
+        paint_check_progress(&p, pos2(x + 6.0, cy), 5.0, 1.0, *theme::OK);
         x += 16.0;
     }
     let g = one_line(
         &p,
         caption(plan),
         theme::small(),
-        theme::DIM,
+        *theme::DIM,
         head.max.x - 20.0 - x,
     );
-    p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+    p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::DIM);
     let tip = if expanded {
         "Hide the plan"
     } else {
@@ -360,7 +364,7 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, env: &PlanEnv, fx: &mut FrameCtx
                 egui::Align2::CENTER_CENTER,
                 theme::icon::CIRCLE,
                 FontId::proportional(12.0),
-                theme::FAINT_DECOR,
+                *theme::FAINT_DECOR,
             );
         }
         PlanStatus::InProgress => {
@@ -372,11 +376,11 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, env: &PlanEnv, fx: &mut FrameCtx
             };
             #[allow(clippy::cast_possible_truncation)]
             let t = t as f32;
-            let c = if animate { theme::ACCENT } else { theme::DIM };
+            let c = if animate { *theme::ACCENT } else { *theme::DIM };
             theme::state_glyph(&p, gc, 5.0, theme::StateGlyph::Spinner { t }, c);
             spins = animate;
         }
-        PlanStatus::Completed => paint_check_progress(&p, gc, 5.0, stroke, theme::OK),
+        PlanStatus::Completed => paint_check_progress(&p, gc, 5.0, stroke, *theme::OK),
     }
 
     // Elapsed at the right.
@@ -393,16 +397,16 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, env: &PlanEnv, fx: &mut FrameCtx
             egui::Align2::RIGHT_CENTER,
             compact_duration(ms),
             theme::num(11.0),
-            theme::FAINT,
+            *theme::FAINT,
         );
         right = g.min.x - 8.0;
     }
     let x = rect.min.x + 22.0;
     if right - x > 8.0 {
         let (color, strike) = match item.status {
-            PlanStatus::InProgress => (theme::TEXT, Stroke::NONE),
-            PlanStatus::Pending => (theme::DIM, Stroke::NONE),
-            PlanStatus::Completed => (theme::DIM, Stroke::new(1.0, theme::DIM)),
+            PlanStatus::InProgress => (*theme::TEXT, Stroke::NONE),
+            PlanStatus::Pending => (*theme::DIM, Stroke::NONE),
+            PlanStatus::Completed => (*theme::DIM, Stroke::new(1.0, *theme::DIM)),
         };
         let format = TextFormat {
             strikethrough: strike,

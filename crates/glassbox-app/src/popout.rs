@@ -442,10 +442,10 @@ fn header_ui(
             &painter,
             title.to_owned(),
             theme::label(),
-            theme::TEXT,
+            *theme::TEXT,
             right - x,
         );
-        painter.galley(pos2(x, cy - t.size().y / 2.0), t, theme::TEXT);
+        painter.galley(pos2(x, cy - t.size().y / 2.0), t, *theme::TEXT);
     }
 }
 

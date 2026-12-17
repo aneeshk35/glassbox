@@ -261,7 +261,7 @@ fn tile_ui(
     );
     if right - x > wg.size().x + 60.0 {
         let ww = wg.size().x;
-        painter.galley(pos2(x, cy - wg.size().y / 2.0), wg, theme::TEXT);
+        painter.galley(pos2(x, cy - wg.size().y / 2.0), wg, *theme::TEXT);
         x += ww + 8.0;
     }
     let title = one_line(
@@ -272,7 +272,7 @@ fn tile_ui(
         (right - x).max(1.0),
     );
     let tw = title.size().x;
-    painter.galley(pos2(x, cy - title.size().y / 2.0), title, theme::TEXT);
+    painter.galley(pos2(x, cy - title.size().y / 2.0), title, *theme::TEXT);
     if let Some(p) = &row.project {
         let px = x + tw + 8.0;
         if right - px >= 40.0 {
@@ -283,7 +283,7 @@ fn tile_ui(
                 theme::with_opacity(theme::FAINT, opacity),
                 right - px,
             );
-            painter.galley(pos2(px, cy - pg.size().y / 2.0), pg, theme::TEXT);
+            painter.galley(pos2(px, cy - pg.size().y / 2.0), pg, *theme::TEXT);
         }
     }
 
@@ -301,7 +301,7 @@ fn tile_ui(
         theme::with_opacity(ink, opacity),
         inner.width(),
     );
-    painter.galley(pos2(inner.min.x, y), line, theme::TEXT);
+    painter.galley(pos2(inner.min.x, y), line, *theme::TEXT);
     y += 18.0;
     // Its research, when recent.
     if let Some((text, running)) = research_line(st, tile.model, key, fx.now_ms) {
@@ -310,7 +310,7 @@ fn tile_ui(
             egui::FontId::proportional(12.0),
             theme::with_opacity(theme::INFO, opacity),
         );
-        painter.galley(pos2(inner.min.x, y + 1.0), ig, theme::TEXT);
+        painter.galley(pos2(inner.min.x, y + 1.0), ig, *theme::TEXT);
         let rg = one_line(
             &painter,
             text,
@@ -318,7 +318,7 @@ fn tile_ui(
             theme::with_opacity(if running { theme::INFO } else { theme::DIM }, opacity),
             inner.width() - 18.0,
         );
-        painter.galley(pos2(inner.min.x + 18.0, y), rg, theme::TEXT);
+        painter.galley(pos2(inner.min.x + 18.0, y), rg, *theme::TEXT);
         y += 18.0;
     }
 
@@ -336,7 +336,7 @@ fn tile_ui(
         painter.galley(
             pos2(inner.max.x - fg.size().x, inner.max.y - fg.size().y),
             fg,
-            theme::TEXT,
+            *theme::TEXT,
         );
     }
     // The last tool calls, as many as fit.
@@ -381,7 +381,7 @@ fn state_word(kind: RunKind) -> String {
 
 fn state_ink(kind: RunKind) -> egui::Color32 {
     if kind == RunKind::Idle {
-        theme::FAINT
+        *theme::FAINT
     } else {
         glance::state_color(kind)
     }

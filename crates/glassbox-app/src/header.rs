@@ -192,7 +192,7 @@ pub fn header_ui(
         0.0
     } else {
         painter
-            .layout_no_wrap(chip_text.clone(), theme::caption(), theme::ERR)
+            .layout_no_wrap(chip_text.clone(), theme::caption(), *theme::ERR)
             .size()
             .x
             + 14.0
@@ -224,14 +224,14 @@ pub fn header_ui(
         .iter()
         .map(|(t, _, _)| {
             painter
-                .layout_no_wrap(t.clone(), theme::small(), theme::DIM)
+                .layout_no_wrap(t.clone(), theme::small(), *theme::DIM)
                 .size()
                 .x
                 + 14.0
         })
         .collect();
     let stats_w: f32 = stat_ws.iter().sum();
-    let wordmark = painter.layout_no_wrap("GlassBox".to_owned(), theme::heading(), theme::TEXT);
+    let wordmark = painter.layout_no_wrap("GlassBox".to_owned(), theme::heading(), *theme::TEXT);
     let plan = plan_header(
         &HeaderMeasure {
             width: rect.width(),
@@ -264,7 +264,11 @@ pub fn header_ui(
     }
     if show_wordmark {
         let ww = wordmark.size().x;
-        painter.galley(pos2(x, cy - wordmark.size().y / 2.0), wordmark, theme::TEXT);
+        painter.galley(
+            pos2(x, cy - wordmark.size().y / 2.0),
+            wordmark,
+            *theme::TEXT,
+        );
         x += ww + 16.0;
     }
     if info.dnd {
@@ -274,7 +278,7 @@ pub fn header_ui(
             egui::Align2::CENTER_CENTER,
             icon::MOON,
             theme::icon_font(),
-            theme::DIM,
+            *theme::DIM,
         );
         ui.interact(r, ui.scope_id().with("hdr_dnd"), Sense::hover())
             .on_hover_text("Do not disturb: alerts are off");
@@ -764,7 +768,7 @@ fn coin_font() -> egui::FontId {
 
 /// Widths of the meter's tiers for `cost`.
 fn cost_widths(painter: &egui::Painter, cost: &CostSummary) -> CostWidths {
-    let text_w = |text: String, font| painter.layout_no_wrap(text, font, theme::TEXT).size().x;
+    let text_w = |text: String, font| painter.layout_no_wrap(text, font, *theme::TEXT).size().x;
     if !cost.has_data() {
         return CostWidths {
             off: text_w(COST_OFF.to_owned(), small_num_font()) + 12.0,
@@ -843,9 +847,9 @@ fn cost_meter(
     }
     let cy = rect.center().y;
     let mut x = rect.min.x + METER_PAD;
-    let coin = painter.layout_no_wrap(icon::COINS.to_owned(), coin_font(), theme::FAINT);
+    let coin = painter.layout_no_wrap(icon::COINS.to_owned(), coin_font(), *theme::FAINT);
     let coin_w = coin.size().x;
-    painter.galley(pos2(x, cy - coin.size().y / 2.0), coin, theme::FAINT);
+    painter.galley(pos2(x, cy - coin.size().y / 2.0), coin, *theme::FAINT);
     x += coin_w + COIN_GAP;
 
     // The value crossfades when it changes.
@@ -853,7 +857,7 @@ fn cost_meter(
     let new_alpha = fade.as_ref().map_or(1.0, |(_, a)| 1.0 - a);
     if let Some((old, a)) = &fade {
         let g = painter.layout_no_wrap(approx(old), value_font(), theme::tint(theme::TEXT, *a));
-        painter.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+        painter.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::TEXT);
     }
     let g = painter.layout_no_wrap(
         approx(&value),
@@ -861,7 +865,7 @@ fn cost_meter(
         theme::tint(theme::TEXT, new_alpha),
     );
     let vw = g.size().x;
-    painter.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+    painter.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::TEXT);
     x += vw + METER_GAP;
 
     if matches!(tier, CostTier::Full | CostTier::Spark) {
@@ -883,7 +887,7 @@ fn cost_meter(
             &values,
             theme::tint(theme::TEXT, SPARK_LINE_ALPHA),
             SPARK_FILL_ALPHA / SPARK_LINE_ALPHA,
-            fresh.map(|_| theme::ACCENT),
+            fresh.map(|_| *theme::ACCENT),
         );
         if let Some(wake) = cost.next_wake(cv.now_ms).filter(|_| cv.live) {
             fx.clock.want_in(wake, Class::Ticker);
@@ -896,7 +900,7 @@ fn cost_meter(
             egui::Align2::LEFT_CENTER,
             rate_text(rate),
             small_num_font(),
-            theme::DIM,
+            *theme::DIM,
         );
     }
 
@@ -937,9 +941,9 @@ fn cost_off_chip(ui: &mut egui::Ui, rect: Rect, tip: &str, actions: &mut Vec<UiA
     let resp = ui.interact(chip, ui.scope_id().with("hdr_cost_off"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     let (fg, bg) = if resp.hovered() {
-        (theme::DIM, theme::SURFACE_3)
+        (*theme::DIM, *theme::SURFACE_3)
     } else {
-        (theme::FAINT, theme::SURFACE_2)
+        (*theme::FAINT, *theme::SURFACE_2)
     };
     let painter = ui.painter();
     painter.rect_filled(chip, CornerRadius::same(theme::CHIP_ROUNDING), bg);
@@ -1090,7 +1094,7 @@ fn cache_share(u: &UsageTotals) -> Option<f64> {
 /// A caption heading a part of the breakdown.
 fn breakdown_caption(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
-    ui.label(theme::caption_upper(text, theme::FAINT));
+    ui.label(theme::caption_upper(text, *theme::FAINT));
 }
 
 /// The cost breakdown: cost per turn, tokens, requests and models.
@@ -1117,14 +1121,14 @@ fn breakdown_body(ui: &mut egui::Ui, cost: &CostSummary, cv: &CostView) {
         egui::Align2::LEFT_CENTER,
         format!("Estimated cost \u{b7} {scope}"),
         theme::label(),
-        theme::TEXT,
+        *theme::TEXT,
     );
     p.text(
         head.right_center(),
         egui::Align2::RIGHT_CENTER,
         format!("~{}", format_cost(u.cost_usd)),
         value_font(),
-        theme::TEXT,
+        *theme::TEXT,
     );
 
     breakdown_caption(ui, "Cost per turn");
@@ -1195,7 +1199,11 @@ fn turn_cost_row(ui: &mut egui::Ui, t: &TurnCost, max: f64) {
         t.label.clone(),
         TextFormat::simple(
             theme::small(),
-            if t.implicit { theme::FAINT } else { theme::DIM },
+            if t.implicit {
+                *theme::FAINT
+            } else {
+                *theme::DIM
+            },
         ),
     );
     job.wrap.max_width = LABEL_W;
@@ -1203,7 +1211,7 @@ fn turn_cost_row(ui: &mut egui::Ui, t: &TurnCost, max: f64) {
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
     let g = p.layout_job(job);
-    p.galley(pos2(r.min.x, cy - g.size().y / 2.0), g, theme::DIM);
+    p.galley(pos2(r.min.x, cy - g.size().y / 2.0), g, *theme::DIM);
     let track = Rect::from_min_max(
         pos2(r.min.x + LABEL_W + 8.0, cy - 3.0),
         pos2(r.max.x - VALUE_W - 6.0, cy + 3.0),
@@ -1215,7 +1223,7 @@ fn turn_cost_row(ui: &mut egui::Ui, t: &TurnCost, max: f64) {
         let frac = (t.cost / max).clamp(0.0, 1.0) as f32;
         let fill_w = (track.width() * frac).max(2.0);
         let color = if t.running {
-            theme::ACCENT
+            *theme::ACCENT
         } else {
             theme::tint(theme::TEXT, SPARK_LINE_ALPHA)
         };
@@ -1231,9 +1239,9 @@ fn turn_cost_row(ui: &mut egui::Ui, t: &TurnCost, max: f64) {
         format_cost(t.cost),
         theme::num(theme::FONT_CAPTION),
         if t.cost > 0.0 {
-            theme::TEXT
+            *theme::TEXT
         } else {
-            theme::FAINT
+            *theme::FAINT
         },
     );
     let state = if t.running { " (running)" } else { "" };
@@ -1285,10 +1293,10 @@ fn token_bar(ui: &mut egui::Ui, u: &UsageTotals) {
         let g = p.layout_no_wrap(
             format!("{name} {}", human_count(n)),
             theme::small(),
-            theme::DIM,
+            *theme::DIM,
         );
         let gw = g.size().x;
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::DIM);
         x += gw + 12.0;
     }
 }
@@ -1311,7 +1319,7 @@ fn paint_logo(painter: &egui::Painter, logo: Rect, info: &HeaderInfo) {
         egui::Align2::CENTER_CENTER,
         icon::CUBE_TRANSPARENT,
         egui::FontId::proportional(15.0),
-        theme::ACCENT,
+        *theme::ACCENT,
     );
     let live = info
         .last_event_at
@@ -1342,9 +1350,9 @@ fn replay_controls(
         painter,
         pos2(x, cy),
         "Replaying history",
-        theme::WARN,
+        *theme::WARN,
         theme::WARN.gamma_multiply(0.14),
-        Some(theme::WARN),
+        Some(*theme::WARN),
     );
     let x = r.max.x + 6.0;
     let bw = theme::pill_width(painter, "Back to live", false);
@@ -1352,11 +1360,11 @@ fn replay_controls(
     let resp = ui.interact(br, ui.scope_id().with("hdr_go_live"), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Back to live"));
     let bg = if resp.hovered() {
-        theme::SURFACE_3
+        *theme::SURFACE_3
     } else {
-        theme::SURFACE_2
+        *theme::SURFACE_2
     };
-    theme::pill(painter, pos2(x, cy), "Back to live", theme::TEXT, bg, None);
+    theme::pill(painter, pos2(x, cy), "Back to live", *theme::TEXT, bg, None);
     if resp.clicked() {
         actions.push(UiAction::GoLive);
     }
@@ -1469,13 +1477,13 @@ fn header_stats(
     if running > 0 {
         stats.push((
             format!("{} {running} running", icon::HOURGLASS),
-            theme::ACCENT,
+            *theme::ACCENT,
             "Tool calls in progress".into(),
         ));
     }
     stats.push((
         format!("{} {tools}", icon::WRENCH),
-        theme::DIM,
+        *theme::DIM,
         "Tool calls".into(),
     ));
     // Counted as the status bar counts them, for the same session (with none selected, the
@@ -1489,13 +1497,13 @@ fn header_stats(
     };
     stats.push((
         format!("{} {files}", icon::FILE_CODE),
-        theme::DIM,
+        *theme::DIM,
         tip.into(),
     ));
     if agents > 0 {
         stats.push((
             format!("{} {agents}", icon::ROBOT),
-            theme::AGENT,
+            *theme::AGENT,
             "Subagents".into(),
         ));
     }
@@ -1534,7 +1542,7 @@ fn problems_chip(
         &painter,
         pos,
         text,
-        theme::ERR,
+        *theme::ERR,
         theme::tint(theme::ERR, theme::TINT_CHIP),
     );
     let n = problems.len();
@@ -1617,12 +1625,12 @@ fn problem_row(p: &Problem, now_ms: u64) -> LayoutJob {
     job.append(
         &format!("{:>4}", age_words(now_ms.saturating_sub(p.at_ms))),
         0.0,
-        fmt(theme::num(11.0), theme::FAINT),
+        fmt(theme::num(11.0), *theme::FAINT),
     );
     job.append(
         &truncate_chars(p.title.lines().next().unwrap_or(""), 60),
         8.0,
-        fmt(theme::body(), theme::TEXT),
+        fmt(theme::body(), *theme::TEXT),
     );
     if let Some(cause) = p.cause.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         job.append(
@@ -1631,7 +1639,7 @@ fn problem_row(p: &Problem, now_ms: u64) -> LayoutJob {
                 truncate_chars(cause.lines().next().unwrap_or(""), 80)
             ),
             0.0,
-            fmt(theme::small(), theme::FAINT),
+            fmt(theme::small(), *theme::FAINT),
         );
     }
     job.wrap.max_width = 360.0;
@@ -1666,7 +1674,7 @@ fn preview_text(port: u16) -> String {
 fn toolbar_width(painter: &egui::Painter, info: &HeaderInfo) -> f32 {
     let preview = info.preview_port.map_or(BTN_W, |p| {
         painter
-            .layout_no_wrap(preview_text(p), theme::num(12.0), theme::DIM)
+            .layout_no_wrap(preview_text(p), theme::num(12.0), *theme::DIM)
             .size()
             .x
             + 16.0
@@ -1747,7 +1755,7 @@ fn preview_pill(ui: &mut egui::Ui, port: u16) -> egui::Response {
     let text = preview_text(port);
     let galley = ui
         .painter()
-        .layout_no_wrap(text, theme::num(12.0), theme::DIM);
+        .layout_no_wrap(text, theme::num(12.0), *theme::DIM);
     let (rect, resp) = ui.allocate_exact_size(
         vec2(galley.size().x + 16.0, theme::CONTROL_H - 4.0),
         Sense::click(),
@@ -1755,9 +1763,9 @@ fn preview_pill(ui: &mut egui::Ui, port: u16) -> egui::Response {
     let tip = format!("Open the live preview in your browser (served on port {port})");
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
     let fg = if resp.hovered() {
-        theme::TEXT
+        *theme::TEXT
     } else {
-        theme::DIM
+        *theme::DIM
     };
     let bg = if resp.hovered() {
         theme::SURFACE_3
@@ -1785,12 +1793,12 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
             0.0,
             TextFormat::simple(theme::icon_font(), glyph_color),
         );
-        job.append(label, 10.0, TextFormat::simple(theme::body(), theme::TEXT));
+        job.append(label, 10.0, TextFormat::simple(theme::body(), *theme::TEXT));
         if on {
             job.append(
                 icon::CHECK,
                 10.0,
-                TextFormat::simple(theme::icon_font(), theme::ACCENT),
+                TextFormat::simple(theme::icon_font(), *theme::ACCENT),
             );
         }
         ui.add_enabled(
@@ -1805,7 +1813,7 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
         if item(
             ui,
             icon::PUSH_PIN,
-            theme::DIM,
+            *theme::DIM,
             "Keep on top",
             info.pinned,
             true,
@@ -1815,7 +1823,7 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
         if item(
             ui,
             icon::PICTURE_IN_PICTURE,
-            theme::DIM,
+            *theme::DIM,
             "HUD overlay",
             info.hud,
             true,
@@ -1829,14 +1837,23 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
         if item(
             ui,
             icon::BROWSER,
-            theme::DIM,
+            *theme::DIM,
             &preview,
             false,
             info.preview_available,
         ) {
             actions.push(UiAction::Hotkey(HotkeyAction::OpenPreview));
         }
-        if info.replaying && item(ui, icon::BROADCAST, theme::DIM, "Back to live", false, true) {
+        if info.replaying
+            && item(
+                ui,
+                icon::BROADCAST,
+                *theme::DIM,
+                "Back to live",
+                false,
+                true,
+            )
+        {
             actions.push(UiAction::GoLive);
         }
         ui.separator();
@@ -1844,7 +1861,7 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
     if item(
         ui,
         icon::CORNERS_OUT,
-        theme::DIM,
+        *theme::DIM,
         "Fullscreen",
         info.fullscreen,
         true,
@@ -1859,21 +1876,28 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
     if let Some(q) = quality_segments(ui, info.quality) {
         actions.push(UiAction::SetQuality(q));
     }
-    if item(ui, icon::MOON, theme::DIM, "Do not disturb", info.dnd, true) {
+    if item(
+        ui,
+        icon::MOON,
+        *theme::DIM,
+        "Do not disturb",
+        info.dnd,
+        true,
+    ) {
         actions.push(UiAction::ToggleDnd);
     }
     ui.separator();
     if item(
         ui,
         icon::TRASH,
-        theme::ERR,
+        *theme::ERR,
         "Clear session\u{2026}",
         false,
         true,
     ) {
         actions.push(UiAction::RequestClear);
     }
-    if item(ui, icon::GEAR_SIX, theme::DIM, "Settings", false, true) {
+    if item(ui, icon::GEAR_SIX, *theme::DIM, "Settings", false, true) {
         actions.push(UiAction::ToggleAbout);
     }
 }
@@ -1928,7 +1952,7 @@ fn quality_segments(ui: &mut egui::Ui, current: QualitySetting) -> Option<Qualit
             egui::Align2::CENTER_CENTER,
             q.label(),
             theme::body(),
-            if on { theme::TEXT } else { theme::DIM },
+            if on { *theme::TEXT } else { *theme::DIM },
         );
         if resp.clicked() && !on {
             picked = Some(q);

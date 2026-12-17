@@ -504,7 +504,7 @@ fn stage_chip(
         vec2(w, STAGE_CHIP_H),
     );
     let radius = CornerRadius::same(theme::CONTROL_ROUNDING);
-    let mut shadow = theme::ELEV_RAISED;
+    let mut shadow = *theme::ELEV_RAISED;
     shadow.color = theme::with_opacity(shadow.color, alpha);
     painter.add(shadow.as_shape(r, radius));
     painter.rect_filled(r, radius, theme::with_opacity(fill, alpha));
@@ -527,7 +527,7 @@ fn stage_chip(
         painter.galley(
             pos2(x, r.center().y - size.y / 2.0),
             Arc::clone(g),
-            theme::TEXT,
+            *theme::TEXT,
         );
         x += size.x;
     }
@@ -586,7 +586,7 @@ fn caption_chip(ui: &egui::Ui, inner: Rect, gizmo: bool, c: &Caption, alpha: f32
         &painter,
         pos2(x, cy),
         theme::icon::CUBE,
-        theme::SCENE,
+        *theme::SCENE,
         &texts,
         fill,
         alpha,
@@ -617,7 +617,7 @@ fn skipped_chip(ui: &egui::Ui, inner: Rect, summary: Option<&ApplySummary>, opac
     } else {
         text.clone()
     };
-    let galley = fit_line(&painter, shown, theme::small(), theme::TEXT, text_max);
+    let galley = fit_line(&painter, shown, theme::small(), *theme::TEXT, text_max);
     let fill = theme::lerp_color(
         theme::with_opacity(theme::SURFACE_2, 0.94 * opacity.max(0.6)),
         theme::WARN,
@@ -627,7 +627,7 @@ fn skipped_chip(ui: &egui::Ui, inner: Rect, summary: Option<&ApplySummary>, opac
         &painter,
         pos2(inner.min.x + theme::GAP, top + STAGE_CHIP_H / 2.0),
         theme::icon::WARNING,
-        theme::WARN,
+        *theme::WARN,
         &[galley],
         fill,
         1.0,
@@ -680,12 +680,12 @@ fn object_count(ui: &egui::Ui, bar: Rect, n: usize) -> f32 {
     job.append(
         &human_count(n as u64),
         0.0,
-        TextFormat::simple(theme::num(11.0), theme::FAINT),
+        TextFormat::simple(theme::num(11.0), *theme::FAINT),
     );
     job.append(
         if n == 1 { "object" } else { "objects" },
         4.0,
-        TextFormat::simple(theme::caption(), theme::FAINT),
+        TextFormat::simple(theme::caption(), *theme::FAINT),
     );
     let g = painter.layout_job(job);
     let w = g.size().x;
@@ -695,7 +695,7 @@ fn object_count(ui: &egui::Ui, bar: Rect, n: usize) -> f32 {
     painter.galley(
         pos2(bar.max.x - w, bar.center().y - g.size().y / 2.0),
         g,
-        theme::FAINT,
+        *theme::FAINT,
     );
     bar.max.x - w - 10.0
 }

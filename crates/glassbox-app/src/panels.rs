@@ -233,7 +233,7 @@ fn middle_truncate(s: &str, keep: usize) -> String {
 fn fit_middle(painter: &egui::Painter, s: &str, font: &FontId, max_w: f32) -> String {
     let fits = |t: &str| {
         painter
-            .layout_no_wrap(t.to_owned(), font.clone(), theme::TEXT)
+            .layout_no_wrap(t.to_owned(), font.clone(), *theme::TEXT)
             .size()
             .x
             <= max_w
@@ -329,7 +329,7 @@ fn paint_block_header(
         egui::Align2::LEFT_CENTER,
         "$ ",
         theme::mono(),
-        theme::FAINT,
+        *theme::FAINT,
     );
     let cmd_x = dollar.max.x;
 
@@ -337,9 +337,11 @@ fn paint_block_header(
     let m = measuring(&p);
     let width = |item: &Item<'_>| match item {
         Item::Spinner => 14.0,
-        Item::Chip(text, ..) => theme::chip(&m, Pos2::ZERO, text, theme::TEXT, theme::TEXT).width(),
+        Item::Chip(text, ..) => {
+            theme::chip(&m, Pos2::ZERO, text, *theme::TEXT, *theme::TEXT).width()
+        }
         Item::Text(text) => {
-            m.layout_no_wrap((*text).to_owned(), theme::num(11.0), theme::FAINT)
+            m.layout_no_wrap((*text).to_owned(), theme::num(11.0), *theme::FAINT)
                 .size()
                 .x
                 + CHIP_TEXT_PAD
@@ -349,20 +351,20 @@ fn paint_block_header(
         (BlockResult::Running, _) => Some(Item::Spinner),
         (BlockResult::Failed(_), Some(text)) => Some(Item::Chip(
             text,
-            theme::ERR,
+            *theme::ERR,
             theme::tint(theme::ERR, theme::TINT_CHIP),
         )),
-        (_, Some(text)) => Some(Item::Chip(text, theme::FAINT, Color32::TRANSPARENT)),
+        (_, Some(text)) => Some(Item::Chip(text, *theme::FAINT, Color32::TRANSPARENT)),
         (_, None) => None,
     };
     let tests = chips.tests.as_ref().map(|(text, failed)| {
-        let c = if *failed { theme::ERR } else { theme::OK };
+        let c = if *failed { *theme::ERR } else { *theme::OK };
         Item::Chip(text, c, theme::tint(c, theme::TINT_CHIP))
     });
     let duration = chips.duration.as_deref().map(Item::Text);
     let background = chips
         .background
-        .then_some(Item::Chip("bg", theme::DIM, theme::SURFACE_3));
+        .then_some(Item::Chip("bg", *theme::DIM, *theme::SURFACE_3));
     // Shown left to right as: bg, tests, result, duration.
     let mut slots: [Option<Item<'_>>; 4] = [background, tests, result, duration];
     let right = r.max.x - 8.0 - look.reserve;
@@ -386,7 +388,7 @@ fn paint_block_header(
                 pos2(x - w / 2.0, cy),
                 5.5,
                 theme::StateGlyph::Spinner { t: look.spin_t },
-                theme::ACCENT,
+                *theme::ACCENT,
             ),
             Item::Chip(text, fg, bg) => {
                 theme::chip(&p, left, text, *fg, *bg);
@@ -397,7 +399,7 @@ fn paint_block_header(
                     egui::Align2::LEFT_CENTER,
                     *text,
                     theme::num(11.0),
-                    theme::FAINT,
+                    *theme::FAINT,
                 );
             }
         }
@@ -411,7 +413,7 @@ fn paint_block_header(
             egui::Align2::LEFT_CENTER,
             "unknown command",
             theme::caption(),
-            theme::FAINT,
+            *theme::FAINT,
         );
         return;
     }
@@ -424,7 +426,7 @@ fn paint_block_header(
         }
     });
     let suffix_w = suffix.as_ref().map_or(0.0, |s| {
-        m.layout_no_wrap(s.clone(), theme::caption(), theme::FAINT)
+        m.layout_no_wrap(s.clone(), theme::caption(), *theme::FAINT)
             .size()
             .x
     });
@@ -441,7 +443,7 @@ fn paint_block_header(
         egui::Align2::LEFT_CENTER,
         text,
         theme::mono(),
-        theme::TEXT,
+        *theme::TEXT,
     );
     if let Some(s) = suffix {
         p.text(
@@ -449,7 +451,7 @@ fn paint_block_header(
             egui::Align2::LEFT_CENTER,
             s,
             theme::caption(),
-            theme::FAINT,
+            *theme::FAINT,
         );
     }
 }
@@ -474,7 +476,7 @@ fn copy_label(ui: &egui::Ui, key: egui::Id, fx: &mut FrameCtx) -> (String, bool)
 /// Size of a copy button showing `label`.
 fn copy_button_size(painter: &egui::Painter, label: &str) -> egui::Vec2 {
     let w = painter
-        .layout_no_wrap(label.to_owned(), theme::small(), theme::DIM)
+        .layout_no_wrap(label.to_owned(), theme::small(), *theme::DIM)
         .size()
         .x;
     vec2(w + 10.0, 20.0)
@@ -519,11 +521,11 @@ pub(crate) fn copy_button(
         label,
         theme::small(),
         if copied {
-            theme::OK
+            *theme::OK
         } else if resp.hovered() {
-            theme::TEXT
+            *theme::TEXT
         } else {
-            theme::DIM
+            *theme::DIM
         },
     );
     if resp.clicked() {
@@ -615,7 +617,7 @@ fn block_ui<'a>(
     let result = current_result(t, call, clock.now_ms);
     let failed = matches!(result, BlockResult::Failed(_));
     let streams = [
-        (without_exit_line(&t.stdout, t.exit_code), theme::DIM),
+        (without_exit_line(&t.stdout, t.exit_code), *theme::DIM),
         (
             without_exit_line(&t.stderr, t.exit_code),
             theme::ERR.gamma_multiply(0.85),
@@ -942,7 +944,7 @@ pub fn terminal_ui(
         .map(|s| s.shell_commands as usize)
         .sum();
     let meta = terminal_meta(n, seen);
-    crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+    crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, *theme::FAINT);
     let clock = TermClock {
         now_ms: if replaying {
             model.ts_span().map_or(fx.now_ms, |(_, last)| last)
@@ -973,7 +975,7 @@ pub fn terminal_ui(
             sw: theme::ROUNDING - 1,
             se: theme::ROUNDING - 1,
         },
-        theme::with_opacity(Color32::from_rgb(0x0f, 0x12, 0x16), fx.opacity),
+        theme::with_opacity(theme::WELL, fx.opacity),
     );
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(content.shrink2(vec2(theme::PAD, 6.0))));
@@ -1111,7 +1113,7 @@ pub fn files_ui(
     } else {
         format!("{} files +{added} \u{2212}{removed}", files.len())
     };
-    crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+    crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, *theme::FAINT);
 
     // Whether the earliest retained call that changed each file created it (keyed by
     // `file_key`).
@@ -1191,9 +1193,9 @@ pub fn files_ui(
                         .copied(),
                 );
                 let (fg, tip) = if badge == "A" {
-                    (theme::OK, "Added")
+                    (*theme::OK, "Added")
                 } else {
-                    (theme::FILE, "Modified")
+                    (*theme::FILE, "Modified")
                 };
                 let m = measuring(&p);
                 let badge_w = theme::chip(&m, Pos2::ZERO, badge, fg, fg).width();
@@ -1223,7 +1225,7 @@ pub fn files_ui(
                     egui::Align2::LEFT_CENTER,
                     name,
                     theme::body(),
-                    theme::TEXT,
+                    *theme::TEXT,
                 );
                 let dir = crate::code_panel::parent_dir(&f.path)
                     .get(common.len()..)
@@ -1235,7 +1237,7 @@ pub fn files_ui(
                         egui::Align2::LEFT_CENTER,
                         crate::code_panel::shorten_path(dir, 60),
                         theme::caption(),
-                        theme::FAINT,
+                        *theme::FAINT,
                     );
                 }
                 let resp = resp.on_hover_text(format!(
@@ -1289,9 +1291,9 @@ pub fn files_ui(
                 }
                 for d in f.last_diff.iter().take(2000) {
                     let (sign, color) = match d.kind {
-                        DiffKind::Added => ("+", theme::OK),
-                        DiffKind::Removed => ("−", theme::ERR),
-                        DiffKind::Context => (" ", theme::FAINT),
+                        DiffKind::Added => ("+", *theme::OK),
+                        DiffKind::Removed => ("−", *theme::ERR),
+                        DiffKind::Context => (" ", *theme::FAINT),
                     };
                     let line = format!("{sign}{:>5} {}", d.line_no, truncate_chars(&d.text, 400));
                     ui.label(mono(line, color));
@@ -1333,7 +1335,7 @@ pub fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> &'a str {
 /// Tool families of the timeline's density bars (see [`family`]).
 const FAMILIES: usize = 6;
 /// Colour of each [`family`].
-const FAMILY_COLORS: [Color32; FAMILIES] = [
+const FAMILY_COLORS: [theme::Token; FAMILIES] = [
     theme::FILE,
     theme::OK,
     theme::INFO,
@@ -2284,7 +2286,7 @@ fn track_ui(ui: &egui::Ui, v: &TrackView<'_>, cache: &TrackCache) -> Option<Trac
                 },
                 text,
                 theme::caption(),
-                theme::FAINT,
+                *theme::FAINT,
             );
         }
     }
@@ -2443,11 +2445,11 @@ impl Timeline {
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, live, "Live"));
             let resp = resp.on_hover_text("Follow live events");
             let (fg, bg, dot) = if live {
-                (theme::OK, theme::OK.gamma_multiply(0.14), theme::OK)
+                (*theme::OK, theme::OK.gamma_multiply(0.14), *theme::OK)
             } else if resp.hovered() {
-                (theme::TEXT, theme::SURFACE_3, theme::FAINT_DECOR)
+                (*theme::TEXT, *theme::SURFACE_3, *theme::FAINT_DECOR)
             } else {
-                (theme::DIM, theme::SURFACE_2, theme::FAINT_DECOR)
+                (*theme::DIM, *theme::SURFACE_2, *theme::FAINT_DECOR)
             };
             theme::pill(&painter, pos2(x, cy), text, fg, bg, Some(dot));
             // A soft ring pulses from the dot when an event arrives: three cycles, then the dot
@@ -2514,11 +2516,11 @@ impl Timeline {
             });
             let resp = resp.on_hover_text("Replay speed");
             let bg = if resp.hovered() {
-                theme::SURFACE_3
+                *theme::SURFACE_3
             } else {
-                theme::SURFACE_2
+                *theme::SURFACE_2
             };
-            theme::pill(&painter, pos2(x, cy), &text, theme::DIM, bg, None);
+            theme::pill(&painter, pos2(x, cy), &text, *theme::DIM, bg, None);
             if resp.clicked() {
                 self.speed = if self.speed == 1 { 4 } else { 1 };
             }
@@ -2561,7 +2563,7 @@ impl Timeline {
             } else {
                 String::new()
             };
-            let color = if live { theme::FAINT } else { theme::WARN };
+            let color = if live { *theme::FAINT } else { *theme::WARN };
             let galley = painter.layout_no_wrap(label, theme::num(11.0), color);
             // The slot fits the live label and the longest replay label alike.
             let replay =
@@ -2601,7 +2603,7 @@ impl Timeline {
                 egui::Align2::LEFT_CENTER,
                 "Waiting for events",
                 theme::caption(),
-                theme::FAINT,
+                *theme::FAINT,
             );
             return;
         }

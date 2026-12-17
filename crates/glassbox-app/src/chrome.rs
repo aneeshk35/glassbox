@@ -266,7 +266,7 @@ pub fn slot_frame(
             egui::Align2::LEFT_CENTER,
             active.title(),
             theme::label(),
-            theme::DIM,
+            *theme::DIM,
         );
         x = t.max.x;
     } else {
@@ -307,9 +307,9 @@ pub fn slot_frame(
             }
             let color = theme::panel_color(*p);
             let (icon_c, text_c) = if is_active {
-                (theme::DIM, theme::TEXT)
+                (*theme::DIM, *theme::TEXT)
             } else {
-                (theme::FAINT_DECOR, theme::FAINT)
+                (*theme::FAINT_DECOR, *theme::FAINT)
             };
             let ig = clip.text(
                 pos2(r.min.x + 8.0, r.center().y),
@@ -380,7 +380,7 @@ fn focus_inside(ctx: &egui::Context, rect: Rect) -> bool {
 fn title_icon_color(tabs: &Tabs, id: PanelId) -> (Color32, Option<u64>) {
     match tabs.changed_recently(id, AFTERGLOW_MS) {
         Some(left) => (theme::panel_color(id), Some(left)),
-        None => (theme::FAINT_DECOR, None),
+        None => (*theme::FAINT_DECOR, None),
     }
 }
 
@@ -510,7 +510,7 @@ mod tests {
         tabs.observe(&model, 10_000);
         assert_eq!(
             title_icon_color(&tabs, PanelId::Activity),
-            (theme::FAINT_DECOR, None)
+            (*theme::FAINT_DECOR, None)
         );
 
         model.push(prompt(10_000));
@@ -527,7 +527,7 @@ mod tests {
         tabs.observe(&model, 10_100 + AFTERGLOW_MS);
         assert_eq!(
             title_icon_color(&tabs, PanelId::Activity),
-            (theme::FAINT_DECOR, None)
+            (*theme::FAINT_DECOR, None)
         );
     }
 

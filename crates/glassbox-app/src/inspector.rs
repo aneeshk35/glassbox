@@ -54,8 +54,6 @@ const FOOTER_MIN_H: f32 = 200.0;
 const ROOMY_MIN_H: f32 = 220.0;
 /// Width of the left-edge shadow of a docked inspector.
 const SHADOW_W: f32 = 14.0;
-/// The terminal well's fill.
-const WELL: Color32 = Color32::from_rgb(0x0f, 0x12, 0x16);
 /// Room kept right of the well's text for its copy buttons.
 const WELL_BUTTON_ROOM: i8 = 34;
 
@@ -412,12 +410,12 @@ fn json_job(json: &str) -> LayoutJob {
     let font = theme::mono();
     for (n, line) in json.lines().enumerate() {
         if n > 0 {
-            job.append("\n", 0.0, TextFormat::simple(font.clone(), theme::DIM));
+            job.append("\n", 0.0, TextFormat::simple(font.clone(), *theme::DIM));
         }
         let mut at = 0;
         for span in highlight::highlight_line("json", line, &mut state) {
             if let Some(gap) = line.get(at..span.start).filter(|g| !g.is_empty()) {
-                job.append(gap, 0.0, TextFormat::simple(font.clone(), theme::DIM));
+                job.append(gap, 0.0, TextFormat::simple(font.clone(), *theme::DIM));
             }
             if let Some(text) = line.get(span.start..span.end) {
                 job.append(
@@ -429,7 +427,7 @@ fn json_job(json: &str) -> LayoutJob {
             at = span.end;
         }
         if let Some(rest) = line.get(at..).filter(|r| !r.is_empty()) {
-            job.append(rest, 0.0, TextFormat::simple(font.clone(), theme::DIM));
+            job.append(rest, 0.0, TextFormat::simple(font.clone(), *theme::DIM));
         }
     }
     job
@@ -524,7 +522,7 @@ fn status(call: &ToolCall, body: &DetailBody, now_ms: Option<u64>) -> (String, C
                 || "Succeeded".to_owned(),
                 |d| format!("Succeeded \u{b7} {}", pill_duration(d)),
             ),
-            theme::OK,
+            *theme::OK,
             false,
         ),
         Some(false) => {
@@ -540,7 +538,7 @@ fn status(call: &ToolCall, body: &DetailBody, now_ms: Option<u64>) -> (String, C
                     |d| format!("Failed \u{b7} {}", pill_duration(d)),
                 ),
             };
-            (text, theme::ERR, false)
+            (text, *theme::ERR, false)
         }
         None => match now_ms {
             Some(now) if call.is_running(now) => (
@@ -548,10 +546,10 @@ fn status(call: &ToolCall, body: &DetailBody, now_ms: Option<u64>) -> (String, C
                     "Running {}",
                     activity::clock_mmss(now.saturating_sub(call.started_ms))
                 ),
-                theme::ACCENT,
+                *theme::ACCENT,
                 true,
             ),
-            _ => ("No result".to_owned(), theme::FAINT, false),
+            _ => ("No result".to_owned(), *theme::FAINT, false),
         },
     }
 }
@@ -599,16 +597,16 @@ fn back_row(ui: &mut egui::Ui, rect: Rect) -> bool {
         format!("{}  Back", theme::icon::ARROW_LEFT),
         theme::small(),
         if resp.hovered() {
-            theme::TEXT
+            *theme::TEXT
         } else {
-            theme::DIM
+            *theme::DIM
         },
         rect.width() - 20.0,
     );
     p.galley(
         pos2(rect.min.x + 10.0, rect.center().y - g.size().y / 2.0),
         g,
-        theme::DIM,
+        *theme::DIM,
     );
     resp.clicked()
 }
@@ -617,7 +615,7 @@ fn back_row(ui: &mut egui::Ui, rect: Rect) -> bool {
 fn text_button(ui: &egui::Ui, right: egui::Pos2, id: egui::Id, label: &str, tip: &str) -> bool {
     let g = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), theme::small(), theme::DIM);
+        .layout_no_wrap(label.to_owned(), theme::small(), *theme::DIM);
     let size = vec2(g.size().x + 14.0, 22.0);
     let r = Rect::from_min_size(pos2(right.x - size.x, right.y - size.y / 2.0), size);
     let resp = ui.interact(r, id, Sense::click());
@@ -641,9 +639,9 @@ fn text_button(ui: &egui::Ui, right: egui::Pos2, id: egui::Id, label: &str, tip:
         egui::StrokeKind::Inside,
     );
     let c = if resp.hovered() {
-        theme::TEXT
+        *theme::TEXT
     } else {
-        theme::DIM
+        *theme::DIM
     };
     p.galley(r.center() - g.size() / 2.0, g, c);
     resp.clicked()
@@ -652,7 +650,7 @@ fn text_button(ui: &egui::Ui, right: egui::Pos2, id: egui::Id, label: &str, tip:
 /// An uppercase section caption.
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
-    let job = theme::caption_upper(text, theme::FAINT);
+    let job = theme::caption_upper(text, *theme::FAINT);
     ui.add(egui::Label::new(job).selectable(false).truncate());
     ui.add_space(2.0);
 }
@@ -660,7 +658,7 @@ fn section(ui: &mut egui::Ui, text: &str) {
 /// A monospace well around `text` (wrapped, selectable).
 fn text_well(ui: &mut egui::Ui, text: &str, color: Color32, opacity: f32) {
     egui::Frame::NONE
-        .fill(theme::with_opacity(WELL, opacity))
+        .fill(theme::with_opacity(theme::WELL, opacity))
         .corner_radius(CornerRadius::same(theme::CONTROL_ROUNDING))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -689,7 +687,7 @@ fn path_row(ui: &mut egui::Ui, id: egui::Id, path: &str, shown: &str) -> bool {
     };
     let bw = ui
         .painter()
-        .layout_no_wrap(label.clone(), theme::small(), theme::DIM)
+        .layout_no_wrap(label.clone(), theme::small(), *theme::DIM)
         .size()
         .x
         + 14.0;
@@ -706,9 +704,9 @@ fn path_row(ui: &mut egui::Ui, id: egui::Id, path: &str, shown: &str) -> bool {
         let shown = if shown.is_empty() { path } else { shown };
         let font = theme::mono();
         let text = activity::fit_path(&p, shown, &font, max_w);
-        let g = activity::one_line(&p, text, font, theme::TEXT, max_w);
+        let g = activity::one_line(&p, text, font, *theme::TEXT, max_w);
         let text_r = Rect::from_min_size(pos2(r.min.x, r.center().y - g.size().y / 2.0), g.size());
-        p.galley(text_r.min, g, theme::TEXT);
+        p.galley(text_r.min, g, *theme::TEXT);
         if ui.rect_contains_pointer(text_r) {
             resp.on_hover_text(path);
         }
@@ -742,10 +740,10 @@ fn diff_view(ui: &mut egui::Ui, rows: &[DiffRow]) {
                     &p,
                     format!("Edit {n} of {of}"),
                     theme::caption(),
-                    theme::FAINT,
+                    *theme::FAINT,
                     line.width(),
                 );
-                p.galley(pos2(line.min.x, cy - g.size().y / 2.0), g, theme::FAINT);
+                p.galley(pos2(line.min.x, cy - g.size().y / 2.0), g, *theme::FAINT);
                 continue;
             }
             DiffRow::More(n) => {
@@ -753,33 +751,33 @@ fn diff_view(ui: &mut egui::Ui, rows: &[DiffRow]) {
                     &p,
                     format!("{n} more lines not shown"),
                     theme::caption(),
-                    theme::FAINT,
+                    *theme::FAINT,
                     line.width(),
                 );
-                p.galley(pos2(line.min.x, cy - g.size().y / 2.0), g, theme::FAINT);
+                p.galley(pos2(line.min.x, cy - g.size().y / 2.0), g, *theme::FAINT);
                 continue;
             }
             DiffRow::Removed(t) => (
                 "\u{2212}",
                 t,
-                theme::TEXT,
+                *theme::TEXT,
                 Some(theme::tint(theme::ERR, theme::TINT_WASH)),
             ),
             DiffRow::Added(t) => (
                 "+",
                 t,
-                theme::TEXT,
+                *theme::TEXT,
                 Some(theme::tint(theme::OK, theme::TINT_WASH)),
             ),
-            DiffRow::Same(t) => (" ", t, theme::DIM, None),
+            DiffRow::Same(t) => (" ", t, *theme::DIM, None),
         };
         if let Some(bg) = bg {
             p.rect_filled(line, CornerRadius::ZERO, bg);
         }
         let sign_c = match row {
-            DiffRow::Removed(_) => theme::ERR,
-            DiffRow::Added(_) => theme::OK,
-            _ => theme::FAINT_DECOR,
+            DiffRow::Removed(_) => *theme::ERR,
+            DiffRow::Added(_) => *theme::OK,
+            _ => *theme::FAINT_DECOR,
         };
         p.text(
             pos2(line.min.x + 8.0, cy),
@@ -964,7 +962,7 @@ fn header_ui(
             egui::Align2::CENTER_CENTER,
             theme::icon::ARROW_LEFT,
             FontId::proportional(14.0),
-            theme::DIM,
+            *theme::DIM,
         );
         clicked = resp.clicked();
         x = r.max.x + 6.0;
@@ -998,10 +996,10 @@ fn header_ui(
             &p,
             look.name.clone(),
             theme::heading(),
-            theme::TEXT,
+            *theme::TEXT,
             name_right - x,
         );
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::TEXT);
     }
     if pill_fits {
         theme::pill(
@@ -1027,13 +1025,13 @@ fn header_ui(
                 &p,
                 cap,
                 theme::caption(),
-                theme::FAINT,
+                *theme::FAINT,
                 rect.width() - 2.0 * theme::PAD,
             );
             p.galley(
                 pos2(rect.min.x + theme::PAD, rect.min.y + 34.0 - 1.0),
                 g,
-                theme::FAINT,
+                *theme::FAINT,
             );
         }
     }
@@ -1115,7 +1113,7 @@ fn body_ui(
                     count,
                 } => {
                     section(ui, "Pattern");
-                    text_well(ui, pattern, theme::TEXT, fx.opacity);
+                    text_well(ui, pattern, *theme::TEXT, fx.opacity);
                     let mut meta = Vec::new();
                     if let Some(p) = path {
                         meta.push(format!("in {p}"));
@@ -1157,7 +1155,7 @@ fn body_ui(
                 let c = if call.ok == Some(false) {
                     theme::tint(theme::ERR, 0.9)
                 } else {
-                    theme::DIM
+                    *theme::DIM
                 };
                 text_well(ui, call.output_preview.trim_end(), c, fx.opacity);
             }
@@ -1188,7 +1186,7 @@ fn open_file(path: &str) -> [UiAction; 2] {
 /// The highlighted JSON in a well, wrapped to its width.
 fn json_well(ui: &mut egui::Ui, job: &LayoutJob, opacity: f32) {
     egui::Frame::NONE
-        .fill(theme::with_opacity(WELL, opacity))
+        .fill(theme::with_opacity(theme::WELL, opacity))
         .corner_radius(CornerRadius::same(theme::CONTROL_ROUNDING))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -1230,19 +1228,19 @@ fn mcp_args_ui(ui: &mut egui::Ui, server: &str, tool: &str, args: &[(String, Str
         }
         let p = ui.painter_at(r);
         let key_w = (r.width() * 0.35).clamp(40.0, 140.0);
-        let kg = activity::one_line(&p, k.clone(), theme::small(), theme::DIM, key_w - 8.0);
+        let kg = activity::one_line(&p, k.clone(), theme::small(), *theme::DIM, key_w - 8.0);
         p.galley(
             pos2(r.min.x, r.center().y - kg.size().y / 2.0),
             kg,
-            theme::DIM,
+            *theme::DIM,
         );
         let vw = r.width() - key_w;
         if vw > 12.0 {
-            let vg = activity::one_line(&p, v.clone(), theme::mono(), theme::TEXT, vw);
+            let vg = activity::one_line(&p, v.clone(), theme::mono(), *theme::TEXT, vw);
             p.galley(
                 pos2(r.min.x + key_w, r.center().y - vg.size().y / 2.0),
                 vg,
-                theme::TEXT,
+                *theme::TEXT,
             );
         }
     }
@@ -1271,7 +1269,7 @@ fn bash_well(
     let stderr = panels::without_exit_line(stderr, exit);
     let mut any = false;
     let out = egui::Frame::NONE
-        .fill(theme::with_opacity(WELL, fx.opacity))
+        .fill(theme::with_opacity(theme::WELL, fx.opacity))
         .corner_radius(CornerRadius::same(theme::CONTROL_ROUNDING))
         .inner_margin(margin)
         .show(ui, |ui| {
@@ -1290,7 +1288,10 @@ fn bash_well(
                 )
                 .rect;
             ui.add_space(4.0);
-            let streams = [(stdout, theme::DIM), (stderr, theme::tint(theme::ERR, 0.9))];
+            let streams = [
+                (stdout, *theme::DIM),
+                (stderr, theme::tint(theme::ERR, 0.9)),
+            ];
             for (text, color) in streams {
                 if text.trim().is_empty() {
                     continue;
@@ -1387,11 +1388,11 @@ fn exit_row(
     let p = ui.painter_at(r);
     let result = panels::command_result(exit, interrupted, call.ended_ms.is_some(), call.ok);
     let (text, c) = match result {
-        panels::BlockResult::Running => ("running".to_owned(), theme::ACCENT),
-        panels::BlockResult::Ok => ("exit 0".to_owned(), theme::OK),
-        panels::BlockResult::Failed(text) if interrupted => (text, theme::WARN),
-        panels::BlockResult::Failed(text) => (text, theme::ERR),
-        panels::BlockResult::Lost => ("no result".to_owned(), theme::FAINT),
+        panels::BlockResult::Running => ("running".to_owned(), *theme::ACCENT),
+        panels::BlockResult::Ok => ("exit 0".to_owned(), *theme::OK),
+        panels::BlockResult::Failed(text) if interrupted => (text, *theme::WARN),
+        panels::BlockResult::Failed(text) => (text, *theme::ERR),
+        panels::BlockResult::Lost => ("no result".to_owned(), *theme::FAINT),
     };
     let chip = theme::chip(
         &p,
@@ -1406,7 +1407,7 @@ fn exit_row(
             egui::Align2::LEFT_CENTER,
             pill_duration(d),
             theme::num(11.0),
-            theme::FAINT,
+            *theme::FAINT,
         );
     }
     r
@@ -1426,7 +1427,7 @@ fn footer_ui(ui: &egui::Ui, rect: Rect) {
     let mut x = rect.min.x + theme::PAD;
     let right = rect.max.x - theme::PAD;
     let measure = |text: &str, font: FontId| -> Arc<Galley> {
-        p.layout_no_wrap(text.to_owned(), font, theme::FAINT)
+        p.layout_no_wrap(text.to_owned(), font, *theme::FAINT)
     };
     for (key, what) in [
         ("j/k", "move"),
@@ -1445,7 +1446,7 @@ fn footer_ui(ui: &egui::Ui, rect: Rect) {
         p.galley(
             pos2(cap.max.x + 5.0, cy - label.size().y / 2.0),
             label,
-            theme::FAINT,
+            *theme::FAINT,
         );
         x = cap.max.x + 5.0 + lw + 12.0;
     }
@@ -1557,7 +1558,7 @@ mod tests {
         let call = m.tool("r").expect("call");
         assert_eq!(
             status(call, &body, Some(15_000)),
-            ("Running 00:14".to_owned(), theme::ACCENT, true)
+            ("Running 00:14".to_owned(), *theme::ACCENT, true)
         );
         let stale = 1_000 + activity::SPIN_LIMIT_MS;
         assert!(!status(call, &body, Some(stale)).2);
@@ -1573,7 +1574,7 @@ mod tests {
         assert!(call.ok.is_none() && call.ended_ms.is_some());
         assert_eq!(
             status(call, &body, Some(3_000)),
-            ("No result".to_owned(), theme::FAINT, false)
+            ("No result".to_owned(), *theme::FAINT, false)
         );
     }
 

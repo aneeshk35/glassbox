@@ -318,7 +318,7 @@ fn site_label(domain: &str) -> &str {
 
 /// The letter and colour of a site's badge (the same site always gets the same colour).
 fn badge_of(domain: &str) -> (char, Color32) {
-    const PALETTE: [Color32; 6] = [
+    const PALETTE: [theme::Token; 6] = [
         theme::INFO,
         theme::SCENE,
         theme::AGENT,
@@ -334,7 +334,7 @@ fn badge_of(domain: &str) -> (char, Color32) {
     let mut h = DefaultHasher::new();
     site.hash(&mut h);
     #[allow(clippy::cast_possible_truncation)]
-    let c = PALETTE[(h.finish() % PALETTE.len() as u64) as usize];
+    let c = *PALETTE[(h.finish() % PALETTE.len() as u64) as usize];
     (letter, c)
 }
 
@@ -355,9 +355,9 @@ fn paint_badge(p: &egui::Painter, c: egui::Pos2, size: f32, domain: &str) {
 /// What a kind of step looks like: icon, colour and word.
 fn kind_look(kind: StepKind) -> (&'static str, Color32, &'static str) {
     match kind {
-        StepKind::Search => (theme::icon::MAGNIFYING_GLASS, theme::INFO, "Search"),
-        StepKind::Read => (theme::icon::BOOK_OPEN, theme::SCENE, "Read"),
-        StepKind::Visit => (theme::icon::BROWSER, theme::FILE, "Visit"),
+        StepKind::Search => (theme::icon::MAGNIFYING_GLASS, *theme::INFO, "Search"),
+        StepKind::Read => (theme::icon::BOOK_OPEN, *theme::SCENE, "Read"),
+        StepKind::Visit => (theme::icon::BROWSER, *theme::FILE, "Visit"),
     }
 }
 
@@ -704,7 +704,7 @@ impl ResearchView {
         let text_w: Vec<f32> = words
             .iter()
             .map(|w| {
-                p.layout_no_wrap((*w).to_owned(), theme::small(), theme::TEXT)
+                p.layout_no_wrap((*w).to_owned(), theme::small(), *theme::TEXT)
                     .size()
                     .x
                     + 16.0
@@ -749,11 +749,11 @@ impl ResearchView {
                 );
             }
             let color = if on {
-                theme::TEXT
+                *theme::TEXT
             } else if resp.hovered() {
-                theme::DIM
+                *theme::DIM
             } else {
-                theme::FAINT
+                *theme::FAINT
             };
             if labels {
                 p.text(
@@ -855,7 +855,7 @@ impl ResearchView {
                     caption_row(
                         ui,
                         &format!("{} earlier steps not shown", trail.dropped),
-                        theme::FAINT,
+                        *theme::FAINT,
                     );
                 }
                 let mut prev: Option<Option<&str>> = None;
@@ -977,8 +977,8 @@ impl ResearchView {
             painter,
             &md::parse(text),
             w,
-            theme::DIM,
-            theme::SURFACE_3,
+            *theme::DIM,
+            *theme::SURFACE_3,
         ));
         self.md.push_back((key, Arc::clone(&blocks)));
         while self.md.len() > MD_CACHE_LEN {
@@ -1059,14 +1059,14 @@ impl ResearchView {
             job.append(
                 "Asked  ",
                 0.0,
-                TextFormat::simple(theme::caption(), theme::FAINT),
+                TextFormat::simple(theme::caption(), *theme::FAINT),
             );
             job.append(
                 prompt,
                 0.0,
                 TextFormat {
                     font_id: theme::small(),
-                    color: theme::DIM,
+                    color: *theme::DIM,
                     italics: true,
                     ..TextFormat::default()
                 },
@@ -1085,7 +1085,7 @@ impl ResearchView {
             .filter(|_| step.status == StepStatus::Failed)
             .map(|e| {
                 let mut job =
-                    LayoutJob::simple(e.trim().to_owned(), theme::small(), theme::ERR, iw);
+                    LayoutJob::simple(e.trim().to_owned(), theme::small(), *theme::ERR, iw);
                 job.wrap.max_rows = 3;
                 job.wrap.overflow_character = Some('\u{2026}');
                 let g = painter.layout_job(job);
@@ -1192,7 +1192,7 @@ impl ResearchView {
         }
         if rail {
             let c = if step.status == StepStatus::Failed {
-                theme::ERR
+                *theme::ERR
             } else {
                 theme::AGENT.gamma_multiply(0.55)
             };
@@ -1235,7 +1235,7 @@ impl ResearchView {
         let mut sr = right;
         match step.status {
             StepStatus::Running if running => {
-                activity::paint_spinner(&p, pos2(sr - 6.0, cy), 5.0, env.time_s, theme::ACCENT);
+                activity::paint_spinner(&p, pos2(sr - 6.0, cy), 5.0, env.time_s, *theme::ACCENT);
                 env.spinning |= env.live;
                 env.ticking |= env.live;
                 sr -= 18.0;
@@ -1244,7 +1244,7 @@ impl ResearchView {
                     egui::Align2::RIGHT_CENTER,
                     activity::clock_mmss(env.clock_ms.saturating_sub(step.started_ms)),
                     theme::num(11.0),
-                    theme::DIM,
+                    *theme::DIM,
                 );
                 sr = g.min.x - 8.0;
             }
@@ -1254,16 +1254,16 @@ impl ResearchView {
                     egui::Align2::CENTER_CENTER,
                     "\u{2026}",
                     theme::small(),
-                    theme::FAINT,
+                    *theme::FAINT,
                 );
                 sr -= 18.0;
             }
             StepStatus::Done | StepStatus::Failed => {
                 let failed = step.status == StepStatus::Failed;
                 if failed {
-                    activity::paint_cross(&p, pos2(sr - 6.0, cy), theme::ERR);
+                    activity::paint_cross(&p, pos2(sr - 6.0, cy), *theme::ERR);
                 } else {
-                    activity::paint_check(&p, pos2(sr - 6.0, cy), theme::FAINT_DECOR);
+                    activity::paint_check(&p, pos2(sr - 6.0, cy), *theme::FAINT_DECOR);
                 }
                 sr -= 18.0;
                 if let Some(d) = step.duration_ms.filter(|d| *d >= 5) {
@@ -1272,7 +1272,7 @@ impl ResearchView {
                         egui::Align2::RIGHT_CENTER,
                         activity::format_duration(d),
                         theme::num(11.0),
-                        theme::FAINT,
+                        *theme::FAINT,
                     );
                     sr = g.min.x - 8.0;
                 }
@@ -1288,8 +1288,8 @@ impl ResearchView {
                     } else {
                         step.target.replace('\n', " ")
                     };
-                    let g = one_line(&p, q, theme::label(), theme::TEXT, room);
-                    p.galley(pos2(tx, cy - g.size().y / 2.0), g, theme::TEXT);
+                    let g = one_line(&p, q, theme::label(), *theme::TEXT, room);
+                    p.galley(pos2(tx, cy - g.size().y / 2.0), g, *theme::TEXT);
                 }
                 StepKind::Read | StepKind::Visit => {
                     let r = url_title(&p, ui, pos2(tx, cy), room, &step.target, env, (k, 0));
@@ -1298,10 +1298,10 @@ impl ResearchView {
                             &p,
                             format!("{word} the page"),
                             theme::label(),
-                            theme::DIM,
+                            *theme::DIM,
                             room,
                         );
-                        p.galley(pos2(tx, cy - g.size().y / 2.0), g, theme::DIM);
+                        p.galley(pos2(tx, cy - g.size().y / 2.0), g, *theme::DIM);
                     }
                 }
             }
@@ -1337,10 +1337,10 @@ impl ResearchView {
             }
         }
         if let Some((py, g)) = prompt_g {
-            p.galley(pos2(x, rect.min.y + py), g, theme::DIM);
+            p.galley(pos2(x, rect.min.y + py), g, *theme::DIM);
         }
         if let Some((ey, g)) = error_g {
-            p.galley(pos2(x, rect.min.y + ey), g, theme::ERR);
+            p.galley(pos2(x, rect.min.y + ey), g, *theme::ERR);
         }
         if let Some((ty, blocks, th, toggle)) = text_part {
             let area = Rect::from_min_size(pos2(x, rect.min.y + ty), vec2(iw, th));
@@ -1382,11 +1382,11 @@ impl ResearchView {
             }
         }
         if let Some(my) = meta_y {
-            let g = one_line(&p, meta, theme::num(11.0), theme::FAINT, iw);
+            let g = one_line(&p, meta, theme::num(11.0), *theme::FAINT, iw);
             p.galley(
                 pos2(x, rect.min.y + my + (META_H - g.size().y) / 2.0),
                 g,
-                theme::FAINT,
+                *theme::FAINT,
             );
         }
     }
@@ -1438,7 +1438,7 @@ impl ResearchView {
                                 theme::icon::CARET_RIGHT
                             },
                             FontId::proportional(12.0),
-                            theme::FAINT,
+                            *theme::FAINT,
                         );
                         paint_badge(&p, pos2(row.min.x + 27.0, cy), 18.0, &s.domain);
                         let mut parts = Vec::new();
@@ -1449,20 +1449,20 @@ impl ResearchView {
                             parts.push(count(s.results, "result", "results"));
                         }
                         let stats = parts.join(" \u{b7} ");
-                        let sg = p.layout_no_wrap(stats, theme::caption(), theme::FAINT);
+                        let sg = p.layout_no_wrap(stats, theme::caption(), *theme::FAINT);
                         let sx = row.max.x - 8.0 - sg.size().x;
                         let dx = row.min.x + 42.0;
                         let fits = sx - dx > 60.0;
                         if fits {
-                            p.galley(pos2(sx, cy - sg.size().y / 2.0), sg, theme::FAINT);
+                            p.galley(pos2(sx, cy - sg.size().y / 2.0), sg, *theme::FAINT);
                         }
                         let room = if fits {
                             sx - dx - 8.0
                         } else {
                             row.max.x - dx - 8.0
                         };
-                        let g = one_line(&p, s.domain.clone(), theme::label(), theme::TEXT, room);
-                        p.galley(pos2(dx, cy - g.size().y / 2.0), g, theme::TEXT);
+                        let g = one_line(&p, s.domain.clone(), theme::label(), *theme::TEXT, room);
+                        p.galley(pos2(dx, cy - g.size().y / 2.0), g, *theme::TEXT);
                     }
                     if open {
                         for u in &s.urls {
@@ -1504,7 +1504,7 @@ impl ResearchView {
                             let cy = r.center().y;
                             let x = r.min.x + 50.0;
                             if u.read {
-                                activity::paint_check(&p, pos2(x - 4.0, cy), theme::OK);
+                                activity::paint_check(&p, pos2(x - 4.0, cy), *theme::OK);
                             } else {
                                 p.circle_filled(pos2(x - 4.0, cy), 2.0, theme::FAINT_DECOR);
                             }
@@ -1512,10 +1512,10 @@ impl ResearchView {
                                 &p,
                                 label,
                                 theme::small(),
-                                if u.read { theme::TEXT } else { theme::DIM },
+                                if u.read { *theme::TEXT } else { *theme::DIM },
                                 r.max.x - x - 16.0,
                             );
-                            p.galley(pos2(x + 8.0, cy - g.size().y / 2.0), g, theme::TEXT);
+                            p.galley(pos2(x + 8.0, cy - g.size().y / 2.0), g, *theme::TEXT);
                         }
                         ui.add_space(4.0);
                     }
@@ -1523,7 +1523,7 @@ impl ResearchView {
                 let more = (trail.rollup.sources as usize).saturating_sub(trail.sources.len());
                 if more > 0 {
                     ui.add_space(4.0);
-                    caption_row(ui, &format!("{more} more sources not shown"), theme::FAINT);
+                    caption_row(ui, &format!("{more} more sources not shown"), *theme::FAINT);
                 }
                 ui.add_space(6.0);
             });
@@ -1643,9 +1643,9 @@ fn agent_row(ui: &mut egui::Ui, step: &Step) {
     let p = ui.painter_at(r);
     let cy = r.center().y + 1.0;
     let (glyph, color) = if step.agent.is_some() {
-        (theme::icon::ROBOT, theme::AGENT)
+        (theme::icon::ROBOT, *theme::AGENT)
     } else {
-        (theme::icon::SPARKLE, theme::INFO)
+        (theme::icon::SPARKLE, *theme::INFO)
     };
     let label_g = p.layout_no_wrap(kind, theme::caption(), color);
     let chip = Rect::from_min_size(
@@ -1672,8 +1672,12 @@ fn agent_row(ui: &mut egui::Ui, step: &Step) {
     if !desc.is_empty() {
         let room = r.max.x - chip.max.x - 12.0;
         if room > 24.0 {
-            let g = one_line(&p, desc, theme::small(), theme::DIM, room);
-            p.galley(pos2(chip.max.x + 8.0, cy - g.size().y / 2.0), g, theme::DIM);
+            let g = one_line(&p, desc, theme::small(), *theme::DIM, room);
+            p.galley(
+                pos2(chip.max.x + 8.0, cy - g.size().y / 2.0),
+                g,
+                *theme::DIM,
+            );
         }
     }
 }
@@ -1694,11 +1698,11 @@ fn url_title(
         if url.trim().is_empty() {
             return None;
         }
-        let g = one_line(p, url.trim().to_owned(), theme::label(), theme::TEXT, room);
-        p.galley(left_center - vec2(0.0, g.size().y / 2.0), g, theme::TEXT);
+        let g = one_line(p, url.trim().to_owned(), theme::label(), *theme::TEXT, room);
+        p.galley(left_center - vec2(0.0, g.size().y / 2.0), g, *theme::TEXT);
         return Some(());
     }
-    let dg = one_line(p, domain, theme::label(), theme::TEXT, room);
+    let dg = one_line(p, domain, theme::label(), *theme::TEXT, room);
     let dw = dg.size().x;
     let x = left_center.x;
     let cy = left_center.y;
@@ -1706,17 +1710,17 @@ fn url_title(
     let path_room = room - dw - 6.0;
     let pg = (!path.is_empty() && path_room > 60.0).then(|| {
         let fitted = activity::fit_summary(p, "WebFetch", path, &theme::small(), path_room);
-        one_line(p, fitted, theme::small(), theme::FAINT, path_room)
+        one_line(p, fitted, theme::small(), *theme::FAINT, path_room)
     });
     let total = dw + pg.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
     let hit = Rect::from_min_size(pos2(x, cy - 10.0), vec2(total, 20.0));
     let resp = ui.interact(hit, env.scope.with(("research_url", id)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
     let hovered = resp.hovered();
-    let text_c = if hovered { theme::INFO } else { theme::TEXT };
+    let text_c = if hovered { *theme::INFO } else { *theme::TEXT };
     p.galley(pos2(x, cy - dg.size().y / 2.0), dg, text_c);
     if let Some(g) = pg {
-        p.galley(pos2(x + dw + 6.0, cy - g.size().y / 2.0), g, theme::FAINT);
+        p.galley(pos2(x + dw + 6.0, cy - g.size().y / 2.0), g, *theme::FAINT);
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1757,24 +1761,28 @@ fn link_row(
     paint_badge(p, pos2(row.min.x + 12.0, cy), 16.0, &domain);
     let mut right = row.max.x - 6.0;
     if opened {
-        activity::paint_check(p, pos2(right - 6.0, cy), theme::OK);
+        activity::paint_check(p, pos2(right - 6.0, cy), *theme::OK);
         right -= 18.0;
     }
     let x = row.min.x + 26.0;
     let room = (right - x).max(0.0);
-    let dg = p.layout_no_wrap(domain, theme::caption(), theme::FAINT);
+    let dg = p.layout_no_wrap(domain, theme::caption(), *theme::FAINT);
     let show_domain = dg.size().x + 8.0 < room * 0.45;
     let title_room = if show_domain {
         room - dg.size().x - 10.0
     } else {
         room
     };
-    let color = if opened { theme::TEXT } else { theme::DIM };
+    let color = if opened { *theme::TEXT } else { *theme::DIM };
     let g = one_line(p, title, theme::small(), color, title_room);
     let tw = g.size().x;
     p.galley(pos2(x, cy - g.size().y / 2.0), g, color);
     if show_domain {
-        p.galley(pos2(x + tw + 8.0, cy - dg.size().y / 2.0), dg, theme::FAINT);
+        p.galley(
+            pos2(x + tw + 8.0, cy - dg.size().y / 2.0),
+            dg,
+            *theme::FAINT,
+        );
     }
     let tip = if opened {
         format!("{}\nOpened later in the research", link.url)
@@ -1795,14 +1803,14 @@ fn toggle_link(
     scope: egui::Id,
     id: (u64, &str),
 ) -> bool {
-    let g = p.layout_no_wrap(label.to_owned(), theme::caption(), theme::INFO);
+    let g = p.layout_no_wrap(label.to_owned(), theme::caption(), *theme::INFO);
     let r = Rect::from_min_size(at, vec2(g.size().x + 8.0, TOGGLE_H));
     let resp = ui.interact(r, scope.with(("research_toggle", id)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let c = if resp.hovered() {
-        theme::TEXT
+        *theme::TEXT
     } else {
-        theme::INFO
+        *theme::INFO
     };
     p.galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, c);
     resp.clicked()
@@ -1846,25 +1854,25 @@ fn live_strip(
     let pages = r.reads + r.visits;
     let mut chips: Vec<(String, Color32)> = Vec::new();
     if let Some(name) = chat {
-        chips.push((name.to_owned(), theme::DIM));
+        chips.push((name.to_owned(), *theme::DIM));
     }
     if r.searches > 0 {
-        chips.push((count(r.searches, "search", "searches"), theme::INFO));
+        chips.push((count(r.searches, "search", "searches"), *theme::INFO));
     }
     if pages > 0 {
-        chips.push((count(pages, "page", "pages"), theme::SCENE));
+        chips.push((count(pages, "page", "pages"), *theme::SCENE));
     }
     if r.sources > 0 {
-        chips.push((count(r.sources, "source", "sources"), theme::DIM));
+        chips.push((count(r.sources, "source", "sources"), *theme::DIM));
     }
     if r.failed > 0 {
-        chips.push((format!("{} failed", r.failed), theme::ERR));
+        chips.push((format!("{} failed", r.failed), *theme::ERR));
     }
     let chip_w = |t: &str| {
         p.layout_no_wrap(
             t.to_owned(),
             FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into())),
-            theme::TEXT,
+            *theme::TEXT,
         )
         .size()
         .x + 12.0
@@ -1873,7 +1881,7 @@ fn live_strip(
     let chips_w = widths.iter().sum::<f32>() + 6.0 * widths.len().saturating_sub(1) as f32;
     let lead = 22.0;
     let line_w = p
-        .layout_no_wrap(line.clone(), theme::label(), theme::TEXT)
+        .layout_no_wrap(line.clone(), theme::label(), *theme::TEXT)
         .size()
         .x;
     let beside = lead + line_w.min(260.0) + 16.0 + chips_w <= inner.width();
@@ -1912,19 +1920,19 @@ fn live_strip(
         } else {
             fx.time_s
         };
-        activity::paint_spinner(&p, pos2(x + 6.0, cy), 5.5, t, theme::ACCENT);
+        activity::paint_spinner(&p, pos2(x + 6.0, cy), 5.5, t, *theme::ACCENT);
         if !fx.reduce_motion && live {
             fx.clock.want_in(Duration::ZERO, Class::Indicator);
         }
     } else if failed {
-        activity::paint_cross(&p, pos2(x + 6.0, cy), theme::ERR);
+        activity::paint_cross(&p, pos2(x + 6.0, cy), *theme::ERR);
     } else if ended.is_some() {
         theme::state_glyph(
             &p,
             pos2(x + 6.0, cy),
             6.0,
             theme::StateGlyph::Check,
-            theme::FAINT_DECOR,
+            *theme::FAINT_DECOR,
         );
     }
     let chips_x = if beside {
@@ -1938,9 +1946,9 @@ fn live_strip(
         inner.max.x - (x + lead)
     };
     let (font, color) = if current.is_some() {
-        (theme::label(), theme::TEXT)
+        (theme::label(), *theme::TEXT)
     } else {
-        (theme::body(), theme::DIM)
+        (theme::body(), *theme::DIM)
     };
     let g = one_line(&p, line, font, color, line_room.max(8.0));
     p.galley(pos2(x + lead, cy - g.size().y / 2.0), g, color);
@@ -1963,7 +1971,7 @@ fn live_strip(
 /// The floating "↓ 3 new · Resume" pill at the bottom of `area`. True when clicked.
 fn resume_pill(ui: &egui::Ui, area: Rect, id: egui::Id, text: &str) -> bool {
     let p = ui.painter_at(area);
-    let g = p.layout_no_wrap(text.to_owned(), theme::small(), theme::TEXT);
+    let g = p.layout_no_wrap(text.to_owned(), theme::small(), *theme::TEXT);
     let w = (g.size().x + 24.0).min(area.width() - 8.0);
     if w < 40.0 || area.height() < PILL_H + 16.0 {
         return false;
@@ -1992,10 +2000,10 @@ fn resume_pill(ui: &egui::Ui, area: Rect, id: egui::Id, text: &str) -> bool {
         &p,
         text.to_owned(),
         theme::small(),
-        theme::TEXT,
+        *theme::TEXT,
         r.width() - 16.0,
     );
-    p.galley(r.center() - g.size() / 2.0, g, theme::TEXT);
+    p.galley(r.center() - g.size() / 2.0, g, *theme::TEXT);
     resp.clicked()
 }
 

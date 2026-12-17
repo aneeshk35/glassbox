@@ -461,12 +461,12 @@ fn host(url: &str) -> &str {
 /// The colour of a state (always paired with [`state_glyph`]'s shape).
 pub fn state_color(kind: RunKind) -> Color32 {
     match kind {
-        RunKind::Working => theme::STATE_WORKING,
-        RunKind::NeedsYou => theme::STATE_NEEDS,
-        RunKind::Done => theme::STATE_DONE,
-        RunKind::Error => theme::STATE_ERROR,
-        RunKind::Quiet => theme::STATE_QUIET,
-        RunKind::Idle => theme::STATE_IDLE,
+        RunKind::Working => *theme::STATE_WORKING,
+        RunKind::NeedsYou => *theme::STATE_NEEDS,
+        RunKind::Done => *theme::STATE_DONE,
+        RunKind::Error => *theme::STATE_ERROR,
+        RunKind::Quiet => *theme::STATE_QUIET,
+        RunKind::Idle => *theme::STATE_IDLE,
     }
 }
 
@@ -573,16 +573,16 @@ impl PillParts {
     fn measure(painter: &egui::Painter, g: &Glance) -> PillParts {
         let text_w = |s: &str| {
             painter
-                .layout_no_wrap(s.to_owned(), theme::label(), theme::TEXT)
+                .layout_no_wrap(s.to_owned(), theme::label(), *theme::TEXT)
                 .size()
                 .x
         };
-        let num = |s: &str| painter.layout_no_wrap(s.to_owned(), theme::num(12.0), theme::DIM);
+        let num = |s: &str| painter.layout_no_wrap(s.to_owned(), theme::num(12.0), *theme::DIM);
         let (word, digits) = match g.timer.as_deref() {
             // "waiting 0:37": the word in caption type, the digits mono.
             Some(t) => match t.rsplit_once(' ') {
                 Some((w, d)) => (
-                    Some(painter.layout_no_wrap(w.to_owned(), theme::caption(), theme::FAINT)),
+                    Some(painter.layout_no_wrap(w.to_owned(), theme::caption(), *theme::FAINT)),
                     Some(num(d)),
                 ),
                 None => (None, Some(num(t))),
@@ -754,7 +754,7 @@ pub fn paint_pill(
         painter.galley(
             pos2(right, cy - gal.size().y / 2.0),
             Arc::clone(gal),
-            theme::DIM,
+            *theme::DIM,
         );
         right -= gap;
     };
@@ -884,7 +884,7 @@ fn pill_tooltip(ui: &mut egui::Ui, g: &Glance) {
                 .color(if kind.urgency() >= RunKind::Error.urgency() {
                     state_color(*kind)
                 } else {
-                    theme::DIM
+                    *theme::DIM
                 }),
             );
         }

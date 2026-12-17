@@ -320,7 +320,7 @@ impl RevCache {
             revision: file.revision,
             markers: gutter_markers(file),
             words: intra_line_changes(file),
-            glow: if write { theme::ACCENT } else { theme::OK },
+            glow: if write { *theme::ACCENT } else { *theme::OK },
             ghost_lines: ghost_slots(file, n_lines)
                 .into_iter()
                 .map(|(line, _)| line)
@@ -375,10 +375,10 @@ impl Glow {
         if !added || self.steady {
             [(self.color, self.alpha), (self.color, 0.0)]
         } else if self.color == theme::OK {
-            [(theme::OK, self.alpha.max(ADDED_ALPHA)), (theme::OK, 0.0)]
+            [(*theme::OK, self.alpha.max(ADDED_ALPHA)), (*theme::OK, 0.0)]
         } else {
             let under = ADDED_ALPHA * (1.0 - self.strength());
-            [(theme::OK, under), (self.color, self.alpha)]
+            [(*theme::OK, under), (self.color, self.alpha)]
         }
     }
 
@@ -664,7 +664,7 @@ impl CodeView {
         if let Some(f) = self.shown_file(model) {
             let dir = parent_dir(&f.path);
             if !dir.is_empty() {
-                crate::chrome::bar_meta(ui, bar, right, &shorten_path(dir, 48), theme::FAINT);
+                crate::chrome::bar_meta(ui, bar, right, &shorten_path(dir, 48), *theme::FAINT);
             }
         }
 
@@ -684,7 +684,7 @@ impl CodeView {
                 let g = clip.layout_no_wrap(
                     name.to_owned(),
                     theme::small(),
-                    if selected { theme::TEXT } else { theme::DIM },
+                    if selected { *theme::TEXT } else { *theme::DIM },
                 );
                 let w = g.size().x + 30.0;
                 let r = Rect::from_min_size(pos2(x, tabs_rect.center().y - 11.0), vec2(w, 22.0));
@@ -708,7 +708,7 @@ impl CodeView {
                 clip.galley(
                     pos2(r.min.x + 19.0, r.center().y - g.size().y / 2.0),
                     g,
-                    theme::TEXT,
+                    *theme::TEXT,
                 );
                 if resp.clicked() {
                     clicked_tab = Some(f.path.clone());
@@ -1018,7 +1018,7 @@ impl CodeView {
         let glow = if m.replaying {
             None
         } else if m.reduce {
-            file.changed_lines.map(|_| (theme::OK, STATIC_GLOW_ALPHA))
+            file.changed_lines.map(|_| (*theme::OK, STATIC_GLOW_ALPHA))
         } else {
             self.live
                 .as_ref()
@@ -1099,8 +1099,9 @@ impl CodeView {
                 &painter,
                 pos2(body.max.x - 10.0 - w, body.min.y + 16.0),
                 &text,
-                theme::WARN,
-                Color32::from_rgba_unmultiplied(0x3a, 0x2e, 0x12, 235),
+                *theme::WARN,
+                // Mostly opaque over the code: a warm wash of the card.
+                theme::with_opacity(theme::lerp_color(theme::PANEL, theme::WARN, 0.12), 0.92),
                 None,
             );
         }
@@ -1186,8 +1187,8 @@ impl RowPainter<'_> {
         let glow = self.glow.filter(|_| changed && revealed);
         let fills = match glow {
             Some(g) => g.fills(added),
-            None if added => [(theme::OK, ADDED_ALPHA), (theme::OK, 0.0)],
-            None => [(theme::OK, 0.0); 2],
+            None if added => [(*theme::OK, ADDED_ALPHA), (*theme::OK, 0.0)],
+            None => [(*theme::OK, 0.0); 2],
         };
         for (c, a) in fills.into_iter().filter(|(_, a)| *a > 0.0) {
             p.rect_filled(row, CornerRadius::ZERO, theme::tint(c, a * self.fill_boost));
@@ -1199,7 +1200,7 @@ impl RowPainter<'_> {
                 n.to_string(),
                 self.font.clone(),
                 if marker.is_some() || glow.is_some() {
-                    theme::DIM
+                    *theme::DIM
                 } else {
                     theme::FAINT_DECOR.gamma_multiply(0.8)
                 },
@@ -1273,7 +1274,7 @@ impl RowPainter<'_> {
             &resp,
             text_pos,
             galley,
-            theme::TEXT,
+            *theme::TEXT,
             Stroke::NONE,
         );
         if let Some(x) = cursor_x {
@@ -1292,9 +1293,9 @@ impl RowPainter<'_> {
         let cut = floor_char_boundary(text, text.len().min(MAX_RENDER_LINE_BYTES));
         // On see-through panels the faint text and its strike would vanish into the desktop.
         let (color, strike) = if self.translucent {
-            (theme::DIM, theme::tint(theme::ERR, 0.6))
+            (*theme::DIM, theme::tint(*theme::ERR, 0.6))
         } else {
-            (theme::FAINT, theme::FAINT)
+            (*theme::FAINT, *theme::FAINT)
         };
         let plain = TextFormat {
             font_id: self.font.clone(),
@@ -1334,7 +1335,7 @@ impl RowPainter<'_> {
             egui::Align2::RIGHT_CENTER,
             "\u{2212}",
             self.font.clone(),
-            theme::ERR,
+            *theme::ERR,
         );
         let text_pos = pos2(
             row.min.x + self.gutter_w,
@@ -1379,7 +1380,7 @@ fn line_job(
         if highlighted {
             theme::token_color(kind)
         } else {
-            theme::TEXT
+            *theme::TEXT
         }
     };
     // The fading tail: its first byte and its characters' distance behind the head.
@@ -1408,7 +1409,7 @@ fn line_job(
         }
     }
     if cut < shown.len() {
-        job.append(" …", 0.0, fmt(theme::DIM));
+        job.append(" …", 0.0, fmt(*theme::DIM));
     }
     job
 }
@@ -1454,7 +1455,7 @@ pub fn toolbar_toggle(
     };
     let g = ui
         .painter()
-        .layout_no_wrap(text, theme::small(), theme::TEXT);
+        .layout_no_wrap(text, theme::small(), *theme::TEXT);
     let w = g.size().x + 14.0;
     let r = Rect::from_min_size(pos2(right_x - w, bar.center().y - 10.0), vec2(w, 20.0));
     let resp = ui.interact(
@@ -1467,11 +1468,11 @@ pub fn toolbar_toggle(
     let p = ui.painter_at(bar);
     let radius = CornerRadius::same(10);
     let (bg, fg) = if on {
-        (theme::ACCENT.gamma_multiply(0.18), theme::ACCENT)
+        (theme::ACCENT.gamma_multiply(0.18), *theme::ACCENT)
     } else if resp.hovered() {
-        (theme::SURFACE_3, theme::TEXT)
+        (*theme::SURFACE_3, *theme::TEXT)
     } else {
-        (theme::SURFACE_2, theme::DIM)
+        (*theme::SURFACE_2, *theme::DIM)
     };
     p.rect_filled(r, radius, bg);
     p.galley(pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, fg);
@@ -1675,22 +1676,22 @@ mod tests {
 
         // A write's accent glow crossfades into the added-line green: never both at full.
         let glow = |alpha| Glow {
-            color: theme::ACCENT,
+            color: *theme::ACCENT,
             alpha,
             steady: false,
         };
         let [(c0, a0), (c1, a1)] = glow(GLOW_ALPHA).fills(true);
-        assert_eq!((c0, c1), (theme::OK, theme::ACCENT));
+        assert_eq!((c0, c1), (*theme::OK, *theme::ACCENT));
         assert!(a0.abs() < 1e-6 && (a1 - GLOW_ALPHA).abs() < 1e-6);
         let [(_, a0), (_, a1)] = glow(0.0).fills(true);
         assert!((a0 - ADDED_ALPHA).abs() < 1e-6 && a1.abs() < 1e-6);
         assert_eq!(glow(0.0).bar(true), Some(Color32::TRANSPARENT));
         // An edit's green glow settles onto the static tint; its bar is the marker's.
         let edit = Glow {
-            color: theme::OK,
+            color: *theme::OK,
             ..glow(0.05)
         };
-        assert_eq!(edit.fills(true)[0], (theme::OK, ADDED_ALPHA));
+        assert_eq!(edit.fills(true)[0], (*theme::OK, ADDED_ALPHA));
         assert_eq!(edit.bar(true), None);
     }
 

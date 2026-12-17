@@ -8,6 +8,7 @@
 //! Type: the system UI font (Segoe UI Variable, SF, Inter/Cantarell/Noto) in three weights and
 //! the system monospace font, read once at startup; egui's bundled fonts are the fallback.
 
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, LazyLock};
 
 use egui::epaint::text::VariationCoords;
@@ -32,59 +33,380 @@ macro_rules! design_api {
 // ---------------------------------------------------------------------------------------------
 // Colour tokens
 
+/// Every colour (and elevation shadow) the UI paints with, for one theme.
+///
+/// [`DARK`] and [`LIGHT`] are the built-in palettes; [`set_appearance`] builds variants of them
+/// with the user's accent, background tint and state colours. The UI reads the current one
+/// through the tokens below ([`TEXT`], [`ACCENT`], ...).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// Light text on dark surfaces (egui's `dark_mode`).
+    pub dark: bool,
+    /// Window background (behind the cards).
+    pub bg: Color32,
+    /// Card surface.
+    pub panel: Color32,
+    /// Raised surface (header/status bars, inputs, inactive controls).
+    pub surface_2: Color32,
+    /// Hovered surface, chips and keycaps.
+    pub surface_3: Color32,
+    /// Sunken surface: terminal and console wells, settings groups.
+    pub well: Color32,
+    /// egui's `extreme_bg_color` (text edits, scroll tracks).
+    pub extreme_bg: Color32,
+    /// Hairline border, for dividers and focus only (cards have no outline).
+    pub border: Color32,
+    /// Focus/hover ring.
+    pub border_strong: Color32,
+    /// 1px inner top edge of a card (premultiplied).
+    pub highlight_top: Color32,
+    /// Primary text.
+    pub text: Color32,
+    /// Text on a hovered or pressed control (the strongest text colour).
+    pub text_strong: Color32,
+    /// Secondary text.
+    pub dim: Color32,
+    /// Tertiary text (captions, meta, inactive tabs). Still AA on every surface.
+    pub faint: Color32,
+    /// Decoration only (strokes, grids, idle dots, inactive glyphs). Never text.
+    pub faint_decor: Color32,
+    /// Accent (warm orange), reserved for live/now/primary.
+    pub accent: Color32,
+    /// Success (green).
+    pub ok: Color32,
+    /// Error (pink-red, distinct from amber under deuteranopia).
+    pub err: Color32,
+    /// Warning (yellow-amber).
+    pub warn: Color32,
+    /// Informational (blue).
+    pub info: Color32,
+    /// Subagents (violet).
+    pub agent: Color32,
+    /// 3D scene (teal).
+    pub scene: Color32,
+    /// File edits (a muted sand).
+    pub file: Color32,
+    /// Run state: working.
+    pub state_working: Color32,
+    /// Run state: needs the user.
+    pub state_needs: Color32,
+    /// Run state: the turn finished.
+    pub state_done: Color32,
+    /// Run state: the turn failed.
+    pub state_error: Color32,
+    /// Run state: working but quiet for a suspiciously long time.
+    pub state_quiet: Color32,
+    /// Run state: nothing is happening.
+    pub state_idle: Color32,
+    /// Clear colour of the 3D viewport.
+    pub scene_bg: Color32,
+    /// Syntax colours, one per [`TokenKind`].
+    pub syntax: Syntax,
+    /// Sticky headers and the state pill on hover.
+    pub elev_raised: Shadow,
+    /// Menus and popovers.
+    pub elev_popover: Shadow,
+    /// Toasts, modals and the expanded HUD card.
+    pub elev_overlay: Shadow,
+}
+
+/// Syntax-highlighting colours, one per [`TokenKind`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Syntax {
+    /// Plain code.
+    pub plain: Color32,
+    /// Keywords.
+    pub keyword: Color32,
+    /// Type names.
+    pub ty: Color32,
+    /// String literals.
+    pub string: Color32,
+    /// Number literals.
+    pub number: Color32,
+    /// Comments.
+    pub comment: Color32,
+    /// Punctuation.
+    pub punct: Color32,
+    /// Function names.
+    pub function: Color32,
+    /// Markup tags.
+    pub tag: Color32,
+    /// Markup attributes.
+    pub attribute: Color32,
+    /// Macros.
+    pub macro_: Color32,
+}
+
+impl Palette {
+    /// Sets the run-state colours from the base colours they mean.
+    const fn with_states(mut self) -> Palette {
+        self.state_working = self.accent;
+        self.state_needs = self.warn;
+        self.state_done = self.ok;
+        self.state_error = self.err;
+        self.state_quiet = self.warn;
+        self.state_idle = self.faint_decor;
+        self
+    }
+
+    /// Colour of a syntax token.
+    pub fn token(&self, kind: TokenKind) -> Color32 {
+        let s = &self.syntax;
+        match kind {
+            TokenKind::Plain => s.plain,
+            TokenKind::Keyword => s.keyword,
+            TokenKind::Type => s.ty,
+            TokenKind::String => s.string,
+            TokenKind::Number => s.number,
+            TokenKind::Comment => s.comment,
+            TokenKind::Punct => s.punct,
+            TokenKind::Function => s.function,
+            TokenKind::Tag => s.tag,
+            TokenKind::Attribute => s.attribute,
+            TokenKind::Macro => s.macro_,
+        }
+    }
+}
+
+/// Shorthand for the palettes below.
+const fn rgb(hex: u32) -> Color32 {
+    let [_, r, g, b] = hex.to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+/// A drop shadow of `alpha` black.
+const fn shadow(offset: i8, blur: u8, alpha: u8) -> Shadow {
+    Shadow {
+        offset: [0, offset],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha),
+    }
+}
+
+/// The dark palette: a cool near-black base with three surface elevations, one warm accent that
+/// means "live/now", a distinct hue per panel and state colours paired with a shape.
+pub static DARK: Palette = Palette {
+    dark: true,
+    bg: rgb(0x0e1014),
+    panel: rgb(0x181b22),
+    surface_2: rgb(0x1e222a),
+    surface_3: rgb(0x272c36),
+    well: rgb(0x0f1216),
+    extreme_bg: rgb(0x0b0d11),
+    border: rgb(0x262c35),
+    border_strong: rgb(0x38404c),
+    // About 4% white.
+    highlight_top: Color32::from_rgba_premultiplied(10, 10, 10, 10),
+    text: rgb(0xe7eaf0),
+    text_strong: Color32::WHITE,
+    dim: rgb(0x98a1ae),
+    faint: rgb(0x868e9b),
+    faint_decor: rgb(0x676f7c),
+    accent: rgb(0xff8f40),
+    ok: rgb(0x3fcf8e),
+    err: rgb(0xff6b8b),
+    warn: rgb(0xe8c547),
+    info: rgb(0x5caaff),
+    agent: rgb(0xa78bfa),
+    scene: rgb(0x2dd4bf),
+    file: rgb(0xd4a373),
+    state_working: Color32::PLACEHOLDER,
+    state_needs: Color32::PLACEHOLDER,
+    state_done: Color32::PLACEHOLDER,
+    state_error: Color32::PLACEHOLDER,
+    state_quiet: Color32::PLACEHOLDER,
+    state_idle: Color32::PLACEHOLDER,
+    scene_bg: rgb(0x1d1f23),
+    syntax: Syntax {
+        plain: rgb(0xd5dae3),
+        keyword: rgb(0xff9e64),
+        ty: rgb(0x7dcfff),
+        string: rgb(0x9ece6a),
+        number: rgb(0xe0af68),
+        comment: rgb(0x5f6878),
+        punct: rgb(0x9aa5b4),
+        function: rgb(0x7aa2f7),
+        tag: rgb(0xf7768e),
+        attribute: rgb(0xe5c07b),
+        macro_: rgb(0xbb9af7),
+    },
+    elev_raised: shadow(2, 8, 90),
+    elev_popover: shadow(6, 18, 115),
+    elev_overlay: shadow(8, 28, 140),
+}
+.with_states();
+
+/// The light palette: cool light greys with white cards, the same hues as [`DARK`] deepened
+/// until every text colour reaches AA on every surface, and softer shadows.
+pub static LIGHT: Palette = Palette {
+    dark: false,
+    bg: rgb(0xeceff3),
+    panel: rgb(0xffffff),
+    surface_2: rgb(0xf4f6f9),
+    surface_3: rgb(0xe5e9ef),
+    well: rgb(0xf3f5f8),
+    extreme_bg: rgb(0xfafbfc),
+    border: rgb(0xdce0e7),
+    border_strong: rgb(0xc2c8d2),
+    // About 60% white: a faint sheen on tinted cards, invisible on white ones.
+    highlight_top: Color32::from_rgba_premultiplied(153, 153, 153, 153),
+    text: rgb(0x1a1e26),
+    text_strong: rgb(0x0b0d11),
+    dim: rgb(0x4a525f),
+    faint: rgb(0x5c6471),
+    faint_decor: rgb(0xa2a9b4),
+    accent: rgb(0xb44d00),
+    ok: rgb(0x137a4b),
+    err: rgb(0xc4234f),
+    warn: rgb(0x856400),
+    info: rgb(0x1f66c2),
+    agent: rgb(0x6a46d0),
+    scene: rgb(0x0b7468),
+    file: rgb(0x8a5a26),
+    state_working: Color32::PLACEHOLDER,
+    state_needs: Color32::PLACEHOLDER,
+    state_done: Color32::PLACEHOLDER,
+    state_error: Color32::PLACEHOLDER,
+    state_quiet: Color32::PLACEHOLDER,
+    state_idle: Color32::PLACEHOLDER,
+    scene_bg: rgb(0xe8ebf0),
+    syntax: Syntax {
+        plain: rgb(0x2a303a),
+        keyword: rgb(0xb3401a),
+        ty: rgb(0x0a6a8f),
+        string: rgb(0x3a7417),
+        number: rgb(0x8f5c00),
+        comment: rgb(0x68707d),
+        punct: rgb(0x525a67),
+        function: rgb(0x2c5cc0),
+        tag: rgb(0xbb2450),
+        attribute: rgb(0x7f5a00),
+        macro_: rgb(0x7440c2),
+    },
+    elev_raised: shadow(2, 8, 30),
+    elev_popover: shadow(6, 18, 45),
+    elev_overlay: shadow(8, 28, 60),
+}
+.with_states();
+
+/// A name for one value of the current [`Palette`]: a colour, or (for the `ELEV_*` tokens) a
+/// shadow.
+///
+/// A token reads the palette each time it is used, so the theme changes at runtime while call
+/// sites keep their names. It derefs to its value: `Color32` methods work on it directly
+/// (`theme::ACCENT.gamma_multiply(0.5)`), APIs that take `impl Into<Color32>` accept it as is,
+/// and `*theme::TEXT` is the `Color32` where one is needed by value. A token kept in a struct
+/// (rather than the colour it reads) follows later theme changes.
+pub struct Token<T: 'static = Color32>(fn(&Palette) -> &T);
+
+impl<T> Clone for Token<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Token<T> {}
+
+impl<T> std::ops::Deref for Token<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        (self.0)(palette())
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Token<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Token({:?})", **self)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Token<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<Color32> for Token {
+    fn eq(&self, other: &Color32) -> bool {
+        **self == *other
+    }
+}
+
+impl PartialEq<Token> for Color32 {
+    fn eq(&self, other: &Token) -> bool {
+        *self == **other
+    }
+}
+
+impl From<Token> for Color32 {
+    fn from(t: Token) -> Color32 {
+        *t
+    }
+}
+
+impl From<Token<Shadow>> for Shadow {
+    fn from(t: Token<Shadow>) -> Shadow {
+        *t
+    }
+}
+
 /// Window background (behind the cards).
-pub const BG: Color32 = Color32::from_rgb(0x0e, 0x10, 0x14);
+pub const BG: Token = Token(|p| &p.bg);
 /// Card surface.
-pub const PANEL: Color32 = Color32::from_rgb(0x18, 0x1b, 0x22);
+pub const PANEL: Token = Token(|p| &p.panel);
 /// Raised surface (header/status bars, inputs, inactive controls).
-pub const SURFACE_2: Color32 = Color32::from_rgb(0x1e, 0x22, 0x2a);
+pub const SURFACE_2: Token = Token(|p| &p.surface_2);
 /// Hovered surface, chips and keycaps.
-pub const SURFACE_3: Color32 = Color32::from_rgb(0x27, 0x2c, 0x36);
+pub const SURFACE_3: Token = Token(|p| &p.surface_3);
+/// Sunken surface: terminal and console wells, settings groups.
+pub const WELL: Token = Token(|p| &p.well);
 /// Hairline border, for dividers and focus only (cards have no outline).
-pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2c, 0x35);
+pub const BORDER: Token = Token(|p| &p.border);
 /// Focus/hover ring.
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x38, 0x40, 0x4c);
-/// 1px inner top edge of a card (about 4% white, premultiplied).
-pub const HIGHLIGHT_TOP: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
+pub const BORDER_STRONG: Token = Token(|p| &p.border_strong);
+/// 1px inner top edge of a card (premultiplied).
+pub const HIGHLIGHT_TOP: Token = Token(|p| &p.highlight_top);
 /// Primary text.
-pub const TEXT: Color32 = Color32::from_rgb(0xe7, 0xea, 0xf0);
+pub const TEXT: Token = Token(|p| &p.text);
 /// Secondary text.
-pub const DIM: Color32 = Color32::from_rgb(0x98, 0xa1, 0xae);
+pub const DIM: Token = Token(|p| &p.dim);
 /// Tertiary text (captions, meta, inactive tabs). Still AA on every surface.
-pub const FAINT: Color32 = Color32::from_rgb(0x86, 0x8e, 0x9b);
+pub const FAINT: Token = Token(|p| &p.faint);
 /// Decoration only (strokes, grids, idle dots, inactive glyphs). Never use it for text.
-pub const FAINT_DECOR: Color32 = Color32::from_rgb(0x67, 0x6f, 0x7c);
+pub const FAINT_DECOR: Token = Token(|p| &p.faint_decor);
 /// Accent (warm orange), reserved for live/now/primary.
-pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0x8f, 0x40);
+pub const ACCENT: Token = Token(|p| &p.accent);
 /// Success (green).
-pub const OK: Color32 = Color32::from_rgb(0x3f, 0xcf, 0x8e);
+pub const OK: Token = Token(|p| &p.ok);
 /// Error (pink-red, distinct from amber under deuteranopia).
-pub const ERR: Color32 = Color32::from_rgb(0xff, 0x6b, 0x8b);
+pub const ERR: Token = Token(|p| &p.err);
 /// Warning (yellow-amber).
-pub const WARN: Color32 = Color32::from_rgb(0xe8, 0xc5, 0x47);
+pub const WARN: Token = Token(|p| &p.warn);
 /// Informational (blue).
-pub const INFO: Color32 = Color32::from_rgb(0x5c, 0xaa, 0xff);
+pub const INFO: Token = Token(|p| &p.info);
 /// Subagents (violet).
-pub const AGENT: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+pub const AGENT: Token = Token(|p| &p.agent);
 /// 3D scene (teal).
-pub const SCENE: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
+pub const SCENE: Token = Token(|p| &p.scene);
 
 design_api! {
     /// File edits (Edit/Write/MultiEdit tool looks, file dots): a muted sand.
-    pub const FILE: Color32 = Color32::from_rgb(0xd4, 0xa3, 0x73);
+    pub const FILE: Token = Token(|p| &p.file);
 
     /// Run state: Claude is working.
-    pub const STATE_WORKING: Color32 = ACCENT;
+    pub const STATE_WORKING: Token = Token(|p| &p.state_working);
     /// Run state: Claude needs the user.
-    pub const STATE_NEEDS: Color32 = WARN;
+    pub const STATE_NEEDS: Token = Token(|p| &p.state_needs);
     /// Run state: the turn finished.
-    pub const STATE_DONE: Color32 = OK;
+    pub const STATE_DONE: Token = Token(|p| &p.state_done);
     /// Run state: the turn failed.
-    pub const STATE_ERROR: Color32 = ERR;
+    pub const STATE_ERROR: Token = Token(|p| &p.state_error);
     /// Run state: working but quiet for a suspiciously long time.
-    pub const STATE_QUIET: Color32 = WARN;
+    pub const STATE_QUIET: Token = Token(|p| &p.state_quiet);
     /// Run state: nothing is happening.
-    pub const STATE_IDLE: Color32 = FAINT_DECOR;
+    pub const STATE_IDLE: Token = Token(|p| &p.state_idle);
 
     /// Tint alpha for a failed row's background.
     pub const TINT_ROW_ERR: f32 = 0.06;
@@ -94,7 +416,7 @@ design_api! {
     pub const TINT_WASH: f32 = 0.10;
 
     /// `c` at alpha `a` (0..=1), for washes and chip backgrounds (see the `TINT_*` alphas).
-    pub fn tint(c: Color32, a: f32) -> Color32 {
+    pub fn tint(c: impl Into<Color32>, a: f32) -> Color32 {
         with_opacity(c, a)
     }
 }
@@ -104,27 +426,326 @@ design_api! {
 
 design_api! {
     /// Sticky headers and the state pill on hover.
-    pub const ELEV_RAISED: Shadow = Shadow {
-        offset: [0, 2],
-        blur: 8,
-        spread: 0,
-        color: Color32::from_black_alpha(90),
-    };
+    pub const ELEV_RAISED: Token<Shadow> = Token(|p| &p.elev_raised);
 }
 /// Menus and popovers (wired to `visuals.popup_shadow`).
-pub const ELEV_POPOVER: Shadow = Shadow {
-    offset: [0, 6],
-    blur: 18,
-    spread: 0,
-    color: Color32::from_black_alpha(115),
-};
+#[allow(
+    dead_code,
+    reason = "design-system API; the style reads the palette's own field"
+)]
+pub const ELEV_POPOVER: Token<Shadow> = Token(|p| &p.elev_popover);
 /// Toasts, modals and the expanded HUD card (wired to `visuals.window_shadow`).
-pub const ELEV_OVERLAY: Shadow = Shadow {
-    offset: [0, 8],
-    blur: 28,
-    spread: 0,
-    color: Color32::from_black_alpha(140),
-};
+pub const ELEV_OVERLAY: Token<Shadow> = Token(|p| &p.elev_overlay);
+
+// ---------------------------------------------------------------------------------------------
+// Runtime theme: mode, overrides and the current palette
+
+/// Which palette the app uses.
+#[allow(
+    dead_code,
+    reason = "theme API that the config wiring (v0.3 Phase 4) calls"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Follow the OS light/dark setting (dark when the OS does not say).
+    #[default]
+    System,
+    /// Always dark.
+    Dark,
+    /// Always light.
+    Light,
+}
+
+impl Mode {
+    /// egui's preference for this mode.
+    fn preference(self) -> egui::ThemePreference {
+        match self {
+            Mode::System => egui::ThemePreference::System,
+            Mode::Dark => egui::ThemePreference::Dark,
+            Mode::Light => egui::ThemePreference::Light,
+        }
+    }
+}
+
+/// The user's colour choices, applied on top of both built-in palettes. Each is optional; text
+/// colours derived from them are adjusted until they reach AA on every surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Overrides {
+    /// Accent (live/now/primary, and the working state unless that is set too).
+    pub accent: Option<Color32>,
+    /// Background tint. A dark tint becomes the dark palette's background (the other surfaces
+    /// keep their steps from it), a light tint the light palette's; in the other palette, and
+    /// for a mid-tone tint, only its hue tints the surfaces.
+    pub background_tint: Option<Color32>,
+    /// Run state: working.
+    pub working: Option<Color32>,
+    /// Run state: needs the user.
+    pub needs_you: Option<Color32>,
+    /// Run state: failed.
+    pub failed: Option<Color32>,
+    /// Run state: done.
+    pub done: Option<Color32>,
+}
+
+impl Overrides {
+    /// Whether nothing is overridden.
+    fn is_empty(&self) -> bool {
+        *self == Overrides::default()
+    }
+}
+
+/// The appearance this thread paints with, and the palettes built from it.
+struct Appearance {
+    mode: Mode,
+    overrides: Overrides,
+    /// [`DARK`] and [`LIGHT`] with the overrides applied (the statics when there are none).
+    dark: &'static Palette,
+    light: &'static Palette,
+    /// The theme last resolved from egui (for [`Mode::System`]).
+    theme: egui::Theme,
+    /// Bumped whenever the palettes change, so each context restyles once.
+    generation: u64,
+}
+
+thread_local! {
+    /// The palette the tokens read. Thread-local so it is lock-free and each test thread can pin
+    /// its own; the UI is painted on one thread (eframe's), which [`sync`] keeps current.
+    static CURRENT: Cell<&'static Palette> = const { Cell::new(&DARK) };
+    /// The appearance [`set_appearance`] chose for this thread.
+    static APPEARANCE: RefCell<Appearance> = const {
+        RefCell::new(Appearance {
+            mode: Mode::System,
+            overrides: Overrides {
+                accent: None,
+                background_tint: None,
+                working: None,
+                needs_you: None,
+                failed: None,
+                done: None,
+            },
+            dark: &DARK,
+            light: &LIGHT,
+            theme: egui::Theme::Dark,
+            generation: 0,
+        })
+    };
+}
+
+/// The palette the UI is painted with right now.
+pub fn palette() -> &'static Palette {
+    CURRENT.with(Cell::get)
+}
+
+/// Paints this thread with `p` until the next [`sync`] or [`set_appearance`] (tests pin a
+/// palette with it).
+pub fn set_palette(p: &'static Palette) {
+    CURRENT.with(|c| c.set(p));
+}
+
+/// Sets the theme mode and the user's colour overrides (from config). The current palette
+/// switches at once; egui's visuals follow at the next [`sync`], so the caller asks for a frame.
+/// Call it on the UI thread. Palettes are rebuilt (and leaked, a few hundred bytes) only when
+/// the overrides change.
+#[allow(
+    dead_code,
+    reason = "theme API that the config wiring (v0.3 Phase 4) calls"
+)]
+pub fn set_appearance(mode: Mode, overrides: &Overrides) {
+    let current = APPEARANCE.with_borrow_mut(|a| {
+        if a.mode == mode && a.overrides == *overrides {
+            return None;
+        }
+        if a.overrides != *overrides {
+            (a.dark, a.light) = if overrides.is_empty() {
+                (&DARK, &LIGHT)
+            } else {
+                (
+                    leak(DARK.with_overrides(overrides)),
+                    leak(LIGHT.with_overrides(overrides)),
+                )
+            };
+            a.overrides = *overrides;
+        }
+        a.mode = mode;
+        a.generation += 1;
+        Some(a.palette_for(match mode {
+            Mode::System => a.theme,
+            Mode::Dark => egui::Theme::Dark,
+            Mode::Light => egui::Theme::Light,
+        }))
+    });
+    if let Some(p) = current {
+        set_palette(p);
+    }
+}
+
+/// A palette that lives for the rest of the process (built from overrides, which change rarely).
+fn leak(p: Palette) -> &'static Palette {
+    Box::leak(Box::new(p))
+}
+
+impl Appearance {
+    /// The palette for `theme`.
+    fn palette_for(&self, theme: egui::Theme) -> &'static Palette {
+        match theme {
+            egui::Theme::Dark => self.dark,
+            egui::Theme::Light => self.light,
+        }
+    }
+}
+
+/// Where a context keeps the appearance generation its styles were built for.
+const STYLED_ID: &str = "glassbox-theme-generation";
+
+/// Keeps `ctx` and the palette in step with the appearance and the OS theme. Call it once at
+/// the start of every frame: it only compares unless something changed (egui reports an OS
+/// light/dark change with a repaint, so this needs no polling).
+pub fn sync(ctx: &egui::Context) {
+    let (pref, generation) = APPEARANCE.with_borrow(|a| (a.mode.preference(), a.generation));
+    if ctx.options(|o| o.theme_preference) != pref {
+        ctx.set_theme(pref);
+    }
+    let styled = egui::Id::unique(STYLED_ID);
+    if ctx.data_mut(|d| d.get_temp::<u64>(styled)) != Some(generation) {
+        let (dark, light) = APPEARANCE.with_borrow(|a| (a.dark, a.light));
+        ctx.style_mut_of(egui::Theme::Dark, |s| style(s, dark));
+        ctx.style_mut_of(egui::Theme::Light, |s| style(s, light));
+        ctx.data_mut(|d| d.insert_temp(styled, generation));
+    }
+    let theme = ctx.theme();
+    let p = APPEARANCE.with_borrow_mut(|a| {
+        a.theme = theme;
+        a.palette_for(theme)
+    });
+    if !std::ptr::eq(palette(), p) {
+        set_palette(p);
+    }
+}
+
+/// The relative luminance at or below which a tint counts as dark, and at or above which it
+/// counts as light (between them only its hue is used).
+const TINT_DARK_MAX: f32 = 0.03;
+const TINT_LIGHT_MIN: f32 = 0.6;
+/// Text needs this much contrast on every surface (WCAG AA, with room for 8-bit rounding).
+const AA: f32 = 4.6;
+
+impl Palette {
+    /// The surfaces text is drawn on.
+    fn text_surfaces(&self) -> [Color32; 4] {
+        [self.bg, self.panel, self.surface_2, self.well]
+    }
+
+    /// This palette with `o` applied. Every text colour (including the overrides) still reaches
+    /// AA on every surface: one that would not is moved toward the text colour until it does.
+    pub fn with_overrides(&self, o: &Overrides) -> Palette {
+        let mut p = *self;
+        if let Some(tint) = o.background_tint {
+            p.tint_surfaces(tint);
+        }
+        if let Some(accent) = o.accent {
+            p.accent = accent.to_opaque();
+        }
+        p = p.with_states();
+        for (slot, c) in [
+            (&mut p.state_working, o.working),
+            (&mut p.state_needs, o.needs_you),
+            (&mut p.state_error, o.failed),
+            (&mut p.state_done, o.done),
+        ] {
+            if let Some(c) = c {
+                *slot = c.to_opaque();
+            }
+        }
+        let surfaces = p.text_surfaces();
+        let toward = p.text;
+        for c in [
+            &mut p.dim,
+            &mut p.faint,
+            &mut p.accent,
+            &mut p.ok,
+            &mut p.err,
+            &mut p.warn,
+            &mut p.info,
+            &mut p.agent,
+            &mut p.scene,
+            &mut p.file,
+            &mut p.state_working,
+            &mut p.state_needs,
+            &mut p.state_done,
+            &mut p.state_error,
+            &mut p.state_quiet,
+        ] {
+            *c = readable(*c, toward, &surfaces);
+        }
+        p.state_quiet = p.state_needs;
+        p
+    }
+
+    /// Moves the neutral surfaces to `tint` (see [`Overrides::background_tint`]).
+    fn tint_surfaces(&mut self, tint: Color32) {
+        let tint = tint.to_opaque();
+        let lum = relative_luminance(tint);
+        let as_bg = if self.dark {
+            lum <= TINT_DARK_MAX
+        } else {
+            lum >= TINT_LIGHT_MIN
+        };
+        let hue = |c: Color32| {
+            let mean = (i16::from(c.r()) + i16::from(c.g()) + i16::from(c.b())) / 3;
+            [c.r(), c.g(), c.b()].map(|v| i16::from(v) - mean)
+        };
+        let shift: [i16; 3] = if as_bg {
+            [
+                i16::from(tint.r()) - i16::from(self.bg.r()),
+                i16::from(tint.g()) - i16::from(self.bg.g()),
+                i16::from(tint.b()) - i16::from(self.bg.b()),
+            ]
+        } else {
+            // Only the hue: the tint's offset from grey replaces the palette's own, gently.
+            let (t, b) = (hue(tint), hue(self.bg));
+            [0, 1, 2].map(|i| ((t[i] - b[i]) / 2).clamp(-12, 12))
+        };
+        let apply = |c: Color32| {
+            let ch = |v: u8, d: i16| {
+                // In range by the clamp.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let out = (i16::from(v) + d).clamp(0, 255) as u8;
+                out
+            };
+            Color32::from_rgb(
+                ch(c.r(), shift[0]),
+                ch(c.g(), shift[1]),
+                ch(c.b(), shift[2]),
+            )
+        };
+        for c in [
+            &mut self.bg,
+            &mut self.panel,
+            &mut self.surface_2,
+            &mut self.surface_3,
+            &mut self.well,
+            &mut self.extreme_bg,
+            &mut self.border,
+            &mut self.border_strong,
+            &mut self.scene_bg,
+        ] {
+            *c = apply(*c);
+        }
+    }
+}
+
+/// `c`, moved toward `toward` (the palette's text colour) just far enough to reach [`AA`]
+/// contrast on every surface in `surfaces`.
+fn readable(c: Color32, toward: Color32, surfaces: &[Color32]) -> Color32 {
+    let ok = |c: Color32| surfaces.iter().all(|s| contrast_ratio(c, *s) >= AA);
+    if ok(c) {
+        return c;
+    }
+    (1..=20)
+        .map(|i| lerp_color(c, toward, 0.05 * i as f32))
+        .find(|c| ok(*c))
+        .unwrap_or(toward)
+}
 
 // ---------------------------------------------------------------------------------------------
 // Type scale, spacing and sizes
@@ -464,93 +1085,99 @@ pub fn font_definitions() -> egui::FontDefinitions {
     defs
 }
 
-/// Applies the GlassBox look to the egui context (dark theme only).
+/// Applies the GlassBox look to the egui context: the fonts, both themes' styles, the theme
+/// preference of this thread's [`Mode`] and the matching palette (see [`sync`]).
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
-        use egui::TextStyle;
-        style.text_styles = [
-            (TextStyle::Small, caption()),
-            (TextStyle::Body, body()),
-            (TextStyle::Button, body()),
-            (TextStyle::Heading, heading()),
-            (TextStyle::Monospace, mono()),
-        ]
-        .into();
+    ctx.data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(STYLED_ID)));
+    sync(ctx);
+}
 
-        let v = &mut style.visuals;
-        v.dark_mode = true;
-        v.override_text_color = Some(TEXT);
-        v.panel_fill = BG;
-        v.window_fill = PANEL;
-        v.window_stroke = Stroke::new(1.0, BORDER_STRONG);
-        v.window_corner_radius = CornerRadius::same(ROUNDING);
-        v.window_shadow = ELEV_OVERLAY;
-        v.popup_shadow = ELEV_POPOVER;
-        v.menu_corner_radius = CornerRadius::same(8);
-        v.extreme_bg_color = Color32::from_rgb(0x0b, 0x0d, 0x11);
-        v.faint_bg_color = SURFACE_2;
-        v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
-        v.hyperlink_color = ACCENT;
-        v.warn_fg_color = WARN;
-        v.error_fg_color = ERR;
-        v.slider_trailing_fill = true;
-        v.handle_shape = egui::style::HandleShape::Circle;
+/// Styles `style` (one of egui's two themes) with palette `p`.
+fn style(style: &mut egui::Style, p: &Palette) {
+    use egui::TextStyle;
+    style.text_styles = [
+        (TextStyle::Small, caption()),
+        (TextStyle::Body, body()),
+        (TextStyle::Button, body()),
+        (TextStyle::Heading, heading()),
+        (TextStyle::Monospace, mono()),
+    ]
+    .into();
 
-        let w = &mut v.widgets;
-        w.noninteractive.bg_fill = PANEL;
-        w.noninteractive.weak_bg_fill = PANEL;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-        w.inactive.bg_fill = SURFACE_2;
-        w.inactive.weak_bg_fill = SURFACE_2;
-        w.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-        w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-        w.hovered.bg_fill = SURFACE_3;
-        w.hovered.weak_bg_fill = SURFACE_3;
-        w.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-        w.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        w.active.bg_fill = ACCENT.gamma_multiply(0.55);
-        w.active.weak_bg_fill = ACCENT.gamma_multiply(0.55);
-        w.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        w.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        w.open = w.hovered;
-        for wv in [
-            &mut w.noninteractive,
-            &mut w.inactive,
-            &mut w.hovered,
-            &mut w.active,
-            &mut w.open,
-        ] {
-            wv.corner_radius = CornerRadius::same(CONTROL_ROUNDING);
-            wv.expansion = 0.0;
-        }
+    let v = &mut style.visuals;
+    v.dark_mode = p.dark;
+    v.override_text_color = Some(p.text);
+    v.panel_fill = p.bg;
+    v.window_fill = p.panel;
+    v.window_stroke = Stroke::new(1.0, p.border_strong);
+    v.window_corner_radius = CornerRadius::same(ROUNDING);
+    v.window_shadow = p.elev_overlay;
+    v.popup_shadow = p.elev_popover;
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.extreme_bg_color = p.extreme_bg;
+    v.faint_bg_color = p.surface_2;
+    v.selection.bg_fill = p.accent.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.hyperlink_color = p.accent;
+    v.warn_fg_color = p.warn;
+    v.error_fg_color = p.err;
+    v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
 
-        style.spacing.item_spacing = Vec2::new(8.0, 4.0);
-        style.spacing.button_padding = Vec2::new(8.0, 3.0);
-        style.spacing.interact_size.y = 22.0;
-        style.spacing.menu_margin = egui::Margin::same(6);
-        style.spacing.window_margin = egui::Margin::same(14);
-        style.spacing.scroll = egui::style::ScrollStyle {
-            bar_width: 6.0,
-            floating: true,
-            floating_allocated_width: 0.0,
-            ..egui::style::ScrollStyle::thin()
-        };
-        style.interaction.tooltip_delay = 0.35;
-    });
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.panel;
+    w.noninteractive.weak_bg_fill = p.panel;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.inactive.bg_fill = p.surface_2;
+    w.inactive.weak_bg_fill = p.surface_2;
+    w.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    w.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    w.hovered.bg_fill = p.surface_3;
+    w.hovered.weak_bg_fill = p.surface_3;
+    w.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    w.hovered.fg_stroke = Stroke::new(1.0, p.text_strong);
+    // A pressed control: the accent over the surface, strong enough to carry the text colour.
+    let pressed = p.accent.gamma_multiply(if p.dark { 0.55 } else { 0.25 });
+    w.active.bg_fill = pressed;
+    w.active.weak_bg_fill = pressed;
+    w.active.bg_stroke = Stroke::new(1.0, p.accent);
+    w.active.fg_stroke = Stroke::new(1.0, p.text_strong);
+    w.open = w.hovered;
+    for wv in [
+        &mut w.noninteractive,
+        &mut w.inactive,
+        &mut w.hovered,
+        &mut w.active,
+        &mut w.open,
+    ] {
+        wv.corner_radius = CornerRadius::same(CONTROL_ROUNDING);
+        wv.expansion = 0.0;
+    }
+
+    style.spacing.item_spacing = Vec2::new(8.0, 4.0);
+    style.spacing.button_padding = Vec2::new(8.0, 3.0);
+    style.spacing.interact_size.y = 22.0;
+    style.spacing.menu_margin = egui::Margin::same(6);
+    style.spacing.window_margin = egui::Margin::same(14);
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 6.0,
+        floating: true,
+        floating_allocated_width: 0.0,
+        ..egui::style::ScrollStyle::thin()
+    };
+    style.interaction.tooltip_delay = 0.35;
 }
 
 /// Multiplies a colour's alpha by `opacity` (0..=1; out of range is clamped, NaN is 0).
-pub fn with_opacity(c: Color32, opacity: f32) -> Color32 {
+pub fn with_opacity(c: impl Into<Color32>, opacity: f32) -> Color32 {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    c.gamma_multiply(opacity)
+    c.into().gamma_multiply(opacity)
 }
 
 design_api! {
@@ -593,13 +1220,13 @@ pub fn panel_icon(id: PanelId) -> &'static str {
 /// Identity colour of a panel (icon, unseen-changes dot).
 pub fn panel_color(id: PanelId) -> Color32 {
     match id {
-        PanelId::Activity => INFO,
-        PanelId::Code => ACCENT,
-        PanelId::Viewport => SCENE,
-        PanelId::Terminal => OK,
-        PanelId::Files => AGENT,
-        PanelId::Timeline => DIM,
-        PanelId::Research => INFO,
+        PanelId::Activity => *INFO,
+        PanelId::Code => *ACCENT,
+        PanelId::Viewport => *SCENE,
+        PanelId::Terminal => *OK,
+        PanelId::Files => *AGENT,
+        PanelId::Timeline => *DIM,
+        PanelId::Research => *INFO,
     }
 }
 
@@ -717,8 +1344,8 @@ fn empty_state_layout(
             let format = if code {
                 TextFormat {
                     font_id: FontId::monospace(FONT_SMALL - 1.0),
-                    color: DIM,
-                    background: SURFACE_3,
+                    color: *DIM,
+                    background: *SURFACE_3,
                     background_corner_radius: CornerRadius::same(CHIP_ROUNDING),
                     background_margin: egui::Margin::symmetric(4, 1),
                     valign: egui::Align::Center,
@@ -727,7 +1354,7 @@ fn empty_state_layout(
             } else {
                 TextFormat {
                     font_id: small(),
-                    color: FAINT,
+                    color: *FAINT,
                     valign: egui::Align::Center,
                     ..TextFormat::default()
                 }
@@ -741,7 +1368,7 @@ fn empty_state_layout(
         painter.layout_job(job)
     };
     let mut head = (!short || hint.is_empty()).then(|| {
-        let mut job = LayoutJob::simple(headline.to_owned(), label(), DIM, wrap);
+        let mut job = LayoutJob::simple(headline.to_owned(), label(), *DIM, wrap);
         job.wrap.max_rows = if short { 1 } else { 2 };
         job.wrap.overflow_character = Some('\u{2026}');
         painter.layout_job(job)
@@ -792,19 +1419,19 @@ pub fn empty_state(painter: &egui::Painter, rect: Rect, glyph: &str, headline: &
             egui::Align2::CENTER_CENTER,
             glyph,
             FontId::proportional(24.0),
-            FAINT_DECOR,
+            *FAINT_DECOR,
         );
         y += EmptyLayout::ICON_H;
     }
     if let Some(head) = lay.head {
         let hx = rect.center().x - head.size().x / 2.0;
         let hh = head.size().y;
-        clip.galley(pos2(hx, y), head, DIM);
+        clip.galley(pos2(hx, y), head, *DIM);
         y += hh + EmptyLayout::HEAD_GAP;
     }
     if let Some(g) = lay.hint {
         // Centre-aligned jobs are laid out around x = 0.
-        clip.galley(pos2(rect.center().x, y), g, FAINT);
+        clip.galley(pos2(rect.center().x, y), g, *FAINT);
     }
 }
 
@@ -836,7 +1463,7 @@ pub fn pill(
 /// Width a [`pill`] would take.
 pub fn pill_width(painter: &egui::Painter, text: &str, dot: bool) -> f32 {
     painter
-        .layout_no_wrap(text.to_owned(), small(), TEXT)
+        .layout_no_wrap(text.to_owned(), small(), *TEXT)
         .size()
         .x
         + 16.0
@@ -933,7 +1560,7 @@ design_api! {
 
     /// Paints a keyboard key cap labelled `text`; returns its rect. `pos` is the left-centre.
     pub fn keycap(painter: &egui::Painter, pos: Pos2, text: &str) -> Rect {
-        let galley = painter.layout_no_wrap(text.to_owned(), medium(FONT_CAPTION), DIM);
+        let galley = painter.layout_no_wrap(text.to_owned(), medium(FONT_CAPTION), *DIM);
         let size = vec2((galley.size().x + 10.0).max(CHIP_H), CHIP_H);
         let r = Rect::from_min_size(pos2(pos.x, pos.y - size.y / 2.0), size);
         let radius = CornerRadius::same(CHIP_ROUNDING);
@@ -946,7 +1573,7 @@ design_api! {
             ],
             Stroke::new(1.0, BORDER_STRONG),
         );
-        painter.galley(r.center() - galley.size() / 2.0, galley, DIM);
+        painter.galley(r.center() - galley.size() / 2.0, galley, *DIM);
         r
     }
 
@@ -1023,15 +1650,15 @@ design_api! {
     ) -> Rect {
         const SQUARES: u32 = 5;
         const SQUARE: f32 = 7.0;
-        let plus = painter.layout_no_wrap(format!("+{added}"), num(11.0), OK);
-        let minus = painter.layout_no_wrap(format!("\u{2212}{removed}"), num(11.0), ERR);
+        let plus = painter.layout_no_wrap(format!("+{added}"), num(11.0), *OK);
+        let minus = painter.layout_no_wrap(format!("\u{2212}{removed}"), num(11.0), *ERR);
         let h = plus.size().y.max(minus.size().y);
         let mut x = pos.x;
         let plus_w = plus.size().x;
-        painter.galley(pos2(x, pos.y - plus.size().y / 2.0), plus, OK);
+        painter.galley(pos2(x, pos.y - plus.size().y / 2.0), plus, *OK);
         x += plus_w + 4.0;
         let minus_w = minus.size().x;
-        painter.galley(pos2(x, pos.y - minus.size().y / 2.0), minus, ERR);
+        painter.galley(pos2(x, pos.y - minus.size().y / 2.0), minus, *ERR);
         x += minus_w;
         if squares {
             let total = u64::from(added) + u64::from(removed);
@@ -1091,13 +1718,13 @@ pub fn icon_button(
         let p = ui.painter();
         let radius = CornerRadius::same(CONTROL_ROUNDING);
         let (bg, fg) = if !enabled {
-            (Color32::TRANSPARENT, FAINT_DECOR)
+            (Color32::TRANSPARENT, *FAINT_DECOR)
         } else if on {
-            (ACCENT.gamma_multiply(0.22), ACCENT)
+            (ACCENT.gamma_multiply(0.22), *ACCENT)
         } else if resp.hovered() {
-            (SURFACE_3, TEXT)
+            (*SURFACE_3, *TEXT)
         } else {
-            (Color32::TRANSPARENT, DIM)
+            (Color32::TRANSPARENT, *DIM)
         };
         p.rect_filled(rect, radius, bg);
         if on {
@@ -1121,19 +1748,7 @@ pub fn icon_button(
 
 /// Colour for a syntax token.
 pub fn token_color(kind: TokenKind) -> Color32 {
-    match kind {
-        TokenKind::Plain => Color32::from_rgb(0xd5, 0xda, 0xe3),
-        TokenKind::Keyword => Color32::from_rgb(0xff, 0x9e, 0x64),
-        TokenKind::Type => Color32::from_rgb(0x7d, 0xcf, 0xff),
-        TokenKind::String => Color32::from_rgb(0x9e, 0xce, 0x6a),
-        TokenKind::Number => Color32::from_rgb(0xe0, 0xaf, 0x68),
-        TokenKind::Comment => Color32::from_rgb(0x5f, 0x68, 0x78),
-        TokenKind::Punct => Color32::from_rgb(0x9a, 0xa5, 0xb4),
-        TokenKind::Function => Color32::from_rgb(0x7a, 0xa2, 0xf7),
-        TokenKind::Tag => Color32::from_rgb(0xf7, 0x76, 0x8e),
-        TokenKind::Attribute => Color32::from_rgb(0xe5, 0xc0, 0x7b),
-        TokenKind::Macro => Color32::from_rgb(0xbb, 0x9a, 0xf7),
-    }
+    palette().token(kind)
 }
 
 /// Heat colour for something last changed `age_ms` ago: accent when fresh, fading to dim over
@@ -1146,7 +1761,8 @@ pub fn heat_color(age_ms: u64) -> Color32 {
 }
 
 /// Linear interpolation between two opaque colours.
-pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub fn lerp_color(a: impl Into<Color32>, b: impl Into<Color32>, t: f32) -> Color32 {
+    let (a, b) = (a.into(), b.into());
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| -> u8 {
         let v = f32::from(x) + (f32::from(y) - f32::from(x)) * t;
@@ -1183,47 +1799,148 @@ mod tests {
         )
     }
 
+    /// Overrides that stress the AA guarantee: colours too dark for dark mode and too light for
+    /// light mode, and tints at both ends and in the middle.
+    fn awkward_overrides() -> Vec<Overrides> {
+        let dark_ink = Some(Color32::from_rgb(0x40, 0x20, 0x10));
+        let pale = Some(Color32::from_rgb(0xff, 0xf0, 0xd0));
+        vec![
+            Overrides {
+                accent: dark_ink,
+                working: pale,
+                needs_you: Some(Color32::from_rgb(0x80, 0x80, 0x00)),
+                failed: Some(Color32::from_rgb(0xff, 0x00, 0x00)),
+                done: Some(Color32::from_rgb(0x00, 0xff, 0x00)),
+                ..Overrides::default()
+            },
+            Overrides {
+                accent: pale,
+                background_tint: Some(Color32::from_rgb(0x0e, 0x11, 0x16)),
+                ..Overrides::default()
+            },
+            Overrides {
+                accent: Some(Color32::from_rgb(0xe8, 0x83, 0x3a)),
+                background_tint: Some(Color32::from_rgb(0xf6, 0xf0, 0xe6)),
+                ..Overrides::default()
+            },
+            Overrides {
+                background_tint: Some(Color32::from_rgb(0x30, 0x60, 0x90)),
+                failed: dark_ink,
+                ..Overrides::default()
+            },
+            Overrides {
+                background_tint: Some(Color32::from_rgba_unmultiplied(0x20, 0x00, 0x40, 10)),
+                ..Overrides::default()
+            },
+        ]
+    }
+
+    /// The built-in palettes and variants of them built from [`awkward_overrides`].
+    fn every_palette() -> Vec<(String, Palette)> {
+        let mut out = vec![("DARK".to_owned(), DARK), ("LIGHT".to_owned(), LIGHT)];
+        for (i, o) in awkward_overrides().iter().enumerate() {
+            out.push((format!("DARK+overrides {i}"), DARK.with_overrides(o)));
+            out.push((format!("LIGHT+overrides {i}"), LIGHT.with_overrides(o)));
+        }
+        out
+    }
+
+    /// The text colours of a palette, by token name.
+    fn text_colors(p: &Palette) -> [(&'static str, Color32); 15] {
+        [
+            ("TEXT", p.text),
+            ("DIM", p.dim),
+            ("FAINT", p.faint),
+            ("OK", p.ok),
+            ("ERR", p.err),
+            ("WARN", p.warn),
+            ("INFO", p.info),
+            ("AGENT", p.agent),
+            ("SCENE", p.scene),
+            ("FILE", p.file),
+            ("ACCENT", p.accent),
+            ("STATE_WORKING", p.state_working),
+            ("STATE_NEEDS", p.state_needs),
+            ("STATE_DONE", p.state_done),
+            ("STATE_ERROR", p.state_error),
+        ]
+    }
+
     #[test]
     fn contrast_text_tokens() {
         assert!((contrast_ratio(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 0.01);
-        let text = [
-            ("TEXT", TEXT),
-            ("DIM", DIM),
-            ("FAINT", FAINT),
-            ("OK", OK),
-            ("ERR", ERR),
-            ("WARN", WARN),
-            ("INFO", INFO),
-            ("AGENT", AGENT),
-            ("SCENE", SCENE),
-            ("FILE", FILE),
-            ("ACCENT", ACCENT),
-        ];
-        for (name, fg) in text {
-            for (surface, bg) in [("BG", BG), ("PANEL", PANEL), ("SURFACE_2", SURFACE_2)] {
-                let r = contrast_ratio(fg, bg);
-                assert!(r >= 4.5, "{name} on {surface}: {r:.2}:1");
+        for (pal, p) in every_palette() {
+            let surfaces = [
+                ("BG", p.bg),
+                ("PANEL", p.panel),
+                ("SURFACE_2", p.surface_2),
+                ("WELL", p.well),
+            ];
+            for (name, fg) in text_colors(&p) {
+                for (surface, bg) in surfaces {
+                    let r = contrast_ratio(fg, bg);
+                    assert!(r >= 4.5, "{pal}: {name} on {surface}: {r:.2}:1");
+                }
+            }
+            // Text on the accent and error fills (buttons) uses the background colour.
+            for (name, fill) in [("ACCENT", p.accent), ("ERR", p.err)] {
+                let r = contrast_ratio(p.bg, fill);
+                assert!(r >= 4.5, "{pal}: BG on {name}: {r:.2}:1");
+            }
+            // FAINT_DECOR is decoration only: it must stay below text contrast so nobody
+            // mistakes it for a text colour.
+            assert!(contrast_ratio(p.faint_decor, p.panel) < 4.5, "{pal}");
+            // Code: every token but comments is AA on the code surfaces; comments are muted on
+            // purpose but stay legible.
+            for kind in [
+                TokenKind::Plain,
+                TokenKind::Keyword,
+                TokenKind::Type,
+                TokenKind::String,
+                TokenKind::Number,
+                TokenKind::Comment,
+                TokenKind::Punct,
+                TokenKind::Function,
+                TokenKind::Tag,
+                TokenKind::Attribute,
+                TokenKind::Macro,
+            ] {
+                let min = if kind == TokenKind::Comment { 2.8 } else { 4.5 };
+                for (surface, bg) in [("PANEL", p.panel), ("SURFACE_2", p.surface_2)] {
+                    let r = contrast_ratio(p.token(kind), bg);
+                    assert!(r >= min, "{pal}: {kind:?} on {surface}: {r:.2}:1");
+                }
             }
         }
-        // FAINT_DECOR is decoration only: it must stay below text contrast so nobody mistakes
-        // it for a text colour.
-        assert!(contrast_ratio(FAINT_DECOR, PANEL) < 4.5);
-        // HUD at its opacity floor over a dark desktop: the card still lifts off the backdrop
-        // (more than with the previous #15181e card) and text on it stays AA.
-        let hud = over(PANEL, 0.35, Color32::BLACK);
+    }
+
+    /// The HUD card fades to 35% over whatever is behind the window.
+    #[test]
+    fn hud_contrast_over_the_desktop() {
+        // Dark, over a dark desktop: the card still lifts off the backdrop (more than with the
+        // previous #15181e card) and text on it stays AA.
+        let hud = over(DARK.panel, 0.35, Color32::BLACK);
         let old_hud = over(Color32::from_rgb(0x15, 0x18, 0x1e), 0.35, Color32::BLACK);
         assert!(relative_luminance(hud) > relative_luminance(old_hud));
         let lift = contrast_ratio(hud, Color32::BLACK);
         assert!(lift >= 1.05, "HUD card over black: {lift:.3}:1");
-        for (name, fg) in [("TEXT", TEXT), ("DIM", DIM)] {
+        for (name, fg) in [("TEXT", DARK.text), ("DIM", DARK.dim)] {
             let r = contrast_ratio(fg, hud);
             assert!(r >= 4.5, "{name} on HUD over black: {r:.2}:1");
         }
-        // Over a white desktop a 35% dark card cannot carry light text: TEXT needs ~70% card
-        // alpha and DIM ~90%. Pin those so a palette change that makes it worse is noticed.
-        for (name, fg, alpha) in [("TEXT", TEXT, 0.7), ("DIM", DIM, 0.9)] {
-            let r = contrast_ratio(fg, over(PANEL, alpha, Color32::WHITE));
-            assert!(r >= 4.5, "{name} on HUD at {alpha} over white: {r:.2}:1");
+        // Light, over a light desktop: likewise.
+        for (name, fg) in [("TEXT", LIGHT.text), ("DIM", LIGHT.dim)] {
+            let r = contrast_ratio(fg, over(LIGHT.panel, 0.35, Color32::WHITE));
+            assert!(r >= 4.5, "{name} on light HUD over white: {r:.2}:1");
+        }
+        // Over the opposite desktop a 35% card cannot carry its text: TEXT needs ~70% card alpha
+        // and DIM ~90%, in both palettes. Pin those so a palette change that makes it worse is
+        // noticed.
+        for (p, desk) in [(&DARK, Color32::WHITE), (&LIGHT, Color32::BLACK)] {
+            for (name, fg, alpha) in [("TEXT", p.text, 0.7), ("DIM", p.dim, 0.9)] {
+                let r = contrast_ratio(fg, over(p.panel, alpha, desk));
+                assert!(r >= 4.5, "{name} on HUD at {alpha} over {desk:?}: {r:.2}:1");
+            }
         }
     }
 
@@ -1274,15 +1991,24 @@ mod tests {
 
     #[test]
     fn state_colors_distinct_under_deuteranopia() {
-        let d = delta_e(ERR, WARN);
-        assert!(d >= 20.0, "ERR vs WARN under deuteranopia: ΔE {d:.1}");
-        // The live accent stays apart from both outcome colours.
-        for (name, c) in [("ERR", ERR), ("OK", OK)] {
-            let d = delta_e(ACCENT, c);
-            assert!(d >= 20.0, "ACCENT vs {name} under deuteranopia: ΔE {d:.1}");
+        for (name, p) in [("DARK", &DARK), ("LIGHT", &LIGHT)] {
+            let d = delta_e(p.err, p.warn);
+            assert!(
+                d >= 20.0,
+                "{name}: ERR vs WARN under deuteranopia: ΔE {d:.1}"
+            );
+            // The live accent stays apart from both outcome colours.
+            for (other, c) in [("ERR", p.err), ("OK", p.ok)] {
+                let d = delta_e(p.accent, c);
+                assert!(
+                    d >= 20.0,
+                    "{name}: ACCENT vs {other} under deuteranopia: ΔE {d:.1}"
+                );
+            }
         }
-        // ERR and OK are close for deuteranopes (ΔE about 4), which is why every state colour
-        // is paired with a StateGlyph shape and diffstat draws removed squares hollow.
+        // ERR and OK are close for deuteranopes (ΔE about 4 dark, 9 light), which is why every
+        // state colour is paired with a StateGlyph shape and diffstat draws removed squares
+        // hollow.
     }
 
     #[test]
@@ -1455,16 +2181,16 @@ mod tests {
                     "Nothing yet",
                     "Run `glassbox demo` or `x",
                 );
-                sparkline(p, r, &[0.0, 3.0, f32::NAN, -1.0, 2.0], OK, 0.2, Some(OK));
-                sparkline(p, r, &[0.0, 0.0], OK, 0.2, None);
-                sparkline(p, r, &[], OK, 0.2, None);
-                sparkline(p, r, &[1.0, 2.0], OK, f32::NAN, None);
-                sparkline(p, r, &[1.0, 2.0], OK, -1.0, None);
-                sparkline(p, r, &[1.0, 2.0], OK, f32::INFINITY, None);
+                sparkline(p, r, &[0.0, 3.0, f32::NAN, -1.0, 2.0], *OK, 0.2, Some(*OK));
+                sparkline(p, r, &[0.0, 0.0], *OK, 0.2, None);
+                sparkline(p, r, &[], *OK, 0.2, None);
+                sparkline(p, r, &[1.0, 2.0], *OK, f32::NAN, None);
+                sparkline(p, r, &[1.0, 2.0], *OK, -1.0, None);
+                sparkline(p, r, &[1.0, 2.0], *OK, f32::INFINITY, None);
             }
             assert_eq!(tint(OK, f32::NAN), Color32::TRANSPARENT);
             assert_eq!(with_opacity(OK, 2.0), OK);
-            let job = caption_upper("files", FAINT);
+            let job = caption_upper("files", *FAINT);
             assert_eq!(job.text, "FILES");
             assert!((job.sections[0].format.extra_letter_spacing - 0.3).abs() < f32::EPSILON);
             for g in [
@@ -1475,15 +2201,15 @@ mod tests {
                 StateGlyph::Triangle,
                 StateGlyph::Clock,
             ] {
-                state_glyph(p, pos2(10.0, 10.0), 0.0, g, STATE_WORKING);
-                state_glyph(p, pos2(10.0, 10.0), 6.0, g, STATE_WORKING);
+                state_glyph(p, pos2(10.0, 10.0), 0.0, g, *STATE_WORKING);
+                state_glyph(p, pos2(10.0, 10.0), 6.0, g, *STATE_WORKING);
             }
             for t in [86_400.0 * 30.0, -3.25, f32::NAN, f32::INFINITY] {
-                state_glyph(p, pos2(10.0, 10.0), 6.0, StateGlyph::Spinner { t }, OK);
+                state_glyph(p, pos2(10.0, 10.0), 6.0, StateGlyph::Spinner { t }, *OK);
             }
             let k = keycap(p, pos2(0.0, 9.0), "Ctrl");
             assert!((k.height() - CHIP_H).abs() < 0.01);
-            let c = chip(p, pos2(0.0, 9.0), "Edit", FILE, tint(FILE, TINT_CHIP));
+            let c = chip(p, pos2(0.0, 9.0), "Edit", *FILE, tint(FILE, TINT_CHIP));
             assert!((c.height() - CHIP_H).abs() < 0.01);
             for (a, r) in [
                 (0, 0),
@@ -1533,7 +2259,7 @@ mod tests {
                             egui::Align2::LEFT_TOP,
                             sample,
                             font,
-                            TEXT,
+                            *TEXT,
                         );
                     }
                 });

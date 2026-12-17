@@ -1639,7 +1639,7 @@ fn draw_status_scene(ui: &mut egui::Ui, scene: &mut StatusScene) {
                 egui::Align2::LEFT_TOP,
                 "$ cargo test --workspace  running 89 tests  test result: ok",
                 theme::mono(),
-                theme::DIM,
+                *theme::DIM,
             );
             y += 18.0;
         }
@@ -1650,7 +1650,7 @@ fn draw_status_scene(ui: &mut egui::Ui, scene: &mut StatusScene) {
         egui::Align2::CENTER_CENTER,
         "timeline",
         theme::caption(),
-        theme::FAINT,
+        *theme::FAINT,
     );
     let at = scene.t0 + Duration::from_secs(1) + Duration::from_millis(50) * scene.frames;
     scene.frames += 1;

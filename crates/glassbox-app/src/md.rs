@@ -539,7 +539,7 @@ pub fn layout(
                     medium(theme::FONT_LABEL)
                 };
                 let (galley, links) =
-                    inline_galley(painter, text, font, (theme::TEXT, code_bg), width);
+                    inline_galley(painter, text, font, (*theme::TEXT, code_bg), width);
                 MdBlock {
                     galley,
                     marker: None,
@@ -564,7 +564,7 @@ pub fn layout(
                 } else {
                     "\u{2013}".to_owned()
                 };
-                let marker = painter.layout_no_wrap(marker_text, theme::body(), theme::DIM);
+                let marker = painter.layout_no_wrap(marker_text, theme::body(), *theme::DIM);
                 let text_x = x + marker.size().x.max(MARKER_W - 6.0) + 6.0;
                 let w = (width - text_x).max(1.0);
                 let (galley, links) =
@@ -642,7 +642,7 @@ fn inline_galley(
         let mut f = TextFormat::simple(font.clone(), base);
         if s.style.bold {
             f.font_id = medium(font.size);
-            f.color = theme::TEXT;
+            f.color = *theme::TEXT;
         }
         f.italics = s.style.italic;
         if s.style.code {
@@ -651,10 +651,10 @@ fn inline_galley(
             // A little room inside the chip (it takes layout space, so neighbours never touch).
             f.background_margin = egui::Margin::symmetric(CODE_CHIP_PAD, 0);
             f.background_corner_radius = egui::CornerRadius::same(3);
-            f.color = theme::TEXT;
+            f.color = *theme::TEXT;
         }
         if let Some(url) = &s.style.link {
-            f.color = theme::INFO;
+            f.color = *theme::INFO;
             f.underline = Stroke::new(1.0, theme::INFO.gamma_multiply(0.6));
             let n = s.text.chars().count();
             link_ranges.push((chars, chars + n, url.clone()));
@@ -715,7 +715,7 @@ fn code_galley(painter: &egui::Painter, lang: &str, lines: &[String], width: f32
     let mut state = LineState::default();
     for (k, line) in lines.iter().enumerate() {
         if k > 0 {
-            job.append("\n", 0.0, TextFormat::simple(font.clone(), theme::TEXT));
+            job.append("\n", 0.0, TextFormat::simple(font.clone(), *theme::TEXT));
         }
         let mut at = 0;
         for sp in highlight_line(lang, line, &mut state) {
@@ -724,7 +724,7 @@ fn code_galley(painter: &egui::Painter, lang: &str, lines: &[String], width: f32
             else {
                 continue;
             };
-            job.append(gap, 0.0, TextFormat::simple(font.clone(), theme::TEXT));
+            job.append(gap, 0.0, TextFormat::simple(font.clone(), *theme::TEXT));
             job.append(
                 tok,
                 0.0,
@@ -733,11 +733,11 @@ fn code_galley(painter: &egui::Painter, lang: &str, lines: &[String], width: f32
             at = sp.end;
         }
         if let Some(rest) = line.get(at..) {
-            job.append(rest, 0.0, TextFormat::simple(font.clone(), theme::TEXT));
+            job.append(rest, 0.0, TextFormat::simple(font.clone(), *theme::TEXT));
         }
     }
     if lines.is_empty() {
-        job.append(" ", 0.0, TextFormat::simple(font, theme::TEXT));
+        job.append(" ", 0.0, TextFormat::simple(font, *theme::TEXT));
     }
     painter.layout_job(job)
 }
@@ -922,7 +922,7 @@ mod tests {
             let blocks = parse(
                 "## Done\n\n- **Landing page**: see [the docs](https://example.com) for more words here\n\n```js\nconst a = 1;\n```",
             );
-            let out = layout(p, &blocks, 220.0, theme::TEXT, theme::SURFACE_3);
+            let out = layout(p, &blocks, 220.0, *theme::TEXT, *theme::SURFACE_3);
             assert_eq!(out.len(), 3);
             assert!(out[1].marker.is_some());
             assert_eq!(out[1].links.len(), 1, "one row of link");
@@ -992,7 +992,7 @@ mod tests {
             for (k, s) in inputs.iter().step_by(50).chain(&extreme).enumerate() {
                 #[allow(clippy::cast_precision_loss)]
                 let width = 40.0 + (k % 13) as f32 * 37.0;
-                for b in layout(p, &parse(s), width, theme::TEXT, theme::SURFACE_3) {
+                for b in layout(p, &parse(s), width, *theme::TEXT, *theme::SURFACE_3) {
                     assert!(
                         b.text_x + b.galley.size().x <= width + 0.5,
                         "{width} {}: {:?}",

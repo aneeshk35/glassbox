@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Sense, Stroke, vec2};
+use egui::{CornerRadius, Sense, Stroke, vec2};
 
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{AnimClock, Class};
@@ -130,7 +130,7 @@ fn heading(ui: &mut egui::Ui, glyph: &str, title: &str, scroll: bool) {
 /// A framed group of controls.
 fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x10, 0x13, 0x18))
+        .fill(*theme::WELL)
         .stroke(Stroke::new(1.0, theme::BORDER))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 10))
@@ -685,7 +685,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
     ui.data_mut(|d| d.insert_temp(tab_id, target));
     let snippet = target.snippet();
     egui::Frame::new()
-        .fill(theme::BG)
+        .fill(*theme::BG)
         .stroke(Stroke::new(1.0, theme::BORDER))
         .corner_radius(CornerRadius::same(theme::CONTROL_ROUNDING))
         .inner_margin(egui::Margin::same(8))
@@ -727,7 +727,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
             .into_iter()
             .map(|t| {
                 ui.painter()
-                    .layout_no_wrap(t.clone(), theme::small(), theme::TEXT)
+                    .layout_no_wrap(t.clone(), theme::small(), *theme::TEXT)
                     .size()
                     .x
             })
@@ -764,7 +764,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
 fn setup_tab(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), theme::label(), theme::TEXT);
+        .layout_no_wrap(label.to_owned(), theme::label(), *theme::TEXT);
     let (r, resp) = ui.allocate_exact_size(
         vec2(galley.size().x + 16.0, theme::CONTROL_H - 2.0),
         Sense::click(),
@@ -792,7 +792,7 @@ fn setup_tab(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
             egui::StrokeKind::Inside,
         );
     }
-    let color = if on { theme::TEXT } else { theme::DIM };
+    let color = if on { *theme::TEXT } else { *theme::DIM };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), theme::label(), color);

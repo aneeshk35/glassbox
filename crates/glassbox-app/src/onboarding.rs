@@ -841,7 +841,7 @@ fn line(painter: &Painter, text: &str, font: FontId, color: Color32, width: f32)
 /// Width of `text` on one line.
 fn one_line_w(painter: &Painter, text: &str, font: FontId) -> f32 {
     painter
-        .layout_no_wrap(text.to_owned(), font, theme::TEXT)
+        .layout_no_wrap(text.to_owned(), font, *theme::TEXT)
         .size()
         .x
 }
@@ -864,7 +864,13 @@ fn row_glyph(painter: &Painter, c: Pos2, r: f32, status: Status, progress: f32) 
             painter.circle_stroke(c, r - 1.0, Stroke::new(1.25, theme::FAINT_DECOR));
         }
         Status::Failed => {
-            theme::state_glyph(painter, c, r * 0.8, theme::StateGlyph::Triangle, theme::ERR);
+            theme::state_glyph(
+                painter,
+                c,
+                r * 0.8,
+                theme::StateGlyph::Triangle,
+                *theme::ERR,
+            );
         }
         Status::Done => {
             let p = progress.clamp(0.0, 1.0);
@@ -900,9 +906,9 @@ fn row_glyph(painter: &Painter, c: Pos2, r: f32, status: Status, progress: f32) 
 /// A row's text colours: label, then caption.
 fn row_colors(status: Status) -> (Color32, Color32) {
     match status {
-        Status::Pending => (theme::TEXT, theme::DIM),
-        Status::Done => (theme::DIM, theme::FAINT),
-        Status::Failed => (theme::TEXT, theme::ERR),
+        Status::Pending => (*theme::TEXT, *theme::DIM),
+        Status::Done => (*theme::DIM, *theme::FAINT),
+        Status::Failed => (*theme::TEXT, *theme::ERR),
     }
 }
 
@@ -935,8 +941,8 @@ fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; ROWS], progress: &[f32; ROW
                     0.0,
                     egui::TextFormat {
                         font_id: FontId::monospace(theme::FONT_SMALL - 1.0),
-                        color: theme::TEXT,
-                        background: theme::SURFACE_3,
+                        color: *theme::TEXT,
+                        background: *theme::SURFACE_3,
                         valign: egui::Align::Center,
                         ..egui::TextFormat::default()
                     },
@@ -1054,7 +1060,7 @@ struct Buttons {
 impl Buttons {
     fn new(painter: &Painter, demo_copied: bool) -> Buttons {
         let measure = |glyph: &str, text: &str| {
-            painter.layout_no_wrap(format!("{glyph}  {text}"), theme::label(), theme::BG)
+            painter.layout_no_wrap(format!("{glyph}  {text}"), theme::label(), *theme::BG)
         };
         let before = measure(icon::PLAY, PLAY);
         let after = measure(icon::CHECK, PLAY_COPIED);
@@ -1062,7 +1068,7 @@ impl Buttons {
         Buttons {
             play: if demo_copied { after } else { before },
             play_w,
-            later: painter.layout_no_wrap(LATER.to_owned(), theme::body(), theme::DIM),
+            later: painter.layout_no_wrap(LATER.to_owned(), theme::body(), *theme::DIM),
         }
     }
 
@@ -1124,13 +1130,13 @@ impl Plan {
         } else {
             (inner, inner)
         };
-        let title = line(painter, TITLE, theme::display(), theme::TEXT, text_w);
+        let title = line(painter, TITLE, theme::display(), *theme::TEXT, text_w);
         let subtitle = (level != Level::Bare).then(|| {
             let rows = if wide { 3 } else { 2 };
-            wrapped(painter, SUBTITLE, theme::body(), theme::DIM, text_w, rows)
+            wrapped(painter, SUBTITLE, theme::body(), *theme::DIM, text_w, rows)
         });
         let tip = matches!(level, Level::Full | Level::Wide)
-            .then(|| line(painter, TIP, theme::caption(), theme::FAINT, text_w));
+            .then(|| line(painter, TIP, theme::caption(), *theme::FAINT, text_w));
         let pad_y = if wide { ROW_PAD_Y_TIGHT } else { ROW_PAD_Y };
         let rows: Vec<RowLayout> = items
             .iter()
@@ -1229,19 +1235,19 @@ fn card(cx: &mut Cx, rect: Rect, items: &[Item; ROWS], progress: &[f32; ROWS]) -
             Align2::CENTER_CENTER,
             icon::CUBE_TRANSPARENT,
             FontId::proportional(22.0),
-            theme::ACCENT,
+            *theme::ACCENT,
         );
         y += MARK + 14.0;
     }
     let title_h = title.size().y;
     let title_rect = Rect::from_min_size(pos2(x, y), title.size());
-    painter.galley(title_rect.min, title, theme::TEXT);
+    painter.galley(title_rect.min, title, *theme::TEXT);
     cx.label(title_rect, "title", TITLE);
     y += title_h;
     if let Some(g) = subtitle {
         y += 4.0;
         let gh = g.size().y;
-        painter.galley(pos2(x, y), g, theme::DIM);
+        painter.galley(pos2(x, y), g, *theme::DIM);
         y += gh;
     }
     y += gap;
@@ -1253,7 +1259,7 @@ fn card(cx: &mut Cx, rect: Rect, items: &[Item; ROWS], progress: &[f32; ROWS]) -
 
     y = draw_buttons(cx, pos2(x, y), text_w, &buttons);
     if let Some(g) = tip {
-        painter.galley(pos2(x, y + 12.0), g, theme::FAINT);
+        painter.galley(pos2(x, y + 12.0), g, *theme::FAINT);
     }
     true
 }
@@ -1305,13 +1311,13 @@ fn draw_buttons(cx: &mut Cx, at: Pos2, width: f32, buttons: &Buttons) -> f32 {
     let fill = if resp.hovered() && cx.interactive {
         theme::lerp_color(theme::ACCENT, theme::TEXT, 0.15)
     } else {
-        theme::ACCENT
+        *theme::ACCENT
     };
     painter.rect_filled(play, CornerRadius::same(theme::CONTROL_ROUNDING), fill);
     painter.galley(
         play.center() - buttons.play.size() / 2.0,
         buttons.play.clone(),
-        theme::BG,
+        *theme::BG,
     );
     if resp.on_hover_text(PLAY_TIP).clicked() {
         cx.actions.push(UiAction::CopyText(DEMO_CMD.to_owned()));
@@ -1328,7 +1334,7 @@ fn draw_buttons(cx: &mut Cx, at: Pos2, width: f32, buttons: &Buttons) -> f32 {
     let later = Rect::from_min_size(later_pos, later_size);
     let resp = cx.button(later.expand(2.0), "later", egui::Role::Link, LATER);
     let hovered = resp.hovered() && cx.interactive;
-    let ink = if hovered { theme::TEXT } else { theme::DIM };
+    let ink = if hovered { *theme::TEXT } else { *theme::DIM };
     painter.galley(later.min, buttons.later.clone(), ink);
     if hovered {
         painter.line_segment(
@@ -1390,13 +1396,13 @@ fn draw_fix(cx: &mut Cx, rect: Rect, fix: Fix) {
             } else {
                 ("Set up", SettingsSection::Usage)
             };
-            let g = painter.layout_no_wrap(text.to_owned(), theme::small(), theme::INFO);
+            let g = painter.layout_no_wrap(text.to_owned(), theme::small(), *theme::INFO);
             let at = pos2(rect.min.x, rect.center().y - g.size().y / 2.0);
             let hit = Rect::from_min_size(at, g.size()).expand(3.0);
             let resp = cx.button(hit, text, egui::Role::Link, text);
             let hovered = resp.hovered() && cx.interactive;
             let gs = g.size();
-            painter.galley(at, g, theme::INFO);
+            painter.galley(at, g, *theme::INFO);
             if hovered {
                 let y = at.y + gs.y;
                 painter.line_segment(
@@ -1424,7 +1430,7 @@ fn draw_fix(cx: &mut Cx, rect: Rect, fix: Fix) {
                 Align2::CENTER_CENTER,
                 INSTALL_CMD,
                 theme::mono(),
-                theme::TEXT,
+                *theme::TEXT,
             );
             let copy = Rect::from_min_size(
                 pos2(chip.max.x + 4.0, rect.center().y - COPY_SIDE / 2.0),
@@ -1444,9 +1450,9 @@ fn draw_fix(cx: &mut Cx, rect: Rect, fix: Fix) {
                 },
             );
             let (glyph, ink, tip) = if cx.mem.install_copied {
-                (icon::CHECK, theme::OK, "Copied")
+                (icon::CHECK, *theme::OK, "Copied")
             } else {
-                (icon::COPY, theme::TEXT, "Copy to the clipboard")
+                (icon::COPY, *theme::TEXT, "Copy to the clipboard")
             };
             painter.text(
                 copy.center(),

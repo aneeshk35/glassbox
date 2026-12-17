@@ -127,7 +127,7 @@ pub fn empty_state(
     let sp = ui.spacing().item_spacing.y;
     let small_h = |text: &str| {
         painter
-            .layout(text.to_owned(), theme::small(), theme::TEXT, w)
+            .layout(text.to_owned(), theme::small(), *theme::TEXT, w)
             .size()
             .y
             + sp
@@ -145,7 +145,7 @@ pub fn empty_state(
         .layout_no_wrap(
             icon::CHAT_TEXT.to_owned(),
             egui::FontId::proportional(ICON_SIZE),
-            theme::TEXT,
+            *theme::TEXT,
         )
         .size()
         .y
@@ -154,7 +154,7 @@ pub fn empty_state(
     let pitch = ROW_H + sp + 4.0;
     let head_full = 16.0
         + painter
-            .layout_job(theme::caption_upper(SEEN_HEADING, theme::FAINT))
+            .layout_job(theme::caption_upper(SEEN_HEADING, *theme::FAINT))
             .size()
             .y
         + sp
@@ -315,7 +315,7 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
     painter.galley(
         egui::pos2(show_x, rect.center().y - show.size().y / 2.0),
         show,
-        theme::TEXT,
+        *theme::TEXT,
     );
     // Age, then the title and folder, elided to the room left.
     let age = painter.layout_no_wrap(
@@ -329,7 +329,7 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
         painter.galley(
             egui::pos2(age_x, rect.center().y - age.size().y / 2.0),
             age,
-            theme::TEXT,
+            *theme::TEXT,
         );
     }
     let mut job = egui::text::LayoutJob::default();
@@ -344,13 +344,13 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
     );
     // The folder only where at least a few of its letters fit (an elided stub is noise).
     let title_w = painter
-        .layout_no_wrap(title.clone(), theme::label(), theme::TEXT)
+        .layout_no_wrap(title.clone(), theme::label(), *theme::TEXT)
         .size()
         .x;
     let folder = folder.filter(|f| {
         let stub: String = f.chars().take(MIN_FOLDER_CHARS).collect();
         let stub_w = painter
-            .layout_no_wrap(format!("  {stub}\u{2026}"), theme::small(), theme::FAINT)
+            .layout_no_wrap(format!("  {stub}\u{2026}"), theme::small(), *theme::FAINT)
             .size()
             .x;
         text_w - title_w >= stub_w
@@ -371,7 +371,7 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
     painter.galley(
         egui::pos2(rect.min.x + pad, rect.center().y - g.size().y / 2.0),
         g,
-        theme::TEXT,
+        *theme::TEXT,
     );
     resp.clicked()
 }

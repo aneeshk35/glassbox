@@ -703,13 +703,13 @@ impl GlassBoxApp {
     /// raised while they showed (they have no toasts or status bar).
     fn tier_alert(&self) -> Option<(String, Color32)> {
         if let Some(e) = &self.ipc.error {
-            return Some((format!("Not connected: {e}"), theme::WARN));
+            return Some((format!("Not connected: {e}"), *theme::WARN));
         }
         self.hud_notice.as_ref().map(|(text, level)| {
             let color = if matches!(level, Level::Error) {
-                theme::ERR
+                *theme::ERR
             } else {
-                theme::WARN
+                *theme::WARN
             };
             (text.clone(), color)
         })
@@ -1904,6 +1904,9 @@ impl GlassBoxApp {
 
     /// Everything that runs whether or not the window is drawn (see [`eframe::App::logic`]).
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        // The palette follows the theme mode and the OS light/dark setting (a change arrives as
+        // a repaint, so this frame already paints in the new colours).
+        theme::sync(ctx);
         // First: the hotkeys handled in `pump`, and the shortcuts and toolbar of this frame's
         // `ui`, may enter HUD mode, which docks on this monitor.
         if let Some(frame) = frame {

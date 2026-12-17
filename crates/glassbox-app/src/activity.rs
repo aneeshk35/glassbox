@@ -796,14 +796,17 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
         action,
     };
     let (head, color) = match input.outcome {
-        Outcome::Done => (format!("Done in {}", receipt_clock(took)), theme::TEXT),
-        Outcome::Failed => (format!("Failed after {}", receipt_clock(took)), theme::ERR),
-        Outcome::Stopped => (format!("Stopped after {}", receipt_clock(took)), theme::DIM),
+        Outcome::Done => (format!("Done in {}", receipt_clock(took)), *theme::TEXT),
+        Outcome::Failed => (format!("Failed after {}", receipt_clock(took)), *theme::ERR),
+        Outcome::Stopped => (
+            format!("Stopped after {}", receipt_clock(took)),
+            *theme::DIM,
+        ),
     };
     let mut segments = vec![seg(head, color, None)];
     if let Some(text) = files_text(&turn.files, true) {
         let first = turn.files.first().map(|f| SegAction::Files(f.0.clone()));
-        segments.push(seg(text, theme::DIM, first));
+        segments.push(seg(text, *theme::DIM, first));
     }
     if turn.tools > 0 {
         let mut text = plural(turn.tools as usize, "tool", "tools");
@@ -811,22 +814,22 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
             text.push_str(&format!(" ({} failed)", input.failed));
         }
         let (color, action) = match input.first_failed.filter(|_| input.failed > 0) {
-            Some(id) => (theme::ERR, Some(SegAction::Failed(id.to_owned()))),
-            None => (theme::DIM, None),
+            Some(id) => (*theme::ERR, Some(SegAction::Failed(id.to_owned()))),
+            None => (*theme::DIM, None),
         };
         segments.push(seg(text, color, action));
     }
     if turn.agents > 0 {
         segments.push(seg(
             plural(turn.agents as usize, "agent", "agents"),
-            theme::DIM,
+            *theme::DIM,
             None,
         ));
     }
     if input.usage.requests > 0 && input.usage.cost_usd >= 0.005 {
         segments.push(seg(
             format!("~${:.2}", input.usage.cost_usd),
-            theme::DIM,
+            *theme::DIM,
             None,
         ));
     }
@@ -834,10 +837,10 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
         let (text, color) = if t.failed > 0 {
             (
                 format!("tests {}/{} failed", t.failed, t.total()),
-                theme::ERR,
+                *theme::ERR,
             )
         } else {
-            (format!("tests {}/{} pass", t.passed, t.total()), theme::OK)
+            (format!("tests {}/{} pass", t.passed, t.total()), *theme::OK)
         };
         segments.push(seg(text, color, Some(SegAction::Tests(id.clone()))));
     }
@@ -1433,11 +1436,11 @@ impl MdCache {
             painter,
             &md::parse(&truncate_chars(&t.text, limit)),
             w,
-            theme::TEXT,
+            *theme::TEXT,
             if hud {
                 theme::tint(theme::TEXT, theme::TINT_WASH)
             } else {
-                theme::SURFACE_3
+                *theme::SURFACE_3
             },
         ));
         self.entries.push_back((key, blocks.clone()));
@@ -2297,7 +2300,7 @@ impl ActivityView {
                 0.0
             } else {
                 ui.painter()
-                    .layout_no_wrap(text.to_owned(), theme::caption(), theme::FAINT)
+                    .layout_no_wrap(text.to_owned(), theme::caption(), *theme::FAINT)
                     .size()
                     .x
                     + 10.0
@@ -2305,10 +2308,10 @@ impl ActivityView {
         };
         let meta_w = width(&meta) + width(&pause);
         if bar.width() < TOGGLE_MIN_BAR_W {
-            let x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+            let x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, *theme::FAINT);
             pause_meta(ui, bar, x, paused);
         } else if bar.width() >= meta_w + TOGGLE_W + 4.0 {
-            let x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, theme::FAINT);
+            let x = crate::chrome::bar_meta(ui, bar, bar.max.x, &meta, *theme::FAINT);
             let x = pause_meta(ui, bar, x, paused);
             density_toggle(ui, bar, x, compact, fx.actions);
         } else {
@@ -2995,7 +2998,7 @@ fn group_id(
 
 /// A session's monogram (the first letter of its folder, else of its label) and colour.
 fn monogram(model: &Model, key: &SessionKey) -> (String, Color32) {
-    const COLORS: [Color32; 5] = [
+    const COLORS: [theme::Token; 5] = [
         theme::INFO,
         theme::AGENT,
         theme::SCENE,
@@ -3015,7 +3018,7 @@ fn monogram(model: &Model, key: &SessionKey) -> (String, Color32) {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
     #[allow(clippy::cast_possible_truncation)]
-    let color = COLORS[(h.finish() % COLORS.len() as u64) as usize];
+    let color = *COLORS[(h.finish() % COLORS.len() as u64) as usize];
     (letter, color)
 }
 
@@ -3425,7 +3428,7 @@ impl FeedDraw<'_> {
                 } else {
                     0.0
                 };
-                let rail = (indent > 0.0).then_some(theme::AGENT);
+                let rail = (indent > 0.0).then_some(*theme::AGENT);
                 self.tool(ui, *i, indent, rail, turn_start);
             }
             FeedItem::Merged { kind, tools, label } if mode == Mode::Full => {
@@ -3444,7 +3447,7 @@ impl FeedDraw<'_> {
                 }
                 if open {
                     for i in tools {
-                        self.tool(ui, *i, CHILD_INDENT, Some(theme::FAINT_DECOR), turn_start);
+                        self.tool(ui, *i, CHILD_INDENT, Some(*theme::FAINT_DECOR), turn_start);
                     }
                 }
             }
@@ -3670,7 +3673,7 @@ impl FeedDraw<'_> {
         let all = mode == Mode::Full && open;
         for c in children {
             if all || self.pinned(*c) {
-                self.tool(ui, *c, CHILD_INDENT, Some(theme::AGENT), turn_start);
+                self.tool(ui, *c, CHILD_INDENT, Some(*theme::AGENT), turn_start);
             }
         }
     }
@@ -3865,7 +3868,7 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
     let full = (env.open && env.prompt_open && !card.prompt.is_empty()).then(|| {
         let mut job = LayoutJob::single_section(
             card.prompt.clone(),
-            TextFormat::simple(theme::body(), theme::TEXT),
+            TextFormat::simple(theme::body(), *theme::TEXT),
         );
         job.wrap = TextWrapping {
             max_width: (bw - text_x - 12.0).max(8.0),
@@ -3893,9 +3896,9 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
     let bubble = Rect::from_min_size(rect.min, vec2(bw, h));
     let p = ui.painter_at(rect);
     let fill = if resp.hovered() {
-        theme::SURFACE_3
+        *theme::SURFACE_3
     } else {
-        theme::SURFACE_2
+        *theme::SURFACE_2
     };
     p.rect_filled(
         bubble,
@@ -3917,37 +3920,37 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
             theme::icon::CARET_RIGHT
         },
         FontId::proportional(11.0),
-        theme::FAINT,
+        *theme::FAINT,
     );
     // Right: the outcome, then the monogram.
     let mut right = bubble.max.x - 10.0;
     let r_c = pos2(right - 6.0, cy);
     match env.state {
         HeaderState::Running => {
-            paint_spinner(&p, r_c, 5.0, env.time_s, theme::ACCENT);
+            paint_spinner(&p, r_c, 5.0, env.time_s, *theme::ACCENT);
             out.spins = true;
             right -= 18.0;
         }
         HeaderState::NeedsYou => {
-            theme::state_glyph(&p, r_c, 5.5, theme::StateGlyph::RoundSquare, theme::WARN);
+            theme::state_glyph(&p, r_c, 5.5, theme::StateGlyph::RoundSquare, *theme::WARN);
             right -= 18.0;
         }
         HeaderState::Done => {
             let g = p.layout_no_wrap(
                 format!("{} done", theme::icon::CHECK),
                 theme::caption(),
-                theme::FAINT,
+                *theme::FAINT,
             );
             if right - g.size().x > bubble.min.x + text_x + 40.0 {
                 let gw = g.size().x;
-                p.galley(pos2(right - gw, cy - g.size().y / 2.0), g, theme::FAINT);
+                p.galley(pos2(right - gw, cy - g.size().y / 2.0), g, *theme::FAINT);
                 right -= gw + 8.0;
             }
         }
         HeaderState::Failed(n) => {
             let text = format!("\u{d7} {n} failed");
             let cw = p
-                .layout_no_wrap(text.clone(), theme::caption(), theme::ERR)
+                .layout_no_wrap(text.clone(), theme::caption(), *theme::ERR)
                 .size()
                 .x
                 + 12.0;
@@ -3956,7 +3959,7 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
                     &p,
                     pos2(right - cw, cy),
                     &text,
-                    theme::ERR,
+                    *theme::ERR,
                     theme::tint(theme::ERR, theme::TINT_CHIP),
                 );
                 right = r.min.x - 8.0;
@@ -3984,13 +3987,13 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
         egui::Align2::CENTER_CENTER,
         glyph,
         FontId::proportional(13.0),
-        theme::DIM,
+        *theme::DIM,
     );
     x += 16.0;
     if right - x > 12.0 {
-        let g = one_line(&p, who.to_owned(), theme::small(), theme::DIM, right - x);
+        let g = one_line(&p, who.to_owned(), theme::small(), *theme::DIM, right - x);
         let gw = g.size().x;
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::DIM);
         x += gw + 8.0;
     }
     let mut cut = false;
@@ -3999,18 +4002,18 @@ fn header_row(ui: &mut egui::Ui, card: &Card, env: &HeaderEnv) -> HeaderOut {
         p.galley(
             pos2(bubble.min.x + text_x - 12.0, rect.min.y + line_h),
             g.clone(),
-            theme::TEXT,
+            *theme::TEXT,
         );
     } else if !card.prompt.is_empty() && right - x > 16.0 {
         let g = one_line(
             &p,
             card.prompt.replace('\n', " "),
             theme::label(),
-            theme::TEXT,
+            *theme::TEXT,
             right - x,
         );
         cut = g.elided;
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::TEXT);
     }
     let tip = if !env.open {
         "Click to unfold · Shift+click unfolds all"
@@ -4079,8 +4082,12 @@ fn footer_row(ui: &mut egui::Ui, text: &str, compact: bool) {
     if w < 12.0 {
         return;
     }
-    let g = p.layout_job(figure_job(text, theme::FAINT, w));
-    p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::FAINT);
+    let g = p.layout_job(figure_job(text, *theme::FAINT, w));
+    p.galley(
+        pos2(x, rect.center().y - g.size().y / 2.0),
+        g,
+        *theme::FAINT,
+    );
 }
 
 /// What a receipt's buttons did.
@@ -4103,9 +4110,9 @@ fn receipt_row(ui: &mut egui::Ui, key: u64, r: &Receipt, appear: f32) -> Receipt
     let dx = (1.0 - appear) * 16.0;
     let fade = |c: Color32| c.gamma_multiply(appear);
     let state = match r.outcome {
-        Outcome::Done => theme::OK,
-        Outcome::Failed => theme::ERR,
-        Outcome::Stopped => theme::FAINT,
+        Outcome::Done => *theme::OK,
+        Outcome::Failed => *theme::ERR,
+        Outcome::Stopped => *theme::FAINT,
     };
     let p = ui.painter_at(rect);
     p.rect_filled(
@@ -4140,9 +4147,9 @@ fn receipt_row(ui: &mut egui::Ui, key: u64, r: &Receipt, appear: f32) -> Receipt
         theme::icon::CLIPBOARD_TEXT,
         FontId::proportional(13.0),
         fade(if copy.hovered() {
-            theme::TEXT
+            *theme::TEXT
         } else {
-            theme::FAINT
+            *theme::FAINT
         }),
     );
     out.copy = copy
@@ -4153,7 +4160,7 @@ fn receipt_row(ui: &mut egui::Ui, key: u64, r: &Receipt, appear: f32) -> Receipt
     // and is elided last.
     let right = copy_r.min.x - 6.0;
     let mut x = rect.min.x + 10.0 + dx;
-    let sep = p.layout_no_wrap(" · ".to_owned(), theme::small(), theme::FAINT);
+    let sep = p.layout_no_wrap(" · ".to_owned(), theme::small(), *theme::FAINT);
     let galleys: Vec<Arc<Galley>> = r
         .segments
         .iter()
@@ -4185,7 +4192,7 @@ fn receipt_row(ui: &mut egui::Ui, key: u64, r: &Receipt, appear: f32) -> Receipt
             p.galley(
                 pos2(x, cy - sep.size().y / 2.0),
                 sep.clone(),
-                fade(theme::FAINT),
+                fade(*theme::FAINT),
             );
             x += sep.size().x;
         }
@@ -4259,7 +4266,7 @@ fn needs_row(ui: &mut egui::Ui, text: &str) {
         pos2(rect.min.x + 14.0, cy),
         4.5,
         theme::StateGlyph::RoundSquare,
-        theme::WARN,
+        *theme::WARN,
     );
     let quote = if text.is_empty() {
         "Needs you".to_owned()
@@ -4271,8 +4278,14 @@ fn needs_row(ui: &mut egui::Ui, text: &str) {
     };
     let x = rect.min.x + 26.0;
     if rect.max.x - 8.0 - x > 12.0 {
-        let g = one_line(&p, quote, theme::small(), theme::TEXT, rect.max.x - 8.0 - x);
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+        let g = one_line(
+            &p,
+            quote,
+            theme::small(),
+            *theme::TEXT,
+            rect.max.x - 8.0 - x,
+        );
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::TEXT);
     }
 }
 
@@ -4304,11 +4317,11 @@ fn merged_row(
     let row = Rect::from_min_size(rect.min, vec2(rect.width().min(MAX_ROW_W), line_h));
     let cy = row.center().y;
     let (glyph, color) = match kind {
-        MergeKind::Scene => (theme::icon::CUBE, theme::SCENE),
-        MergeKind::Explore => (theme::icon::MAGNIFYING_GLASS, theme::DIM),
+        MergeKind::Scene => (theme::icon::CUBE, *theme::SCENE),
+        MergeKind::Explore => (theme::icon::MAGNIFYING_GLASS, *theme::DIM),
     };
     let status_c = pos2(row.max.x - 10.0, cy);
-    paint_check(&p, status_c, theme::FAINT_DECOR);
+    paint_check(&p, status_c, *theme::FAINT_DECOR);
     let mut right = status_c.x - 12.0;
     if total_ms >= MIN_SHOWN_DURATION_MS && columns_for(row.width()).duration {
         let g = p.text(
@@ -4316,7 +4329,7 @@ fn merged_row(
             egui::Align2::RIGHT_CENTER,
             format_duration(total_ms),
             theme::num(11.0),
-            theme::FAINT,
+            *theme::FAINT,
         );
         right = g.min.x - 8.0;
     }
@@ -4349,9 +4362,9 @@ fn merged_row(
         } else {
             theme::label()
         };
-        let g = one_line(&p, name.to_owned(), font, theme::TEXT, right - x);
+        let g = one_line(&p, name.to_owned(), font, *theme::TEXT, right - x);
         let gw = g.size().x;
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::TEXT);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::TEXT);
         x += gw + 6.0;
     }
     if !rest.is_empty() && right - x > 24.0 {
@@ -4359,11 +4372,11 @@ fn merged_row(
             &p,
             rest.to_owned(),
             theme::small(),
-            theme::DIM,
+            *theme::DIM,
             right - x - 16.0,
         );
         let gw = g.size().x;
-        p.galley(pos2(x, cy - g.size().y / 2.0), g, theme::DIM);
+        p.galley(pos2(x, cy - g.size().y / 2.0), g, *theme::DIM);
         x += gw + 6.0;
     }
     if right - x > 12.0 {
@@ -4376,7 +4389,7 @@ fn merged_row(
                 theme::icon::CARET_RIGHT
             },
             FontId::proportional(10.0),
-            theme::FAINT,
+            *theme::FAINT,
         );
     }
     let tip = if open {
@@ -4445,12 +4458,12 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
     let cy = row.center().y;
     let status_c = pos2(row.max.x - 10.0, cy);
     if g.running {
-        paint_spinner(&p, status_c, 5.0, env.time_s, theme::ACCENT);
+        paint_spinner(&p, status_c, 5.0, env.time_s, *theme::ACCENT);
         out.spins = true;
     } else if g.failed {
-        paint_cross(&p, status_c, theme::ERR);
+        paint_cross(&p, status_c, *theme::ERR);
     } else {
-        paint_check(&p, status_c, theme::FAINT_DECOR);
+        paint_check(&p, status_c, *theme::FAINT_DECOR);
     }
     let mut right = status_c.x - 12.0;
     if let Some(e) = g.elapsed.filter(|_| columns_for(row.width()).duration) {
@@ -4459,7 +4472,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
             egui::Align2::RIGHT_CENTER,
             clock_mmss(e),
             theme::num(11.0),
-            theme::DIM,
+            *theme::DIM,
         );
         right = r.min.x - 6.0;
         out.ticks = true;
@@ -4471,7 +4484,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
             egui::Align2::CENTER_CENTER,
             theme::icon::ROBOT,
             FontId::proportional(14.0),
-            theme::AGENT,
+            *theme::AGENT,
         );
         x += 20.0;
     } else {
@@ -4486,7 +4499,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
             egui::Align2::CENTER_CENTER,
             theme::icon::ROBOT,
             FontId::proportional(13.0),
-            theme::AGENT,
+            *theme::AGENT,
         );
         x = tile.max.x + 8.0;
     }
@@ -4496,9 +4509,9 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
         } else {
             theme::label()
         };
-        let n = one_line(&p, g.name.to_owned(), font, theme::TEXT, right - x);
+        let n = one_line(&p, g.name.to_owned(), font, *theme::TEXT, right - x);
         let nw = n.size().x;
-        p.galley(pos2(x, cy - n.size().y / 2.0), n, theme::TEXT);
+        p.galley(pos2(x, cy - n.size().y / 2.0), n, *theme::TEXT);
         x += nw + 6.0;
     }
     if right - x > 24.0 {
@@ -4506,11 +4519,11 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
             &p,
             format!("· {}", g.meta),
             theme::small(),
-            theme::DIM,
+            *theme::DIM,
             right - x - 16.0,
         );
         let mw = m.size().x;
-        p.galley(pos2(x, cy - m.size().y / 2.0), m, theme::DIM);
+        p.galley(pos2(x, cy - m.size().y / 2.0), m, *theme::DIM);
         x += mw + 6.0;
     }
     if right - x > 12.0 {
@@ -4523,7 +4536,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupRow<'_>, env: &FeedEnv<'_>) -> RowOut {
                 theme::icon::CARET_RIGHT
             },
             FontId::proportional(10.0),
-            theme::FAINT,
+            *theme::FAINT,
         );
     }
     resp.on_hover_text(if g.open {
@@ -4613,9 +4626,9 @@ fn pause_meta(ui: &egui::Ui, bar: Rect, right_x: f32, paused: bool) -> f32 {
         return right_x;
     }
     let words = format!("{} paused", theme::icon::PAUSE);
-    let mut x = crate::chrome::bar_meta(ui, bar, right_x, &words, theme::WARN);
+    let mut x = crate::chrome::bar_meta(ui, bar, right_x, &words, *theme::WARN);
     if x >= right_x {
-        x = crate::chrome::bar_meta(ui, bar, right_x, theme::icon::PAUSE, theme::WARN);
+        x = crate::chrome::bar_meta(ui, bar, right_x, theme::icon::PAUSE, *theme::WARN);
     }
     if x < right_x {
         let r = Rect::from_min_max(pos2(x + 10.0, bar.min.y), pos2(right_x, bar.max.y));
@@ -4633,7 +4646,7 @@ fn pause_meta(ui: &egui::Ui, bar: Rect, right_x: f32, paused: bool) -> f32 {
 fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize, below: bool) -> bool {
     let text = new_pill_text(new, below);
     let p = ui.painter_at(feed);
-    let g = p.layout_no_wrap(text.clone(), theme::small(), theme::TEXT);
+    let g = p.layout_no_wrap(text.clone(), theme::small(), *theme::TEXT);
     let w = (g.size().x + 24.0).min(feed.width() - 8.0);
     if w < 40.0 || feed.height() < RESUME_PILL_H + 16.0 {
         return false;
@@ -4668,8 +4681,8 @@ fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize, below: bool) -> bool {
         Stroke::new(1.0, theme::BORDER_STRONG),
         egui::StrokeKind::Inside,
     );
-    let g = one_line(&p, text, theme::small(), theme::TEXT, r.width() - 16.0);
-    p.galley(r.center() - g.size() / 2.0, g, theme::TEXT);
+    let g = one_line(&p, text, theme::small(), *theme::TEXT, r.width() - 16.0);
+    p.galley(r.center() - g.size() / 2.0, g, *theme::TEXT);
     resp.clicked()
 }
 
@@ -4677,9 +4690,9 @@ fn resume_pill(ui: &egui::Ui, feed: Rect, new: usize, below: bool) -> bool {
 /// else at its top) to transparent.
 fn fade_band(p: &egui::Painter, rect: Rect, solid_bottom: bool) {
     let (top, bottom) = if solid_bottom {
-        (Color32::TRANSPARENT, theme::PANEL)
+        (Color32::TRANSPARENT, *theme::PANEL)
     } else {
-        (theme::PANEL, Color32::TRANSPARENT)
+        (*theme::PANEL, Color32::TRANSPARENT)
     };
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(rect.left_top(), top);
@@ -4771,11 +4784,11 @@ fn density_toggle(
             );
         }
         let color = if on {
-            theme::TEXT
+            *theme::TEXT
         } else if resp.hovered() {
-            theme::DIM
+            *theme::DIM
         } else {
-            theme::FAINT
+            *theme::FAINT
         };
         p.text(
             r.center(),
@@ -4812,7 +4825,7 @@ fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: 
         pos2(rect.min.x + 12.0, cy),
         if small { 4.5 } else { 5.5 },
         theme::StateGlyph::Triangle,
-        theme::WARN,
+        *theme::WARN,
     );
     let btn_h = (rect.height() - 6.0).clamp(10.0, 22.0);
     let mut right = rect.max.x - 4.0;
@@ -4823,7 +4836,7 @@ fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: 
         (theme::icon::X, FontId::proportional(13.0))
     };
     let dw = p
-        .layout_no_wrap(dismiss_text.to_owned(), dismiss_font.clone(), theme::DIM)
+        .layout_no_wrap(dismiss_text.to_owned(), dismiss_font.clone(), *theme::DIM)
         .size()
         .x
         + 14.0;
@@ -4848,7 +4861,7 @@ fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: 
         "Show failures"
     };
     let lw = p
-        .layout_no_wrap(label.to_owned(), theme::small(), theme::DIM)
+        .layout_no_wrap(label.to_owned(), theme::small(), *theme::DIM)
         .size()
         .x
         + 14.0;
@@ -4881,34 +4894,34 @@ fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: 
 /// label cut so the count and the timer stay.
 fn banner_words(p: &egui::Painter, at: egui::Pos2, w: f32, text: &BannerText, two_lines: bool) {
     let fits =
-        |s: &str, font: FontId| p.layout_no_wrap(s.to_owned(), font, theme::TEXT).size().x <= w;
+        |s: &str, font: FontId| p.layout_no_wrap(s.to_owned(), font, *theme::TEXT).size().x <= w;
     if fits(&text.full, theme::small()) {
-        let g = one_line(p, text.full.clone(), theme::small(), theme::TEXT, w);
-        p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, theme::TEXT);
+        let g = one_line(p, text.full.clone(), theme::small(), *theme::TEXT, w);
+        p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, *theme::TEXT);
     } else if two_lines {
         let detail = text
             .details
             .iter()
             .find(|d| fits(d, theme::num(11.0)))
             .unwrap_or(&text.details[2]);
-        let g1 = one_line(p, text.label.clone(), theme::small(), theme::TEXT, w);
-        let g2 = one_line(p, detail.clone(), theme::num(11.0), theme::DIM, w);
+        let g1 = one_line(p, text.label.clone(), theme::small(), *theme::TEXT, w);
+        let g2 = one_line(p, detail.clone(), theme::num(11.0), *theme::DIM, w);
         let y0 = at.y - (g1.size().y + 1.0 + g2.size().y) / 2.0;
         let y1 = y0 + g1.size().y + 1.0;
-        p.galley(pos2(at.x, y0), g1, theme::TEXT);
-        p.galley(pos2(at.x, y1), g2, theme::DIM);
+        p.galley(pos2(at.x, y0), g1, *theme::TEXT);
+        p.galley(pos2(at.x, y1), g2, *theme::DIM);
     } else {
-        let tail = p.layout_no_wrap(text.tail.clone(), theme::small(), theme::TEXT);
+        let tail = p.layout_no_wrap(text.tail.clone(), theme::small(), *theme::TEXT);
         let label_w = w - tail.size().x;
         if label_w >= 24.0 {
-            let g = one_line(p, text.label.clone(), theme::small(), theme::TEXT, label_w);
+            let g = one_line(p, text.label.clone(), theme::small(), *theme::TEXT, label_w);
             let tx = at.x + g.size().x;
-            p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, theme::TEXT);
-            p.galley(pos2(tx, at.y - tail.size().y / 2.0), tail, theme::TEXT);
+            p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, *theme::TEXT);
+            p.galley(pos2(tx, at.y - tail.size().y / 2.0), tail, *theme::TEXT);
         } else {
             let all = format!("{}{}", text.label, text.tail);
-            let g = one_line(p, all, theme::small(), theme::TEXT, w);
-            p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, theme::TEXT);
+            let g = one_line(p, all, theme::small(), *theme::TEXT, w);
+            p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, *theme::TEXT);
         }
     }
 }
@@ -4933,7 +4946,7 @@ fn banner_button(
     let bg = if on {
         theme::tint(theme::WARN, 0.25)
     } else if resp.hovered() {
-        theme::SURFACE_3
+        *theme::SURFACE_3
     } else {
         theme::tint(theme::WARN, 0.08)
     };
@@ -4943,7 +4956,7 @@ fn banner_button(
         egui::Align2::CENTER_CENTER,
         text,
         font,
-        if on { theme::WARN } else { theme::TEXT },
+        if on { *theme::WARN } else { *theme::TEXT },
     );
     let resp = if text == tip {
         resp
@@ -4983,30 +4996,30 @@ pub fn tool_look(tool: &str) -> ToolLook {
         .filter(|(server, _)| *server == "glassbox" || server.ends_with("_glassbox"))
         .map(|(_, t)| t);
     match gb.unwrap_or(tool) {
-        "scene_apply" => return look(icon::CUBE, theme::SCENE, "Scene"),
-        "code_show" => return look(icon::CODE, theme::FILE, "Show code"),
-        "preview_write" => return look(icon::BROWSER, theme::INFO, "Preview"),
+        "scene_apply" => return look(icon::CUBE, *theme::SCENE, "Scene"),
+        "code_show" => return look(icon::CODE, *theme::FILE, "Show code"),
+        "preview_write" => return look(icon::BROWSER, *theme::INFO, "Preview"),
         "status_note" => {
             return ToolLook {
                 narration: true,
-                ..look(icon::CHAT_TEXT, theme::SCENE, "Note")
+                ..look(icon::CHAT_TEXT, *theme::SCENE, "Note")
             };
         }
         _ => {}
     }
     match tool {
-        "Read" | "NotebookRead" => look(icon::FILE_TEXT, theme::INFO, tool),
-        "Write" => look(icon::FILE_PLUS, theme::FILE, tool),
-        "Edit" | "MultiEdit" | "NotebookEdit" => look(icon::PENCIL_SIMPLE, theme::FILE, tool),
+        "Read" | "NotebookRead" => look(icon::FILE_TEXT, *theme::INFO, tool),
+        "Write" => look(icon::FILE_PLUS, *theme::FILE, tool),
+        "Edit" | "MultiEdit" | "NotebookEdit" => look(icon::PENCIL_SIMPLE, *theme::FILE, tool),
         "Bash" | "BashOutput" | "KillShell" | "KillBash" | "PowerShell" => {
-            look(icon::TERMINAL, theme::OK, tool)
+            look(icon::TERMINAL, *theme::OK, tool)
         }
-        "Grep" | "Glob" | "LS" | "ToolSearch" => look(icon::MAGNIFYING_GLASS, theme::DIM, tool),
-        "WebFetch" | "WebSearch" => look(icon::GLOBE, theme::INFO, tool),
-        "Task" | "Agent" => look(icon::ROBOT, theme::AGENT, tool),
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" => look(icon::LIST_BULLETS, theme::WARN, tool),
-        _ if tool.starts_with("mcp__") => look(icon::PLUG, theme::DIM, &display_tool_name(tool)),
-        _ => look(icon::WRENCH, theme::DIM, tool),
+        "Grep" | "Glob" | "LS" | "ToolSearch" => look(icon::MAGNIFYING_GLASS, *theme::DIM, tool),
+        "WebFetch" | "WebSearch" => look(icon::GLOBE, *theme::INFO, tool),
+        "Task" | "Agent" => look(icon::ROBOT, *theme::AGENT, tool),
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" => look(icon::LIST_BULLETS, *theme::WARN, tool),
+        _ if tool.starts_with("mcp__") => look(icon::PLUG, *theme::DIM, &display_tool_name(tool)),
+        _ => look(icon::WRENCH, *theme::DIM, tool),
     }
 }
 
@@ -5158,7 +5171,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     let running = t.is_running(env.now_ms);
     match t.ok {
         None if running => {
-            paint_spinner(&p, status_c, 5.0, env.time_s, theme::ACCENT);
+            paint_spinner(&p, status_c, 5.0, env.time_s, *theme::ACCENT);
             out.spins = true;
         }
         None => {
@@ -5167,16 +5180,16 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 egui::Align2::CENTER_CENTER,
                 "…",
                 theme::small(),
-                theme::FAINT,
+                *theme::FAINT,
             );
         }
         Some(true) => paint_check_scaled(
             &p,
             status_c,
-            theme::FAINT_DECOR,
+            *theme::FAINT_DECOR,
             0.6 + 0.4 * env.pop.clamp(0.0, 1.0),
         ),
-        Some(false) => paint_cross(&p, status_c, if loud { theme::ERR } else { theme::FAINT }),
+        Some(false) => paint_cross(&p, status_c, if loud { *theme::ERR } else { *theme::FAINT }),
     }
     let mut right = status_c.x - 12.0;
     if running && cols.duration {
@@ -5188,12 +5201,12 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             egui::Align2::RIGHT_CENTER,
             clock_mmss(elapsed),
             theme::num(11.0),
-            if long { theme::WARN } else { theme::DIM },
+            if long { *theme::WARN } else { *theme::DIM },
         );
         right = g.min.x - 6.0;
         if bg {
             let w = p
-                .layout_no_wrap("bg".to_owned(), theme::caption(), theme::FAINT)
+                .layout_no_wrap("bg".to_owned(), theme::caption(), *theme::FAINT)
                 .size()
                 .x
                 + 14.0;
@@ -5201,8 +5214,8 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 &p,
                 pos2(right - w, cy),
                 "bg",
-                theme::FAINT,
-                theme::SURFACE_3,
+                *theme::FAINT,
+                *theme::SURFACE_3,
             );
             right = r.min.x - 6.0;
         } else if long {
@@ -5211,7 +5224,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 egui::Align2::RIGHT_CENTER,
                 "long-running",
                 theme::caption(),
-                theme::WARN,
+                *theme::WARN,
             );
             right = g.min.x - 6.0;
         }
@@ -5227,9 +5240,9 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 format_duration(dur),
                 theme::num(11.0),
                 if slow && !cols.bar {
-                    theme::WARN
+                    *theme::WARN
                 } else {
-                    theme::FAINT
+                    *theme::FAINT
                 },
             );
         }
@@ -5267,7 +5280,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     if let Some(chip) = crate::research_panel::feed_chip(t) {
         let font = FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into()));
         let width_of = |text: &str| {
-            p.layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT)
+            p.layout_no_wrap(text.to_owned(), font.clone(), *theme::TEXT)
                 .size()
                 .x
                 + 12.0
@@ -5280,7 +5293,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
         let left_edge =
             row.min.x + env.indent + 4.0 + time_w + if env.compact { 20.0 } else { 28.0 };
         let name_w = p
-            .layout_no_wrap(look.name.clone(), theme::label(), theme::TEXT)
+            .layout_no_wrap(look.name.clone(), theme::label(), *theme::TEXT)
             .size()
             .x;
         let summary_w = if t.summary.trim().is_empty() {
@@ -5325,7 +5338,11 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             } else {
                 format!("{}: show in Research", chip.text)
             };
-            let fg = if chip.failed { theme::ERR } else { theme::INFO };
+            let fg = if chip.failed {
+                *theme::ERR
+            } else {
+                *theme::INFO
+            };
             let strength = if chip_resp.hovered() {
                 0.26
             } else {
@@ -5351,7 +5368,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 egui::Align2::LEFT_CENTER,
                 relative_time(t.started_ms.saturating_sub(ts)),
                 theme::num(11.0),
-                theme::FAINT,
+                *theme::FAINT,
             );
             let hit = Rect::from_min_max(pos2(x, row.min.y), pos2(x + TIME_W, row.max.y));
             if hover.is_some_and(|h| hit.contains(h)) {
@@ -5388,8 +5405,14 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     let summary = truncate_chars(&t.summary.replace('\n', " "), 300);
     if text_right - text_x > 8.0 {
         if look.narration {
-            let g = one_line(&p, summary, theme::body(), theme::TEXT, text_right - text_x);
-            p.galley(pos2(text_x, cy - g.size().y / 2.0), g, theme::TEXT);
+            let g = one_line(
+                &p,
+                summary,
+                theme::body(),
+                *theme::TEXT,
+                text_right - text_x,
+            );
+            p.galley(pos2(text_x, cy - g.size().y / 2.0), g, *theme::TEXT);
         } else {
             let name_font = if env.compact {
                 theme::small()
@@ -5402,7 +5425,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 room
             } else if keep_name {
                 let full = p
-                    .layout_no_wrap(look.name.clone(), name_font.clone(), theme::TEXT)
+                    .layout_no_wrap(look.name.clone(), name_font.clone(), *theme::TEXT)
                     .size()
                     .x;
                 (room * 0.55).max(room.min(full))
@@ -5410,9 +5433,9 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                 (room * 0.55).max(room.min(64.0))
             };
             let name = fit_tool_name(&p, &look.name, &name_font, name_room);
-            let g = one_line(&p, name, name_font, theme::TEXT, name_room);
+            let g = one_line(&p, name, name_font, *theme::TEXT, name_room);
             let mut sx = text_x + g.size().x;
-            p.galley(pos2(text_x, cy - g.size().y / 2.0), g, theme::TEXT);
+            p.galley(pos2(text_x, cy - g.size().y / 2.0), g, *theme::TEXT);
             let diff = is_file_tool(&t.tool)
                 .then_some(t.diffstat)
                 .flatten()
@@ -5431,8 +5454,12 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
             if !summary.is_empty() && !drop_summary && avail > summary_min {
                 let font = theme::small();
                 let text = fit_summary(&p, &t.tool, &summary, &font, avail);
-                let g = one_line(&p, text, font, theme::DIM, avail);
-                p.galley(pos2(sx + 8.0, cy - g.size().y / 2.0), g.clone(), theme::DIM);
+                let g = one_line(&p, text, font, *theme::DIM, avail);
+                p.galley(
+                    pos2(sx + 8.0, cy - g.size().y / 2.0),
+                    g.clone(),
+                    *theme::DIM,
+                );
                 sx += 8.0 + g.size().x;
             }
             if let Some((a, r, squares)) = diff
@@ -5444,7 +5471,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                         &p,
                         pos2(dx, cy),
                         "new",
-                        theme::FILE,
+                        *theme::FILE,
                         theme::tint(theme::FILE, theme::TINT_CHIP),
                     );
                     p.text(
@@ -5452,7 +5479,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                         egui::Align2::LEFT_CENTER,
                         format!("+{a}"),
                         theme::num(11.0),
-                        theme::OK,
+                        *theme::OK,
                     );
                 } else {
                     theme::diffstat(&p, pos2(dx, cy), a, r, squares);
@@ -5514,7 +5541,7 @@ fn duration_tip(tool: &str, dur: u64, median: Option<u64>) -> String {
 
 /// Width [`theme::diffstat`] takes for these numbers.
 fn diffstat_width(p: &egui::Painter, added: u32, removed: u32, squares: bool) -> f32 {
-    let w = |s: String| p.layout_no_wrap(s, theme::num(11.0), theme::OK).size().x;
+    let w = |s: String| p.layout_no_wrap(s, theme::num(11.0), *theme::OK).size().x;
     w(format!("+{added}"))
         + 4.0
         + w(format!("\u{2212}{removed}"))
@@ -5523,14 +5550,14 @@ fn diffstat_width(p: &egui::Painter, added: u32, removed: u32, squares: bool) ->
 
 /// Width of a new file's `+N`.
 fn added_width(p: &egui::Painter, added: u32) -> f32 {
-    p.layout_no_wrap(format!("+{added}"), theme::num(11.0), theme::OK)
+    p.layout_no_wrap(format!("+{added}"), theme::num(11.0), *theme::OK)
         .size()
         .x
 }
 
 /// Width of the `new` chip.
 fn new_chip_w(p: &egui::Painter) -> f32 {
-    p.layout_no_wrap("new".to_owned(), theme::caption(), theme::FILE)
+    p.layout_no_wrap("new".to_owned(), theme::caption(), *theme::FILE)
         .size()
         .x
         + 14.0
@@ -5651,17 +5678,17 @@ fn paint_md_at(
             p.rect_filled(
                 rows,
                 CornerRadius::same(theme::CHIP_ROUNDING),
-                Color32::from_black_alpha(60).gamma_multiply(opacity),
+                theme::with_opacity(theme::WELL, 0.8 * opacity),
             );
         }
         if let Some(m) = &b.marker {
             p.add(
-                egui::epaint::TextShape::new(at + vec2(b.x, 0.0), m.clone(), theme::DIM)
+                egui::epaint::TextShape::new(at + vec2(b.x, 0.0), m.clone(), *theme::DIM)
                     .with_opacity_factor(opacity),
             );
         }
         p.add(
-            egui::epaint::TextShape::new(at + vec2(b.text_x, 0.0), b.galley.clone(), theme::TEXT)
+            egui::epaint::TextShape::new(at + vec2(b.text_x, 0.0), b.galley.clone(), *theme::TEXT)
                 .with_opacity_factor(opacity),
         );
     }
@@ -5688,7 +5715,7 @@ fn transcript_row(
         egui::Frame::new().fill(if hud {
             theme::with_opacity(theme::SURFACE_2, HUD_FILL)
         } else {
-            theme::SURFACE_2
+            *theme::SURFACE_2
         })
     } else {
         egui::Frame::new()
@@ -5807,9 +5834,9 @@ fn event_row(ui: &mut egui::Ui, kind: &EventKind, compact: bool) {
                 ui,
                 compact,
                 glyph,
-                theme::FAINT,
+                *theme::FAINT,
                 &text,
-                theme::FAINT,
+                *theme::FAINT,
                 theme::caption(),
             );
         }

@@ -391,7 +391,7 @@ fn state_word(kind: RunKind) -> String {
 /// [`theme::FAINT`].
 fn state_ink(kind: RunKind) -> Color32 {
     if kind == RunKind::Idle {
-        theme::FAINT
+        *theme::FAINT
     } else {
         glance::state_color(kind)
     }
@@ -473,9 +473,9 @@ fn tier_card(
 /// The caption colour on a card at `opacity`: brighter while the card is see-through.
 fn caption_ink(opacity: f32) -> Color32 {
     if opacity < 1.0 {
-        theme::DIM
+        *theme::DIM
     } else {
-        theme::FAINT
+        *theme::FAINT
     }
 }
 
@@ -557,7 +557,7 @@ pub fn micro_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, look: &Look, fx: &mut
     let inner = card.shrink(6.0_f32.min(card.width() / 4.0).min(card.height() / 4.0));
     let glyph_d = 28.0_f32.min(inner.width()).min(inner.height());
     let digits = timer_digits(g).or_else(|| g.took_ms.map(glance::duration_words));
-    let timer = digits.map(|t| painter.layout_no_wrap(t, theme::num(18.0), theme::TEXT));
+    let timer = digits.map(|t| painter.layout_no_wrap(t, theme::num(18.0), *theme::TEXT));
     let word = micro_word(g);
     if inner.width() > 2.5 * inner.height() {
         micro_row(&painter, inner, glyph_d, timer, &word, g, look, fx);
@@ -608,7 +608,7 @@ fn micro_stack(
     if let Some(t) = timer.filter(|_| show_timer) {
         y += GAP;
         let size = t.size();
-        painter.galley(pos2(inner.center().x - size.x / 2.0, y), t, theme::TEXT);
+        painter.galley(pos2(inner.center().x - size.x / 2.0, y), t, *theme::TEXT);
         y += size.y;
     }
     if show_word {
@@ -617,11 +617,11 @@ fn micro_stack(
             painter,
             word.to_owned(),
             theme::label(),
-            theme::TEXT,
+            *theme::TEXT,
             inner.width(),
         );
         let size = gal.size();
-        painter.galley(pos2(inner.center().x - size.x / 2.0, y), gal, theme::TEXT);
+        painter.galley(pos2(inner.center().x - size.x / 2.0, y), gal, *theme::TEXT);
     }
 }
 
@@ -648,7 +648,7 @@ fn micro_row(
     }
     let room = inner.width() - used - GAP;
     let word_gal = (!word.is_empty() && room >= 24.0)
-        .then(|| one_line(painter, word.to_owned(), theme::label(), theme::TEXT, room));
+        .then(|| one_line(painter, word.to_owned(), theme::label(), *theme::TEXT, room));
     if let Some(w) = &word_gal {
         used += GAP + w.size().x;
     }
@@ -668,13 +668,13 @@ fn micro_row(
     if let Some(t) = timer.filter(|_| show_timer) {
         x += GAP;
         let size = t.size();
-        painter.galley(pos2(x, cy - size.y / 2.0), t, theme::TEXT);
+        painter.galley(pos2(x, cy - size.y / 2.0), t, *theme::TEXT);
         x += size.x;
     }
     if let Some(w) = word_gal {
         x += GAP;
         let size = w.size();
-        painter.galley(pos2(x, cy - size.y / 2.0), w, theme::TEXT);
+        painter.galley(pos2(x, cy - size.y / 2.0), w, *theme::TEXT);
     }
 }
 
@@ -755,9 +755,9 @@ pub fn ticker_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, look: &Look, fx: &mu
         theme::caption()
     };
     for (text, font, color) in [
-        (timer, num, theme::TEXT),
-        (cost, num_small, theme::DIM),
-        (step, step_font, theme::FAINT),
+        (timer, num, *theme::TEXT),
+        (cost, num_small, *theme::DIM),
+        (step, step_font, *theme::FAINT),
     ] {
         let Some(t) = text else { continue };
         let w = text_width(&painter, &t, font.clone());
@@ -781,9 +781,9 @@ pub fn ticker_ui(ui: &mut egui::Ui, rect: Rect, g: &Glance, look: &Look, fx: &mu
         }
     }
     let ink = if g.settling {
-        theme::FAINT
+        *theme::FAINT
     } else {
-        theme::TEXT
+        *theme::TEXT
     };
     text_at(
         &painter,
@@ -914,7 +914,7 @@ pub fn state_card(
             pill.center().y,
             &text,
             theme::caption(),
-            theme::FAINT,
+            *theme::FAINT,
             pill_max - (x - inner.min.x),
         );
     }
@@ -926,9 +926,9 @@ pub fn state_card(
             line,
             theme::small(),
             if g.settling {
-                theme::FAINT
+                *theme::FAINT
             } else {
-                theme::TEXT
+                *theme::TEXT
             },
             inner.width(),
         );
@@ -939,7 +939,7 @@ pub fn state_card(
             overflow_character: Some('\u{2026}'),
         };
         let gal = painter.layout_job(job);
-        painter.galley(pos2(inner.min.x, top), gal, theme::TEXT);
+        painter.galley(pos2(inner.min.x, top), gal, *theme::TEXT);
     }
     h
 }
@@ -995,9 +995,9 @@ fn capsule_row(
         icon::DOTS_SIX_VERTICAL,
         theme::icon_font(),
         if grip_resp.hovered() {
-            theme::TEXT
+            *theme::TEXT
         } else {
-            theme::DIM
+            *theme::DIM
         },
     );
     let mut body = Rect::from_min_max(pos2(grip.max.x, rect.min.y), rect.max);
@@ -1045,7 +1045,7 @@ fn capsule_row(
             y,
             t,
             theme::num(14.0),
-            theme::TEXT,
+            *theme::TEXT,
         ));
     }
     if let Some(c) = g.cost.as_deref().filter(|_| has_cost || timer.is_none()) {
@@ -1056,7 +1056,7 @@ fn capsule_row(
             y,
             c,
             theme::num(11.0),
-            theme::DIM,
+            *theme::DIM,
         ));
     }
     if nums_w > 0.0 {
@@ -1065,9 +1065,9 @@ fn capsule_row(
     // The headline over its caption.
     let avail = right - x;
     let ink = if g.settling {
-        theme::FAINT
+        *theme::FAINT
     } else {
-        theme::TEXT
+        *theme::TEXT
     };
     let caption = match (&g.plan, g.project.is_empty()) {
         (Some((step, steps, doing)), _) => Some(format!("Step {step}/{steps} \u{b7} {doing}")),
@@ -1219,7 +1219,13 @@ fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameC
     );
     let cy = r.center().y;
     let time_s = if fx.reduce_motion { 0.0 } else { fx.time_s };
-    activity::paint_spinner(painter, pos2(r.min.x + 6.0, cy), 5.0, time_s, theme::ACCENT);
+    activity::paint_spinner(
+        painter,
+        pos2(r.min.x + 6.0, cy),
+        5.0,
+        time_s,
+        *theme::ACCENT,
+    );
     if !fx.reduce_motion {
         fx.clock.want_in(Duration::ZERO, Class::Indicator);
     }
@@ -1228,7 +1234,7 @@ fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameC
         egui::Align2::LEFT_CENTER,
         theme::icon::BINOCULARS,
         egui::FontId::proportional(13.0),
-        theme::INFO,
+        *theme::INFO,
     );
     text_at(
         painter,
@@ -1236,7 +1242,7 @@ fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameC
         cy,
         line,
         theme::small(),
-        theme::TEXT,
+        *theme::TEXT,
         r.width() - 40.0,
     );
 }
@@ -1271,7 +1277,7 @@ pub(crate) fn tool_rows(
             rect.min.y + ROW_H / 2.0,
             "No tool calls yet",
             theme::small(),
-            theme::FAINT,
+            *theme::FAINT,
             rect.width(),
         );
         return;
@@ -1295,7 +1301,7 @@ pub(crate) fn tool_rows(
         let failed = t.ok == Some(false);
         if running {
             let time_s = if fx.reduce_motion { 0.0 } else { fx.time_s };
-            activity::paint_spinner(painter, pos2(right - 6.0, cy), 5.0, time_s, theme::ACCENT);
+            activity::paint_spinner(painter, pos2(right - 6.0, cy), 5.0, time_s, *theme::ACCENT);
             spinning = true;
             right -= 18.0;
         } else {
@@ -1306,12 +1312,12 @@ pub(crate) fn tool_rows(
                     cy,
                     &activity::compact_duration(ms),
                     theme::num(11.0),
-                    theme::FAINT,
+                    *theme::FAINT,
                 );
                 right -= w + 6.0;
             }
             if failed {
-                activity::paint_cross(painter, pos2(right - 5.0, cy), theme::ERR);
+                activity::paint_cross(painter, pos2(right - 5.0, cy), *theme::ERR);
                 right -= 16.0;
             }
         }
@@ -1324,7 +1330,7 @@ pub(crate) fn tool_rows(
             cy,
             &name,
             theme::small(),
-            if failed { theme::ERR } else { theme::TEXT },
+            if failed { *theme::ERR } else { *theme::TEXT },
             name_room,
         );
         let sx = x + name_w + 6.0;
@@ -1342,7 +1348,7 @@ pub(crate) fn tool_rows(
             cy,
             &summary,
             theme::small(),
-            theme::DIM,
+            *theme::DIM,
             summary_room,
         );
     }
@@ -1404,7 +1410,7 @@ fn paint_footer(painter: &egui::Painter, rect: Rect, f: &Footer, opacity: f32) {
                 Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(2.0, rect.height() - 8.0));
             painter.rect_filled(rail, CornerRadius::same(1), *color);
             let width = (rect.width() - 10.0).max(1.0);
-            let mut job = LayoutJob::simple(text.clone(), theme::small(), theme::TEXT, width);
+            let mut job = LayoutJob::simple(text.clone(), theme::small(), *theme::TEXT, width);
             job.wrap = TextWrapping {
                 max_width: width,
                 max_rows: 2,
@@ -1413,7 +1419,7 @@ fn paint_footer(painter: &egui::Painter, rect: Rect, f: &Footer, opacity: f32) {
             };
             let gal = painter.layout_job(job);
             let y = rect.center().y - gal.size().y / 2.0;
-            painter.galley(pos2(rect.min.x + 10.0, y), gal, theme::TEXT);
+            painter.galley(pos2(rect.min.x + 10.0, y), gal, *theme::TEXT);
         }
         Footer::Receipt { files, diff } => {
             theme::hairline_below(
@@ -1438,7 +1444,7 @@ fn paint_footer(painter: &egui::Painter, rect: Rect, f: &Footer, opacity: f32) {
                     cy,
                     &format!("{}  {text}", icon::RECEIPT),
                     theme::small(),
-                    theme::DIM,
+                    *theme::DIM,
                     rect.width(),
                 );
                 x += w + 8.0;

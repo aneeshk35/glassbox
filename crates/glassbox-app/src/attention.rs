@@ -487,12 +487,12 @@ fn render_badge(kind: RunKind, size: usize) -> IconData {
             #[allow(clippy::cast_precision_loss)]
             let p = (x as f32 + 0.5, y as f32 + 0.5);
             let tile = cover(round_rect_dist(p, center, half, 7.0 * px));
-            let mut c = blend([0.0; 4], theme::PANEL, tile);
+            let mut c = blend([0.0; 4], *theme::PANEL, tile);
             let line = edges
                 .iter()
                 .map(|(a, b)| seg_dist(p, *a, *b))
                 .fold(f32::MAX, f32::min);
-            c = blend(c, theme::TEXT, cover(line - line_half) * tile);
+            c = blend(c, *theme::TEXT, cover(line - line_half) * tile);
             if let Some(m) = mark {
                 let color = state_color(kind);
                 let d_circle = ((p.0 - mark_c.0).powi(2) + (p.1 - mark_c.1).powi(2)).sqrt();
@@ -501,7 +501,7 @@ fn render_badge(kind: RunKind, size: usize) -> IconData {
                     Mark::Square => round_rect_dist(p, mark_c, mark_r - 0.5 * px, 2.5 * px),
                 };
                 // A panel-coloured moat keeps the mark clear of the cube's lines.
-                c = blend(c, theme::PANEL, cover(shape - 1.5 * px));
+                c = blend(c, *theme::PANEL, cover(shape - 1.5 * px));
                 let fill = match m {
                     Mark::Ring => cover(shape.abs() - line_half * 1.25),
                     Mark::Dot | Mark::Square => cover(shape),
@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(first.next_wake_ms, Some(T0 + ANIM_FRAME_MS), "pulsing");
         // The pulses end; the glow holds and the next step is the escalation.
         let held = l.step(&g, T0 + 1_000, false, &s);
-        assert_eq!(held.glow, Some((theme::WARN, HOLD_ALPHA)));
+        assert_eq!(held.glow, Some((*theme::WARN, HOLD_ALPHA)));
         assert_eq!(held.attention, None, "the flash is requested once");
         assert_eq!(held.next_wake_ms, Some(T0 + CRITICAL_AFTER_MS));
         let critical = l.step(&g, T0 + CRITICAL_AFTER_MS, false, &s);
@@ -692,7 +692,7 @@ mod tests {
         );
         let mut l = Ladder::default();
         let flash = l.step(&done(T0, 90_000), T0, false, &s);
-        assert_eq!(flash.glow.map(|(c, _)| c), Some(theme::OK));
+        assert_eq!(flash.glow.map(|(c, _)| c), Some(*theme::OK));
         assert_eq!(flash.attention, Some(UserAttentionType::Informational));
         assert!(!flash.beep);
         assert!(flash.next_wake_ms.is_some());
@@ -715,7 +715,7 @@ mod tests {
         let mut l = Ladder::default();
         assert_eq!(
             l.step(&err, T0, false, &s).glow.map(|(c, _)| c),
-            Some(theme::ERR)
+            Some(*theme::ERR)
         );
     }
 
@@ -742,7 +742,7 @@ mod tests {
         };
         let s = Settings::default();
         let out = l.step(&permission(T0), T0, true, &s);
-        assert_eq!(out.glow, Some((theme::WARN, HOLD_ALPHA)));
+        assert_eq!(out.glow, Some((*theme::WARN, HOLD_ALPHA)));
         assert_eq!(out.next_wake_ms, None, "focused and still: no frames");
     }
 

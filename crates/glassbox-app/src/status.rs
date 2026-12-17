@@ -275,7 +275,7 @@ fn fmt_idle(ms: u64) -> String {
 
 /// `color`, or faint for a zero count (a `−0` is not news).
 fn quiet_if_zero(n: u32, color: Color32) -> Color32 {
-    if n == 0 { theme::FAINT } else { color }
+    if n == 0 { *theme::FAINT } else { color }
 }
 
 /// `n` and the noun, singular or plural.
@@ -390,11 +390,11 @@ impl StatusBar {
         let (text, color) = match cx.ipc_error {
             Some(_) => (
                 format!("{}  Not connected \u{b7} Diagnostics", theme::icon::WARNING),
-                theme::ERR,
+                *theme::ERR,
             ),
             None => (
                 format!("{}  Listening", theme::icon::PLUGS_CONNECTED),
-                theme::DIM,
+                *theme::DIM,
             ),
         };
         let mut job = line(&[(&text, theme::caption(), color)]);
@@ -440,7 +440,7 @@ impl StatusBar {
             let id = ui.scope_id().with(("status_item", i));
             match item {
                 Item::Session(g) => {
-                    painter.galley(pos2(x, y - g.size().y / 2.0), g, theme::DIM);
+                    painter.galley(pos2(x, y - g.size().y / 2.0), g, *theme::DIM);
                     let _ = ui
                         .interact(r, id, Sense::hover())
                         .on_hover_text("Time since the session started \u{b7} prompts sent");
@@ -448,9 +448,9 @@ impl StatusBar {
                 Item::Files { label, plus, minus } => {
                     let mut gx = x;
                     for (g, c, gap) in [
-                        (label, theme::DIM, 6.0),
-                        (plus, theme::OK, 4.0),
-                        (minus, theme::ERR, 0.0),
+                        (label, *theme::DIM, 6.0),
+                        (plus, *theme::OK, 4.0),
+                        (minus, *theme::ERR, 0.0),
                     ] {
                         let gw = g.size().x;
                         painter.galley(pos2(gx, y - g.size().y / 2.0), g, c);
@@ -480,7 +480,7 @@ impl StatusBar {
                             Stroke::new(1.0, theme::tint(theme::ERR, 0.6)),
                         );
                     }
-                    painter.galley(pos2(x, gy), g, theme::ERR);
+                    painter.galley(pos2(x, gy), g, *theme::ERR);
                     let tip = if clickable {
                         "Failed tool calls in this session: click to show the newest"
                     } else {
@@ -503,7 +503,7 @@ impl StatusBar {
                         .on_hover_text("Events per second over the last minute");
                 }
                 Item::Idle(g) => {
-                    painter.galley(pos2(x, y - g.size().y / 2.0), g, theme::FAINT);
+                    painter.galley(pos2(x, y - g.size().y / 2.0), g, *theme::FAINT);
                     let _ = ui
                         .interact(r, id, Sense::hover())
                         .on_hover_text("Time since the last event");
@@ -530,9 +530,9 @@ impl StatusBar {
                 String::new()
             };
             items.push(Item::Session(painter.layout_job(line(&[
-                (&glyph, caption.clone(), theme::FAINT),
-                (&time, num.clone(), theme::DIM),
-                (&prompts, caption.clone(), theme::DIM),
+                (&glyph, caption.clone(), *theme::FAINT),
+                (&time, num.clone(), *theme::DIM),
+                (&prompts, caption.clone(), *theme::DIM),
             ]))));
         }
         if v.files > 0 {
@@ -540,26 +540,26 @@ impl StatusBar {
                 label: painter.layout_no_wrap(
                     plural(v.files, "file", "files"),
                     caption.clone(),
-                    theme::DIM,
+                    *theme::DIM,
                 ),
                 plus: painter.layout_no_wrap(
                     format!("+{}", v.added),
                     num.clone(),
-                    quiet_if_zero(v.added, theme::OK),
+                    quiet_if_zero(v.added, *theme::OK),
                 ),
                 minus: painter.layout_no_wrap(
                     format!("\u{2212}{}", v.removed),
                     num.clone(),
-                    quiet_if_zero(v.removed, theme::ERR),
+                    quiet_if_zero(v.removed, *theme::ERR),
                 ),
             });
         }
         if v.failed > 0 {
             let n = v.failed.to_string();
             items.push(Item::Failed(painter.layout_job(line(&[
-                ("\u{d7} ", caption.clone(), theme::ERR),
-                (&n, num.clone(), theme::ERR),
-                (" failed", caption.clone(), theme::ERR),
+                ("\u{d7} ", caption.clone(), *theme::ERR),
+                (&n, num.clone(), *theme::ERR),
+                (" failed", caption.clone(), *theme::ERR),
             ]))));
         }
         if !self.ring.is_empty() {
@@ -569,7 +569,7 @@ impl StatusBar {
             items.push(Item::Idle(painter.layout_no_wrap(
                 idle,
                 caption,
-                theme::FAINT,
+                *theme::FAINT,
             )));
         }
         items
@@ -665,13 +665,17 @@ impl StatusBar {
         };
         let text = format!("{} fps · woke by {woke} · next {next}", fps);
         let painter = ui.painter_at(area);
-        let g = painter.layout_no_wrap(text, theme::caption(), theme::TEXT);
+        let g = painter.layout_no_wrap(text, theme::caption(), *theme::TEXT);
         let r = Rect::from_min_size(
             pos2(area.min.x + 6.0, area.max.y - g.size().y - 12.0),
             g.size() + vec2(12.0, 6.0),
         );
-        painter.rect_filled(r, CornerRadius::same(4), Color32::from_black_alpha(200));
-        painter.galley(r.min + vec2(6.0, 3.0), g, theme::TEXT);
+        painter.rect_filled(
+            r,
+            CornerRadius::same(4),
+            theme::with_opacity(theme::BG, 0.85),
+        );
+        painter.galley(r.min + vec2(6.0, 3.0), g, *theme::TEXT);
     }
 }
 

@@ -181,7 +181,7 @@ fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan 
         painter,
         row.title.clone(),
         chip_font(compact),
-        theme::TEXT,
+        *theme::TEXT,
         title_max,
     )
     .size()
@@ -189,18 +189,18 @@ fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan 
     let project = row.project.clone().filter(|_| !compact).filter(|p| {
         let stub: String = p.chars().take(MIN_PROJECT_CHARS).collect();
         let full = painter
-            .layout_no_wrap(p.clone(), theme::caption(), theme::FAINT)
+            .layout_no_wrap(p.clone(), theme::caption(), *theme::FAINT)
             .size()
             .x;
         let stub_w = painter
-            .layout_no_wrap(format!("{stub}\u{2026}"), theme::caption(), theme::FAINT)
+            .layout_no_wrap(format!("{stub}\u{2026}"), theme::caption(), *theme::FAINT)
             .size()
             .x;
         full.min(PROJECT_MAX_W) >= stub_w.min(full)
     });
     let project_w = project.as_ref().map_or(0.0, |p| {
         painter
-            .layout_no_wrap(p.clone(), theme::caption(), theme::FAINT)
+            .layout_no_wrap(p.clone(), theme::caption(), *theme::FAINT)
             .size()
             .x
             .min(PROJECT_MAX_W)
@@ -261,7 +261,7 @@ pub fn strip_ui(
         chip_h + 6.0
     } else {
         painter
-            .layout_no_wrap(OVERVIEW.to_owned(), theme::small(), theme::TEXT)
+            .layout_no_wrap(OVERVIEW.to_owned(), theme::small(), *theme::TEXT)
             .size()
             .x
             + 38.0
@@ -516,7 +516,7 @@ fn chip(
         (right - x).max(1.0),
     );
     let tw = title.size().x;
-    painter.galley(pos2(x, cy - title.size().y / 2.0), title, theme::TEXT);
+    painter.galley(pos2(x, cy - title.size().y / 2.0), title, *theme::TEXT);
     if let Some(p) = plan.project.as_ref().filter(|_| !over) {
         let px = x + tw + 8.0;
         if right - px >= 24.0 {
@@ -527,7 +527,7 @@ fn chip(
                 theme::with_opacity(theme::FAINT, opacity),
                 right - px,
             );
-            painter.galley(pos2(px, cy - g.size().y / 2.0), g, theme::TEXT);
+            painter.galley(pos2(px, cy - g.size().y / 2.0), g, *theme::TEXT);
         }
     }
     let popped = cx.popped.contains(&row.key);
@@ -659,7 +659,7 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) ->
             .take(MAX_MENU_ROWS)
             .collect();
         if !seen.is_empty() {
-            ui.label(theme::caption_upper("Chats seen", theme::FAINT));
+            ui.label(theme::caption_upper("Chats seen", *theme::FAINT));
             for s in seen {
                 let title = crate::chats_ui::seen_title(s);
                 // The folder, unless the title is the folder already (a chat with no prompt).
@@ -673,13 +673,13 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) ->
                 job.append(
                     &title,
                     0.0,
-                    egui::TextFormat::simple(theme::label(), theme::TEXT),
+                    egui::TextFormat::simple(theme::label(), *theme::TEXT),
                 );
                 if let Some(f) = &folder {
                     job.append(
                         f,
                         8.0,
-                        egui::TextFormat::simple(theme::caption(), theme::FAINT),
+                        egui::TextFormat::simple(theme::caption(), *theme::FAINT),
                     );
                 }
                 let name = format!("Show {title}");
