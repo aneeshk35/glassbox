@@ -607,7 +607,6 @@ pub fn view_ui(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::MutexGuard;
     use std::time::Instant;
 
     use egui::vec2;
@@ -744,7 +743,12 @@ mod tests {
 
     /// Two views with these ids, of the chats "chat-a" and "chat-b". Where snapshots are asked
     /// for (and a GPU is there) it renders, holding the GPU lock the harness's life long.
-    fn harness(ids: [ViewId; 2]) -> (Option<MutexGuard<'static, ()>>, Harness<'static, Two>) {
+    fn harness(
+        ids: [ViewId; 2],
+    ) -> (
+        Option<crate::snapshot_tests::GpuGuard>,
+        Harness<'static, Two>,
+    ) {
         let gpu = (snapshot_dir().is_some() && crate::snapshot_tests::gpu_available())
             .then(crate::snapshot_tests::gpu_lock);
         let models = [demo_model("chat-a"), demo_model("chat-b")];
@@ -784,7 +788,7 @@ mod tests {
         std::env::var_os("GLASSBOX_UI_SNAPSHOT_DIR").map(std::path::PathBuf::from)
     }
 
-    fn save(gpu: Option<&MutexGuard<'static, ()>>, h: &mut Harness<'_, Two>, name: &str) {
+    fn save(gpu: Option<&crate::snapshot_tests::GpuGuard>, h: &mut Harness<'_, Two>, name: &str) {
         if let Some(dir) = snapshot_dir().filter(|_| gpu.is_some()) {
             let img = h.render().expect("render");
             std::fs::create_dir_all(&dir).expect("snapshot dir");

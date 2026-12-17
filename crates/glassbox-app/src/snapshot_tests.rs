@@ -159,16 +159,29 @@ fn out_dir() -> Option<PathBuf> {
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 thread_local! {
-    /// Set on a test's thread once it has taken [`gpu_lock`]: [`save`] checks it.
+    /// True on a test's thread while it holds a [`GpuGuard`]: [`assert_holds_gpu`] checks it.
     static HOLDS_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
+/// [`GPU`] held by this thread; dropping it releases the lock and clears [`HOLDS_GPU`].
+pub(crate) struct GpuGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for GpuGuard {
+    fn drop(&mut self) {
+        // Runs before the field drops, so the flag is never true while the lock is free.
+        HOLDS_GPU.set(false);
+    }
+}
+
+#[must_use = "the GPU lock is released as soon as this guard drops"]
+pub(crate) fn gpu_lock() -> GpuGuard {
     let guard = GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     HOLDS_GPU.set(true);
-    guard
+    GpuGuard { _guard: guard }
 }
 
 /// True when wgpu finds an adapter (a GPU or a software rasterizer such as WARP or lavapipe).
@@ -336,13 +349,31 @@ fn resize(h: &mut Harness<'static, GlassBoxApp>, s: &Shape) {
     );
 }
 
-fn save<S>(h: &mut Harness<'_, S>, name: &str) {
-    // A harness built without a GPU still renders: kittest then makes a device of its own,
-    // which must not happen beside the tests that hold the lock (see `GPU`).
+/// Call before `Harness::render`: rendering needs this thread to hold [`gpu_lock`]. A harness
+/// built without a GPU still renders, and kittest then makes a device of its own, which must
+/// not happen beside the tests that hold the lock (see `GPU`).
+fn assert_holds_gpu() {
     assert!(
         HOLDS_GPU.get(),
-        "save renders on a graphics device: take gpu_lock first"
+        "rendering needs a graphics device: hold gpu_lock while rendering"
     );
+}
+
+/// The flag [`assert_holds_gpu`] reads is true only while the guard lives, so a guard dropped
+/// early (`let _ = gpu_lock();`) does not pass for a held lock.
+#[test]
+fn gpu_flag_follows_the_guard() {
+    assert!(!HOLDS_GPU.get());
+    let gpu = gpu_lock();
+    assert!(HOLDS_GPU.get());
+    drop(gpu);
+    assert!(!HOLDS_GPU.get());
+    let _ = gpu_lock();
+    assert!(!HOLDS_GPU.get());
+}
+
+fn save<S>(h: &mut Harness<'_, S>, name: &str) {
+    assert_holds_gpu();
     let img = h.render().expect("render");
     assert!(img.width() > 0 && img.height() > 0);
     if let Some(dir) = out_dir() {
@@ -2741,6 +2772,7 @@ fn hud_on_an_opaque_surface() {
         });
     play_demo(&mut h, Scenario::Code, 2);
     enter_hud(&mut h);
+    assert_holds_gpu();
     let img = h.render().expect("render");
     // The corner pixel is the card's colour, opaque.
     let px = img.get_pixel(3, 3).0;
