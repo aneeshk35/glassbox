@@ -16,4 +16,5 @@ pub mod install;
 pub mod jsonfile;
 pub mod launch;
 pub mod servers;
+pub mod skill;
 pub mod transcript;

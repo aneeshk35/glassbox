@@ -699,6 +699,7 @@ pub(crate) mod tests {
             EventKind::SessionStart {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
+                transcript_path: None,
             },
         ));
         m.push(ev(

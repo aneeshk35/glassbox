@@ -82,6 +82,8 @@ fn run_hook(stdin: Vec<u8>, envs: &[(&str, &str)], args: &[&str]) -> (u32, Outpu
     let mut cmd = Command::new(HOOK);
     cmd.args(args)
         .env("GLASSBOX_HOOK_TIMEOUT_MS", "2000")
+        // Never start a real app from a test, whatever the test sends.
+        .env("GLASSBOX_HOOK_NO_LAUNCH", "1")
         .env_remove("GLASSBOX_HOOK_DEBUG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -250,6 +252,54 @@ fn version_flag() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.starts_with("glassbox-hook "), "{text}");
+}
+
+#[test]
+fn glassbox_on_is_forwarded_to_a_running_app() {
+    sink();
+    let payload = json!({
+        "session_id": "chat-on",
+        "transcript_path": "/t/chat-on.jsonl",
+        "cwd": "/w",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "/glassbox on"
+    });
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let (pid, out, _) = run_hook(raw, &[], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let got = wait_for(pid, 1, Duration::from_secs(5));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, payload);
+}
+
+/// With no app and launching turned off, `/glassbox on` costs no more than any other event:
+/// the hook neither starts anything nor waits for the app.
+#[test]
+fn glassbox_on_without_app_and_launch_off_returns_fast() {
+    sink();
+    let payload = json!({
+        "session_id": "chat-off-app",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "/glassbox on"
+    });
+    let raw = serde_json::to_vec(&payload).expect("encode");
+    let nowhere = unique_endpoint("hook-no-app");
+    let (_, out, took) = run_hook(
+        raw,
+        &[
+            (ENV_SOCKET, nowhere.as_str()),
+            ("GLASSBOX_HOOK_TIMEOUT_MS", "100"),
+            ("GLASSBOX_HOOK_DEBUG", "1"),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("app not reachable"), "{err}");
+    assert!(err.contains("GLASSBOX_HOOK_NO_LAUNCH"), "{err}");
+    assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
 /// Test-only environment mutation, isolated so the `unsafe` stays out of the binary.

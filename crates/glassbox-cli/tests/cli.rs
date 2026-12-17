@@ -685,3 +685,128 @@ fn fake_claude_cli_is_invoked() {
     );
     assert!(lines[1].contains("glassbox-mcp"), "{calls}");
 }
+
+#[test]
+fn glassbox_skill_is_installed_reported_and_removed() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    let skill = sb
+        .claude_dir
+        .join("skills")
+        .join("glassbox")
+        .join("SKILL.md");
+
+    // Dry run: shown, not written.
+    let out = sb.run_ok(&["install", "--code", "--dry-run", "--bin-dir", &bin]);
+    assert!(out.contains("/glassbox command: would write"), "{out}");
+    assert!(!skill.exists());
+
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(out.contains("/glassbox command: created"), "{out}");
+    let text = fs::read_to_string(&skill).unwrap();
+    assert!(text.starts_with("---\nname: glassbox\n"), "{text}");
+    assert!(text.contains("Managed by GlassBox"));
+    assert!(text.contains("disable-model-invocation: true"));
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(out.contains("/glassbox command installed"), "{out}");
+
+    // Idempotent.
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(
+        out.contains("/glassbox command: already up to date"),
+        "{out}"
+    );
+
+    // Uninstall removes it and its folder.
+    let out = sb.run_ok(&["uninstall", "--code"]);
+    assert!(out.contains("/glassbox command: removed"), "{out}");
+    assert!(!skill.exists());
+    assert!(!skill.parent().unwrap().exists());
+
+    // A skill of the user's own with the same name is never overwritten or removed.
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    let mine = "---\nname: glassbox\ndescription: mine\n---\nMy own notes.\n";
+    fs::write(&skill, mine).unwrap();
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(out.contains("is not GlassBox's; left as it is"), "{out}");
+    assert_eq!(fs::read_to_string(&skill).unwrap(), mine);
+    let out = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("another skill named glassbox"), "{text}");
+    sb.run_ok(&["uninstall", "--code"]);
+    assert_eq!(fs::read_to_string(&skill).unwrap(), mine);
+
+    // --no-hooks installs no command (it needs the hooks).
+    let sb = Sandbox::new();
+    let skill = sb
+        .claude_dir
+        .join("skills")
+        .join("glassbox")
+        .join("SKILL.md");
+    sb.run_ok(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
+    assert!(!skill.exists());
+}
+
+#[test]
+fn chat_on_off_without_app() {
+    let sb = Sandbox::new();
+    let o = sb.run(&["chat", "on", "--no-launch"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not running"));
+    // Nothing to stop showing: not an error, and the app is not started for it.
+    let out = sb.run_ok(&["chat", "off"]);
+    assert!(out.contains("nothing to stop showing"), "{out}");
+    let o = sb.run(&["chat", "on", "--session", "a b", "--no-launch"]);
+    assert!(!o.status.success());
+}
+
+#[test]
+fn chat_sends_a_watch_request() {
+    use glassbox_core::paths::Endpoint;
+    use interprocess::local_socket::prelude::*;
+    let sb = Sandbox::new();
+    let endpoint = if cfg!(windows) {
+        Endpoint::Namespaced(sb.socket.clone())
+    } else {
+        Endpoint::File(PathBuf::from(&sb.socket))
+    };
+    let listener = glassbox_core::ipc::bind_test_listener(&endpoint).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(conn).lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let out = sb.run_ok(&["chat", "on", "--session", "chat-42", "--no-launch"]);
+    assert!(out.contains("now showing chat chat-42"), "{out}");
+    let out = sb.run_ok(&["chat", "off", "--no-launch"]);
+    assert!(out.contains("stopped showing the most recent"), "{out}");
+    let mut got = Vec::new();
+    while let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) {
+        let env = glassbox_core::protocol::Envelope::decode_line(line.as_bytes()).unwrap();
+        // `is_app_running` probes connect without sending anything; only real lines count.
+        got.push(env);
+        if got.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(got.len(), 2);
+    assert!(
+        got.iter()
+            .all(|e| e.src == glassbox_core::protocol::Source::Control)
+    );
+    assert_eq!(
+        got[0].payload,
+        json!({"cmd": "watch", "session": "chat-42", "on": true})
+    );
+    assert_eq!(got[1].payload, json!({"cmd": "watch", "on": false}));
+}

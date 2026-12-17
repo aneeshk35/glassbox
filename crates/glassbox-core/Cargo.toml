@@ -32,6 +32,9 @@ libc = "0.2.191"
 
 [dev-dependencies]
 tempfile.workspace = true
+# The transcript tests build lines with `json!` and rely on its key order (as the CLI, which
+# enables this feature, always did); without it `cargo test -p glassbox-core` would sort keys.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [lints]
 workspace = true

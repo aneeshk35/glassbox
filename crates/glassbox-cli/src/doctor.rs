@@ -9,6 +9,7 @@ use crate::claude_cli;
 use crate::desktop;
 use crate::hooks;
 use crate::jsonfile::read_doc;
+use crate::skill::{self, SkillState};
 
 /// Severity of one check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -423,6 +424,14 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                             });
                         }
                     }
+                    if plugin {
+                        s.push(check(
+                            Level::Info,
+                            "  /glassbox command: the GlassBox plugin provides it as /glassbox:glassbox",
+                        ));
+                    } else if !st.present.is_empty() {
+                        check_skill(s, &mut code_advice);
+                    }
                     hooks_ok = paths_ok && !st.present.is_empty();
                 }
             },
@@ -534,6 +543,49 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         r.advise("Run `glassbox demo` to see the app in action.");
     }
     r
+}
+
+/// Reports the `/glassbox` skill that goes with the settings hooks.
+fn check_skill(s: &mut Vec<Check>, advice: &mut Vec<String>) {
+    let Some(path) = glassbox_core::paths::claude_code_skill_file() else {
+        return;
+    };
+    match skill::skill_state(&path) {
+        SkillState::Current => s.push(check(
+            Level::Ok,
+            format!("  /glassbox command installed ({})", path.display()),
+        )),
+        SkillState::Outdated => {
+            s.push(check(
+                Level::Warn,
+                format!(
+                    "  /glassbox command is from another GlassBox version ({})",
+                    path.display()
+                ),
+            ));
+            advice.push("Re-run `glassbox install --code` to update the /glassbox command.".into());
+        }
+        SkillState::Missing => {
+            s.push(check(
+                Level::Warn,
+                "  /glassbox command not installed (type /glassbox on in a chat to show it in GlassBox)",
+            ));
+            advice.push("Run `glassbox install --code` to add the /glassbox command.".into());
+        }
+        SkillState::Foreign => {
+            s.push(check(
+                Level::Warn,
+                format!(
+                    "  {} is another skill named glassbox: /glassbox runs it, not GlassBox's",
+                    path.display()
+                ),
+            ));
+            advice.push(format!(
+                "Rename or remove {}, then run `glassbox install --code` to add the /glassbox command.",
+                path.display()
+            ));
+        }
+    }
 }
 
 fn first_line(text: &str) -> String {

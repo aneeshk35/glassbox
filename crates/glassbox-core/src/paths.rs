@@ -51,6 +51,11 @@ pub fn app_settings_file() -> PathBuf {
     data_dir().join("settings.json")
 }
 
+/// The list of Claude Code chats shown with `/glassbox on` (see [`crate::watch::WatchList`]).
+pub fn watch_list_file() -> PathBuf {
+    data_dir().join("watched-chats.json")
+}
+
 /// Keeps only `[A-Za-z0-9_-]`, truncates to 64 chars, falls back to `fallback` when empty.
 pub fn sanitize_component(s: &str, fallback: &str) -> String {
     let cleaned: String = s
@@ -235,6 +240,12 @@ pub fn claude_code_dir() -> Option<PathBuf> {
 /// Claude Code's user settings file, where the installer registers the GlassBox hooks.
 pub fn claude_code_settings_file() -> Option<PathBuf> {
     claude_code_dir().map(|d| d.join("settings.json"))
+}
+
+/// Where `glassbox install` writes the `glassbox` skill (the `/glassbox` command):
+/// `<Claude Code dir>/skills/glassbox/SKILL.md`.
+pub fn claude_code_skill_file() -> Option<PathBuf> {
+    claude_code_dir().map(|d| d.join("skills").join("glassbox").join("SKILL.md"))
 }
 
 /// Claude Code's user-scope MCP config (`~/.claude.json`), where `claude mcp add --scope user`

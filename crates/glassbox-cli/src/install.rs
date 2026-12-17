@@ -9,6 +9,7 @@ use crate::claude_cli;
 use crate::desktop;
 use crate::hooks;
 use crate::jsonfile::{EditOutcome, edit_json_file};
+use crate::skill::{self, SkillInstall, SkillUninstall};
 
 /// Which integrations a command applies to. Neither flag means both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +151,11 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
         }
         if opts.no_hooks {
             println!("  - hooks: skipped (--no-hooks)");
+            println!("  - /glassbox command: skipped (--no-hooks; it needs the hooks)");
         } else {
+            if let Err(e) = install_skill_report(opts.dry_run) {
+                failures.push(format!("Claude Code /glassbox command: {e:#}"));
+            }
             match binary(&bin_dir, bins::HOOK, opts.dry_run) {
                 Err(e) => failures.push(format!("Claude Code hooks: {e}")),
                 Ok(hook) => match glassbox_core::paths::claude_code_settings_file() {
@@ -210,10 +215,54 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
             println!(
                 "  * Start a new Claude Code session; hooks apply to sessions started from now on."
             );
+            if !opts.no_hooks {
+                println!(
+                    "  * In a Claude Code chat, type /glassbox on to show that chat in GlassBox (/glassbox off stops)."
+                );
+            }
         }
         println!(
             "  * `glassbox demo` shows what GlassBox looks like; `glassbox doctor` checks the setup."
         );
+    }
+    Ok(())
+}
+
+/// Installs the `/glassbox` skill and prints what happened.
+fn install_skill_report(dry_run: bool) -> Result<()> {
+    let Some(path) = glassbox_core::paths::claude_code_skill_file() else {
+        bail!("cannot determine the Claude Code config directory (set CLAUDE_CONFIG_DIR)");
+    };
+    match skill::install_skill(&path, dry_run)? {
+        SkillInstall::Unchanged => {
+            println!(
+                "  = /glassbox command: already up to date ({})",
+                path.display()
+            );
+        }
+        SkillInstall::WouldWrite { diff } => {
+            println!("  ~ /glassbox command: would write {}", path.display());
+            for line in diff.lines() {
+                println!("    {line}");
+            }
+        }
+        SkillInstall::Written { backup: Some(b) } => println!(
+            "  + /glassbox command: updated {} (backup: {})",
+            path.display(),
+            b.display()
+        ),
+        SkillInstall::Written { backup: None } => {
+            println!("  + /glassbox command: created {}", path.display());
+        }
+        SkillInstall::Foreign => {
+            println!(
+                "  ! /glassbox command: {} is not GlassBox's; left as it is.",
+                path.display()
+            );
+            println!(
+                "    /glassbox runs that skill instead. Rename or remove it, then re-run `glassbox install --code`."
+            );
+        }
     }
     Ok(())
 }
@@ -334,6 +383,26 @@ pub fn uninstall(opts: &UninstallOptions) -> Result<()> {
                 }
             }
             _ => println!("  - no Claude Code settings file; no hooks to remove."),
+        }
+        match glassbox_core::paths::claude_code_skill_file() {
+            None => {}
+            Some(path) => match skill::uninstall_skill(&path, opts.dry_run) {
+                Ok(SkillUninstall::Missing) => {}
+                Ok(SkillUninstall::Removed) if opts.dry_run => {
+                    println!("  ~ /glassbox command: would remove {}", path.display());
+                }
+                Ok(SkillUninstall::Removed) => {
+                    println!("  + /glassbox command: removed {}", path.display());
+                }
+                Ok(SkillUninstall::Foreign) => println!(
+                    "  = /glassbox command: {} is not GlassBox's; left as it is",
+                    path.display()
+                ),
+                Err(e) => {
+                    println!("  x {}: {e:#}", path.display());
+                    failures.push(format!("{}: {e:#}", path.display()));
+                }
+            },
         }
         let remove = claude_cli::mcp_remove_args();
         match claude_cli::find_on_path("claude") {

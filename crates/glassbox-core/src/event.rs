@@ -87,6 +87,9 @@ pub enum EventKind {
         cwd: Option<String>,
         /// Human label, e.g. "Claude Code", "Claude Desktop", "proxy: blender".
         label: String,
+        /// The session's transcript file, when known (every Claude Code hook payload names it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript_path: Option<String>,
     },
     /// The session ended (Claude Code `SessionEnd`, proxy child exit).
     SessionEnd { reason: Option<String> },

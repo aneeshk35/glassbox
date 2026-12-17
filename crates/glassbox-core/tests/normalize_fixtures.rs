@@ -50,7 +50,7 @@ fn claude_code_session_flow() {
     assert_eq!(ev[0].session.as_str(), "abc123");
     assert_eq!(ev[0].origin, Origin::ClaudeCode);
     assert!(
-        matches!(&ev[0].kind, EventKind::SessionStart { cwd: Some(c), label }
+        matches!(&ev[0].kind, EventKind::SessionStart { cwd: Some(c), label, .. }
         if c == "/Users/dev/my-project" && label == "Claude Code")
     );
 

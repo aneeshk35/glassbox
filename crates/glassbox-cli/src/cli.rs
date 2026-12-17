@@ -47,6 +47,9 @@ pub enum Command {
     Replay(ReplayArgs),
     /// Start the GlassBox app in the background.
     Launch(LaunchArgs),
+    /// Show a Claude Code chat in GlassBox, or stop showing it (like typing /glassbox on|off in
+    /// the chat).
+    Chat(ChatArgs),
 }
 
 /// `glassbox install`.
@@ -166,6 +169,30 @@ pub struct LaunchArgs {
     pub hud: bool,
 }
 
+/// `on` / `off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnOff {
+    /// Show the chat.
+    On,
+    /// Stop showing the chat.
+    Off,
+}
+
+/// `glassbox chat`.
+#[derive(Args, Debug)]
+pub struct ChatArgs {
+    /// `on` shows the chat, `off` stops showing it.
+    #[arg(value_enum)]
+    pub state: OnOff,
+    /// The chat's Claude Code session id (default: the most recent Claude Code chat the app has
+    /// seen).
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Do not start the app if it is not running (fail instead).
+    #[arg(long)]
+    pub no_launch: bool,
+}
+
 /// Runs the parsed command; returns the process exit code.
 pub fn run(cli: Cli) -> Result<i32> {
     let bin_dir = cli.bin_dir;
@@ -212,7 +239,56 @@ pub fn run(cli: Cli) -> Result<i32> {
             run_launch(a.hud, bin_dir)?;
             Ok(0)
         }
+        Command::Chat(a) => {
+            run_chat(&a, bin_dir)?;
+            Ok(0)
+        }
     }
+}
+
+/// Longest accepted `--session`, in bytes.
+const MAX_SESSION_ARG_BYTES: usize = 256;
+
+/// The control message `glassbox chat` sends.
+fn chat_control(a: &ChatArgs) -> Result<glassbox_core::protocol::ControlPayload> {
+    let session = match a.session.as_deref().map(str::trim) {
+        None => None,
+        Some(s)
+            if s.is_empty()
+                || s.len() > MAX_SESSION_ARG_BYTES
+                || s.contains(char::is_whitespace) =>
+        {
+            bail!(
+                "--session must be a Claude Code session id (no spaces, at most {MAX_SESSION_ARG_BYTES} characters)"
+            )
+        }
+        Some(s) => Some(s.to_string()),
+    };
+    Ok(glassbox_core::protocol::ControlPayload::Watch {
+        session,
+        on: a.state == OnOff::On,
+    })
+}
+
+fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
+    let cmd = chat_control(a)?;
+    let which = match &a.session {
+        Some(s) => format!("chat {}", s.trim()),
+        None => "the most recent Claude Code chat".to_string(),
+    };
+    if a.state == OnOff::Off && !glassbox_core::ipc::is_app_running() {
+        println!("GlassBox is not running; nothing to stop showing.");
+        return Ok(());
+    }
+    ensure_app(a.no_launch, bin_dir)?;
+    let env = glassbox_core::protocol::Envelope::control(&cmd);
+    glassbox_core::ipc::send_blocking(&[env], Duration::from_secs(2))
+        .context("the app is running but did not accept the request")?;
+    match a.state {
+        OnOff::On => println!("GlassBox is now showing {which}."),
+        OnOff::Off => println!("GlassBox stopped showing {which}."),
+    }
+    Ok(())
 }
 
 fn selection(a: &WrapArgs) -> Selection {
@@ -328,7 +404,7 @@ fn run_replay(a: &ReplayArgs, bin_dir: Option<PathBuf>) -> Result<()> {
         );
         return Ok(());
     }
-    let mut steps = replay.by_ref().peekable();
+    let mut steps = replay.by_ref().map(demo::Step::from).peekable();
     if steps.peek().is_none() {
         drop(steps);
         print!("{}", replay_summary(&a.path, 0, replay.stats()));
@@ -583,6 +659,44 @@ mod tests {
         assert!(
             Cli::try_parse_from(["glassbox", "install", "--stream-text", "--no-hooks"]).is_err()
         );
+    }
+
+    #[test]
+    fn chat_args() {
+        let c = Cli::try_parse_from(["glassbox", "chat", "on"]).unwrap();
+        let Command::Chat(a) = c.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(a.state, OnOff::On);
+        assert_eq!(a.session, None);
+        assert_eq!(
+            chat_control(&a).unwrap(),
+            glassbox_core::protocol::ControlPayload::Watch {
+                session: None,
+                on: true
+            }
+        );
+        let c = Cli::try_parse_from(["glassbox", "chat", "off", "--session", " abc-1 "]).unwrap();
+        let Command::Chat(a) = c.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(
+            chat_control(&a).unwrap(),
+            glassbox_core::protocol::ControlPayload::Watch {
+                session: Some("abc-1".into()),
+                on: false
+            }
+        );
+        for bad in ["", "a b", &"x".repeat(MAX_SESSION_ARG_BYTES + 1)] {
+            let a = ChatArgs {
+                state: OnOff::On,
+                session: Some(bad.to_string()),
+                no_launch: true,
+            };
+            assert!(chat_control(&a).is_err(), "{bad:?}");
+        }
+        assert!(Cli::try_parse_from(["glassbox", "chat"]).is_err());
+        assert!(Cli::try_parse_from(["glassbox", "chat", "maybe"]).is_err());
     }
 
     #[test]
