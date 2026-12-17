@@ -27,6 +27,8 @@ webbrowser.workspace = true
 log.workspace = true
 env_logger = { version = "0.11.13", default-features = false, features = ["auto-color", "humantime"] }
 memory-stats = "1.2.0"
+# config.toml: parsed and edited in place, so the user's comments and unknown keys survive app writes.
+toml_edit = "0.25.21"
 getrandom = "0.4.4"
 raw-window-handle = "0.6.2"
 # Icon font; the `subset` feature embeds only the glyphs the UI uses (see theme.rs).

@@ -71,7 +71,7 @@ pub struct SettingsCx<'a> {
     pub gpu_name: &'a str,
     /// Frames drawn in the last second.
     pub fps: usize,
-    /// Where settings are saved.
+    /// Where settings are saved (`config.toml`).
     pub settings_path: &'a Path,
     /// Recent notices, listed under Diagnostics.
     pub notices: &'a crate::toasts::Toasts,
@@ -466,7 +466,7 @@ pub fn settings_window(
                     );
                     group(ui, |ui| {
                         let diag = format!(
-                            "IPC endpoint: {}\nGraphics adapter: {}\n{}\nSettings file: {}",
+                            "IPC endpoint: {}\nGraphics adapter: {}\n{}\nSettings file (edits apply while GlassBox runs): {}",
                             cx.endpoint,
                             cx.gpu_name,
                             vitals(cx),

@@ -46,9 +46,20 @@ pub fn preview_sandbox_for(project: &str) -> PathBuf {
     preview_sandbox_dir().join(sanitize_component(project, "default"))
 }
 
-/// Settings file the app persists window/quality preferences to.
+/// The 0.2 settings file (JSON). Since 0.3 it is only read once, to migrate it into
+/// [`app_config_file`], and then kept as `settings.json.v2-backup`.
 pub fn app_settings_file() -> PathBuf {
     data_dir().join("settings.json")
+}
+
+/// The app's preferences (`config.toml`): commented, human-editable, applied while it runs.
+pub fn app_config_file() -> PathBuf {
+    data_dir().join("config.toml")
+}
+
+/// What the app remembers about its layout (`state.json`): tile sizes, order, window positions.
+pub fn app_state_file() -> PathBuf {
+    data_dir().join("state.json")
 }
 
 /// The list of Claude Code chats shown with `/glassbox on` (see [`crate::watch::WatchList`]).

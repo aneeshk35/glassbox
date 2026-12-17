@@ -1,4 +1,5 @@
-//! Persistent user preferences (`settings.json` in the GlassBox data directory).
+//! Persistent user preferences: the in-memory [`Settings`], stored in `config.toml` since 0.3
+//! (see [`crate::config`]). The 0.2 `settings.json` is still read here, once, to migrate it.
 //!
 //! Loading never fails: a missing or corrupt file yields defaults. Saving is atomic (write a
 //! temporary sibling, then rename over the target) so a crash can never leave a half-written file.
@@ -223,6 +224,68 @@ impl Corner {
     }
 }
 
+/// Light or dark, or follow the OS (`appearance.theme`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSetting {
+    /// Follow the OS's light/dark setting (the default).
+    #[default]
+    System,
+    /// Always dark.
+    Dark,
+    /// Always light.
+    Light,
+}
+
+/// How chats are ordered in the chip bar and the overview (`chats.order`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatOrder {
+    /// Chats stay where they are (in the order they were turned on); drag to reorder.
+    #[default]
+    Manual,
+    /// The most recently active chat first.
+    Recent,
+}
+
+/// An opaque colour, written `"#RRGGBB"` in the config file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HexColor(pub [u8; 3]);
+
+impl HexColor {
+    /// Parses `#RRGGBB` (the `#` is optional, hex digits in either case).
+    pub fn parse(s: &str) -> Option<HexColor> {
+        let hex = s.trim();
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        Some(HexColor([byte(0)?, byte(2)?, byte(4)?]))
+    }
+}
+
+impl std::fmt::Display for HexColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "#{r:02X}{g:02X}{b:02X}")
+    }
+}
+
+impl Serialize for HexColor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for HexColor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<HexColor, D::Error> {
+        let s = String::deserialize(d)?;
+        HexColor::parse(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("not a #RRGGBB colour: {s:?}")))
+    }
+}
+
 /// Everything the app persists.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -280,6 +343,49 @@ pub struct Settings {
     pub inspector_w: f32,
     /// Which Claude Code chats are shown.
     pub chats: ChatsSetting,
+
+    // Preferences new in `config.toml` (0.3). They are read, kept and written now; what they do
+    // arrives with the feature that owns them (see `docs/proposals/v0.3.md`).
+    /// Light, dark or follow the OS.
+    pub theme: ThemeSetting,
+    /// Accent colour.
+    pub accent: HexColor,
+    /// Window background tint.
+    pub background_tint: HexColor,
+    /// 0 is solid; above 0 asks for Mica on Windows 11 (DX12 backend only), 0 ..= 1.
+    pub translucency: f32,
+    /// Zen mode: no 3D scene anywhere.
+    pub zen: bool,
+    /// Colour of a working chat.
+    pub state_working: HexColor,
+    /// Colour of a chat that needs you.
+    pub state_needs_you: HexColor,
+    /// Colour of a failed turn.
+    pub state_failed: HexColor,
+    /// Colour of a finished turn.
+    pub state_done: HexColor,
+    /// Turn on every new chat by itself (the tray checkbox mirrors this).
+    pub auto_watch_new: bool,
+    /// Order of the chips and tiles.
+    pub chat_order: ChatOrder,
+    /// Show Claude Code chats.
+    pub provider_claude_code: bool,
+    /// Show Codex chats.
+    pub provider_codex: bool,
+    /// Show chats of the DeepSeek harness (experimental).
+    pub provider_deepseek_harness: bool,
+    /// Show Codewhale chats.
+    pub provider_codewhale: bool,
+    /// Alerts also raise an OS notification.
+    pub notify_native: bool,
+    /// No alerts while the OS is in Do Not Disturb / Focus.
+    pub respect_os_dnd: bool,
+    /// Fetch favicons of the sites Claude visited (network access).
+    pub research_site_icons: bool,
+    /// Plain-English research errors ("Blocked", "Timed out").
+    pub research_friendly_errors: bool,
+    /// Restore the remembered layout (`state.json`) on start.
+    pub restore_layout: bool,
 }
 
 impl Default for Settings {
@@ -310,6 +416,26 @@ impl Default for Settings {
             zoom_hint_shown: false,
             inspector_w: 400.0,
             chats: ChatsSetting::TurnedOn,
+            theme: ThemeSetting::System,
+            accent: HexColor([0xE8, 0x83, 0x3A]),
+            background_tint: HexColor([0x0E, 0x11, 0x16]),
+            translucency: 0.0,
+            zen: false,
+            state_working: HexColor([0xE8, 0xA3, 0x3A]),
+            state_needs_you: HexColor([0xF2, 0xC9, 0x4C]),
+            state_failed: HexColor([0xEB, 0x57, 0x57]),
+            state_done: HexColor([0x3D, 0xBA, 0x7A]),
+            auto_watch_new: false,
+            chat_order: ChatOrder::Manual,
+            provider_claude_code: true,
+            provider_codex: true,
+            provider_deepseek_harness: false,
+            provider_codewhale: false,
+            notify_native: true,
+            respect_os_dnd: true,
+            research_site_icons: false,
+            research_friendly_errors: true,
+            restore_layout: true,
         }
     }
 }
@@ -339,6 +465,11 @@ impl Settings {
         self.ui_scale = Self::clamp_ui_scale(self.ui_scale);
         self.flash_done_after_s = self.flash_done_after_s.min(Self::MAX_FLASH_DONE_AFTER_S);
         self.inspector_w = Self::clamp_inspector_w(self.inspector_w);
+        self.translucency = if self.translucency.is_finite() {
+            self.translucency.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -361,7 +492,8 @@ impl Settings {
         }
     }
 
-    /// Loads settings from `path`, returning defaults if the file is missing, too large or corrupt.
+    /// Loads a 0.2 `settings.json` from `path`, returning defaults if the file is missing, too
+    /// large or corrupt (used to migrate it into `config.toml`).
     pub fn load(path: &Path) -> Settings {
         let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_SETTINGS_BYTES);
         if too_big {
@@ -421,7 +553,8 @@ impl Settings {
         serde_json::from_value(Value::Object(merged)).unwrap_or_default()
     }
 
-    /// Saves atomically to `path`, creating the parent directory if needed.
+    /// Saves as 0.2 JSON, atomically, to `path` (tests write legacy files with it).
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         atomic_write(path, &json)
@@ -489,6 +622,26 @@ mod tests {
             zoom_hint_shown: true,
             inspector_w: 420.0,
             chats: ChatsSetting::Every,
+            theme: ThemeSetting::Light,
+            accent: HexColor([1, 2, 3]),
+            background_tint: HexColor([4, 5, 6]),
+            translucency: 0.25,
+            zen: true,
+            state_working: HexColor([7, 8, 9]),
+            state_needs_you: HexColor([10, 11, 12]),
+            state_failed: HexColor([13, 14, 15]),
+            state_done: HexColor([16, 17, 18]),
+            auto_watch_new: true,
+            chat_order: ChatOrder::Recent,
+            provider_claude_code: false,
+            provider_codex: false,
+            provider_deepseek_harness: true,
+            provider_codewhale: true,
+            notify_native: false,
+            respect_os_dnd: false,
+            research_site_icons: true,
+            research_friendly_errors: false,
+            restore_layout: false,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -615,6 +768,33 @@ mod tests {
         };
         s.save(&path).unwrap();
         assert!(Settings::load(&path).pinned);
+    }
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(
+            HexColor::parse("#e8833a"),
+            Some(HexColor([0xE8, 0x83, 0x3A]))
+        );
+        assert_eq!(
+            HexColor::parse(" 0E1116 "),
+            Some(HexColor([0x0E, 0x11, 0x16]))
+        );
+        for bad in ["", "#", "#12345", "#1234567", "#GG0000", "red", "#E8833A80"] {
+            assert_eq!(HexColor::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(HexColor([0xE8, 0x83, 0x3A]).to_string(), "#E8833A");
+        assert_eq!(
+            serde_json::to_value(HexColor([0xE8, 0x83, 0x3A])).unwrap(),
+            serde_json::json!("#E8833A")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br##"{"accent":"#zzz","zen":true,"translucency":9}"##).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.accent, Settings::default().accent, "bad colour: default");
+        assert!(s.zen);
+        assert!((s.translucency - 1.0).abs() < f32::EPSILON, "clamped");
     }
 
     #[test]
