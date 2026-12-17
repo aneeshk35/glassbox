@@ -44,8 +44,8 @@ version = 3
 theme = "system"            # system | dark | light (follows the OS by default)
 accent = "#E8833A"
 background_tint = "#0E1116"
-translucency = 0.0          # 0 = solid; above 0 uses Mica on Windows 11 (DX12 backend only)
-zen = false                 # hide the 3D scene everywhere
+translucency = 0.0          # not yet supported: the window stays solid
+zen = false                 # hide the 3D scene everywhere (Ctrl+Shift+Z)
 ui_scale = 1.0
 reduce_motion = "auto"      # auto (follow the OS) | on | off
 density = "comfortable"     # comfortable | compact

@@ -326,6 +326,11 @@ pub struct ChatRow {
     pub provider: Option<Provider>,
     /// The model backend it runs on, when not its agent's own (e.g. "DeepSeek").
     pub backend: Option<String>,
+    /// Pinned: its chip comes before the others (watched chats only).
+    pub pinned: bool,
+    /// When it was turned on, ms since the Unix epoch (0: not on the watch list). Chips keep
+    /// this order unless the user moves them.
+    pub turned_on_ms: u64,
 }
 
 impl ChatRow {
@@ -1069,7 +1074,12 @@ impl Chats {
             .filter(|t| &t.session == key && !t.implicit && !t.prompt.is_empty())
             .find(|t| glassbox_core::chat_cmd::parse(&t.prompt).is_none())
             .map(|t| t.prompt.clone());
-        let title = watch::chat_title(explicit.as_deref(), first_prompt.as_deref(), cwd.as_deref())
+        // The user's nickname for it goes everywhere its title would.
+        let title = entry
+            .and_then(|e| e.nickname.clone())
+            .or_else(|| {
+                watch::chat_title(explicit.as_deref(), first_prompt.as_deref(), cwd.as_deref())
+            })
             .or_else(|| session.map(|s| s.label.clone()).filter(|l| !l.is_empty()))
             .unwrap_or_else(|| key.as_str().to_string());
         let (state, since, needs_you) = if model.sessions().contains_key(key) {
@@ -1102,7 +1112,37 @@ impl Chats {
             watched: entry.is_some(),
             provider,
             backend,
+            pinned: entry.is_some_and(|e| e.pinned),
+            turned_on_ms: entry.map_or(0, |e| e.since_ms),
         }
+    }
+
+    /// Pins or unpins a watched chat (its chip comes first); saved with the watch list. Returns
+    /// whether it changed.
+    pub fn set_pinned(&self, key: &SessionKey, pinned: bool) -> bool {
+        self.edit_watched(|w| w.set_pinned(key.as_str(), pinned))
+    }
+
+    /// Names a watched chat (an empty name clears it, see [`watch::clean_nickname`]); saved with
+    /// the watch list. Returns whether it changed.
+    pub fn set_nickname(&self, key: &SessionKey, name: &str) -> bool {
+        self.edit_watched(|w| w.set_nickname(key.as_str(), name))
+    }
+
+    /// Changes the watch list from the UI: a change is saved (debounced) and relisted.
+    fn edit_watched(&self, edit: impl FnOnce(&mut watch::WatchList) -> bool) -> bool {
+        let changed = {
+            let mut g = self.gate.lock();
+            let changed = edit(g.watched_mut());
+            if changed {
+                g.mark_watch_dirty();
+            }
+            changed
+        };
+        if changed {
+            self.gate.bump();
+        }
+        changed
     }
 
     /// The sessions of `global` that [`Chats::list`] lists: the window title, the taskbar icon,

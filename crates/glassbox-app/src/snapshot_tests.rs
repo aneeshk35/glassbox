@@ -14,6 +14,7 @@ use glassbox_cli::demo::{DemoOptions, Scenario, Step, build_timeline};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod chips;
 mod light;
 
 /// One window shape to render: `w`×`h` physical pixels at `ppp` pixels per point.
@@ -3663,6 +3664,12 @@ fn alert_and_hud_settings_are_editable() {
     save(&mut h, "settings_alerts_hud_1000x2000");
     let finishes = "When a long turn finishes";
     assert!(!h.get_by_label(finishes).accesskit_node().is_disabled());
+    // Below the fold (the Appearance and Chats sections are above it).
+    h.get_by_label("Do not disturb (no alerts at all)")
+        .scroll_to_me();
+    for _ in 0..3 {
+        h.step();
+    }
     h.get_by_label("Do not disturb (no alerts at all)").click();
     for _ in 0..3 {
         h.step();
@@ -5369,9 +5376,10 @@ fn chat_strip_with_one_three_and_twelve_chats() {
     turn_on_chats(&mut h, 1..3, &[1], &[2]);
     let names = chips(&h);
     assert_eq!(names.len(), 3, "{names:?}");
-    // Most recently active first; the chat turned on last is shown.
-    assert!(names[0].contains(CHATS[2].0), "{names:?}");
-    assert!(names[0].contains("working"), "{names:?}");
+    // In the order they were turned on; the chat turned on last is shown.
+    assert!(names[0].contains(CHATS[0].0), "{names:?}");
+    assert!(names[2].contains(CHATS[2].0), "{names:?}");
+    assert!(names[2].contains("working"), "{names:?}");
     assert!(
         names
             .iter()
@@ -5497,6 +5505,8 @@ fn strip_needs_you_pulses_once_then_rests() {
 fn a_chip_menu_stays_with_its_chat() {
     let data = tempfile::tempdir().expect("tempdir");
     let mut h = chats_harness(data.path());
+    // The most recently active first: activity would reorder the chips.
+    h.state_mut().test_settings_mut().chat_order = crate::settings::ChatOrder::Recent;
     turn_on_chats(&mut h, 0..3, &[], &[]);
     let before = h.state().test_strip_order().to_vec();
     assert_eq!(before.len(), 3);
@@ -5834,7 +5844,7 @@ fn keys_switch_chats() {
         .map(|k| k.as_str().to_owned())
         .collect();
     assert_eq!(order.len(), 4);
-    assert_eq!(main_chat(&h).as_ref(), Some(&order[0]));
+    show_first_chip(&mut h, &order);
     let press = |h: &mut Harness<'static, GlassBoxApp>, m: Modifiers, k: Key| {
         h.key_press_modifiers(m, k);
         h.step();
@@ -5869,6 +5879,22 @@ fn keys_switch_chats() {
     assert_eq!(press(&mut h, Modifiers::CTRL, Key::Tab), order[0]);
 }
 
+/// Shows the chat of the first chip (the chat turned on last is shown; the chips keep the order
+/// the chats were turned on).
+fn show_first_chip(h: &mut Harness<'static, GlassBoxApp>, order: &[String]) {
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::ShowChat(Some(glassbox_core::event::SessionKey::new(
+            order[0].clone(),
+        ))),
+    );
+    for _ in 0..2 {
+        h.step();
+    }
+    assert_eq!(main_chat(h).as_deref(), Some(order[0].as_str()));
+}
+
 /// Sends a frame of wheel travel at `pos`.
 fn wheel_at(
     h: &mut Harness<'static, GlassBoxApp>,
@@ -5901,7 +5927,7 @@ fn swipes_switch_chats() {
         .iter()
         .map(|k| k.as_str().to_owned())
         .collect();
-    assert_eq!(main_chat(&h).as_ref(), Some(&order[0]));
+    show_first_chip(&mut h, &order);
     let (rect, blocked) = h.state().test_main_rect();
     let rect = rect.expect("the main view is drawn");
     let blocked = blocked.to_vec();

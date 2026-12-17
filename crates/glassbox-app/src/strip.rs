@@ -3,27 +3,36 @@
 //!
 //! * A leading "Overview" chip shows every chat at once ([`crate::overview`]); a trailing "+"
 //!   lists the Claude Code chats seen but not shown ("Show this chat") and says how to add one.
-//! * A chip shows the chat's state (the glance glyph and colour), its title and, when it fits, its
-//!   project folder. The active chip (the main view's chat) is raised. A click shows the chat;
-//!   while hovered, two buttons pop it out or turn it off, and its context menu also copies the
-//!   session id.
-//! * Most recently active first, but the order holds still while the pointer is over the strip,
-//!   so a chip never moves under it.
-//! * Chips that do not fit scroll sideways (a trackpad swipe or Shift+wheel over the strip); a
-//!   "+N" count says how many are out of view and lists them.
+//! * A chip shows the chat's state (the glance glyph and colour), a pin when pinned, its title
+//!   (or the nickname the user gave it) and, when it fits, its project folder. The active chip
+//!   (the main view's chat) is raised. A click shows the chat; while hovered, two buttons pop it
+//!   out or turn it off. Its context menu pins or unpins it, renames it, pops it out, turns it
+//!   off and copies the session id.
+//! * The order (`chats.order`): **manual**, the default, keeps the chips in the order their
+//!   chats were turned on, and a chip dragged elsewhere stays there (saved in `state.json`);
+//!   **recent** puts the most recently active first. Pinned chats come first in both. Either way
+//!   the order holds still while the pointer is over the strip (or one of its menus is open, or
+//!   just after a switch by key), so a chip never moves under it.
+//! * Dragging a chip (manual order) shows a ghost of it under the pointer and a bar where it will
+//!   land; releasing drops it there, Esc cancels. A pinned chip stays among the pinned ones. The
+//!   drag paints only when the pointer moves (egui repaints on input; nothing asks for frames).
+//! * Chips that do not fit scroll sideways (a trackpad swipe or Shift+wheel over the strip, or
+//!   dragging a chip to an edge); a "+N" count says how many are out of view and lists them.
 //! * A chat that starts to need the user pulses its chip once (an Arrival class wave, nothing
 //!   with Reduce Motion); a working chat's glyph turns (Indicator class). Nothing else asks for
-//!   frames, so an idle strip costs none.
+//!   frames, so an idle strip costs none. The strip keeps its buffers between frames: an idle
+//!   frame allocates nothing for the order or the chips' plans.
 //!
 //! The Strip tier (a tall, narrow window) shows a compact form under its state card: smaller
 //! chips with no folder, the overview chip as an icon.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use egui::{CornerRadius, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use egui::{CornerRadius, Galley, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
 use glassbox_core::event::SessionKey;
 use glassbox_core::model::RunKind;
-use glassbox_core::watch::SeenChat;
+use glassbox_core::watch::{MAX_NICKNAME_CHARS, SeenChat};
 
 use crate::actions::UiAction;
 use crate::activity::one_line;
@@ -31,6 +40,7 @@ use crate::badge;
 use crate::chats::{ChatRow, folder_name};
 use crate::glance;
 use crate::motion::{self, Class, FrameCtx};
+use crate::settings::ChatOrder;
 use crate::theme::{self, icon};
 
 /// Height of the strip under the header.
@@ -43,18 +53,26 @@ const TITLE_MAX_W: f32 = 180.0;
 const COMPACT_TITLE_MAX_W: f32 = 110.0;
 /// Widest folder on a chip.
 const PROJECT_MAX_W: f32 = 96.0;
-/// Fewest letters of a folder worth showing (an elided stub is noise).
-const MIN_PROJECT_CHARS: usize = 6;
+/// Room the pin takes before a pinned chip's title.
+const PIN_W: f32 = 14.0;
 /// Space between chips.
 const CHIP_GAP: f32 = 4.0;
 /// Size of a chip's hover buttons.
 const HOVER_BTN: f32 = 18.0;
 /// Most chats the "+" and "+N" menus list.
 const MAX_MENU_ROWS: usize = 12;
+/// Most chats whose place the manual order remembers (as `state.json` keeps).
+const MAX_MANUAL: usize = crate::ui_state::MAX_STRIP;
+/// A chip dragged this close to an edge of the strip scrolls it (as the pointer moves).
+const EDGE_SCROLL_W: f32 = 24.0;
+/// How far one pointer move near an edge scrolls the chips.
+const EDGE_SCROLL_STEP: f32 = 12.0;
 /// The "+" menu's hint.
 pub const ADD_HINT: &str = "Type /glassbox on in a Claude Code chat to add it";
 /// The hint for users of the GlassBox plugin, whose command has the plugin's name.
 pub const ADD_HINT_PLUGIN: &str = "Type /glassbox:glassbox on in a Claude Code chat to add it";
+/// The rename box's label (and its text field's accessible name).
+pub const NICKNAME: &str = "Nickname";
 
 /// The "+" menu's hint, in the words of the command the user has (as last read; this reads
 /// nothing).
@@ -68,6 +86,30 @@ pub fn add_hint() -> &'static str {
 /// The overview chip's label.
 pub const OVERVIEW: &str = "Overview";
 
+/// A chip being dragged.
+#[derive(Debug)]
+struct ChipDrag {
+    /// Its chat.
+    key: SessionKey,
+    /// Where on the chip it was grabbed (from its left edge).
+    grab_dx: f32,
+}
+
+/// A chip being renamed.
+#[derive(Debug)]
+struct Rename {
+    /// Its chat.
+    key: SessionKey,
+    /// The name being typed.
+    text: String,
+    /// The title it had when the box opened (unchanged text changes nothing).
+    original: String,
+    /// The text field took the keyboard focus (with the text selected).
+    focused: bool,
+    /// The box was drawn before (the click that opened it is no click elsewhere).
+    shown: bool,
+}
+
 /// What the strip remembers between frames.
 #[derive(Debug, Default)]
 pub struct StripState {
@@ -75,6 +117,12 @@ pub struct StripState {
     frozen: Option<Vec<SessionKey>>,
     /// The order drawn last (the keys and the swipe step through it).
     order: Vec<SessionKey>,
+    /// The manual order: chats in the order they were turned on, as the user moved them. Chats
+    /// not listed right now keep their place (one that is turned off leaves it, see
+    /// [`StripState::forget`]).
+    manual: Vec<SessionKey>,
+    /// Bumped whenever `manual` changes (the app saves it then).
+    manual_rev: u64,
     /// Where the strip was drawn last (the pointer over it holds the order).
     rect: Option<Rect>,
     /// The chip last scrolled into view (the active one, when it changes).
@@ -85,6 +133,21 @@ pub struct StripState {
     /// Until when (egui input time, s) the order holds still after a switch by key or swipe, so
     /// the next press steps on through the order the user saw, not one re-sorted meanwhile.
     hold_until: f64,
+    /// The chip being dragged.
+    drag: Option<ChipDrag>,
+    /// The chip being renamed.
+    rename: Option<Rename>,
+    // Buffers kept between frames (an idle frame allocates none of them).
+    /// The drawn order, as indices into the rows.
+    idx: Vec<usize>,
+    /// Scratch space for reordering `idx`.
+    scratch: Vec<usize>,
+    /// The chips' measurements, in drawn order.
+    plans: Vec<ChipPlan>,
+    /// Where each chip was laid out, in drawn order.
+    rects: Vec<Rect>,
+    /// The chips out of view (indices into the rows).
+    hidden: Vec<usize>,
 }
 
 /// How long the order holds still after switching chats by key or swipe.
@@ -104,12 +167,51 @@ pub struct StripCx<'a> {
     pub popped: &'a [SessionKey],
     /// The compact form (the Strip tier).
     pub compact: bool,
+    /// How the chips are ordered (`chats.order`).
+    pub order: ChatOrder,
 }
 
 impl StripState {
     /// The order drawn last, for the keys and the swipe.
     pub fn order(&self) -> &[SessionKey] {
         &self.order
+    }
+
+    /// The manual order (to save), and a revision that changes with it.
+    pub fn manual(&self) -> (u64, &[SessionKey]) {
+        (self.manual_rev, &self.manual)
+    }
+
+    /// Takes the manual order saved last run (`state.json`); chats not in it are added after.
+    pub fn restore(&mut self, keys: &[String]) {
+        self.manual.clear();
+        for k in keys.iter().take(MAX_MANUAL) {
+            let key = SessionKey::new(k.as_str());
+            if !self.manual.contains(&key) {
+                self.manual.push(key);
+            }
+        }
+    }
+
+    /// A chat was turned off (or is no longer listed): it leaves the manual order, so when it
+    /// is turned on again it goes last.
+    pub fn forget(&mut self, key: &SessionKey) {
+        let before = self.manual.len();
+        self.manual.retain(|k| k != key);
+        if self.manual.len() != before {
+            self.manual_rev += 1;
+        }
+        if self.drag.as_ref().is_some_and(|d| d.key == *key) {
+            self.drag = None;
+        }
+        if self.rename.as_ref().is_some_and(|r| r.key == *key) {
+            self.rename = None;
+        }
+    }
+
+    /// A chip is being dragged.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// A switch by key or swipe at `t` (egui input time): the order holds still for
@@ -123,102 +225,224 @@ impl StripState {
         t < self.hold_until
     }
 
-    /// The order to draw `rows` in (indices into `rows`): theirs, or the one held while the
-    /// pointer is over the strip (`hold`), chats new since appended and chats gone dropped.
-    pub fn arrange(&mut self, rows: &[ChatRow], hold: bool) -> Vec<usize> {
+    /// Works out the order to draw `rows` in (see [`Self::drawn`]): by `mode`, pinned chats
+    /// first; or the one held while the pointer is over the strip (`hold`), chats new since
+    /// appended and chats gone dropped. Allocates only when a chat comes or goes.
+    pub fn arrange(&mut self, rows: &[ChatRow], hold: bool, mode: ChatOrder) {
+        self.adopt(rows);
+        self.idx.clear();
+        match mode {
+            ChatOrder::Recent => self.idx.extend(0..rows.len()),
+            ChatOrder::Manual => {
+                for k in &self.manual {
+                    if let Some(i) = rows.iter().position(|r| r.key == *k) {
+                        self.idx.push(i);
+                    }
+                }
+            }
+        }
+        pinned_first(rows, &mut self.idx, &mut self.scratch);
         if !hold {
             self.frozen = None;
         } else if self.frozen.is_none() {
             self.frozen = Some(self.order.clone());
         }
-        let out: Vec<usize> = match &self.frozen {
-            None => (0..rows.len()).collect(),
-            Some(held) => {
-                let mut out: Vec<usize> = held
-                    .iter()
-                    .filter_map(|k| rows.iter().position(|r| &r.key == k))
-                    .collect();
-                for i in 0..rows.len() {
-                    if !out.contains(&i) {
-                        out.push(i);
-                    }
+        if let Some(held) = &self.frozen {
+            self.scratch.clear();
+            for k in held {
+                if let Some(i) = rows.iter().position(|r| r.key == *k) {
+                    self.scratch.push(i);
                 }
-                out
+            }
+            for &i in &self.idx {
+                if !self.scratch.contains(&i) {
+                    self.scratch.push(i);
+                }
+            }
+            std::mem::swap(&mut self.idx, &mut self.scratch);
+        }
+        let same = self.order.len() == self.idx.len()
+            && self
+                .order
+                .iter()
+                .zip(&self.idx)
+                .all(|(k, &i)| *k == rows[i].key);
+        if !same {
+            self.order.clear();
+            self.order
+                .extend(self.idx.iter().map(|&i| rows[i].key.clone()));
+            if let Some(f) = &mut self.frozen {
+                f.clone_from(&self.order);
+            }
+        }
+    }
+
+    /// The order worked out last ([`Self::arrange`]), as indices into its rows.
+    #[cfg(test)]
+    pub fn drawn(&self) -> &[usize] {
+        &self.idx
+    }
+
+    /// Adds the chats of `rows` the manual order does not know yet, in the order they were turned
+    /// on (chats shown without being turned on: the order they became active).
+    fn adopt(&mut self, rows: &[ChatRow]) {
+        self.scratch.clear();
+        for (i, r) in rows.iter().enumerate() {
+            if !self.manual.contains(&r.key) {
+                self.scratch.push(i);
+            }
+        }
+        if self.scratch.is_empty() {
+            return;
+        }
+        let since = |r: &ChatRow| {
+            if r.turned_on_ms > 0 {
+                r.turned_on_ms
+            } else {
+                r.last_ms
             }
         };
-        self.order = out.iter().map(|&i| rows[i].key.clone()).collect();
-        if let Some(f) = &mut self.frozen {
-            f.clone_from(&self.order);
+        // Ties: the rows are most recent first, so the later row came first.
+        self.scratch
+            .sort_by(|&a, &b| since(&rows[a]).cmp(&since(&rows[b])).then(b.cmp(&a)));
+        for &i in &self.scratch {
+            self.manual.push(rows[i].key.clone());
         }
-        out
+        // Beyond the cap, the places of chats not listed now are forgotten first.
+        while self.manual.len() > MAX_MANUAL {
+            match self
+                .manual
+                .iter()
+                .position(|k| !rows.iter().any(|r| r.key == *k))
+            {
+                Some(i) => {
+                    self.manual.remove(i);
+                }
+                None => break,
+            }
+        }
+        self.manual_rev += 1;
+    }
+
+    /// Moves the chip at `from` in the drawn order to `to` (its place among the others) and
+    /// makes the result the manual order. The held order follows at once.
+    fn move_chip(&mut self, rows: &[ChatRow], from: usize, to: usize) {
+        let Some(&moved) = self.idx.get(from) else {
+            return;
+        };
+        let mut next: Vec<SessionKey> = self
+            .idx
+            .iter()
+            .filter(|&&i| i != moved)
+            .map(|&i| rows[i].key.clone())
+            .collect();
+        next.insert(to.min(next.len()), rows[moved].key.clone());
+        let shown = next.len();
+        for k in &self.manual {
+            if !next[..shown].contains(k) {
+                next.push(k.clone());
+            }
+        }
+        if next != self.manual {
+            self.manual = next;
+            self.manual_rev += 1;
+        }
+        self.order.clear();
+        self.order.extend_from_slice(&self.manual[..shown]);
+        if self.frozen.is_some() {
+            self.frozen = Some(self.order.clone());
+        }
+    }
+
+    /// Where `key`'s chip is in the order worked out last.
+    fn idx_of(&self, rows: &[ChatRow], key: &SessionKey) -> Option<usize> {
+        self.idx.iter().position(|&i| rows[i].key == *key)
     }
 
     /// Updates the order without drawing (a tier with no strip): the keys still step through
     /// the chats in the order the strip would show (held for a moment after a switch at time
     /// `t`, see [`StripState::switched`]).
-    pub fn follow(&mut self, rows: &[ChatRow], t: f64) {
+    pub fn follow(&mut self, rows: &[ChatRow], t: f64, mode: ChatOrder) {
         self.rect = None;
+        self.drag = None;
         let hold = self.switch_hold(t);
-        self.arrange(rows, hold);
+        self.arrange(rows, hold, mode);
+    }
+}
+
+/// Puts the pinned chats of `idx` first, each part in its order (`scratch` is reused).
+fn pinned_first(rows: &[ChatRow], idx: &mut Vec<usize>, scratch: &mut Vec<usize>) {
+    if !idx.iter().any(|&i| rows[i].pinned) {
+        return;
+    }
+    scratch.clear();
+    scratch.extend(idx.iter().copied().filter(|&i| rows[i].pinned));
+    scratch.extend(idx.iter().copied().filter(|&i| !rows[i].pinned));
+    std::mem::swap(idx, scratch);
+}
+
+/// Where a chip dragged from `from` (in the drawn order `idx`) lands with the pointer at `x`:
+/// its place among the other chips (`rects`, drawn order), before the first whose middle is
+/// right of the pointer. A pinned chip stays among the pinned ones, the others after them.
+fn drop_index(rows: &[ChatRow], idx: &[usize], rects: &[Rect], from: usize, x: f32) -> usize {
+    let others = || (0..rects.len().min(idx.len())).filter(move |&j| j != from);
+    let to = others().filter(|&j| rects[j].center().x < x).count();
+    let pinned = others().filter(|&j| rows[idx[j]].pinned).count();
+    if rows[idx[from]].pinned {
+        to.min(pinned)
+    } else {
+        to.max(pinned)
     }
 }
 
 /// How a chip looks, measured.
+#[derive(Debug)]
 struct ChipPlan {
-    title: String,
-    project: Option<String>,
+    /// The title laid out at its widest (drawn as is when it fits).
+    title: Arc<Galley>,
+    /// The folder laid out at its widest (not in the compact strip).
+    project: Option<Arc<Galley>>,
     /// The provider badge's text (not in the compact strip).
     badge: Option<std::borrow::Cow<'static, str>>,
     w: f32,
 }
 
-/// Measures a chip: the title (elided at `title_max`), the folder when at least a few letters
-/// of it fit, the provider badge (not when compact), the glyph and the padding.
+/// Measures a chip: the title (elided at its widest), the folder, the provider badge (not when
+/// compact), the pin, the glyph and the padding.
 fn plan_chip(painter: &egui::Painter, row: &ChatRow, compact: bool) -> ChipPlan {
     let title_max = if compact {
         COMPACT_TITLE_MAX_W
     } else {
         TITLE_MAX_W
     };
-    let title_w = one_line(
+    let title = one_line(
         painter,
         row.title.clone(),
         chip_font(compact),
         *theme::TEXT,
         title_max,
-    )
-    .size()
-    .x;
-    let project = row.project.clone().filter(|_| !compact).filter(|p| {
-        let stub: String = p.chars().take(MIN_PROJECT_CHARS).collect();
-        let full = painter
-            .layout_no_wrap(p.clone(), theme::caption(), *theme::FAINT)
-            .size()
-            .x;
-        let stub_w = painter
-            .layout_no_wrap(format!("{stub}\u{2026}"), theme::caption(), *theme::FAINT)
-            .size()
-            .x;
-        full.min(PROJECT_MAX_W) >= stub_w.min(full)
+    );
+    let project = row.project.as_ref().filter(|_| !compact).map(|p| {
+        one_line(
+            painter,
+            p.clone(),
+            theme::caption(),
+            *theme::FAINT,
+            PROJECT_MAX_W,
+        )
     });
-    let project_w = project.as_ref().map_or(0.0, |p| {
-        painter
-            .layout_no_wrap(p.clone(), theme::caption(), *theme::FAINT)
-            .size()
-            .x
-            .min(PROJECT_MAX_W)
-            + 8.0
-    });
+    let project_w = project.as_ref().map_or(0.0, |g| g.size().x + 8.0);
     let badge = row.badge().filter(|_| !compact);
     let badge_w = badge
         .as_deref()
         .map_or(0.0, |b| badge::width(painter, b) + 6.0);
+    let pin_w = if row.pinned { PIN_W } else { 0.0 };
     let pad = if compact { 7.0 } else { 9.0 };
     // Room for the two hover buttons at least.
-    let w =
-        (pad + 12.0 + 6.0 + title_w + project_w + badge_w + pad + 2.0).max(2.0 * HOVER_BTN + 40.0);
+    let w = (pad + 12.0 + 6.0 + pin_w + title.size().x + project_w + badge_w + pad + 2.0)
+        .max(2.0 * HOVER_BTN + 40.0);
     ChipPlan {
-        title: row.title.clone(),
+        title,
         project,
         badge,
         w,
@@ -241,7 +465,12 @@ pub fn strip_ui(
     cx: &StripCx<'_>,
     fx: &mut FrameCtx,
 ) {
+    if cx.order != ChatOrder::Manual {
+        st.drag = None;
+    }
     let hold = st.menu_open
+        || st.drag.is_some()
+        || st.rename.is_some()
         || st.switch_hold(ui.input(|i| i.time))
         || st
             .rect
@@ -249,8 +478,9 @@ pub fn strip_ui(
             .is_some_and(|(r, p)| r.contains(p));
     st.rect = Some(rect);
     st.menu_open = false;
-    let order = st.arrange(cx.rows, hold);
+    st.arrange(cx.rows, hold, cx.order);
     if rect.width() < 60.0 || rect.height() < 16.0 {
+        st.drag = None;
         return;
     }
     let mut ui = ui.new_child(
@@ -322,11 +552,17 @@ pub fn strip_ui(
     );
     st.menu_open |= plus_menu(ui, plus, cx, fx);
 
-    // The chips between, scrolling sideways when they overflow.
-    let plans: Vec<ChipPlan> = order
-        .iter()
-        .map(|&i| plan_chip(&painter, &cx.rows[i], cx.compact))
-        .collect();
+    // The chips between, scrolling sideways when they overflow. The buffers are taken for the
+    // frame and given back at the end.
+    let idx = std::mem::take(&mut st.idx);
+    let mut plans = std::mem::take(&mut st.plans);
+    let mut rects = std::mem::take(&mut st.rects);
+    plans.clear();
+    rects.clear();
+    plans.extend(
+        idx.iter()
+            .map(|&i| plan_chip(&painter, &cx.rows[i], cx.compact)),
+    );
     let total: f32 = plans.iter().map(|p| p.w + CHIP_GAP).sum();
     let mut mid = Rect::from_min_max(
         pos2(ov.max.x + 8.0, rect.min.y),
@@ -338,9 +574,41 @@ pub fn strip_ui(
         mid.max.x -= count_w;
     }
     if mid.width() < 20.0 {
+        st.drag = None;
+        st.idx = idx;
+        st.plans = plans;
+        st.rects = rects;
         return;
     }
-    let mut chip_rects: Vec<Rect> = Vec::with_capacity(plans.len());
+    let shown = chips_row(ui, st, cx, fx, (&idx, &plans, &mut rects), mid, chip_h);
+    st.idx = idx;
+    // The drag and the rename box read the order drawn (given back above).
+    drag_ui(ui, st, cx, &plans, &rects, shown, fx);
+    rename_ui(ui, st, cx, &rects, shown, fx);
+    if overflow && !st.hidden.is_empty() {
+        let count = Rect::from_min_size(
+            pos2(mid.max.x + 6.0, cy - chip_h / 2.0),
+            vec2(count_w - 8.0, chip_h),
+        );
+        let hidden = std::mem::take(&mut st.hidden);
+        st.menu_open |= overflow_menu(ui, count, &hidden, cx, fx);
+        st.hidden = hidden;
+    }
+    st.plans = plans;
+    st.rects = rects;
+}
+
+/// The chips in `mid`, scrolling sideways; notes the chips out of view in `st.hidden`, a drag
+/// started and a rename asked for. Returns the rect the chips show in.
+fn chips_row(
+    ui: &mut egui::Ui,
+    st: &mut StripState,
+    cx: &StripCx<'_>,
+    fx: &mut FrameCtx,
+    (idx, plans, rects): (&[usize], &[ChipPlan], &mut Vec<Rect>),
+    mid: Rect,
+    chip_h: f32,
+) -> Rect {
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt("gb_strip_chips")
@@ -352,32 +620,77 @@ pub fn strip_ui(
         .active
         .filter(|a| st.revealed.as_ref() != Some(*a))
         .cloned();
+    // A chip dragged to an edge scrolls the strip as the pointer moves there.
+    let edge_scroll = st.drag.as_ref().and_then(|_| {
+        let (pos, moved) = ui.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.delta() != egui::Vec2::ZERO,
+            )
+        });
+        let x = pos.filter(|_| moved)?.x;
+        if x < mid.min.x + EDGE_SCROLL_W {
+            Some(EDGE_SCROLL_STEP)
+        } else if x > mid.max.x - EDGE_SCROLL_W {
+            Some(-EDGE_SCROLL_STEP)
+        } else {
+            None
+        }
+    });
+    let draggable = cx.order == ChatOrder::Manual;
+    let mut started = None;
+    let mut rename = None;
     let out = egui::ScrollArea::horizontal()
         .id_salt("gb_strip_scroll")
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut child, |ui| {
+            if let Some(dx) = edge_scroll {
+                ui.scroll_with_delta(vec2(dx, 0.0));
+            }
             ui.spacing_mut().item_spacing = vec2(CHIP_GAP, 0.0);
             ui.horizontal_centered(|ui| {
-                for (plan, &i) in plans.iter().zip(&order) {
+                for (plan, &i) in plans.iter().zip(idx) {
                     let row = &cx.rows[i];
-                    let (r, menu) = chip(ui, row, plan, chip_h, cx, fx);
-                    st.menu_open |= menu;
+                    let dragged = st.drag.as_ref().is_some_and(|d| d.key == row.key);
+                    let c = chip(ui, row, plan, chip_h, cx, fx, (draggable, dragged));
+                    st.menu_open |= c.menu;
                     if reveal.as_ref() == Some(&row.key) {
-                        ui.scroll_to_rect(r, None);
+                        ui.scroll_to_rect(c.rect, None);
                     }
-                    chip_rects.push(r);
+                    if let Some(grab_dx) = c.drag_started {
+                        started = Some(ChipDrag {
+                            key: row.key.clone(),
+                            grab_dx,
+                        });
+                    }
+                    if c.rename {
+                        rename = Some(Rename {
+                            key: row.key.clone(),
+                            text: row.title.clone(),
+                            original: row.title.clone(),
+                            focused: false,
+                            shown: false,
+                        });
+                    }
+                    rects.push(c.rect);
                 }
             });
         });
     if reveal.is_some() {
         st.revealed = reveal;
     }
+    if started.is_some() {
+        st.drag = started;
+    }
+    if rename.is_some() {
+        st.rename = rename;
+    }
     let shown = out.inner_rect;
     // Chips cut at an edge fade out there, so a cut reads as "more this way".
     let fade_w = 18.0_f32.min(shown.width() / 4.0);
     let painter = ui.painter_at(shown);
-    let bg = theme::with_opacity(theme::BG, opacity);
+    let bg = theme::with_opacity(theme::BG, fx.opacity);
     if out.state.clamped_offset().x > 0.5 {
         let r = Rect::from_min_max(shown.min, pos2(shown.min.x + fade_w, shown.max.y));
         edge_fade(&painter, r, true, bg);
@@ -386,18 +699,184 @@ pub fn strip_ui(
         let r = Rect::from_min_max(pos2(shown.max.x - fade_w, shown.min.y), shown.max);
         edge_fade(&painter, r, false, bg);
     }
-    let hidden: Vec<usize> = chip_rects
-        .iter()
-        .zip(&order)
-        .filter(|(r, _)| r.min.x < shown.min.x - 1.0 || r.max.x > shown.max.x + 1.0)
-        .map(|(_, &i)| i)
-        .collect();
-    if overflow && !hidden.is_empty() {
-        let count = Rect::from_min_size(
-            pos2(mid.max.x + 6.0, cy - chip_h / 2.0),
-            vec2(count_w - 8.0, chip_h),
+    st.hidden.clear();
+    st.hidden.extend(
+        rects
+            .iter()
+            .zip(idx)
+            .filter(|(r, _)| r.min.x < shown.min.x - 1.0 || r.max.x > shown.max.x + 1.0)
+            .map(|(_, &i)| i),
+    );
+    shown
+}
+
+/// The chip being dragged: a bar where it would land and its ghost under the pointer; on
+/// release it moves there, Esc cancels. Asks for no frames: egui paints on pointer moves.
+fn drag_ui(
+    ui: &egui::Ui,
+    st: &mut StripState,
+    cx: &StripCx<'_>,
+    plans: &[ChipPlan],
+    rects: &[Rect],
+    shown: Rect,
+    fx: &FrameCtx,
+) {
+    let Some(grab_dx) = st.drag.as_ref().map(|d| d.grab_dx) else {
+        return;
+    };
+    let from = st.drag.as_ref().and_then(|d| st.idx_of(cx.rows, &d.key));
+    let (esc, down, pos) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::Escape),
+            i.pointer.primary_down(),
+            i.pointer.latest_pos(),
+        )
+    });
+    let (Some(from), Some(pos), false) = (from, pos, esc) else {
+        st.drag = None;
+        return;
+    };
+    let (Some(&from_rect), Some(plan)) = (rects.get(from), plans.get(from)) else {
+        st.drag = None;
+        return;
+    };
+    let to = drop_index(cx.rows, &st.idx, rects, from, pos.x);
+    if !down {
+        if to != from {
+            st.move_chip(cx.rows, from, to);
+        }
+        st.drag = None;
+        return;
+    }
+    let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("gb_chip_drag"));
+    let painter = ui
+        .ctx()
+        .layer_painter(layer)
+        .with_clip_rect(shown.expand(4.0));
+    if to != from {
+        // The bar in the gap the chip would land in.
+        let mut others = (0..rects.len()).filter(|&j| j != from);
+        let x = match others.clone().nth(to) {
+            Some(j) => rects[j].min.x - CHIP_GAP / 2.0,
+            None => others
+                .next_back()
+                .map_or(from_rect.min.x, |j| rects[j].max.x + CHIP_GAP / 2.0),
+        };
+        painter.rect_filled(
+            Rect::from_center_size(pos2(x, from_rect.center().y), vec2(2.0, from_rect.height())),
+            CornerRadius::same(1),
+            theme::with_opacity(theme::ACCENT, fx.opacity),
         );
-        st.menu_open |= overflow_menu(ui, count, &hidden, cx, fx);
+    }
+    let x = (pos.x - grab_dx).clamp(
+        shown.min.x - from_rect.width() / 2.0,
+        (shown.max.x - from_rect.width() / 2.0).max(shown.min.x - from_rect.width() / 2.0),
+    );
+    let ghost = Rect::from_min_size(pos2(x, from_rect.min.y), from_rect.size());
+    let radius = CornerRadius::same(theme::CONTROL_ROUNDING);
+    painter.add(theme::ELEV_POPOVER.as_shape(ghost, radius));
+    let row = &cx.rows[st.idx[from]];
+    let look = ChipLook {
+        active: cx.active == Some(&row.key),
+        raised: true,
+        over: false,
+        compact: cx.compact,
+        opacity: fx.opacity,
+        spin: 0.0,
+    };
+    paint_chip(&painter, ghost, row, plan, &look);
+}
+
+/// The rename box under the chip being renamed: Enter or Save sets the nickname (empty: the
+/// chat's own title again); Esc, Cancel or a click elsewhere leave it.
+fn rename_ui(
+    ui: &egui::Ui,
+    st: &mut StripState,
+    cx: &StripCx<'_>,
+    rects: &[Rect],
+    shown: Rect,
+    fx: &mut FrameCtx,
+) {
+    let Some(at) = st.rename.as_ref().map(|r| st.idx_of(cx.rows, &r.key)) else {
+        return;
+    };
+    let anchor = at.and_then(|i| rects.get(i)).map_or(shown, |r| {
+        let left = r.min.x.clamp(shown.min.x, shown.max.x);
+        Rect::from_min_max(pos2(left, r.min.y), pos2(left.max(r.max.x), r.max.y))
+    });
+    let Some(r) = st.rename.as_mut().filter(|_| at.is_some()) else {
+        st.rename = None;
+        return;
+    };
+    let mut done: Option<bool> = None;
+    // The click that opened it (on the chip's menu) is no click elsewhere.
+    let opening = !std::mem::replace(&mut r.shown, true);
+    let area = egui::Area::new(ui.scope_id().with("gb_chip_rename"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor.left_bottom() + vec2(0.0, 4.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(240.0);
+                let label = ui.label(
+                    egui::RichText::new(NICKNAME)
+                        .font(theme::small())
+                        .color(theme::DIM),
+                );
+                // Focused (asked again until it is: the closing menu hands the focus back to
+                // its chip) with the title selected, so typing replaces it.
+                let id = ui.make_persistent_id("gb_nickname");
+                if !r.focused && ui.memory(|m| m.has_focus(id)) {
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                    let all = egui::text::CCursorRange::select_all_str(&r.text);
+                    state.cursor.set_char_range(Some(all));
+                    state.store(ui.ctx(), id);
+                    r.focused = true;
+                }
+                let edit = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut r.text)
+                            .id(id)
+                            .char_limit(MAX_NICKNAME_CHARS)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                if !r.focused {
+                    edit.request_focus();
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    done = Some(true);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Shown instead of its title. Empty: its own title.")
+                        .font(theme::caption())
+                        .color(theme::FAINT),
+                );
+            });
+        });
+    if done.is_none()
+        && (ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || (!opening && area.response.clicked_elsewhere()))
+    {
+        done = Some(false);
+    }
+    match done {
+        Some(true) => {
+            if r.text.trim() != r.original.trim() {
+                let name = std::mem::take(&mut r.text);
+                fx.actions.push(UiAction::RenameChat(r.key.clone(), name));
+            }
+            st.rename = None;
+        }
+        Some(false) => st.rename = None,
+        None => st.menu_open = true,
     }
 }
 
@@ -444,31 +923,45 @@ fn chip_id(ui: &egui::Ui, key: &SessionKey) -> egui::Id {
     ui.scope_id().with(("gb_chip", key.as_str()))
 }
 
-/// One chat's chip; returns its rect, and whether its context menu is open.
-fn chip(
-    ui: &mut egui::Ui,
+/// What a chip reports back.
+struct ChipOut {
+    /// Where it was laid out.
+    rect: Rect,
+    /// Its context menu is open.
+    menu: bool,
+    /// A drag of it started, grabbed this far from its left edge.
+    drag_started: Option<f32>,
+    /// Rename was picked in its menu.
+    rename: bool,
+}
+
+/// How a chip is painted.
+struct ChipLook {
+    /// Its chat is the main view's.
+    active: bool,
+    /// Drawn raised (the active chip outside the overview, or a dragged ghost).
+    raised: bool,
+    /// The pointer is over it (or its menu is open): the hover buttons take its right end.
+    over: bool,
+    /// The compact strip.
+    compact: bool,
+    opacity: f32,
+    /// The working glyph's turn, 0..1.
+    spin: f32,
+}
+
+/// Paints a chip into `rect`: its surface, state glyph, pin, title, folder and badge (the
+/// hover buttons are the caller's).
+fn paint_chip(
+    painter: &egui::Painter,
+    rect: Rect,
     row: &ChatRow,
     plan: &ChipPlan,
-    h: f32,
-    cx: &StripCx<'_>,
-    fx: &mut FrameCtx,
-) -> (Rect, bool) {
-    let (_, rect) = ui.allocate_space(vec2(plan.w, h));
-    let resp = ui.interact(rect, chip_id(ui, &row.key), Sense::click());
-    let active = cx.active == Some(&row.key);
-    let words = glance::kind_words(row.state);
-    let label = format!("Chat: {} ({words})", plan.title);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &label));
-    if !ui.is_rect_visible(rect) {
-        return (rect, false);
-    }
-    let opacity = fx.opacity;
-    let painter = ui.painter().clone();
-    let over = resp.contains_pointer() || resp.context_menu_opened();
-    // In the overview no chat is raised (the main view shows them all).
-    let raised = active && !cx.overview;
-    paint_chip_bg(&painter, rect, raised, over, opacity);
-    if raised {
+    look: &ChipLook,
+) {
+    let opacity = look.opacity;
+    paint_chip_bg(painter, rect, look.raised, look.over, opacity);
+    if look.raised {
         // The bar under the active chip: neutral, so amber stays the colour of a chat that
         // needs the user.
         let bar = Rect::from_min_max(
@@ -481,7 +974,6 @@ fn chip(
             theme::with_opacity(theme::TEXT, 0.75 * opacity),
         );
     }
-    let color = glance::state_color(row.state);
     if row.needs_you {
         painter.rect_stroke(
             rect,
@@ -489,11 +981,113 @@ fn chip(
             Stroke::new(1.0, theme::tint(theme::STATE_NEEDS, 0.7 * opacity)),
             StrokeKind::Inside,
         );
-        needs_pulse(&painter, rect, row, fx);
     }
-    let pad = if cx.compact { 7.0 } else { 9.0 };
+    let pad = if look.compact { 7.0 } else { 9.0 };
     let cy = rect.center().y;
-    let r = if cx.compact { 4.5 } else { 5.0 };
+    let r = if look.compact { 4.5 } else { 5.0 };
+    theme::state_glyph(
+        painter,
+        pos2(rect.min.x + pad + r, cy),
+        r,
+        glance::state_glyph(row.state, look.spin),
+        theme::with_opacity(glance::state_color(row.state), opacity),
+    );
+    let mut x = rect.min.x + pad + 2.0 * r + 7.0;
+    if row.pinned {
+        painter.text(
+            pos2(x, cy),
+            egui::Align2::LEFT_CENTER,
+            icon::PUSH_PIN,
+            egui::FontId::proportional(11.0),
+            theme::with_opacity(theme::DIM, opacity),
+        );
+        x += PIN_W;
+    }
+    // The hover buttons take the chip's right end; else the provider badge does.
+    let mut right = if look.over {
+        rect.max.x - 2.0 * HOVER_BTN - 6.0
+    } else {
+        rect.max.x - pad
+    };
+    if !look.over
+        && let Some(b) = plan.badge.as_deref()
+    {
+        let left = badge::paint_right(painter, x, right, cy, b, 40.0, opacity);
+        if left < right {
+            right = left - 6.0;
+        }
+    }
+    let ink = theme::with_opacity(if look.active { theme::TEXT } else { theme::DIM }, opacity);
+    let room = (right - x).max(1.0);
+    // The title as measured when it fits, else cut shorter.
+    let title = if plan.title.size().x <= room + 0.5 {
+        Arc::clone(&plan.title)
+    } else {
+        one_line(
+            painter,
+            row.title.clone(),
+            chip_font(look.compact),
+            ink,
+            room,
+        )
+    };
+    let tw = title.size().x;
+    painter.galley_with_override_text_color(pos2(x, cy - title.size().y / 2.0), title, ink);
+    if let Some(p) = plan.project.as_ref().filter(|_| !look.over) {
+        let px = x + tw + 8.0;
+        if right - px >= 24.0 {
+            let faint = theme::with_opacity(theme::FAINT, opacity);
+            let g = match row.project.as_ref() {
+                Some(name) if p.size().x > right - px + 0.5 => {
+                    one_line(painter, name.clone(), theme::caption(), faint, right - px)
+                }
+                _ => Arc::clone(p),
+            };
+            painter.galley_with_override_text_color(pos2(px, cy - g.size().y / 2.0), g, faint);
+        }
+    }
+}
+
+/// One chat's chip: `drag` says whether it can be dragged (manual order) and whether it is (it
+/// then rests faded in its place while its ghost follows the pointer).
+fn chip(
+    ui: &mut egui::Ui,
+    row: &ChatRow,
+    plan: &ChipPlan,
+    h: f32,
+    cx: &StripCx<'_>,
+    fx: &mut FrameCtx,
+    (draggable, dragged): (bool, bool),
+) -> ChipOut {
+    let (_, rect) = ui.allocate_space(vec2(plan.w, h));
+    let sense = if draggable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let resp = ui.interact(rect, chip_id(ui, &row.key), sense);
+    let active = cx.active == Some(&row.key);
+    let words = glance::kind_words(row.state);
+    resp.widget_info(|| {
+        let label = format!("Chat: {} ({words})", row.title);
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, label)
+    });
+    let drag_started =
+        (draggable && resp.drag_started_by(egui::PointerButton::Primary)).then(|| {
+            resp.interact_pointer_pos()
+                .map_or(0.0, |p| p.x - rect.min.x)
+        });
+    let mut out = ChipOut {
+        rect,
+        menu: false,
+        drag_started,
+        rename: false,
+    };
+    if !ui.is_rect_visible(rect) {
+        return out;
+    }
+    let painter = ui.painter().clone();
+    let over = !dragged && (resp.contains_pointer() || resp.context_menu_opened());
     let spin = if row.state == RunKind::Working && !fx.reduce_motion {
         fx.clock.want_in(Duration::ZERO, Class::Indicator);
         #[allow(clippy::cast_possible_truncation)]
@@ -502,50 +1096,22 @@ fn chip(
     } else {
         0.0
     };
-    theme::state_glyph(
-        &painter,
-        pos2(rect.min.x + pad + r, cy),
-        r,
-        glance::state_glyph(row.state, spin),
-        theme::with_opacity(color, opacity),
-    );
-    let x = rect.min.x + pad + 2.0 * r + 7.0;
-    // The hover buttons take the chip's right end; else the provider badge does.
-    let mut right = if over {
-        rect.max.x - 2.0 * HOVER_BTN - 6.0
-    } else {
-        rect.max.x - pad
+    let look = ChipLook {
+        active,
+        // In the overview no chat is raised (the main view shows them all).
+        raised: active && !cx.overview,
+        over,
+        compact: cx.compact,
+        // The chip being dragged rests faded in its place.
+        opacity: if dragged { 0.35 } else { 1.0 } * fx.opacity,
+        spin,
     };
-    if !over && let Some(b) = plan.badge.as_deref() {
-        let left = badge::paint_right(&painter, x, right, cy, b, 40.0, opacity);
-        if left < right {
-            right = left - 6.0;
-        }
-    }
-    let ink = if active { theme::TEXT } else { theme::DIM };
-    let title = one_line(
-        &painter,
-        plan.title.clone(),
-        chip_font(cx.compact),
-        theme::with_opacity(ink, opacity),
-        (right - x).max(1.0),
-    );
-    let tw = title.size().x;
-    painter.galley(pos2(x, cy - title.size().y / 2.0), title, *theme::TEXT);
-    if let Some(p) = plan.project.as_ref().filter(|_| !over) {
-        let px = x + tw + 8.0;
-        if right - px >= 24.0 {
-            let g = one_line(
-                &painter,
-                p.clone(),
-                theme::caption(),
-                theme::with_opacity(theme::FAINT, opacity),
-                right - px,
-            );
-            painter.galley(pos2(px, cy - g.size().y / 2.0), g, *theme::TEXT);
-        }
+    paint_chip(&painter, rect, row, plan, &look);
+    if row.needs_you && !dragged {
+        needs_pulse(&painter, rect, row, fx);
     }
     let popped = cx.popped.contains(&row.key);
+    let cy = rect.center().y;
     if over {
         let b1 = Rect::from_center_size(
             pos2(rect.max.x - 4.0 - HOVER_BTN * 1.5, cy),
@@ -560,18 +1126,27 @@ fn chip(
         } else {
             "Pop out into its own window"
         };
-        if hover_button(ui, b1, icon::PICTURE_IN_PICTURE, pop_tip, &row.key, opacity) {
+        if hover_button(
+            ui,
+            b1,
+            icon::PICTURE_IN_PICTURE,
+            pop_tip,
+            &row.key,
+            fx.opacity,
+        ) {
             fx.actions.push(UiAction::PopOut(row.key.clone()));
         }
-        if hover_button(ui, b2, icon::X, "Turn off", &row.key, opacity) {
+        if hover_button(ui, b2, icon::X, "Turn off", &row.key, fx.opacity) {
             fx.actions.push(UiAction::UnwatchChat(row.key.clone()));
         }
     }
-    let tip = match &row.project {
-        Some(p) => format!("{} \u{b7} {p} \u{b7} {words}", plan.title),
-        None => format!("{} \u{b7} {words}", plan.title),
-    };
-    let resp = resp.on_hover_text(tip);
+    let resp = resp.on_hover_ui(|ui| {
+        let tip = match &row.project {
+            Some(p) => format!("{} \u{b7} {p} \u{b7} {words}", row.title),
+            None => format!("{} \u{b7} {words}", row.title),
+        };
+        ui.label(tip);
+    });
     if resp.clicked() && !active {
         fx.actions.push(UiAction::ShowChat(Some(row.key.clone())));
     } else if resp.clicked() && cx.overview {
@@ -579,6 +1154,17 @@ fn chip(
     }
     let menu = resp.context_menu(|ui| {
         ui.set_min_width(170.0);
+        // Only a chat on the watch list keeps a pin and a nickname.
+        if row.watched {
+            let pin = if row.pinned { "Unpin" } else { "Pin" };
+            if ui.button(pin).clicked() {
+                fx.actions
+                    .push(UiAction::PinChat(row.key.clone(), !row.pinned));
+            }
+            if ui.button(RENAME).clicked() {
+                out.rename = true;
+            }
+        }
         let pop = if popped { "Show its window" } else { "Pop out" };
         if ui.button(pop).clicked() {
             fx.actions.push(UiAction::PopOut(row.key.clone()));
@@ -591,8 +1177,12 @@ fn chip(
                 .push(UiAction::CopyText(row.key.as_str().to_owned()));
         }
     });
-    (rect, menu.is_some())
+    out.menu = menu.is_some();
+    out
 }
+
+/// The chip menu's rename item.
+pub const RENAME: &str = "Rename\u{2026}";
 
 /// A chat that started to need the user sends one wave out of its chip (for
 /// [`motion::PULSE_PERIOD`] after it started; none with Reduce Motion).
@@ -798,7 +1388,21 @@ mod tests {
             watched: true,
             provider: None,
             backend: None,
+            pinned: false,
+            turned_on_ms: 0,
         }
+    }
+
+    /// A chat turned on at `on_ms`, last active at `last_ms`.
+    fn on(key: &str, on_ms: u64, last_ms: u64) -> ChatRow {
+        ChatRow {
+            turned_on_ms: on_ms,
+            ..row(key, last_ms)
+        }
+    }
+
+    fn pinned(r: ChatRow) -> ChatRow {
+        ChatRow { pinned: true, ..r }
     }
 
     #[test]
@@ -884,28 +1488,52 @@ mod tests {
     #[test]
     fn the_order_holds_still_under_the_pointer() {
         let mut st = StripState::default();
-        st.arrange(&[row("a", 3), row("b", 2), row("c", 1)], false);
+        st.arrange(
+            &[row("a", 3), row("b", 2), row("c", 1)],
+            false,
+            ChatOrder::Recent,
+        );
         assert_eq!(keys(&st), ["a", "b", "c"]);
         // c becomes the most recent while the pointer is over the strip: nothing moves, and a new
         // chat joins at the end.
-        st.arrange(&[row("c", 9), row("a", 3), row("b", 2)], true);
+        st.arrange(
+            &[row("c", 9), row("a", 3), row("b", 2)],
+            true,
+            ChatOrder::Recent,
+        );
         assert_eq!(keys(&st), ["a", "b", "c"]);
-        st.arrange(&[row("d", 10), row("c", 9), row("a", 3)], true);
+        st.arrange(
+            &[row("d", 10), row("c", 9), row("a", 3)],
+            true,
+            ChatOrder::Recent,
+        );
         assert_eq!(keys(&st), ["a", "c", "d"], "b left, d joined at the end");
         // The pointer leaves: the live order.
-        st.arrange(&[row("d", 10), row("c", 9), row("a", 3)], false);
+        st.arrange(
+            &[row("d", 10), row("c", 9), row("a", 3)],
+            false,
+            ChatOrder::Recent,
+        );
         assert_eq!(keys(&st), ["d", "c", "a"]);
     }
 
     #[test]
     fn the_order_holds_still_between_quick_switches() {
         let mut st = StripState::default();
-        st.follow(&[row("a", 3), row("b", 2), row("c", 1)], 10.0);
+        st.follow(
+            &[row("a", 3), row("b", 2), row("c", 1)],
+            10.0,
+            ChatOrder::Recent,
+        );
         assert_eq!(keys(&st), ["a", "b", "c"]);
         // Ctrl+Tab to b; b works on and becomes the most recent: the next press still sees
         // a, b, c (and goes on to c).
         st.switched(10.0);
-        st.follow(&[row("b", 9), row("a", 3), row("c", 1)], 10.5);
+        st.follow(
+            &[row("b", 9), row("a", 3), row("c", 1)],
+            10.5,
+            ChatOrder::Recent,
+        );
         assert_eq!(keys(&st), ["a", "b", "c"]);
         assert_eq!(
             crate::switcher::target(
@@ -919,7 +1547,187 @@ mod tests {
         st.follow(
             &[row("b", 9), row("a", 3), row("c", 1)],
             10.0 + SWITCH_HOLD_S + 0.1,
+            ChatOrder::Recent,
         );
         assert_eq!(keys(&st), ["b", "a", "c"]);
+    }
+
+    fn manual_keys(st: &StripState) -> Vec<&str> {
+        st.manual().1.iter().map(SessionKey::as_str).collect()
+    }
+
+    #[test]
+    fn manual_order_keeps_the_order_chats_were_turned_on() {
+        let mut st = StripState::default();
+        // Rows come most recently active first; a was turned on first.
+        let rows = [on("c", 30, 300), on("a", 10, 200), on("b", 20, 100)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["a", "b", "c"]);
+        // Activity does not move them.
+        let rows = [on("b", 20, 900), on("c", 30, 300), on("a", 10, 200)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["a", "b", "c"]);
+        // A chat turned on later goes last, even when it is the most active.
+        let rows = [
+            on("d", 40, 1000),
+            on("b", 20, 900),
+            on("c", 30, 300),
+            on("a", 10, 200),
+        ];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["a", "b", "c", "d"]);
+        // Recent: the most recently active first (the manual order is kept for later).
+        st.arrange(&rows, false, ChatOrder::Recent);
+        assert_eq!(keys(&st), ["d", "b", "c", "a"]);
+        assert_eq!(manual_keys(&st), ["a", "b", "c", "d"]);
+        // A chat shown without being turned on joins by when it became active.
+        let rows = [row("mcp", 950), on("d", 40, 1000), on("a", 10, 200)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["a", "d", "mcp"]);
+    }
+
+    #[test]
+    fn pinned_chats_come_first_in_either_order() {
+        let mut st = StripState::default();
+        let rows = [on("c", 30, 300), pinned(on("b", 20, 200)), on("a", 10, 100)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "a", "c"]);
+        st.arrange(&rows, false, ChatOrder::Recent);
+        assert_eq!(keys(&st), ["b", "c", "a"]);
+        let rows = [
+            pinned(on("c", 30, 300)),
+            pinned(on("b", 20, 200)),
+            on("a", 10, 100),
+        ];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(
+            keys(&st),
+            ["b", "c", "a"],
+            "the pinned keep their own order"
+        );
+    }
+
+    #[test]
+    fn a_dropped_chip_stays_where_it_was_dropped_and_pins_stay_first() {
+        let mut st = StripState::default();
+        let rows = [
+            on("a", 10, 1),
+            on("b", 20, 1),
+            on("c", 30, 1),
+            on("d", 40, 1),
+        ];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        let rev = st.manual().0;
+        // Chips 100 wide from x = 0, 4 apart.
+        let rects: Vec<Rect> = (0..4)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let x = i as f32 * 104.0;
+                Rect::from_min_size(pos2(x, 0.0), vec2(100.0, 24.0))
+            })
+            .collect();
+        // a dragged past c's middle lands after c.
+        let to = drop_index(&rows, st.drawn(), &rects, 0, 260.0);
+        assert_eq!(to, 2);
+        st.move_chip(&rows, 0, to);
+        assert_eq!(keys(&st), ["b", "c", "a", "d"]);
+        assert!(st.manual().0 > rev, "a change to save");
+        // Held (the pointer is still over the strip): the new order shows at once.
+        st.arrange(&rows, true, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "c", "a", "d"]);
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "c", "a", "d"]);
+        // Dropped left of everything: first.
+        assert_eq!(drop_index(&rows, st.drawn(), &rects, 3, -5.0), 0);
+
+        // With b pinned, an unpinned chip cannot go before it, nor b after an unpinned one.
+        let rows = [
+            on("a", 10, 1),
+            pinned(on("b", 20, 1)),
+            on("c", 30, 1),
+            on("d", 40, 1),
+        ];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "c", "a", "d"]);
+        assert_eq!(drop_index(&rows, st.drawn(), &rects, 3, -5.0), 1);
+        assert_eq!(drop_index(&rows, st.drawn(), &rects, 0, 400.0), 0);
+    }
+
+    #[test]
+    fn a_chat_turned_off_and_on_again_goes_last() {
+        let mut st = StripState::default();
+        let rows = [on("a", 10, 1), on("b", 20, 1), on("c", 30, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        st.forget(&SessionKey::new("a"));
+        let rows = [on("b", 20, 1), on("c", 30, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "c"]);
+        let rows = [on("a", 50, 1), on("b", 20, 1), on("c", 30, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "c", "a"]);
+        // A chat merely not listed for a while keeps its place.
+        st.arrange(&rows[1..], false, ChatOrder::Manual);
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn the_manual_order_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let rows = [on("a", 10, 1), on("b", 20, 1), on("c", 30, 1)];
+        let mut st = StripState::default();
+        st.arrange(&rows, false, ChatOrder::Manual);
+        st.move_chip(&rows, 2, 0);
+        assert_eq!(keys(&st), ["c", "a", "b"]);
+        // The app saves it as state.json's strip.order.
+        let mut store = crate::ui_state::StateStore::load(Some(path.clone()));
+        let order: Vec<String> = st.manual().1.iter().map(|k| k.0.clone()).collect();
+        assert!(store.update(std::time::Instant::now(), |s| s.strip.order = order));
+        store.flush().expect("saved");
+        // Next run.
+        let store = crate::ui_state::StateStore::load(Some(path));
+        let mut st = StripState::default();
+        st.restore(&store.state().strip.order);
+        let rev = st.manual().0;
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["c", "a", "b"]);
+        assert_eq!(st.manual().0, rev, "nothing new to save");
+        // A chat new since then goes after them.
+        let rows = [
+            on("d", 5, 1),
+            on("a", 10, 1),
+            on("b", 20, 1),
+            on("c", 30, 1),
+        ];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        assert_eq!(keys(&st), ["c", "a", "b", "d"]);
+    }
+
+    #[test]
+    fn the_manual_order_forgets_chats_gone_first_beyond_its_cap() {
+        let mut st = StripState::default();
+        let old: Vec<String> = (0..MAX_MANUAL).map(|i| format!("old-{i}")).collect();
+        st.restore(&old);
+        let rows = [on("new", 10, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        let (_, manual) = st.manual();
+        assert_eq!(manual.len(), MAX_MANUAL);
+        assert_eq!(manual.last().map(SessionKey::as_str), Some("new"));
+        assert!(!manual.iter().any(|k| k.as_str() == "old-0"));
+    }
+
+    #[test]
+    fn an_idle_strip_rebuilds_nothing() {
+        let mut st = StripState::default();
+        let rows = [on("a", 10, 1), on("b", 20, 1)];
+        st.arrange(&rows, false, ChatOrder::Manual);
+        let (rev, ptr) = (st.manual().0, st.order().as_ptr());
+        for _ in 0..3 {
+            st.arrange(&rows, false, ChatOrder::Manual);
+            st.arrange(&rows, true, ChatOrder::Manual);
+        }
+        assert_eq!(st.manual().0, rev);
+        assert_eq!(st.order().as_ptr(), ptr, "the drawn order is not rebuilt");
     }
 }

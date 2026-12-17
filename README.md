@@ -365,7 +365,12 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   done...), its title and its folder. The chip of the chat in the main window is raised; a chat
   that starts to need you gets an amber outline and one short pulse. Click a chip to show its
   chat. Hover it (or right-click) to **Pop out** the chat, **Turn off** the chat or **Copy
-  session id**. The strip holds still while the pointer is on it or one of its menus is open,
+  session id**. Right-click also **Pin**s a chat (pinned chips come first) and **Rename**s it: the
+  nickname (up to 40 characters; empty brings the title back) shows on its chip, its overview
+  tile, its pop-out and in the session picker, and is kept in `watched-chats.json`. Chips stay
+  in the order their chats were turned on; drag one to move it (Esc cancels), and the order is
+  kept in `state.json`. `[chats] order = "recent"` in `config.toml` puts the most recently
+  active first instead. The strip holds still while the pointer is on it or one of its menus is open,
   scrolls sideways with a trackpad or Shift+wheel, and counts the chips out of view ("+3", a
   click lists them). **+** lists the chats GlassBox has seen but does not show (click one to
   show it) and says how to add one. A tall, narrow window shows a smaller strip under its state card.
@@ -467,6 +472,7 @@ also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are n
 | Ctrl+Alt+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
 | Ctrl+Alt+R | Reset (clear sessions and the scene) |
 | F11 | Fullscreen on / off (only while GlassBox has focus; Esc also leaves fullscreen) |
+| Ctrl+Shift+Z | Zen mode on / off: no 3D scene (only while GlassBox has focus; also the header's cube button and `appearance.zen`) |
 
 In the main window (when it has focus): Ctrl+Tab / Ctrl+Shift+Tab, Alt+Right / Alt+Left and
 Ctrl+1..9 switch chats (see [Watching a chat](#watching-a-chat-glassbox-on)).

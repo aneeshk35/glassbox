@@ -84,6 +84,12 @@ pub enum UiAction {
     PinPopOut(SessionKey, bool),
     /// Show (or leave) the overview of every chat in the main window.
     SetOverview(bool),
+    /// Pin a chat (its chip comes first) or unpin it.
+    PinChat(SessionKey, bool),
+    /// Give a chat a nickname (empty: its own title again).
+    RenameChat(SessionKey, String),
+    /// Turn zen mode (no 3D scene) on or off.
+    ToggleZen,
 }
 
 impl UiAction {
