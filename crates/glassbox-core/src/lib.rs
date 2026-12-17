@@ -13,7 +13,10 @@
 //!   CPU-side scene state the viewport renders.
 //! * [`mcp_tools`]: names, JSON Schemas and typed arguments of the GlassBox MCP tools.
 //! * [`model`]: the bounded event store and the derived state (sessions, tool calls, files, agents).
-//! * [`layout`]: the adaptive panel layout engine (horizontal, vertical, ultrawide, compact).
+//! * [`layout`]: the adaptive panel layout engine (horizontal, vertical, ultrawide, compact), and
+//!   the user's panel placements on top of it ([`layout::dock`]).
+//! * [`tiles`]: the overview's Small/Medium/Large tile grid ([`tiles::pack`]).
+//! * [`winplace`]: restoring a window where it was, kept on a monitor that is still there.
 //! * [`highlight`]: a small, allocation-light syntax highlighter for the code stream.
 //! * [`paths`]: platform paths (Claude Desktop config candidates, Claude Code settings, data dirs).
 //! * [`testparse`]: reads pass / fail / skip counts from test-runner output (cargo, jest, vitest,
@@ -54,9 +57,11 @@ pub mod provider;
 pub mod research;
 pub mod scene;
 pub mod testparse;
+pub mod tiles;
 pub mod tool_detail;
 pub mod transcript;
 pub mod watch;
+pub mod winplace;
 
 /// Milliseconds since the Unix epoch, saturating to 0 if the clock is before 1970.
 pub fn now_ms() -> u64 {

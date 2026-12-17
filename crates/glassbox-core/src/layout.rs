@@ -22,6 +22,12 @@
 //! room for columns; a narrow window (one column, under [`RESEARCH_WITH_SCENE_MIN_W`]) puts it
 //! behind a tab next to the terminal and files instead, unless the Scene's slot is the larger
 //! one. In a view without the scene, Research takes the Scene's slot.
+//!
+//! [`dock::compute`] lays out on top of [`compute`]: the user's placements (panels docked to an
+//! edge, put next to another as a tab, collapsed to a header bar or made larger) and panels with
+//! nothing to show joining a neighbour.
+
+pub mod dock;
 
 /// Window shape class (reported for diagnostics and hysteresis).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,6 +153,18 @@ pub struct Layout {
     pub slots: Vec<Slot>,
     /// The timeline strip, if shown.
     pub timeline: Option<Rect>,
+    /// Panels collapsed to a header bar (sized Small by the user, see [`dock`]); always empty
+    /// from [`compute`].
+    pub bars: Vec<Bar>,
+}
+
+/// A panel collapsed to its header bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    /// The panel.
+    pub panel: PanelId,
+    /// Where its bar is.
+    pub rect: Rect,
 }
 
 impl Layout {
@@ -245,7 +263,7 @@ pub fn classify(width: f32, height: f32, previous: Option<Orientation>) -> Orien
 }
 
 /// How many tracks of at least `min` fit in `total` with gutters between them.
-fn fit(total: f32, min: f32) -> usize {
+pub(crate) fn fit(total: f32, min: f32) -> usize {
     if total < min {
         return if total > 0.0 { 1 } else { 0 };
     }
@@ -258,14 +276,21 @@ fn fit(total: f32, min: f32) -> usize {
 use PanelId::{Activity, Code, Files, Research, Terminal, Viewport};
 
 /// A slot description before placement: panels and a size weight.
-type Track = (Vec<PanelId>, f32);
-
-fn t(panels: &[PanelId], weight: f32) -> Track {
-    (panels.to_vec(), weight)
-}
+pub(crate) type Track = (Vec<PanelId>, f32);
 
 /// Computes the layout for `input`.
 pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
+    let (mut layout, main) = frame(input, previous);
+    let Some(main) = main else {
+        return layout;
+    };
+    layout.slots = arrange(main, input, layout.orientation, &|_| 1.0);
+    finish(layout, input)
+}
+
+/// The window's orientation and timeline strip, and the area left for the slots (`None` for a
+/// degenerate size, whose layout is empty).
+pub(crate) fn frame(input: &LayoutInput, previous: Option<Orientation>) -> (Layout, Option<Rect>) {
     let w = input.width;
     let h = input.height;
     let orientation = classify(w, h, previous);
@@ -273,9 +298,10 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
         orientation,
         slots: Vec::new(),
         timeline: None,
+        bars: Vec::new(),
     };
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 {
-        return layout;
+        return (layout, None);
     }
     let mut main = Rect::new(0.0, 0.0, w, h);
     if !input.hud_mode && h >= TIMELINE_MIN_AREA_H && w >= 160.0 {
@@ -283,7 +309,21 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
         main = Rect::new(0.0, 0.0, w, main_h);
         layout.timeline = Some(Rect::new(0.0, main_h + GUTTER, w, TIMELINE_HEIGHT));
     }
+    (layout, Some(main))
+}
 
+/// The automatic arrangement of every panel in `main` (Research included, the Scene still in;
+/// see [`finish`]). `boost` scales the weight of a track holding the given panels (1: as
+/// designed; the dock gives a Large panel's track more).
+pub(crate) fn arrange(
+    main: Rect,
+    input: &LayoutInput,
+    orientation: Orientation,
+    boost: &dyn Fn(&[PanelId]) -> f32,
+) -> Vec<Slot> {
+    let w = main.w;
+    let t =
+        |panels: &[PanelId], weight: f32| -> Track { (panels.to_vec(), weight * boost(panels)) };
     let cols = fit(main.w, MIN_COL_W);
     let rows = fit(main.h, MIN_ROW_H);
 
@@ -295,17 +335,17 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
             (&[Code, Viewport, Files], &[Activity, Terminal])
         };
         let tracks = vec![t(a, 0.56), t(b, 0.44)];
-        if cols >= 2 && main.w >= main.h {
-            layout.slots = row_of(main, &tracks);
+        let mut slots = if cols >= 2 && main.w >= main.h {
+            row_of(main, &tracks)
         } else if rows >= 2 {
             let mut tracks = tracks;
             tracks.reverse();
-            layout.slots = column_of(main, &tracks);
+            column_of(main, &tracks)
         } else {
-            layout.slots = vec![single(main)];
-        }
-        place_research(&mut layout.slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
-        return finish(layout, input);
+            vec![single(main)]
+        };
+        place_research(&mut slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
+        return slots;
     }
 
     // Weights that shift with activity, inside a column.
@@ -319,7 +359,7 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
     let feed_first =
         w < FEED_FIRST_BELOW_W && orientation == Orientation::Vertical && !input.scene_active;
 
-    layout.slots = if cols >= 5 && orientation == Orientation::Ultrawide && rows >= 2 {
+    let mut slots = if cols >= 5 && orientation == Orientation::Ultrawide && rows >= 2 {
         // Files | Activity | Code | Scene over Terminal.
         let mut out = row_of(
             main,
@@ -448,8 +488,8 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
     } else {
         vec![single(main)]
     };
-    place_research(&mut layout.slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
-    finish(layout, input)
+    place_research(&mut slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
+    slots
 }
 
 /// Adds the Research panel: as a tab right after the Scene; in a `narrow` window, after the
@@ -500,7 +540,7 @@ fn split_last_vertically(out: &mut Vec<Slot>, tracks: &[Track]) {
 
 /// Drops degenerate slots (their panels move to a neighbour so nothing becomes unreachable), and
 /// the Scene panel where the view has no scene.
-fn finish(mut layout: Layout, input: &LayoutInput) -> Layout {
+pub(crate) fn finish(mut layout: Layout, input: &LayoutInput) -> Layout {
     if !input.scene_available {
         without_scene(&mut layout.slots, input.research_active);
     }
@@ -576,7 +616,7 @@ fn without_scene(slots: &mut Vec<Slot>, research_active: bool) {
 }
 
 /// `a` and `b` lie side by side (one gutter apart) along an edge of the same length.
-fn share_edge(a: &Rect, b: &Rect) -> bool {
+pub(crate) fn share_edge(a: &Rect, b: &Rect) -> bool {
     let near = |x: f32, y: f32| (x - y).abs() < 0.5;
     let stacked = near(a.x, b.x)
         && near(a.w, b.w)
@@ -588,7 +628,7 @@ fn share_edge(a: &Rect, b: &Rect) -> bool {
 }
 
 /// The smallest rect holding `a` and `b`.
-fn union(a: &Rect, b: &Rect) -> Rect {
+pub(crate) fn union(a: &Rect, b: &Rect) -> Rect {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     Rect::new(
         x,
@@ -598,7 +638,7 @@ fn union(a: &Rect, b: &Rect) -> Rect {
     )
 }
 
-fn row_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
+pub(crate) fn row_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
     let sizes = distribute(r.w, tracks, MIN_COL_W);
     let mut x = r.x;
     let mut out = Vec::with_capacity(tracks.len());
@@ -617,7 +657,7 @@ fn row_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
     out
 }
 
-fn column_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
+pub(crate) fn column_of(r: Rect, tracks: &[Track]) -> Vec<Slot> {
     let sizes = distribute(r.h, tracks, MIN_ROW_H);
     let mut y = r.y;
     let mut out = Vec::with_capacity(tracks.len());
