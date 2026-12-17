@@ -29,6 +29,7 @@
 //! ```
 //!
 //! Additional public items: [`Model::take_open_request`], [`Model::capacity`],
+//! [`Model::with_limits`], [`Model::byte_limits`],
 //! [`Model::replay_advance`], [`Model::retained_bytes`], [`Model::run_state`],
 //! [`Model::global_run_state`], [`Model::turns`], [`Model::current_turn`], [`Model::plan`],
 //! [`Model::usage_series`], [`Model::usage_between`], [`file_key`], [`MAX_SESSIONS`],
@@ -568,6 +569,10 @@ struct FileUndo {
 #[derive(Clone)]
 pub struct Model {
     capacity: usize,
+    /// Most approximate bytes the event log keeps (see [`Model::with_limits`]).
+    max_event_bytes: usize,
+    /// Most bytes of file contents kept (see [`Model::with_limits`]).
+    max_file_bytes: usize,
     events: VecDeque<Event>,
     /// Approximate bytes held by `events` (see [`event_weight`]).
     retained_bytes: usize,
@@ -655,8 +660,18 @@ struct Change {
 impl Model {
     /// Creates an empty model retaining at most `capacity` events (at least 1).
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, MAX_RETAINED_EVENT_BYTES, MAX_RETAINED_FILE_BYTES)
+    }
+
+    /// Like [`Model::new`], but the event log keeps at most `max_event_bytes` (approximate) and
+    /// file contents at most `max_file_bytes`, each no more than the defaults
+    /// ([`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`]). A smaller model, such as one
+    /// chat's share of the app, keeps its memory down. Replays and `clear()` keep the limits.
+    pub fn with_limits(capacity: usize, max_event_bytes: usize, max_file_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_event_bytes: max_event_bytes.clamp(1, MAX_RETAINED_EVENT_BYTES),
+            max_file_bytes: max_file_bytes.clamp(1, MAX_RETAINED_FILE_BYTES),
             events: VecDeque::new(),
             retained_bytes: 0,
             next_seq: 1,
@@ -689,6 +704,11 @@ impl Model {
         self.capacity
     }
 
+    /// The byte limits: (event log, file contents); see [`Model::with_limits`].
+    pub fn byte_limits(&self) -> (usize, usize) {
+        (self.max_event_bytes, self.max_file_bytes)
+    }
+
     /// Stores the event (evicting the oldest beyond capacity), updates derived state, returns the
     /// assigned sequence number.
     pub fn push(&mut self, mut ev: Event) -> u64 {
@@ -708,7 +728,7 @@ impl Model {
         self.retained_bytes = self.retained_bytes.saturating_add(event_weight(&ev));
         self.events.push_back(ev);
         while self.events.len() > 1
-            && (self.events.len() > self.capacity || self.retained_bytes > MAX_RETAINED_EVENT_BYTES)
+            && (self.events.len() > self.capacity || self.retained_bytes > self.max_event_bytes)
         {
             if let Some(old) = self.events.pop_front() {
                 self.retained_bytes = self.retained_bytes.saturating_sub(event_weight(&old));
@@ -716,7 +736,8 @@ impl Model {
         }
     }
 
-    /// Approximate bytes held by the event log (bounded by [`MAX_RETAINED_EVENT_BYTES`]).
+    /// Approximate bytes held by the event log (bounded by [`MAX_RETAINED_EVENT_BYTES`], or the
+    /// model's own limit).
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
@@ -1110,7 +1131,7 @@ impl Model {
 
     /// Rebuilds derived state from retained events with `seq <= seq`.
     pub fn replay_until(&self, seq: u64) -> Model {
-        let mut m = Model::new(self.capacity);
+        let mut m = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         m.replay = Some(ReplayState {
             source: self.log_id,
             pending_diffs: HashMap::new(),
@@ -1190,7 +1211,7 @@ impl Model {
     /// Drops all events and derived state. Sequence numbers keep increasing.
     pub fn clear(&mut self) {
         let next_seq = self.next_seq;
-        *self = Model::new(self.capacity);
+        *self = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         self.next_seq = next_seq;
     }
 
@@ -2569,7 +2590,7 @@ impl Model {
     /// [`MAX_RETAINED_FILE_BYTES`].
     fn evict_files(&mut self, keep: &str) {
         let mut bytes = self.file_bytes();
-        while self.files.len() > MAX_FILES || bytes > MAX_RETAINED_FILE_BYTES {
+        while self.files.len() > MAX_FILES || bytes > self.max_file_bytes {
             let victim = self
                 .files
                 .iter()
@@ -3954,6 +3975,27 @@ mod tests {
         assert_eq!(recount, m.retained_bytes());
         m.clear();
         assert_eq!(m.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn smaller_limits_bound_a_model_and_its_replays() {
+        const MIB: usize = 1024 * 1024;
+        let mut m = Model::with_limits(2_000, 16 * MIB, 8 * MIB);
+        assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
+        let chunk = "y".repeat(MIB);
+        for k in 0..64 {
+            m.push(ev(k, "s", write(&format!("g{k}.txt"), &chunk)));
+            assert!(m.retained_bytes() <= 16 * MIB);
+            let file_bytes: usize = m.files().values().map(|f| f.content.len()).sum();
+            assert!(file_bytes <= 8 * MIB + 1, "{file_bytes}");
+        }
+        assert!(m.files().contains_key("g63.txt"));
+        // Replays and a clear keep the limits; limits above the defaults are cut to them.
+        assert_eq!(m.replay_until(m.last_seq()).byte_limits(), m.byte_limits());
+        m.clear();
+        assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
+        let big = Model::with_limits(10, usize::MAX, 0);
+        assert_eq!(big.byte_limits(), (MAX_RETAINED_EVENT_BYTES, 1));
     }
 
     #[test]
