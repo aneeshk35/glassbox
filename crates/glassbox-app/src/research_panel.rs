@@ -7,10 +7,17 @@
 //! A toggle in the title bar swaps the trail for its sources: the domains it touched, most used
 //! first, each opening to its URLs.
 //!
-//! * Search cards: the query, the result links (a letter badge for the site, the title, the
-//!   domain, a check when a later step opened it) and the summary.
-//! * Read cards: the page, the question asked of it, the answer, its status code and size, or
-//!   why it failed. Visit cards: the page a browser opened.
+//! * Search cards: the query, the result links (the title, the site's pill, a check when a
+//!   later step opened it) and the summary.
+//! * Read cards: the page (its site's pill and path), the question asked of it, the answer, its
+//!   status code and size, or why it failed. Visit cards: the page a browser opened.
+//! * A site is shown as a pill everywhere (cards, sources, the HUD's research line): a letter
+//!   badge, or the site's icon when site icons are on ([`crate::favicons`]), and the site's
+//!   name ([`glassbox_core::sites::site`]).
+//! * With plain-English errors on (the default, [`ResearchPrefs::friendly_errors`]), a failed
+//!   card names its failure in a word or two ([`glassbox_core::friendly`]: "Not found",
+//!   "Blocked"); the raw details (status code, size, the exact error, the URL) show on hover and
+//!   in the card's details, opened by clicking the card. Off, the card shows them as 0.2 did.
 //! * Steps of a subagent sit under a badge naming it, with a rail in the agent colour.
 //! * Clicking a URL opens it in the browser; hovering shows it in full.
 //!
@@ -30,16 +37,45 @@ use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::event::{SessionKey, ToolDetail};
+use glassbox_core::friendly::Failure;
 use glassbox_core::model::{Model, ToolCall};
 use glassbox_core::research::{
     ResearchTrail, Rollup, Step, StepKind, StepStatus, TrailCache, TrailKey, trail_key,
 };
+use glassbox_core::sites;
 use glassbox_core::tool_detail::{self, ToolClass};
 
 use crate::activity::{self, one_line};
+use crate::favicons::Favicons;
 use crate::md;
 use crate::motion::{self, Class, FrameCtx};
+use crate::settings::Settings;
 use crate::theme;
+
+/// What the settings ask of the research views (`[research]` in `config.toml`).
+#[derive(Clone, Default)]
+pub struct ResearchPrefs {
+    /// Plain-English failures, with the raw details on hover and in a card's details
+    /// (`research.friendly_errors`).
+    pub friendly_errors: bool,
+    /// The site icons, when they are turned on (`research.site_icons`).
+    pub icons: Option<Favicons>,
+}
+
+impl ResearchPrefs {
+    /// The prefs `settings` ask for, with the app's site icons.
+    pub fn from_settings(settings: &Settings, icons: &Favicons) -> ResearchPrefs {
+        ResearchPrefs {
+            friendly_errors: settings.research_friendly_errors,
+            icons: settings.research_site_icons.then(|| icons.clone()),
+        }
+    }
+
+    /// The icon of `site` (a [`sites::site`]), once loaded; asks for it otherwise.
+    pub fn icon(&self, site: &str) -> Option<egui::TextureId> {
+        self.icons.as_ref()?.texture(sites::site_host(site))
+    }
+}
 
 /// A step that ended this recently still counts as the chat's current research for
 /// [`research_line`].
@@ -76,6 +112,18 @@ const SOURCE_URL_H: f32 = 22.0;
 const ARRIVAL_SLIDE: f32 = 6.0;
 /// The resume pill.
 const PILL_H: f32 = 24.0;
+
+/// The HUD card's research line ([`ResearchView::hud_line`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudResearch {
+    /// The line ("Searching \"egui viewports\"…", "So far: 2 searches"), or, with a site, its
+    /// verb ("Reading").
+    pub text: String,
+    /// The site of a running page read or visit, shown as a pill after the verb.
+    pub site: Option<String>,
+    /// The site's icon, when site icons are on and it is loaded.
+    pub icon: Option<egui::TextureId>,
+}
 
 /// One line about a chat's research for small surfaces (the HUD card, overview tiles): the step
 /// running at `now_ms` ("Searching "egui viewports"…"), else the latest step if it ended within
@@ -274,50 +322,8 @@ fn step_key(s: &Step) -> u64 {
     h.finish()
 }
 
-/// Hosts whose subdomains are separate sites (`someone.github.io`), and the documentation
-/// domains (`docs.example.org`): their badge names the subdomain.
-const SHARED_HOSTS: [&str; 17] = [
-    "github.io",
-    "gitlab.io",
-    "substack.com",
-    "medium.com",
-    "wordpress.com",
-    "blogspot.com",
-    "vercel.app",
-    "netlify.app",
-    "pages.dev",
-    "web.app",
-    "firebaseapp.com",
-    "herokuapp.com",
-    "readthedocs.io",
-    "notion.site",
-    "example.com",
-    "example.org",
-    "example.net",
-];
-
-/// The site name a letter badge shows: the label before the public suffix
-/// (`developer.mozilla.org` → `mozilla`, `bbc.co.uk` → `bbc`), or before a shared host
-/// (`someone.github.io` → `someone`).
-fn site_label(domain: &str) -> &str {
-    for host in SHARED_HOSTS {
-        if let Some(sub) = domain.strip_suffix(host).and_then(|d| d.strip_suffix('.'))
-            && let Some(label) = sub.rsplit('.').find(|l| !l.is_empty())
-        {
-            return label;
-        }
-    }
-    let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
-    match labels.as_slice() {
-        [] => "",
-        [one] => one,
-        [.., a, b, c] if c.len() == 2 && b.len() <= 3 && !a.is_empty() => a,
-        [.., a, _] => a,
-    }
-}
-
 /// The letter and colour of a site's badge (the same site always gets the same colour).
-fn badge_of(domain: &str) -> (char, Color32) {
+fn badge_of(site: &str) -> (char, Color32) {
     const PALETTE: [theme::Token; 6] = [
         theme::INFO,
         theme::SCENE,
@@ -326,7 +332,7 @@ fn badge_of(domain: &str) -> (char, Color32) {
         theme::OK,
         theme::ACCENT,
     ];
-    let site = site_label(domain);
+    let site = sites::site_label(site);
     let letter = site
         .chars()
         .find(char::is_ascii_alphanumeric)
@@ -338,10 +344,27 @@ fn badge_of(domain: &str) -> (char, Color32) {
     (letter, c)
 }
 
-/// Paints a site's letter badge, `size` square, centred at `c`.
-fn paint_badge(p: &egui::Painter, c: egui::Pos2, size: f32, domain: &str) {
-    let (letter, color) = badge_of(domain);
+/// Paints a site's badge, `size` square, centred at `c`: its icon on a light tile, or its
+/// letter.
+fn paint_badge(
+    p: &egui::Painter,
+    c: egui::Pos2,
+    size: f32,
+    site: &str,
+    icon: Option<egui::TextureId>,
+) {
     let r = Rect::from_center_size(c, vec2(size, size));
+    if let Some(tex) = icon {
+        p.rect_filled(r, CornerRadius::same(4), Color32::from_gray(246));
+        p.image(
+            tex,
+            r.shrink(size * 0.12),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+    let (letter, color) = badge_of(site);
     p.rect_filled(r, CornerRadius::same(4), theme::tint(color, 0.18));
     p.text(
         r.center(),
@@ -350,6 +373,69 @@ fn paint_badge(p: &egui::Painter, c: egui::Pos2, size: f32, domain: &str) {
         FontId::new(size * 0.62, egui::FontFamily::Name("medium".into())),
         color,
     );
+}
+
+/// Height of a site pill.
+const SITE_PILL_H: f32 = 18.0;
+/// Size of the badge inside a site pill.
+const SITE_BADGE: f32 = 14.0;
+
+/// A laid-out site pill: its name and its width.
+pub(crate) struct SitePill {
+    galley: Arc<egui::Galley>,
+    width: f32,
+}
+
+/// Lays out the pill of `site` in `font`, at most `max_w` wide (the name is shortened with an
+/// ellipsis). `None` when not even the badge and a few letters fit.
+pub(crate) fn site_pill(
+    p: &egui::Painter,
+    site: &str,
+    font: FontId,
+    max_w: f32,
+) -> Option<SitePill> {
+    let chrome = 3.0 + SITE_BADGE + 5.0 + 7.0;
+    if site.is_empty() || max_w < chrome + 24.0 {
+        return None;
+    }
+    let galley = one_line(p, site.to_owned(), font, *theme::DIM, max_w - chrome);
+    let width = chrome + galley.size().x;
+    Some(SitePill { galley, width })
+}
+
+/// Paints a [`site_pill`] with its left edge at `left_center`: a tinted capsule, the site's
+/// badge, its name in `text_c`. Returns the pill's rect.
+pub(crate) fn paint_site_pill(
+    p: &egui::Painter,
+    left_center: egui::Pos2,
+    site: &str,
+    pill: SitePill,
+    icon: Option<egui::TextureId>,
+    text_c: Color32,
+) -> Rect {
+    let r = Rect::from_min_size(
+        pos2(left_center.x, left_center.y - SITE_PILL_H / 2.0),
+        vec2(pill.width, SITE_PILL_H),
+    );
+    let (_, color) = badge_of(site);
+    p.rect_filled(r, CornerRadius::same(9), theme::tint(color, 0.10));
+    paint_badge(
+        p,
+        pos2(r.min.x + 3.0 + SITE_BADGE / 2.0, r.center().y),
+        SITE_BADGE,
+        site,
+        icon,
+    );
+    let g = pill.galley;
+    p.galley_with_override_text_color(
+        pos2(
+            r.min.x + 3.0 + SITE_BADGE + 5.0,
+            r.center().y - g.size().y / 2.0,
+        ),
+        g,
+        text_c,
+    );
+    r
 }
 
 /// What a kind of step looks like: icon, colour and word.
@@ -373,6 +459,39 @@ fn url_path(url: &str) -> &str {
     }
 }
 
+/// A URL's path once its site is named: the path less the owner a code host's site already
+/// shows (`/emilk/egui/issues` under `github.com/emilk` → `/egui/issues`).
+fn path_after_site<'a>(url: &'a str, site: &str) -> &'a str {
+    let path = url_path(url);
+    let Some((_, owner)) = site.split_once('/') else {
+        return path;
+    };
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    let lower = rest.to_ascii_lowercase();
+    let owner = owner.to_ascii_lowercase();
+    // The owner, maybe written `~owner` (sourcehut).
+    let skip = if lower.starts_with(&owner) {
+        owner.len()
+    } else if lower
+        .strip_prefix('~')
+        .is_some_and(|r| r.starts_with(&owner))
+    {
+        owner.len() + 1
+    } else {
+        return path;
+    };
+    match rest.get(skip..) {
+        Some(after) if after.is_empty() || after.starts_with(['/', '?', '#']) => {
+            if after == "/" {
+                ""
+            } else {
+                after
+            }
+        }
+        _ => path,
+    }
+}
+
 /// An `http(s)` URL (only those open in the browser).
 fn openable(url: &str) -> bool {
     let u = url.trim();
@@ -386,6 +505,8 @@ enum Fold {
     Text,
     /// Every result link.
     Links,
+    /// The raw details (status, size, the exact error, the URL), with plain-English errors on.
+    Details,
 }
 
 /// A tool call: its session and id.
@@ -632,28 +753,49 @@ impl ResearchView {
     /// running step's line ([`research_line`]), or, when that step is the call the capsule's
     /// headline already names (`headline_call`), what the research adds: "So far: 2 searches ·
     /// 1 page · 3 sources".
+    ///
+    /// A page read or visit names its site as a pill ([`HudResearch::site`]).
     pub fn hud_line(
         &mut self,
         model: &Model,
         session: &SessionKey,
         now_ms: u64,
         headline_call: Option<&str>,
-    ) -> Option<String> {
+        prefs: &ResearchPrefs,
+    ) -> Option<HudResearch> {
         let t = self.hud.get(model, session);
         let current = t.current_at(now_ms)?;
+        let plain = |text: String| HudResearch {
+            text,
+            site: None,
+            icon: None,
+        };
         if headline_call == Some(current.call_id.as_str()) {
             let counts = rollup_text(&t.rollup);
             if !counts.is_empty() {
-                return Some(format!("So far: {counts}"));
+                return Some(plain(format!("So far: {counts}")));
             }
         }
-        research_line(&t, now_ms)
+        let site = match current.kind {
+            StepKind::Search => String::new(),
+            StepKind::Read | StepKind::Visit => sites::site(&current.target),
+        };
+        if site.is_empty() {
+            return research_line(&t, now_ms).map(plain);
+        }
+        Some(HudResearch {
+            text: current.verb().to_owned(),
+            icon: prefs.icon(&site),
+            site: Some(site),
+        })
     }
 
     /// Draws the panel into `content`, its title row's free part `bar` holding the Trail /
     /// Sources toggle. `clock_ms` is "now" for the steps (the replay's moment in a replay).
     /// `live`: not a replay; in a replay nothing moves (a step running at the replay's moment
-    /// shows a still spinner and asks for no frames).
+    /// shows a still spinner and asks for no frames). `prefs`: plain-English errors and site
+    /// icons.
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -661,6 +803,7 @@ impl ResearchView {
         bar: Rect,
         clock_ms: u64,
         live: bool,
+        prefs: &ResearchPrefs,
         fx: &mut FrameCtx,
     ) {
         let trail = Arc::clone(&self.trail);
@@ -686,6 +829,7 @@ impl ResearchView {
             self.chat.as_deref(),
             clock_ms,
             live,
+            prefs.friendly_errors,
             fx,
         );
         let list = Rect::from_min_max(pos2(content.min.x, content.min.y + strip), content.max);
@@ -693,9 +837,9 @@ impl ResearchView {
             return;
         }
         if self.sources {
-            self.sources_ui(ui, list, &trail);
+            self.sources_ui(ui, list, &trail, prefs);
         } else {
-            self.trail_ui(ui, list, &trail, clock_ms, live, fx, scope);
+            self.trail_ui(ui, list, &trail, clock_ms, live, prefs, fx, scope);
         }
     }
 
@@ -793,6 +937,7 @@ impl ResearchView {
         trail: &ResearchTrail,
         clock_ms: u64,
         live: bool,
+        prefs: &ResearchPrefs,
         fx: &mut FrameCtx,
         scope: egui::Id,
     ) {
@@ -844,6 +989,7 @@ impl ResearchView {
             open_url: None,
             fold: None,
             jumped: false,
+            prefs: prefs.clone(),
         };
         let to_bottom = std::mem::take(&mut self.to_bottom);
         let out = egui::ScrollArea::vertical()
@@ -997,6 +1143,16 @@ impl ResearchView {
         let w = ui.available_width().max(40.0);
         let text_open = self.folds.contains(&(k, Fold::Text));
         let links_open = self.folds.contains(&(k, Fold::Links));
+        // Plain-English errors: the failure named in the header, the raw details on hover and in
+        // the card's details (a click opens them).
+        let friendly = env.prefs.friendly_errors;
+        let failure = friendly.then(|| step.failure()).flatten();
+        let details = if friendly {
+            raw_details(step)
+        } else {
+            String::new()
+        };
+        let details_open = !details.is_empty() && self.folds.contains(&(k, Fold::Details));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let wq = w.round() as u32;
         let hkey = {
@@ -1005,6 +1161,8 @@ impl ResearchView {
                 k,
                 text_open,
                 links_open,
+                friendly,
+                details_open,
                 step.status as u8,
                 step.text().len(),
                 step.links().len(),
@@ -1085,7 +1243,7 @@ impl ResearchView {
         let error_g = step
             .error
             .as_deref()
-            .filter(|_| step.status == StepStatus::Failed)
+            .filter(|_| step.status == StepStatus::Failed && !friendly)
             .map(|e| {
                 let mut job =
                     LayoutJob::simple(e.trim().to_owned(), theme::small(), *theme::ERR, iw);
@@ -1122,16 +1280,34 @@ impl ResearchView {
             });
             (at, blocks, h, toggle)
         });
-        let meta = read_meta(step);
+        let meta = if friendly {
+            String::new()
+        } else {
+            read_meta(step)
+        };
         let meta_y = (!meta.is_empty()).then(|| {
             let r = y;
             y += META_H;
             r
         });
+        let details_g = details_open.then(|| {
+            let mut job = LayoutJob::simple(details.clone(), theme::small(), *theme::DIM, iw);
+            job.wrap.max_rows = 8;
+            job.wrap.overflow_character = Some('\u{2026}');
+            let g = painter.layout_job(job);
+            let at = y + 4.0;
+            y += g.size().y + 10.0;
+            (at, g)
+        });
         let h = (y + CARD_PAD_Y - 4.0).max(HEAD_H + 2.0 * CARD_PAD_Y);
         self.heights.insert(hkey, (wq, h));
 
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let sense = if details.is_empty() {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
         if env.jump == Some(k) {
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
             env.jumped = true;
@@ -1140,7 +1316,9 @@ impl ResearchView {
             env.spinning |= running && env.live;
             return;
         }
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, step_label(step)));
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Group, true, step_label(step, friendly))
+        });
         // Landing: slides down into place as it fades in; then a short wash.
         let (arrive, wash) = match self.arrivals.get(&k) {
             Some(at) => {
@@ -1279,6 +1457,12 @@ impl ResearchView {
                     );
                     sr = g.min.x - 8.0;
                 }
+                if let Some(f) = failure {
+                    let c = if failed { *theme::ERR } else { *theme::WARN };
+                    if let Some(r) = failure_tag(&p, sr, cy, f, c, tile.max.x + 80.0) {
+                        sr = r.min.x - 8.0;
+                    }
+                }
             }
         }
         let tx = tile.max.x + 8.0;
@@ -1392,10 +1576,46 @@ impl ResearchView {
                 *theme::FAINT,
             );
         }
+        if let Some((dy, g)) = details_g {
+            let top = rect.min.y + dy;
+            p.line_segment(
+                [pos2(x, top - 4.0), pos2(x + iw, top - 4.0)],
+                Stroke::new(1.0, theme::BORDER),
+            );
+            p.galley(pos2(x, top + 2.0), g, *theme::DIM);
+        }
+        if !details.is_empty() {
+            if resp.clicked() {
+                env.fold = Some((k, Fold::Details));
+            }
+            resp.on_hover_ui(|ui| {
+                ui.set_max_width(360.0);
+                if let Some(f) = failure {
+                    ui.label(egui::RichText::new(f.label()).strong());
+                    ui.label(f.hint());
+                }
+                ui.label(egui::RichText::new(&details).size(theme::FONT_SMALL));
+                ui.label(
+                    egui::RichText::new(if details_open {
+                        "Click to hide the details"
+                    } else {
+                        "Click to keep the details open"
+                    })
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::FAINT),
+                );
+            });
+        }
     }
 
     /// The sources: domains ranked by use, each opening to its URLs.
-    fn sources_ui(&mut self, ui: &mut egui::Ui, rect: Rect, trail: &ResearchTrail) {
+    fn sources_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        trail: &ResearchTrail,
+        prefs: &ResearchPrefs,
+    ) {
         let inner = rect.shrink2(vec2(theme::PAD - 2.0, 0.0));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -1443,7 +1663,6 @@ impl ResearchView {
                             FontId::proportional(12.0),
                             *theme::FAINT,
                         );
-                        paint_badge(&p, pos2(row.min.x + 27.0, cy), 18.0, &s.domain);
                         let mut parts = Vec::new();
                         if s.reads > 0 {
                             parts.push(format!("{} read", s.reads));
@@ -1454,8 +1673,8 @@ impl ResearchView {
                         let stats = parts.join(" \u{b7} ");
                         let sg = p.layout_no_wrap(stats, theme::caption(), *theme::FAINT);
                         let sx = row.max.x - 8.0 - sg.size().x;
-                        let dx = row.min.x + 42.0;
-                        let fits = sx - dx > 60.0;
+                        let dx = row.min.x + 18.0;
+                        let fits = sx - dx > 90.0;
                         if fits {
                             p.galley(pos2(sx, cy - sg.size().y / 2.0), sg, *theme::FAINT);
                         }
@@ -1464,8 +1683,12 @@ impl ResearchView {
                         } else {
                             row.max.x - dx - 8.0
                         };
-                        let g = one_line(&p, s.domain.clone(), theme::label(), *theme::TEXT, room);
-                        p.galley(pos2(dx, cy - g.size().y / 2.0), g, *theme::TEXT);
+                        let icon = prefs.icon(&s.domain);
+                        if let Some(pill) = site_pill(&p, &s.domain, theme::small(), room) {
+                            paint_site_pill(&p, pos2(dx, cy), &s.domain, pill, icon, *theme::TEXT);
+                        } else {
+                            paint_badge(&p, pos2(dx + 9.0, cy), 18.0, &s.domain, icon);
+                        }
                     }
                     if open {
                         for u in &s.urls {
@@ -1499,13 +1722,16 @@ impl ResearchView {
                             let p = ui.painter_at(r);
                             if resp.hovered() {
                                 p.rect_filled(
-                                    r.shrink2(vec2(30.0, 0.0)).translate(vec2(14.0, 0.0)),
+                                    Rect::from_min_max(
+                                        pos2(r.min.x + 18.0, r.min.y),
+                                        pos2(r.max.x - 8.0, r.max.y),
+                                    ),
                                     CornerRadius::same(4),
                                     theme::SURFACE_2,
                                 );
                             }
                             let cy = r.center().y;
-                            let x = r.min.x + 50.0;
+                            let x = r.min.x + 32.0;
                             if u.read {
                                 activity::paint_check(&p, pos2(x - 4.0, cy), *theme::OK);
                             } else {
@@ -1561,18 +1787,94 @@ struct CardEnv {
     fold: Option<(u64, Fold)>,
     /// The jump's card was scrolled to.
     jumped: bool,
+    prefs: ResearchPrefs,
 }
 
-/// The accessible label of a step's card.
-fn step_label(step: &Step) -> String {
+/// The accessible label of a step's card: its line, and for a failed one the error ("Couldn't
+/// read docs.rs: Not found (Request failed with status code 404)" with plain-English errors).
+fn step_label(step: &Step, friendly: bool) -> String {
     let mut s = step.line();
-    if let Some(e) = &step.error
-        && step.status == StepStatus::Failed
-    {
-        s.push_str(": ");
-        s.push_str(e);
+    let error = step
+        .error
+        .as_deref()
+        .filter(|_| step.status == StepStatus::Failed);
+    match (friendly.then(|| step.failure()).flatten(), error) {
+        (Some(f), Some(e)) => s.push_str(&format!(": {} ({})", f.label(), e.trim())),
+        (Some(f), None) => s.push_str(&format!(": {}", f.label())),
+        (None, Some(e)) => {
+            s.push_str(": ");
+            s.push_str(e);
+        }
+        (None, None) => {}
     }
     s
+}
+
+/// The raw details of a step, one per line: its status code, size and redirect ("HTTP 404 ·
+/// 34 KB"), the exact error, the full URL of a page. `""` when there are none.
+fn raw_details(step: &Step) -> String {
+    let mut lines = Vec::new();
+    let mut meta = Vec::new();
+    if let Some(c) = step.code() {
+        meta.push(format!("HTTP {c}"));
+    }
+    if let Some(b) = step.bytes() {
+        meta.push(size_text(b));
+    }
+    if let Some(to) = step.redirect_to() {
+        meta.push(format!("redirects to {to}"));
+    }
+    if step.truncated() {
+        meta.push("answer cut".to_owned());
+    }
+    if !meta.is_empty() {
+        lines.push(meta.join(" \u{b7} "));
+    }
+    if let Some(e) = step
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        && step.status == StepStatus::Failed
+    {
+        lines.push(e.to_owned());
+    }
+    if step.kind != StepKind::Search && openable(&step.target) {
+        lines.push(step.target.trim().to_owned());
+    }
+    lines.join("\n")
+}
+
+/// Paints a failure's tag right-aligned at `right` (not left of `min_x`). Returns its rect, or
+/// `None` when it does not fit.
+fn failure_tag(
+    p: &egui::Painter,
+    right: f32,
+    cy: f32,
+    f: Failure,
+    color: Color32,
+    min_x: f32,
+) -> Option<Rect> {
+    let g = p.layout_no_wrap(
+        f.label().to_owned(),
+        FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into())),
+        color,
+    );
+    let w = g.size().x + 12.0;
+    if right - w < min_x {
+        return None;
+    }
+    let r = Rect::from_min_size(
+        pos2(right - w, cy - theme::CHIP_H / 2.0),
+        vec2(w, theme::CHIP_H),
+    );
+    p.rect_filled(
+        r,
+        CornerRadius::same(theme::CHIP_ROUNDING),
+        theme::tint(color, theme::TINT_CHIP),
+    );
+    p.galley(r.center() - g.size() / 2.0, g, color);
+    Some(r)
 }
 
 /// A page read's status code, size and redirect: "200 · 47 KB", "→ example.com". `""` when
@@ -1685,7 +1987,7 @@ fn agent_row(ui: &mut egui::Ui, step: &Step) {
     }
 }
 
-/// A Read or Visit card's title: the page's domain then its path, a link to it. `None` when
+/// A Read or Visit card's title: the page's site pill then its path, a link to it. `None` when
 /// the step has no URL (a browser read the page it was on).
 fn url_title(
     p: &egui::Painter,
@@ -1696,20 +1998,20 @@ fn url_title(
     env: &mut CardEnv,
     id: (u64, usize),
 ) -> Option<()> {
-    let domain = glassbox_core::research::domain(url);
-    if domain.is_empty() {
+    let site = sites::site(url);
+    let pill = site_pill(p, &site, theme::small(), room);
+    let Some(pill) = pill else {
         if url.trim().is_empty() {
             return None;
         }
         let g = one_line(p, url.trim().to_owned(), theme::label(), *theme::TEXT, room);
         p.galley(left_center - vec2(0.0, g.size().y / 2.0), g, *theme::TEXT);
         return Some(());
-    }
-    let dg = one_line(p, domain, theme::label(), *theme::TEXT, room);
-    let dw = dg.size().x;
+    };
+    let dw = pill.width;
     let x = left_center.x;
     let cy = left_center.y;
-    let path = url_path(url);
+    let path = path_after_site(url, &site);
     let path_room = room - dw - 6.0;
     let pg = (!path.is_empty() && path_room > 60.0).then(|| {
         let fitted = activity::fit_summary(p, "WebFetch", path, &theme::small(), path_room);
@@ -1721,16 +2023,14 @@ fn url_title(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
     let hovered = resp.hovered();
     let text_c = if hovered { *theme::INFO } else { *theme::TEXT };
-    p.galley(pos2(x, cy - dg.size().y / 2.0), dg, text_c);
+    let icon = env.prefs.icon(&site);
+    paint_site_pill(p, pos2(x, cy), &site, pill, icon, text_c);
     if let Some(g) = pg {
-        p.galley(pos2(x + dw + 6.0, cy - g.size().y / 2.0), g, *theme::FAINT);
+        let c = if hovered { *theme::INFO } else { *theme::FAINT };
+        p.galley_with_override_text_color(pos2(x + dw + 6.0, cy - g.size().y / 2.0), g, c);
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.line_segment(
-            [pos2(x, cy + 8.0), pos2(x + dw, cy + 8.0)],
-            Stroke::new(1.0, theme::INFO.gamma_multiply(0.6)),
-        );
     }
     if resp.on_hover_text(url).clicked() && openable(url) {
         env.open_url = Some(url.to_owned());
@@ -1738,7 +2038,8 @@ fn url_title(
     Some(())
 }
 
-/// One search result: the site's badge, the title, the domain and a check when opened.
+/// One search result: the title, the site's pill and a check when opened (the badge alone
+/// when the pill does not fit).
 fn link_row(
     ui: &egui::Ui,
     p: &egui::Painter,
@@ -1760,33 +2061,30 @@ fn link_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let cy = row.center().y;
-    let domain = glassbox_core::research::domain(&link.url);
-    paint_badge(p, pos2(row.min.x + 12.0, cy), 16.0, &domain);
+    let site = sites::site(&link.url);
     let mut right = row.max.x - 6.0;
     if opened {
         activity::paint_check(p, pos2(right - 6.0, cy), *theme::OK);
         right -= 18.0;
     }
-    let x = row.min.x + 26.0;
+    let x = row.min.x + 8.0;
     let room = (right - x).max(0.0);
-    let dg = p.layout_no_wrap(domain, theme::caption(), *theme::FAINT);
-    let show_domain = dg.size().x + 8.0 < room * 0.45;
-    let title_room = if show_domain {
-        room - dg.size().x - 10.0
-    } else {
-        room
+    let icon = (!site.is_empty()).then(|| env.prefs.icon(&site)).flatten();
+    let title_room = match site_pill(p, &site, theme::caption(), room * 0.45) {
+        Some(pill) => {
+            let w = pill.width;
+            paint_site_pill(p, pos2(right - w, cy), &site, pill, icon, *theme::DIM);
+            room - w - 8.0
+        }
+        None if !site.is_empty() && room > 80.0 => {
+            paint_badge(p, pos2(right - 8.0, cy), 16.0, &site, icon);
+            room - 24.0
+        }
+        None => room,
     };
     let color = if opened { *theme::TEXT } else { *theme::DIM };
     let g = one_line(p, title, theme::small(), color, title_room);
-    let tw = g.size().x;
     p.galley(pos2(x, cy - g.size().y / 2.0), g, color);
-    if show_domain {
-        p.galley(
-            pos2(x + tw + 8.0, cy - dg.size().y / 2.0),
-            dg,
-            *theme::FAINT,
-        );
-    }
     let tip = if opened {
         format!("{}\nOpened later in the research", link.url)
     } else {
@@ -1819,21 +2117,24 @@ fn toggle_link(
     resp.clicked()
 }
 
-/// What the live line says when nothing runs: the latest step that ended, with a check (or a
-/// cross when it failed). A step whose end never came is skipped: it is not running, and saying
-/// it is would be wrong. `None` when no step ended.
-fn ended_line(trail: &ResearchTrail) -> Option<(String, bool)> {
+/// What the live line says when nothing runs: the latest step that ended (with a check, or a
+/// cross when it failed), and that step. A step whose end never came is skipped: it is not
+/// running, and saying it is would be wrong. `None` when no step ended.
+fn ended_line(trail: &ResearchTrail) -> Option<(String, &Step)> {
     trail
         .steps
         .iter()
         .rev()
         .find(|s| s.status != StepStatus::Running)
-        .map(|s| (s.line(), s.status == StepStatus::Failed))
+        .map(|s| (s.line(), s))
 }
 
 /// The live line on top of the panel: a spinner and the running step ("Searching "…"…"), or the
 /// latest step that ended, then the chat's name (`chat`, where several are shown) and the
-/// counts as chips (beside it when they fit, else under it). Returns its height.
+/// counts as chips (beside it when they fit, else under it). With plain-English errors
+/// (`friendly`), a failed step's line ends with its failure ("Couldn't read docs.rs · Not
+/// found"). Returns its height.
+#[allow(clippy::too_many_arguments)]
 fn live_strip(
     ui: &egui::Ui,
     content: Rect,
@@ -1841,18 +2142,25 @@ fn live_strip(
     chat: Option<&str>,
     clock_ms: u64,
     live: bool,
+    friendly: bool,
     fx: &mut FrameCtx,
 ) -> f32 {
     let p = ui.painter_at(content);
     let inner = content.shrink2(vec2(theme::PAD + 2.0, 0.0));
     let current = trail.current_at(clock_ms);
     let ended = ended_line(trail);
+    let failed = current.is_none()
+        && ended
+            .as_ref()
+            .is_some_and(|(_, s)| s.status == StepStatus::Failed);
     let line = match (current, &ended) {
         (Some(s), _) => s.line(),
-        (None, Some((l, _))) => l.clone(),
+        (None, Some((l, s))) => match s.failure().filter(|_| friendly && failed) {
+            Some(f) => format!("{l} \u{b7} {}", f.label()),
+            None => l.clone(),
+        },
         (None, None) => "No step has finished".to_owned(),
     };
-    let failed = current.is_none() && ended.as_ref().is_some_and(|(_, f)| *f);
     let r = &trail.rollup;
     let pages = r.reads + r.visits;
     let mut chips: Vec<(String, Color32)> = Vec::new();
@@ -2163,18 +2471,29 @@ mod tests {
 
     #[test]
     fn badges_use_the_site_name() {
-        assert_eq!(site_label("developer.mozilla.org"), "mozilla");
-        assert_eq!(site_label("bbc.co.uk"), "bbc");
-        assert_eq!(site_label("docs.rs"), "docs");
-        assert_eq!(site_label("localhost"), "localhost");
         assert_eq!(badge_of("developer.mozilla.org").0, 'M');
         assert_eq!(badge_of("mozilla.org"), badge_of("developer.mozilla.org"));
+        assert_eq!(badge_of("github.com/emilk"), badge_of("github.com"));
         // Shared hosts: each site under them is its own.
-        assert_eq!(site_label("someone.github.io"), "someone");
-        assert_eq!(site_label("docs.example.org"), "docs");
-        assert_eq!(site_label("blog.example.net"), "blog");
-        assert_eq!(site_label("github.io"), "github");
-        assert_eq!(site_label("github.com"), "github");
+        assert_eq!(badge_of("someone.github.io").0, 'S');
+        assert_eq!(badge_of("docs.example.org").0, 'D');
+        assert_eq!(
+            path_after_site("https://github.com/emilk/egui/issues", "github.com/emilk"),
+            "/egui/issues"
+        );
+        assert_eq!(
+            path_after_site("https://github.com/Emilk/", "github.com/emilk"),
+            ""
+        );
+        assert_eq!(
+            path_after_site("https://github.com/emilkx/y", "github.com/emilk"),
+            "/emilkx/y"
+        );
+        assert_eq!(
+            path_after_site("https://git.sr.ht/~me/repo", "sr.ht/me"),
+            "/repo"
+        );
+        assert_eq!(path_after_site("https://docs.rs/egui", "docs.rs"), "/egui");
         assert_eq!(url_path("https://docs.rs/egui/latest/"), "/egui/latest/");
         assert_eq!(url_path("https://docs.rs/"), "");
         assert_eq!(url_path("docs.rs"), "");
@@ -2320,9 +2639,21 @@ mod tests {
         f.search(S, "s1", "first", &["https://a.example.com/x"], true);
         f.fetch("f1", "https://a.example.com/x", 404);
         let t = glassbox_core::research::trail(&f.m, &SessionKey::new(S));
+        let (line, step) = ended_line(&t).expect("a step ended");
+        assert_eq!(line, "Couldn't read a.example.com");
+        assert_eq!(step.status, StepStatus::Failed);
+        assert_eq!(step.failure(), Some(Failure::NotFound));
         assert_eq!(
-            ended_line(&t),
-            Some(("Couldn't read a.example.com".to_owned(), true))
+            step_label(step, true),
+            "Couldn't read a.example.com: Not found (HTTP 404 OK)"
+        );
+        assert_eq!(
+            step_label(step, false),
+            "Couldn't read a.example.com: HTTP 404 OK"
+        );
+        assert_eq!(
+            raw_details(step),
+            "HTTP 404 \u{b7} 34 KB\nHTTP 404 OK\nhttps://a.example.com/x"
         );
         // A step whose end never came is passed over.
         f.search(S, "s2", "lost", &[], false);
@@ -2341,18 +2672,46 @@ mod tests {
         let mut v = ResearchView::default();
         let s = SessionKey::new(S);
         let now = f.ts + 100;
+        let prefs = ResearchPrefs::default();
+        let text = |v: &mut ResearchView, now: u64, call: Option<&str>| {
+            v.hud_line(&f.m, &s, now, call, &prefs).map(|r| r.text)
+        };
         assert_eq!(
-            v.hud_line(&f.m, &s, now, Some("s2")).as_deref(),
+            text(&mut v, now, Some("s2")).as_deref(),
             Some("So far: 2 searches \u{b7} 1 source")
         );
         assert_eq!(
-            v.hud_line(&f.m, &s, now, Some("agent")).as_deref(),
+            text(&mut v, now, Some("agent")).as_deref(),
             Some("Searching \"second\"\u{2026}")
         );
         assert_eq!(
-            v.hud_line(&f.m, &s, now + glassbox_core::model::SPIN_LIMIT_MS, None),
+            text(&mut v, now + glassbox_core::model::SPIN_LIMIT_MS, None),
             None
         );
+    }
+
+    #[test]
+    fn hud_line_names_a_pages_site_as_a_pill() {
+        let mut f = Feed::new();
+        f.hook(
+            S,
+            "PreToolUse",
+            json!({"tool_name": "WebFetch", "tool_use_id": "f1",
+                   "tool_input": {"url": "https://github.com/emilk/egui/issues", "prompt": "?"}}),
+        );
+        let mut v = ResearchView::default();
+        let r = v
+            .hud_line(
+                &f.m,
+                &SessionKey::new(S),
+                f.ts + 100,
+                None,
+                &ResearchPrefs::default(),
+            )
+            .expect("a running read");
+        assert_eq!(r.text, "Reading");
+        assert_eq!(r.site.as_deref(), Some("github.com/emilk"));
+        assert_eq!(r.icon, None, "site icons are off");
     }
 
     /// Draws `v` once into a `w`×400 window at `now`.
@@ -2389,7 +2748,15 @@ mod tests {
                 actions: &mut actions,
             };
             let rect = ui.max_rect();
-            v.ui(ui, rect, Rect::NOTHING, clock_ms, live, &mut fx);
+            v.ui(
+                ui,
+                rect,
+                Rect::NOTHING,
+                clock_ms,
+                live,
+                &ResearchPrefs::default(),
+                &mut fx,
+            );
         });
         out.textures_delta.clear();
         clock.pending()

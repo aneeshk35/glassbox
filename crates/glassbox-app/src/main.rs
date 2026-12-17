@@ -19,6 +19,7 @@ mod chrome;
 mod code_panel;
 mod config;
 mod dock_ui;
+mod favicons;
 mod glance;
 mod header;
 mod hlcache;

@@ -1,0 +1,221 @@
+# Configuration files
+
+GlassBox keeps three files in its data folder:
+
+| File | What it holds | Who writes it |
+|---|---|---|
+| `config.toml` | Your preferences, commented | You, or the app (Settings) |
+| `state.json` | The remembered layout: tile and panel sizes, docks, chip order, window positions | The app only |
+| `watched-chats.json` | The chats turned on, with their provider, nickname and pin | The app only |
+
+The data folder is `%LOCALAPPDATA%\GlassBox\GlassBox\data` on Windows,
+`~/Library/Application Support/dev.GlassBox.GlassBox` on macOS and
+`${XDG_DATA_HOME:-~/.local/share}/glassbox` on Linux. `GLASSBOX_DATA_DIR` overrides it.
+
+Opt-in site icons are cached in a `favicons` folder next to these files (see
+[`[research]`](#research)).
+
+## config.toml
+
+The app writes the file on its first start, with every key at its default and a comment where a
+value needs one. You can edit it while GlassBox runs: the app reads it again when its window
+gains focus (and at most once a second while it is awake for another reason). Nothing polls the
+file at idle.
+
+How the file is read and written:
+
+- **Lenient reading.** A file over 256 KB, or one that is not TOML, is ignored (the app keeps
+  running on what it had). In a good file, a value of the wrong type or an unknown word keeps
+  its default on its own, with a line in the log. Unknown keys are ignored. Numbers outside
+  their range are clamped.
+- **Edits in place.** When you change something in Settings, only that value is rewritten, with
+  its comment. Your other lines, comments and unknown keys stay as you left them. Edits you made
+  in the file since the app last read it are merged, not overwritten. Writes are atomic. While
+  the file does not parse (say, half-edited), the app does not write it; your Settings changes
+  are written once it parses again.
+- **Migration.** On the first 0.3 start, a 0.2 `settings.json` becomes `config.toml` and is kept
+  as `settings.json.v2-backup`.
+
+Every key, with its default:
+
+### Top level
+
+| Key | Default | Meaning |
+|---|---|---|
+| `version` | `3` | The file's schema version. Leave it as is. |
+
+### `[appearance]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `theme` | `"system"` | `system` follows the OS light or dark setting; `dark`; `light`. |
+| `accent` | `"#E8833A"` | Accent colour (`#RRGGBB`). |
+| `background_tint` | `"#0E1116"` | Window background tint (`#RRGGBB`). |
+| `translucency` | `0.0` | Read and kept, but not supported yet: the window stays solid. |
+| `zen` | `false` | Zen mode: no 3D scene anywhere (it is not created at all). Ctrl+Shift+Z toggles it. |
+| `ui_scale` | `1.0` | UI zoom, 0.9 to 1.6. |
+| `reduce_motion` | `"auto"` | `auto` follows the OS animation setting; `on`; `off`. |
+| `density` | `"comfortable"` | Row density: `comfortable` or `compact`. |
+
+### `[appearance.state_colors]`
+
+The colours of a chat's state on chips, tiles and the HUD (`#RRGGBB`).
+
+| Key | Default |
+|---|---|
+| `working` | `"#E8A33A"` |
+| `needs_you` | `"#F2C94C"` |
+| `failed` | `"#EB5757"` |
+| `done` | `"#3DBA7A"` |
+
+### `[chats]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `show` | `"turned_on"` | `turned_on`: only chats turned on with `/glassbox on` (or `$glassbox on`). `every`: every Claude Code chat, as in 0.1. |
+| `auto_watch_new` | `false` | Turn on every new chat by itself. The tray's Auto-watch checkbox mirrors it. |
+| `order` | `"manual"` | Chip and tile order. `manual`: chats stay in the order you turned them on; drag to reorder. `recent`: most recently active first. |
+
+### `[providers]`
+
+Which agents GlassBox listens to. The events of an agent turned off here are dropped as they
+arrive.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `claude_code` | `true` | Claude Code (on Anthropic's API or another backend such as DeepSeek). |
+| `codex` | `true` | Codex CLI and desktop app. |
+| `deepseek_harness` | `false` | DeepSeek Harness (`dsh`). Experimental. |
+| `codewhale` | `false` | Codewhale (formerly DeepSeek-TUI). Behind this flag in 0.3. |
+
+### `[notifications]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `needs_you` | `true` | Alert when a chat needs you (a permission prompt or a question). |
+| `done` | `true` | Alert when a long turn finishes (see `done_after_s`). |
+| `native` | `true` | Alerts also raise an OS notification (Windows toast, Linux D-Bus; none on macOS in 0.3). |
+| `chime` | `"off"` | `off`, `subtle` or `system`: a short sound with alerts. `subtle` and `system` both turn it on. |
+| `respect_do_not_disturb` | `true` | No alerts while the OS is in Do Not Disturb or Focus. |
+| `failed` | `false` | Alert when a turn ends in an error. |
+| `done_after_s` | `60` | A turn counts as long, for `done`, when it ran at least this many seconds (0 to 3600). |
+| `do_not_disturb` | `false` | GlassBox's own switch: no alerts at all. |
+
+Alerts never take focus. Without native notifications they glow the window edge and, on
+Windows, flash the taskbar.
+
+### `[research]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `site_icons` | `false` | Show each site's icon (favicon) in the Research panel. See below. |
+| `friendly_errors` | `true` | Name failed searches and page reads in plain English. See below. |
+
+**`friendly_errors`.** A failed card says what went wrong in a word or two, and the exact error
+moves to the card's hover and its details (click the card to keep them open):
+
+| Raw failure | Shown as |
+|---|---|
+| 401, 403, 402, 451, a login, paywall, robots.txt or bot check, a blocked domain | Blocked |
+| 404, 410 | Not found |
+| 408, a timeout | Timed out |
+| 429, a quota | Rate limited |
+| 5xx | Site error |
+| DNS, refused or reset connection, certificate or TLS error | Couldn't reach |
+| 3xx, too many redirects, a redirect to another host | Redirected |
+| anything else | Failed |
+
+With it on, a page read's status line ("200 · 34 KB") also moves to the hover and the details.
+Set it to `false` to see the raw errors and status lines on the cards, as in 0.2.
+
+**`site_icons`.** Off by default, because fetching an icon means GlassBox contacts the site.
+Turned on, GlassBox asks each site shown in the Research panel for `https://<site>/favicon.ico`:
+
+- Only sites on screen, each once per run, on a short-lived background thread. Never at idle,
+  never on the UI thread. Only public host names (never an IP address, `localhost` or a local
+  name).
+- At most 16 KB per icon, 3 seconds for each step of the request, no cookies, no credentials.
+- PNG and ICO only; anything else keeps the letter badge.
+- Cached in the `favicons` folder of the data folder: at most 200 icons, the least recently
+  used removed first. A site without a usable icon is remembered as such; a site that could not
+  be reached is tried again on the next run. Delete the folder to clear the cache.
+- **Windows only in 0.3** (it uses WinHTTP, part of Windows). On macOS and Linux the setting has
+  no effect and sites keep their letter badges.
+
+### `[layout]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `restore_last` | `true` | On start, restore the remembered layout and window positions from `state.json`. |
+| `lock` | `false` | Panels keep their place: no automatic tab switching or relayout. |
+| `inspector_width` | `400.0` | Width of the inspector docked at the right, in points (360 to 480). |
+
+### `[advanced]`
+
+The 0.2 settings that have no better home.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `quality` | `"medium"` | 3D scene quality: `low`, `medium` or `high`. |
+| `graphics` | `"auto"` | Graphics API at the next start: `auto`, `open_gl` or `native`. See the README. |
+| `pinned` | `false` | Keep the window above other windows. |
+| `start_in_hud` | `false` | Start in HUD mode. |
+| `hud_opacity` | `0.55` | The HUD's resting opacity, 0.35 to 1. |
+| `hud_corner` | `"top_right"` | Where the HUD docks: `top_left`, `top_right`, `bottom_left`, `bottom_right`. |
+| `hud_click_through` | `false` | The HUD lets clicks through to the windows below. |
+| `hud_expanded_on_hover` | `true` | The HUD capsule opens into a card while the pointer rests on it. |
+| `usage_receiver` | `false` | Run the OTLP usage receiver on `127.0.0.1:4318`. |
+| `read_files_from_disk` | `true` | After an edit, read the file (up to 2 MiB) to show it in full. |
+| `follow_newest_file` | `true` | The code panel follows the newest changed file. |
+| `seen_first_event` | `false` | Set by GlassBox once a real event arrived (onboarding is done). |
+| `zoom_hint_shown` | `false` | Set by GlassBox once it offered the zoom hint on a very wide screen. |
+
+## state.json
+
+The app writes this file; you do not need to edit it. The layout in it is restored on start
+only when `[layout] restore_last = true`; Settings > Layout > **Reset layout** returns tiles,
+panels and windows to the automatic layout.
+
+- Written about 2 seconds after a change (never once per frame) and at exit, atomically.
+- Read leniently: a missing, corrupt or oversized (over 256 KB) file is an empty state; an entry
+  that does not fit is dropped on its own; numbers are clamped.
+- Bounded: 64 tiles, 64 chips in the order, 16 panels, 6 pop-outs reopened, 50 remembered
+  pop-out positions.
+
+```json
+{
+  "version": 1,
+  "overview": {
+    "tiles": [{ "chat": "<chat id>", "size": "m" }],
+    "dense": false
+  },
+  "panels": {
+    "research": { "size": "l", "dock": { "tab_with": "scene" } },
+    "activity": { "size": "m", "dock": { "left": 0.24 } }
+  },
+  "strip": { "order": ["<chat id>", "<chat id>"] },
+  "windows": {
+    "main": { "pos_px": [120, 80], "size_pt": [1280, 760], "scale": 1.25, "maximized": false },
+    "popouts": [{ "chat": "<chat id>", "pos_px": [1500, 90], "size_pt": [560, 720], "pinned": true }],
+    "remembered": []
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | Schema version (1). |
+| `overview.tiles` | Overview tiles in order: the chat, its size (`s`, `m`, `l` for 1×1, 2×1, 2×2 cells), and `unplaced: true` when only its size was chosen (it then follows the chip order). |
+| `overview.dense` | Dense packing. |
+| `panels.<name>` | A panel's size (`s` collapses it to its header bar, `m` is the default, `l` takes the bigger share) and its dock: `{"tab_with": "<panel>"}`, `{"left": f}`, `{"right": f}`, `{"bottom": f}` (a fraction of the window) or `"popped_out"`. No dock: the automatic layout places it. |
+| `strip.order` | Chat ids in chip order. |
+| `windows.main` | The main window: outer position in physical pixels, inner size in points, the scale it was saved at, maximized. Restored on the monitor it was on, or moved onto one that is still there. |
+| `windows.popouts` | The pop-outs open at exit, reopened when their chats show up. |
+| `windows.remembered` | Where each chat's pop-out was last (most recent first), for when it pops out again. |
+
+## watched-chats.json
+
+The chats turned on, kept across restarts (at most 50; a chat is forgotten after 14 days
+without activity). Each entry has the chat's id, folder and title, and in 0.3 its `provider`,
+`backend` (for example `"DeepSeek"`), `nickname` and `pinned`. Older files without those fields
+are read as before.

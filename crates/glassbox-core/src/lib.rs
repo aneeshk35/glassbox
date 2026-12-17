@@ -26,6 +26,9 @@
 //!   fetch, browser and docs MCP tools) and of subagent launches.
 //! * [`research`]: the research trail of a session (searches, pages read, sources), derived from
 //!   the model.
+//! * [`friendly`]: plain-English names for failed research steps ("Blocked", "Not found").
+//! * [`sites`]: how a website is named in the research views (its registrable domain).
+//! * [`favicon`]: the pure parts of opt-in site icons (which hosts, cache bounds, `.ico` decoding).
 //! * [`chat_cmd`]: recognises the `/glassbox on|off` chat command in a prompt.
 //! * [`watch`]: which Claude Code chats are shown (watch list, seen chats, opt-in rule).
 //! * [`launch`]: starting the app detached and waiting for it (CLI and hook).
@@ -48,6 +51,8 @@ pub mod codex;
 pub mod codex_live;
 pub mod deepseek;
 pub mod event;
+pub mod favicon;
+pub mod friendly;
 pub mod highlight;
 pub mod ipc;
 mod ipc_auth;
@@ -63,6 +68,7 @@ pub mod protocol;
 pub mod provider;
 pub mod research;
 pub mod scene;
+pub mod sites;
 pub mod testparse;
 pub mod tiles;
 pub mod tool_detail;

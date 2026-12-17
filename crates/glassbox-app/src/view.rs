@@ -327,6 +327,8 @@ pub struct ViewCx<'a> {
     /// Research panel follows only these (a chat turned off keeps its events in the global
     /// model). `None`: every chat in the model.
     pub shown: Option<&'a std::collections::HashSet<SessionKey>>,
+    /// Plain-English errors and site icons for the Research panel.
+    pub research: crate::research_panel::ResearchPrefs,
 }
 
 /// What a view asks of the app after drawing.
@@ -607,9 +609,15 @@ pub fn view_ui(
                     );
                 }
             }
-            PanelId::Research => {
-                research.ui(ui, content, bar, research_ms, replay_seq.is_none(), &mut fx)
-            }
+            PanelId::Research => research.ui(
+                ui,
+                content,
+                bar,
+                research_ms,
+                replay_seq.is_none(),
+                &cx.research,
+                &mut fx,
+            ),
             PanelId::Timeline => {}
         }
     }
@@ -842,6 +850,7 @@ mod tests {
                 scene: None,
                 keys: keys_to == st.views[i].id,
                 shown: None,
+                research: crate::research_panel::ResearchPrefs::default(),
             };
             st.focus.note(ViewSpot {
                 id: st.views[i].id,

@@ -33,9 +33,12 @@ getrandom = "0.4.4"
 raw-window-handle = "0.6.2"
 # Icon font; the `subset` feature embeds only the glyphs the UI uses (see theme.rs).
 egui-phosphor = { version = "0.15.0", default-features = false, features = ["subset"] }
+# Decodes opt-in site icons (favicons). Already in the tree through epaint; no new crate.
+png = "0.18.1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# Win32_Networking_WinHttp: opt-in site icons, fetched without an HTTP or TLS crate.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking", "Win32_Networking_WinHttp", "Win32_System_Diagnostics_Debug", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # The monitor's visible frame (less the menu bar and the Dock), for docking the HUD. The versions
 # and features winit already uses: no new crates.
