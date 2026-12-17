@@ -565,6 +565,9 @@ pub struct Model {
     /// Approximate bytes held by `events` (see [`event_weight`]).
     retained_bytes: usize,
     next_seq: u64,
+    /// Sequence number of the last event that could change tool calls or subagents (see
+    /// [`Model::tool_seq`]).
+    tool_seq: u64,
     /// Identifies this event log; changes on `clear()`, so replays built before can be told apart.
     log_id: u64,
     /// Set on models built by [`Model::replay_until`].
@@ -650,6 +653,7 @@ impl Model {
             events: VecDeque::new(),
             retained_bytes: 0,
             next_seq: 1,
+            tool_seq: 0,
             log_id: next_log_id(),
             replay: None,
             orphan_tool_ends: HashSet::new(),
@@ -719,6 +723,13 @@ impl Model {
     pub fn last_seq(&self) -> u64 {
         self.events.back().map_or(0, |e| e.seq)
     }
+    /// Sequence number of the last event that could change [`Model::tool_calls`] or a session's
+    /// subagents (a tool start or end, a file change, a subagent start or stop, a turn or session
+    /// end, a reset); 0 before any. Streaming text, usage and status events leave it alone, so a
+    /// view derived from tool calls can be cached on it.
+    pub fn tool_seq(&self) -> u64 {
+        self.tool_seq
+    }
     /// The earliest and latest event timestamps, `None` without events. Events are kept in
     /// arrival order, not time order (usage reports arrive about a minute late), so this scans
     /// them all.
@@ -747,31 +758,81 @@ impl Model {
             .rev()
             .find(|t| t.session == *session && t.agent_link() == Some(agent_id))
     }
-    /// The `Agent` / `Task` call that ran subagent `agent_id` of `session`: the exact link
-    /// ([`Model::agent_call`]) when its result named the subagent, else a guess by time: the
-    /// latest main-thread agent call that started before the subagent and was still running
-    /// when it started, and that names no other subagent.
+    /// The `Agent` / `Task` call that ran subagent `agent_id` of `session` (see
+    /// [`Model::agent_parents`]).
     pub fn agent_parent(&self, session: &SessionKey, agent_id: &str) -> Option<&ToolCall> {
-        if let Some(t) = self.agent_call(session, agent_id) {
-            return Some(t);
-        }
-        let node = self
+        let k = self
             .sessions
             .get(session)?
             .agents
             .iter()
-            .find(|a| a.id == agent_id)?;
-        self.tool_calls
+            .position(|a| a.id == agent_id)?;
+        let i = (*self.agent_parents(session).get(k)?)?;
+        self.tool_calls.get(i)
+    }
+    /// For each subagent of `session` (in [`Session::agents`] order), the index in
+    /// [`Model::tool_calls`] of the main-thread `Agent` / `Task` call that ran it, one call per
+    /// subagent:
+    /// 1. a call whose result named its subagent ([`ToolCall::agent_link`]) claims that one;
+    /// 2. every other call, in start order, claims the earliest unclaimed subagent that started
+    ///    while it ran (so parallel calls get parallel subagents in order).
+    ///
+    /// A call that named a subagent never claims another by time. The activity feed and the
+    /// research trail both use this, so they agree on which call ran which subagent.
+    pub fn agent_parents(&self, session: &SessionKey) -> Vec<Option<usize>> {
+        let Some(s) = self.sessions.get(session) else {
+            return Vec::new();
+        };
+        let mut parent: Vec<Option<usize>> = vec![None; s.agents.len()];
+        if s.agents.is_empty() {
+            return parent;
+        }
+        let mut calls: Vec<usize> = self
+            .tool_calls
             .iter()
-            .filter(|t| {
+            .enumerate()
+            .filter(|(_, t)| {
                 t.session == *session
                     && t.agent.is_none()
                     && matches!(t.tool.as_str(), "Agent" | "Task")
-                    && t.agent_link().is_none()
-                    && t.started_ms <= node.started_ms
-                    && t.ended_ms.is_none_or(|end| end >= node.started_ms)
             })
-            .max_by_key(|t| (t.started_ms, t.start_seq))
+            .map(|(i, _)| i)
+            .collect();
+        calls.sort_by_key(|i| {
+            (
+                self.tool_calls[*i].started_ms,
+                self.tool_calls[*i].start_seq,
+                *i,
+            )
+        });
+        calls.retain(|i| {
+            let Some(id) = self.tool_calls[*i].agent_link() else {
+                return true;
+            };
+            if let Some(k) = s.agents.iter().position(|a| a.id == id)
+                && parent[k].is_none()
+            {
+                parent[k] = Some(*i);
+            }
+            false
+        });
+        for i in calls {
+            let t = &self.tool_calls[i];
+            let until = t.ended_ms.unwrap_or(u64::MAX);
+            let node = s
+                .agents
+                .iter()
+                .enumerate()
+                .filter(|(k, a)| {
+                    parent[*k].is_none() && a.started_ms >= t.started_ms && a.started_ms <= until
+                })
+                .min_by_key(|(k, a)| (a.started_ms, a.started_seq, *k))
+                .map(|(k, _)| k);
+            if let Some(k) = node {
+                parent[k] = Some(i);
+            }
+        }
+        parent
     }
     pub fn files(&self) -> &HashMap<String, FileState> {
         &self.files
@@ -1142,6 +1203,20 @@ impl Model {
     // ------------------------------------------------------------------------------------------
 
     fn apply(&mut self, ev: &Event) {
+        if matches!(
+            ev.kind,
+            EventKind::SessionEnd { .. }
+                | EventKind::ToolStart { .. }
+                | EventKind::ToolEnd { .. }
+                | EventKind::FileWrite { .. }
+                | EventKind::FileEdit { .. }
+                | EventKind::SubagentStart { .. }
+                | EventKind::SubagentStop { .. }
+                | EventKind::TurnEnd { .. }
+                | EventKind::Reset
+        ) {
+            self.tool_seq = ev.seq;
+        }
         if matches!(ev.kind, EventKind::Reset) {
             self.reset_derived(ev.ts_ms);
             return;
@@ -1293,7 +1368,7 @@ impl Model {
                     ok: *ok,
                     output_preview,
                     duration_ms: *duration_ms,
-                    detail: detail.as_deref(),
+                    detail: detail.as_ref(),
                 },
             ),
             EventKind::FileWrite {
@@ -2012,7 +2087,7 @@ impl Model {
             t.output_preview = output_preview.to_string();
             t.duration_ms = duration_ms.or(Some(ev.ts_ms.saturating_sub(t.started_ms)));
             if let Some(d) = detail {
-                t.detail = Some(Arc::new(d.clone()));
+                t.detail = Some(Arc::clone(d));
             }
             if !ok
                 && was_running
@@ -2553,7 +2628,7 @@ struct ToolEndArgs<'a> {
     ok: bool,
     output_preview: &'a str,
     duration_ms: Option<u64>,
-    detail: Option<&'a ToolDetail>,
+    detail: Option<&'a Arc<ToolDetail>>,
 }
 
 /// [`file_key`] of the file a file tool call (`Edit`, `MultiEdit`, `Write`) targets, from its
@@ -5150,7 +5225,7 @@ mod tests {
             ok: true,
             output_preview: String::new(),
             duration_ms: None,
-            detail: Some(Box::new(ToolDetail::Fetch(FetchDetail {
+            detail: Some(Arc::new(ToolDetail::Fetch(FetchDetail {
                 url: "https://a.example/".into(),
                 answer: answer.into(),
                 ..FetchDetail::default()
@@ -5187,7 +5262,7 @@ mod tests {
             ok: true,
             output_preview: String::new(),
             duration_ms: None,
-            detail: Some(Box::new(ToolDetail::Agent(AgentDetail {
+            detail: Some(Arc::new(ToolDetail::Agent(AgentDetail {
                 agent_id: "ag".into(),
                 status: None,
             }))),

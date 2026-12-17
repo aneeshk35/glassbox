@@ -122,7 +122,17 @@ pub fn browser_action(name: &str) -> Option<BrowseAction> {
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase();
-    if name.contains("screenshot") || name.contains("image") {
+    // Screenshots, and debugging reads (console messages, network requests, logs) that do not
+    // read the page's content.
+    const NOT_RESEARCH: [&str; 6] = [
+        "screenshot",
+        "image",
+        "console",
+        "network",
+        "request",
+        "log",
+    ];
+    if NOT_RESEARCH.iter().any(|k| name.contains(k)) {
         return None;
     }
     if name.contains("navigate") || matches!(name.as_str(), "goto" | "go_to" | "open_url" | "visit")
@@ -374,22 +384,35 @@ fn fill_fetch(d: &mut FetchDetail, response: &Value) {
     d.answer = clip_bytes(answer, MAX_FETCH_ANSWER_BYTES);
 }
 
-/// A plain-string `WebFetch` result that reports a failure rather than an answer.
+/// A plain-string `WebFetch` result that reports a failure rather than an answer: one of the
+/// wordings Claude Code uses for a failed fetch, maybe after "Error:". An ordinary answer that
+/// merely starts with "Error" or "Domain" ("Error handling in Rust …") is not one.
 fn looks_like_fetch_error(s: &str) -> bool {
     let t = strip_error_markup(s);
-    let t = t.trim_start();
-    [
-        "Error:",
-        "Error ",
-        "Request failed",
-        "Failed to fetch",
-        "Unable to fetch",
+    let t = t.trim();
+    if t.len() > 1000 {
+        return false;
+    }
+    let t = t.strip_prefix("Error:").map_or(t, str::trim_start);
+    const PHRASES: [&str; 5] = [
+        "Request failed with status code",
         "Invalid URL",
-        "Domain ",
+        "Unable to fetch",
+        "Unable to verify if domain",
         "Claude Code is unable to fetch",
-    ]
-    .iter()
-    .any(|p| t.starts_with(p))
+    ];
+    let phrase = |p: &str| {
+        t.strip_prefix(p)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+    };
+    if PHRASES.iter().any(|p| phrase(p)) {
+        return true;
+    }
+    // "Domain example.com is not allowed to be fetched", "Domain … is blocked".
+    t.strip_prefix("Domain ").is_some_and(|rest| {
+        let first_line = rest.lines().next().unwrap_or("");
+        first_line.contains("not allowed") || first_line.contains("blocked")
+    })
 }
 
 /// The redirect target named by a "REDIRECT DETECTED" answer.
@@ -901,6 +924,14 @@ mod tests {
         assert_eq!(browser_action("browser_click"), None);
         assert_eq!(browser_action("browser_take_screenshot"), None);
         assert_eq!(browser_action("form_input"), None);
+        assert_eq!(browser_action("read_console_messages"), None);
+        assert_eq!(browser_action("read_network_requests"), None);
+        assert_eq!(
+            browser_action("mcp__claude-in-chrome__read_console_messages"),
+            None
+        );
+        assert_eq!(browser_action("browser_console_messages"), None);
+        assert_eq!(browser_action("browser_network_requests"), None);
         assert_eq!(
             browser_action("mcp__Claude_Browser__navigate"),
             Some(BrowseAction::Visit)
@@ -1051,6 +1082,32 @@ mod tests {
         ));
         assert_eq!(d.code, Some(500));
         assert_eq!(d.prompt, "Summarize");
+
+        for err in [
+            "Error: Request failed with status code 502",
+            "Invalid URL",
+            "Domain blocked.example is not allowed to be fetched",
+            "Claude Code is unable to fetch from www.blocked.example",
+        ] {
+            let d = fetch(extract("WebFetch", &input, &json!(err)));
+            assert_eq!(d.error.as_deref(), Some(err), "{err}");
+            assert!(d.answer.is_empty());
+        }
+    }
+
+    #[test]
+    fn web_fetch_answers_that_start_like_errors_are_answers() {
+        let input = json!({"url": "https://a.example/page", "prompt": "Summarize"});
+        for answer in [
+            "Error handling in Rust is done with the Result type.",
+            "Error: none. The page lists three install steps.",
+            "Domain names are case-insensitive.",
+            "Invalid URLs are rejected by the parser, the page says.\n\nIt then lists examples.",
+        ] {
+            let d = fetch(extract("WebFetch", &input, &json!(answer)));
+            assert!(d.error.is_none(), "{answer}");
+            assert_eq!(d.answer, answer);
+        }
     }
 
     #[test]

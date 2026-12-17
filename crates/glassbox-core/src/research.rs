@@ -19,8 +19,10 @@
 //!   [`ResearchTrail::dropped`]), [`MAX_SOURCES`] sources of at most [`MAX_SOURCE_URLS`] URLs.
 //!   Steps share the call's detail ([`Arc`]) rather than copying its text.
 //!
-//! Rebuilding is linear in the model's tool calls; [`TrailCache`] rebuilds only when the model
-//! changed ([`TrailKey`]).
+//! Rebuilding is linear in the model's tool calls; [`TrailCache`] rebuilds only when the model's
+//! tool calls or subagents changed ([`TrailKey`], [`Model::tool_seq`]), not on streamed text or
+//! usage. The trail does not depend on the clock: ask "running now?" with
+//! [`ResearchTrail::current_at`] / [`ResearchTrail::running_at`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -252,24 +254,16 @@ pub struct Rollup {
     pub failed: u32,
     /// Distinct domains (including those beyond [`MAX_SOURCES`]).
     pub sources: u32,
-    /// Steps running (see [`Step::is_running`] for the time-aware check).
-    pub running: u32,
     /// The latest step start or end.
     pub last_ms: Option<u64>,
 }
 
-impl Rollup {
-    /// Research runs now.
-    pub fn active(&self) -> bool {
-        self.running > 0
-    }
-}
-
-/// Identifies the model state a trail was built from.
+/// Identifies the model state a trail was built from: what its tool calls and subagents are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct TrailKey {
     pub first_seq: u64,
-    pub last_seq: u64,
+    /// [`Model::tool_seq`].
+    pub tool_seq: u64,
     pub tool_calls: usize,
 }
 
@@ -277,7 +271,7 @@ pub struct TrailKey {
 pub fn trail_key(model: &Model) -> TrailKey {
     TrailKey {
         first_seq: model.first_seq(),
-        last_seq: model.last_seq(),
+        tool_seq: model.tool_seq(),
         tool_calls: model.tool_calls().len(),
     }
 }
@@ -302,17 +296,20 @@ impl ResearchTrail {
         self.steps.is_empty()
     }
 
-    /// The latest running step.
-    pub fn current(&self) -> Option<&Step> {
-        self.steps
-            .iter()
-            .rev()
-            .find(|s| s.status == StepStatus::Running)
-    }
-
-    /// The latest step running at `now_ms` ([`Step::is_running`]).
+    /// The latest step running at `now_ms` ([`Step::is_running`]: a step whose end never
+    /// arrived stops counting after [`SPIN_LIMIT_MS`]).
     pub fn current_at(&self, now_ms: u64) -> Option<&Step> {
         self.steps.iter().rev().find(|s| s.is_running(now_ms))
+    }
+
+    /// Research runs at `now_ms` (some step [`Step::is_running`]).
+    pub fn active_at(&self, now_ms: u64) -> bool {
+        self.current_at(now_ms).is_some()
+    }
+
+    /// The steps running at `now_ms`.
+    pub fn running_at(&self, now_ms: u64) -> usize {
+        self.steps.iter().filter(|s| s.is_running(now_ms)).count()
     }
 
     /// The index of the first step of tool call `call_id`.
@@ -329,17 +326,17 @@ impl ResearchTrail {
 /// Builds the research trail of `session` from `model`.
 pub fn trail(model: &Model, session: &SessionKey) -> ResearchTrail {
     let mut agents: HashMap<&str, Arc<StepAgent>> = HashMap::new();
+    let mut parents: Option<Vec<Option<usize>>> = None;
     let mut steps: Vec<Step> = Vec::new();
     for call in model.tool_calls().iter().filter(|t| t.session == *session) {
         let Some(detail) = call_detail(call) else {
             continue;
         };
         let agent = call.agent.as_deref().map(|id| {
-            Arc::clone(
-                agents
-                    .entry(id)
-                    .or_insert_with(|| Arc::new(step_agent(model, session, id))),
-            )
+            Arc::clone(agents.entry(id).or_insert_with(|| {
+                let parents = parents.get_or_insert_with(|| model.agent_parents(session));
+                Arc::new(step_agent(model, session, parents, id))
+            }))
         });
         push_steps(&mut steps, call, &detail, agent);
     }
@@ -354,9 +351,8 @@ pub fn trail(model: &Model, session: &SessionKey) -> ResearchTrail {
             StepKind::Visit => rollup.visits += 1,
         }
         match s.status {
-            StepStatus::Running => rollup.running += 1,
             StepStatus::Failed => rollup.failed += 1,
-            StepStatus::Done => {}
+            StepStatus::Running | StepStatus::Done => {}
         }
         let last = s.ended_ms.unwrap_or(s.started_ms).max(s.started_ms);
         rollup.last_ms = Some(rollup.last_ms.map_or(last, |l| l.max(last)));
@@ -422,13 +418,24 @@ fn call_detail(call: &ToolCall) -> Option<Arc<ToolDetail>> {
     }
 }
 
-fn step_agent(model: &Model, session: &SessionKey, id: &str) -> StepAgent {
-    let node_type = model
+/// The subagent `id` of `session`, with the call that ran it (`parents`:
+/// [`Model::agent_parents`] of `session`).
+fn step_agent(
+    model: &Model,
+    session: &SessionKey,
+    parents: &[Option<usize>],
+    id: &str,
+) -> StepAgent {
+    let k = model
         .sessions()
         .get(session)
-        .and_then(|s| s.agents.iter().find(|a| a.id == id))
+        .and_then(|s| s.agents.iter().position(|a| a.id == id));
+    let node_type = k
+        .and_then(|k| model.sessions().get(session)?.agents.get(k))
         .and_then(|a| a.agent_type.clone());
-    let parent = model.agent_parent(session, id);
+    let parent = k
+        .and_then(|k| *parents.get(k)?)
+        .and_then(|i| model.tool_calls().get(i));
     let input_str = |key: &str| {
         parent
             .and_then(|p| p.input.get(key))
@@ -560,6 +567,8 @@ fn mark_opened(steps: &mut [Step]) {
 fn sources_of(steps: &[Step]) -> (Vec<SourceStat>, usize) {
     let mut by_domain: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<SourceStat> = Vec::new();
+    // Per source (same index as `out`): [`url_key`] of each kept URL -> its index in `urls`.
+    let mut kept: Vec<HashMap<String, usize>> = Vec::new();
     let mut add = |url: &str, title: &str, read: bool| {
         let d = domain(url);
         if d.is_empty() {
@@ -572,31 +581,35 @@ fn sources_of(steps: &[Step]) -> (Vec<SourceStat>, usize) {
                 reads: 0,
                 urls: Vec::new(),
             });
+            kept.push(HashMap::new());
             out.len() - 1
         });
-        let src = &mut out[idx];
+        let (src, keys) = (&mut out[idx], &mut kept[idx]);
         if read {
             src.reads += 1;
         } else {
             src.results += 1;
         }
         let key = url_key(url);
-        if let Some(u) = src.urls.iter_mut().find(|u| url_key(&u.url) == key) {
+        if let Some(u) = keys.get(&key).and_then(|i| src.urls.get_mut(*i)) {
             u.read |= read;
             if u.title.is_empty() && !title.is_empty() {
                 u.title = title.to_string();
             }
-        } else {
-            let entry = SourceUrl {
-                url: url.to_string(),
-                title: title.to_string(),
-                read,
-            };
-            if src.urls.len() < MAX_SOURCE_URLS {
-                src.urls.push(entry);
-            } else if read && let Some(slot) = src.urls.iter_mut().rev().find(|u| !u.read) {
-                *slot = entry;
-            }
+            return;
+        }
+        let entry = SourceUrl {
+            url: url.to_string(),
+            title: title.to_string(),
+            read,
+        };
+        if src.urls.len() < MAX_SOURCE_URLS {
+            keys.insert(key, src.urls.len());
+            src.urls.push(entry);
+        } else if read && let Some(i) = src.urls.iter().rposition(|u| !u.read) {
+            keys.retain(|_, v| *v != i);
+            keys.insert(key, i);
+            src.urls[i] = entry;
         }
     };
     for s in steps {
@@ -842,7 +855,7 @@ mod tests {
         assert_eq!(t.rollup.searches, 1);
         assert_eq!(t.rollup.reads, 2);
         assert_eq!(t.rollup.sources, 2);
-        assert!(!t.rollup.active());
+        assert!(!t.active_at(f.ts));
         // docs.example.org: 2 results + 1 read; blog: 1 result + 1 read.
         assert_eq!(t.sources[0].domain, "docs.example.org");
         assert_eq!((t.sources[0].results, t.sources[0].reads), (2, 1));
@@ -865,11 +878,12 @@ mod tests {
         assert_eq!(t.steps[0].status, StepStatus::Running);
         assert_eq!(t.steps[0].target, "wgpu surface lost");
         assert_eq!(t.steps[0].line(), "Searching \"wgpu surface lost\"…");
-        assert!(t.rollup.active());
-        assert_eq!(t.current().map(|s| s.call_id.as_str()), Some("s1"));
         let now = t.steps[0].started_ms + 1_000;
-        assert!(t.current_at(now).is_some());
+        assert!(t.active_at(now));
+        assert_eq!(t.current_at(now).map(|s| s.call_id.as_str()), Some("s1"));
+        // A step whose end never arrives stops counting as running.
         assert!(t.current_at(now + SPIN_LIMIT_MS).is_none());
+        assert!(!t.active_at(now + SPIN_LIMIT_MS));
 
         f.pre(
             None,
@@ -879,7 +893,8 @@ mod tests {
         );
         let t = f.trail();
         assert_eq!(t.steps[1].line(), "Reading docs.rs…");
-        assert_eq!(t.rollup.running, 2);
+        assert_eq!(t.running_at(f.ts), 2);
+        assert_eq!(t.running_at(f.ts + SPIN_LIMIT_MS), 0);
     }
 
     #[test]
@@ -941,7 +956,7 @@ mod tests {
         let t = f.trail();
         assert_eq!(t.steps[0].status, StepStatus::Failed);
         assert_eq!(t.steps[0].error.as_deref(), Some("No result"));
-        assert!(!t.rollup.active());
+        assert!(!t.active_at(f.ts));
     }
 
     #[test]
@@ -1074,6 +1089,72 @@ mod tests {
     }
 
     #[test]
+    fn parallel_subagents_get_one_call_each() {
+        let mut f = Feed::new();
+        f.hook("UserPromptSubmit", None, json!({"prompt": "research both"}));
+        let input_a =
+            json!({"description": "Research A", "prompt": "a", "subagent_type": "general-purpose"});
+        let input_b =
+            json!({"description": "Research B", "prompt": "b", "subagent_type": "general-purpose"});
+        f.pre(None, "t1", "Agent", input_a.clone());
+        f.pre(None, "t2", "Agent", input_b);
+        for id in ["first", "second"] {
+            f.hook(
+                "SubagentStart",
+                None,
+                json!({"agent_id": id, "agent_type": "general-purpose"}),
+            );
+        }
+        f.call(
+            Some(("first", "general-purpose")),
+            "qa",
+            "WebSearch",
+            json!({"query": "a"}),
+            search_response("a", &["https://a.example/"]),
+        );
+        f.call(
+            Some(("second", "general-purpose")),
+            "qb",
+            "WebSearch",
+            json!({"query": "b"}),
+            search_response("b", &["https://b.example/"]),
+        );
+        let parent = |t: &ResearchTrail, call: &str| {
+            let a = t.steps[t.step_of(call).unwrap()].agent.clone().unwrap();
+            (
+                a.description.clone().unwrap(),
+                a.parent_call.clone().unwrap(),
+                a.exact,
+            )
+        };
+        let t = f.trail();
+        assert_eq!(parent(&t, "qa"), ("Research A".into(), "t1".into(), false));
+        assert_eq!(parent(&t, "qb"), ("Research B".into(), "t2".into(), false));
+        let s = SessionKey::new(S);
+        assert_eq!(
+            f.m.agent_parent(&s, "first").map(|c| c.id.as_str()),
+            Some("t1")
+        );
+        assert_eq!(
+            f.m.agent_parent(&s, "second").map(|c| c.id.as_str()),
+            Some("t2")
+        );
+
+        // t1's result names the second subagent (subagents need not start in call order): the
+        // exact link wins, and t2 takes the subagent left.
+        f.post(
+            None,
+            "t1",
+            "Agent",
+            input_a,
+            json!({"status": "completed", "agentId": "second", "content": []}),
+        );
+        let t = f.trail();
+        assert_eq!(parent(&t, "qb"), ("Research A".into(), "t1".into(), true));
+        assert_eq!(parent(&t, "qa"), ("Research B".into(), "t2".into(), false));
+    }
+
+    #[test]
     fn caps_steps_and_sources() {
         let mut f = Feed::new();
         for i in 0..(MAX_STEPS + 30) {
@@ -1173,6 +1254,37 @@ mod tests {
         );
         let d = cache.get(&f.m, &SessionKey::new(S));
         assert_eq!(d.steps.len(), 2, "rebuilt after a push");
+        // Streamed text and usage reports change no tool call: no rebuild.
+        for k in 0..3 {
+            let mut text = Event::new(
+                f.ts + k,
+                Origin::ClaudeCode,
+                SessionKey::new(S),
+                EventKind::AssistantText {
+                    message_id: Some("m1".into()),
+                    text: "thinking…".repeat(usize::try_from(k).unwrap() + 1),
+                    final_: false,
+                },
+            );
+            text.agent = None;
+            f.m.push(text);
+        }
+        let e = cache.get(&f.m, &SessionKey::new(S));
+        assert!(Arc::ptr_eq(&d, &e), "streamed text: cached");
+        // A result changes the call without adding one: rebuilt.
+        f.post(
+            None,
+            "f1",
+            "WebFetch",
+            json!({"url": "https://x.example", "prompt": "p"}),
+            fetch_response("https://x.example", "done"),
+        );
+        let g = cache.get(&f.m, &SessionKey::new(S));
+        assert_eq!(
+            g.steps[1].status,
+            StepStatus::Done,
+            "rebuilt after a result"
+        );
     }
 
     #[test]

@@ -51,6 +51,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::io;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -467,7 +468,7 @@ impl Normalizer {
         let detail = if own {
             None
         } else {
-            tool_detail::extract(&tool, input, response).map(Box::new)
+            tool_detail::extract(&tool, input, response).map(Arc::new)
         };
         let mut ok = true;
         let mut preview = output_preview(response);
@@ -572,7 +573,7 @@ impl Normalizer {
             None
         } else {
             let input = obj.get("tool_input").unwrap_or(&Value::Null);
-            tool_detail::extract_failure(&tool, input, &error).map(Box::new)
+            tool_detail::extract_failure(&tool, input, &error).map(Arc::new)
         };
         out.push(EventKind::ToolEnd {
             id,
@@ -898,7 +899,7 @@ impl Normalizer {
                             None => clip(&mcp_result_text(result), MAX_OUTPUT_PREVIEW_CHARS),
                         };
                         let detail = if ok {
-                            research.map(|r| Box::new(tool_detail::complete(*r, &tool, result)))
+                            research.map(|r| Arc::new(tool_detail::complete(*r, &tool, result)))
                         } else {
                             failed_detail(research, &output_preview)
                         };
@@ -1251,16 +1252,16 @@ fn detail_duration(d: &ToolDetail) -> Option<u64> {
 }
 
 /// A planned research detail marked failed with `error`.
-fn failed_detail(planned: Option<Box<ToolDetail>>, error: &str) -> Option<Box<ToolDetail>> {
-    let mut d = planned?;
+fn failed_detail(planned: Option<Box<ToolDetail>>, error: &str) -> Option<Arc<ToolDetail>> {
+    let mut d = *planned?;
     let error = Some(clip(error.trim(), tool_detail::MAX_ERROR_CHARS));
-    match d.as_mut() {
+    match &mut d {
         ToolDetail::Search(s) => s.error = error,
         ToolDetail::Fetch(f) => f.error = error,
         ToolDetail::Browse(b) => b.error = error,
         ToolDetail::Agent(_) => {}
     }
-    Some(d)
+    Some(Arc::new(d))
 }
 
 /// Joins the text of MCP-style content items (`[{type:"text",text}, {type:"image"}, ...]`).

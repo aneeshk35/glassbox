@@ -1448,7 +1448,7 @@ mod tests {
             assert_eq!(t.rollup.searches, 3, "{scenario:?}");
             assert_eq!(t.rollup.reads, 4);
             assert_eq!(t.rollup.failed, 1);
-            assert!(!t.rollup.active());
+            assert!(!t.active_at(1_000_000 + steps.len() as u64 * 100));
             let failed: Vec<_> = t
                 .steps
                 .iter()

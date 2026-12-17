@@ -4,6 +4,8 @@
 //! derived state. Events are deliberately plain data (no references into other events) so they can
 //! be stored in a ring buffer, replayed and scrubbed.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -122,8 +124,13 @@ pub enum EventKind {
         duration_ms: Option<u64>,
         /// Structured, bounded result of a research tool (web search, page fetch, browser or
         /// docs MCP tool) or the subagent an `Agent`/`Task` call ran (see [`ToolDetail`]).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<Box<ToolDetail>>,
+        /// Shared with the model's [`crate::model::ToolCall::detail`], so it is held once.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "shared_detail"
+        )]
+        detail: Option<Arc<ToolDetail>>,
     },
     /// A file's full new content is known (Claude Code `Write`, GlassBox `code_show`,
     /// `preview_write`).
@@ -201,6 +208,25 @@ pub enum EventKind {
     /// All derived state for this session should be cleared (GlassBox `scene_apply` with a
     /// `clear` op does not use this; `glassbox demo --reset` and the Control `reset` do).
     Reset,
+}
+
+/// Serde for an `Option<Arc<ToolDetail>>` (serde's own `Arc` support needs its `rc` feature).
+mod shared_detail {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::ToolDetail;
+
+    pub fn serialize<S: Serializer>(d: &Option<Arc<ToolDetail>>, s: S) -> Result<S::Ok, S::Error> {
+        d.as_deref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Arc<ToolDetail>>, D::Error> {
+        Ok(Option::<ToolDetail>::deserialize(d)?.map(Arc::new))
+    }
 }
 
 /// Structured result of a tool call, kept beyond [`EventKind::ToolEnd::output_preview`] for the
