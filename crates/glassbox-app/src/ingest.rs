@@ -1,33 +1,62 @@
-//! The ingest pipeline: IPC envelopes → [`Normalizer`] → events for the UI thread.
+//! The ingest pipeline: IPC envelopes → chat gate → [`Normalizer`] → events for the UI thread.
 //!
 //! ```text
 //! IPC accept/conn threads ─┐                     ┌─► UI thread (drains ≤ MAX_DRAIN_PER_FRAME)
 //! OTLP receiver ───────────┼─► envelopes (8192) ─► ingest thread ─► messages (16384)
+//! UI thread (commands) ────┘          ▲
+//! backfill threads (≤ 2) ─────────────┘ results
 //! ```
 //!
 //! Producers are never blocked: the IPC server and OTLP receiver use `try_send` and count drops.
 //! The ingest thread may block on the bounded message channel when the UI falls behind; that
 //! back-pressure only fills the envelope queue, which then drops new envelopes.
+//!
+//! Before normalising, each envelope passes the chat [`Gate`] (see [`crate::chats`]): a Claude
+//! Code chat that is not turned on is only noted, never normalised; `/glassbox on|off` and the
+//! `watch` control turn chats on and off. A chat turned on has its history read from its
+//! transcript on a backfill thread ([`MAX_RUNNING_BACKFILLS`] at once); meanwhile its live
+//! envelopes are also buffered (at most [`MAX_BUFFERED_ENVELOPES`] / [`MAX_BUFFERED_BYTES`]),
+//! and when the backfill is done the chat's shard is sent as one [`ShardFill`]: the backfill,
+//! then the buffered live envelopes it did not already have, normalised in that order by the
+//! backfill's own normaliser. Messages keep their order, so live events after the fill come
+//! after it. A failed backfill only ends the loading.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
-use glassbox_core::event::Event;
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use glassbox_core::event::{Event, SessionKey};
 use glassbox_core::normalize::{FileReader, Normalizer};
 use glassbox_core::protocol::{ControlPayload, Envelope, Source};
+use glassbox_core::transcript::{self, Backfill};
+use glassbox_core::watch::{self, ChatInfo};
+use serde_json::Value;
+
+use crate::chats::Gate;
+use crate::settings::ChatsSetting;
 
 /// Capacity of the envelope queue between IPC/OTLP threads and the ingest thread.
 pub const ENVELOPE_QUEUE: usize = 8192;
 /// Capacity of the message queue between the ingest thread and the UI thread.
 pub const EVENT_QUEUE: usize = 16384;
+/// Capacity of the command queue from the UI thread to the ingest thread.
+pub const COMMAND_QUEUE: usize = 256;
 /// Most messages the UI thread folds into the model per frame.
 pub const MAX_DRAIN_PER_FRAME: usize = 4000;
 /// Largest file the disk reader returns (the normaliser shows whole files after edits).
 pub const MAX_DISK_READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Backfills reading a transcript at once; more wait their turn.
+pub const MAX_RUNNING_BACKFILLS: usize = 2;
+/// Backfills running or waiting at once; more are refused (the chat then shows live events only).
+pub const MAX_BACKFILLS: usize = 16;
+/// Most live envelopes buffered for one chat while its backfill runs (the oldest go first).
+pub const MAX_BUFFERED_ENVELOPES: usize = 4_000;
+/// Most payload bytes buffered for one chat while its backfill runs (the oldest go first).
+pub const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 
 /// What the ingest thread hands to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +67,64 @@ pub enum UiMsg {
     Focus,
     /// A control `reset` (clear everything).
     Reset,
+    /// A chat was turned on or off.
+    Chat(ChatMsg),
+    /// A chat's history, read from its transcript (see the module docs).
+    Shard(Box<ShardFill>),
+    /// The backfill the UI asked for ([`IngestCmd::Backfill`]) buffers the chat's live events
+    /// from here on: those that came before this message are not in its [`ShardFill`] (the UI
+    /// keeps them, see [`crate::chats::Chats::backfilling`]). `fresh`: it started now; otherwise
+    /// one was already running and its fill has every live event since it started.
+    Backfilling { session: SessionKey, fresh: bool },
+}
+
+/// A chat turned on or off (by `/glassbox on|off`, the `watch` control or the app itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatMsg {
+    /// Show the chat: make it the main view's chat and, with `focus`, bring the window forward.
+    /// `loading`: its history is being read (a [`ShardFill`] follows).
+    On {
+        session: SessionKey,
+        focus: bool,
+        loading: bool,
+    },
+    /// Stop showing the chat.
+    Off { session: SessionKey },
+}
+
+/// A chat's shard, rebuilt from its transcript (see the module docs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShardFill {
+    /// The chat.
+    pub session: SessionKey,
+    /// Its events: the backfilled history, then the live events that arrived meanwhile and were
+    /// not already part of it.
+    pub events: Vec<Event>,
+    /// Where those live events start in `events` (the history comes before).
+    pub live_at: usize,
+    /// Its title (the transcript's own, else its first prompt, else its folder).
+    pub title: Option<String>,
+    /// False when the transcript could not be read (`events` is empty: keep what is shown).
+    pub ok: bool,
+    /// Older events left out (beyond the backfill's caps).
+    pub dropped: usize,
+}
+
+/// What the UI thread asks of the ingest thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestCmd {
+    /// Turn a chat on or off, as `glassbox chat on|off --session` does (`focus`: bring the window
+    /// forward).
+    Watch {
+        session: String,
+        on: bool,
+        focus: bool,
+    },
+    /// Read a chat's history from its transcript (its shard is being rebuilt).
+    Backfill {
+        session: String,
+        transcript_path: String,
+    },
 }
 
 /// Wakes the UI thread (implemented with `egui::Context::request_repaint` in the app).
@@ -49,23 +136,32 @@ pub struct Ingest {
     pub envelopes: Sender<Envelope>,
     /// The UI thread drains this.
     pub messages: Receiver<UiMsg>,
+    /// The UI thread's requests (watch, backfill).
+    pub commands: Sender<IngestCmd>,
+    /// The chat gate the ingest thread consults.
+    pub gate: Arc<Gate>,
     _thread: Option<JoinHandle<()>>,
 }
 
 impl Ingest {
-    /// Starts the ingest thread. `read_files` gates the disk reader at runtime.
-    pub fn spawn(read_files: Arc<AtomicBool>, wake: Waker) -> Ingest {
+    /// Starts the ingest thread. `read_files` gates the disk reader at runtime; `gate` decides
+    /// which chats are shown.
+    pub fn spawn(read_files: Arc<AtomicBool>, wake: Waker, gate: Arc<Gate>) -> Ingest {
         let (env_tx, env_rx) = bounded::<Envelope>(ENVELOPE_QUEUE);
         let (msg_tx, msg_rx) = bounded::<UiMsg>(EVENT_QUEUE);
+        let (cmd_tx, cmd_rx) = bounded::<IngestCmd>(COMMAND_QUEUE);
         let normalizer = Normalizer::new().with_file_reader(disk_reader(read_files));
+        let pipeline = Pipeline::new(normalizer, Arc::clone(&gate));
         let thread = std::thread::Builder::new()
             .name("glassbox-ingest".into())
-            .spawn(move || run_ingest(normalizer, &env_rx, &msg_tx, &wake))
+            .spawn(move || run_ingest(pipeline, &env_rx, &cmd_rx, &msg_tx, &wake))
             .map_err(|e| log::error!("cannot start ingest thread: {e}"))
             .ok();
         Ingest {
             envelopes: env_tx,
             messages: msg_rx,
+            commands: cmd_tx,
+            gate,
             _thread: thread,
         }
     }
@@ -102,60 +198,594 @@ pub fn read_text_file_limited(path: &Path, max: u64) -> Option<String> {
 }
 
 fn run_ingest(
-    mut normalizer: Normalizer,
+    mut pipeline: Pipeline,
     env_rx: &Receiver<Envelope>,
+    cmd_rx: &Receiver<IngestCmd>,
     msg_tx: &Sender<UiMsg>,
     wake: &Waker,
 ) {
-    while let Ok(first) = env_rx.recv() {
-        let mut pending = Some(first);
-        // Process whatever is queued, then wake the UI once per batch.
-        let mut batch = 0usize;
-        while let Some(env) = pending.take().or_else(|| env_rx.try_recv().ok()) {
-            for msg in process_envelope(&mut normalizer, &env) {
+    let done_rx = pipeline.done_rx.clone();
+    loop {
+        let revision = pipeline.gate.revision();
+        let mut sent = 0usize;
+        let mut send = |msgs: Vec<UiMsg>| -> bool {
+            for msg in msgs {
                 if msg_tx.send(msg).is_err() {
-                    return; // UI gone: shut down.
+                    return false; // UI gone: shut down.
+                }
+                sent += 1;
+            }
+            true
+        };
+        crossbeam_channel::select! {
+            recv(env_rx) -> first => {
+                let Ok(first) = first else { return };
+                let mut pending = Some(first);
+                // Process whatever is queued, then wake the UI once per batch.
+                let mut batch = 0usize;
+                while let Some(env) = pending.take().or_else(|| env_rx.try_recv().ok()) {
+                    if !send(pipeline.handle(&env)) {
+                        return;
+                    }
+                    batch += 1;
+                    if batch >= 256 {
+                        break;
+                    }
                 }
             }
-            batch += 1;
-            if batch >= 256 {
-                wake();
-                batch = 0;
+            recv(cmd_rx) -> cmd => {
+                let Ok(cmd) = cmd else { return };
+                if !send(pipeline.command(cmd)) {
+                    return;
+                }
+            }
+            recv(done_rx) -> done => {
+                if let Ok(done) = done
+                    && !send(pipeline.finish_backfill(done))
+                {
+                    return;
+                }
             }
         }
-        wake();
+        // Chats that are not shown cost the UI no frames: wake it only for news.
+        if sent > 0 || pipeline.gate.revision() != revision {
+            wake();
+        }
     }
 }
 
-/// Turns one envelope into UI messages. Control envelopes are handled here (never normalised).
+/// Turns one envelope into UI messages, without the chat gate (tests, and models built outside
+/// the app). Control envelopes are handled here (never normalised); `watch` needs the gate and
+/// gives nothing.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "models built outside the app (tests)")
+)]
 pub fn process_envelope(normalizer: &mut Normalizer, env: &Envelope) -> Vec<UiMsg> {
     if env.src == Source::Control {
         return match serde_json::from_value::<ControlPayload>(env.payload.clone()) {
             Ok(ControlPayload::Focus) => vec![UiMsg::Focus],
             Ok(ControlPayload::Reset) => vec![UiMsg::Reset],
-            Ok(ControlPayload::Ping) => Vec::new(),
-            // TODO(multichat spec 1.5 / 2): watch or unwatch the chat (app side, not built yet); a
-            // missing session resolves with `glassbox_core::watch::watch_target`.
-            Ok(ControlPayload::Watch { .. }) => Vec::new(),
+            Ok(ControlPayload::Ping | ControlPayload::Watch { .. }) => Vec::new(),
             Err(e) => {
                 log::debug!("ignoring malformed control payload: {e}");
                 Vec::new()
             }
         };
     }
-    // The normaliser promises not to panic, but a bug there must not take the pipeline down.
+    normalize_guarded(normalizer, env)
+        .into_iter()
+        .map(|e| UiMsg::Event(Box::new(e)))
+        .collect()
+}
+
+/// Normalises `env`; a panic in the normaliser (it promises not to) drops the envelope instead
+/// of taking the pipeline down.
+fn normalize_guarded(normalizer: &mut Normalizer, env: &Envelope) -> Vec<Event> {
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| normalizer.normalize(env)));
-    match result {
-        Ok(events) => events
-            .into_iter()
-            .map(|e| UiMsg::Event(Box::new(e)))
-            .collect(),
-        Err(_) => {
-            log::error!("normaliser panicked on a {:?} envelope; dropped", env.src);
-            Vec::new()
+    result.unwrap_or_else(|_| {
+        log::error!("normaliser panicked on a {:?} envelope; dropped", env.src);
+        Vec::new()
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// The pipeline
+// -------------------------------------------------------------------------------------------------
+
+/// A backfill running or waiting, and the live envelopes of its chat buffered meanwhile.
+struct Job {
+    generation: u64,
+    transcript_path: String,
+    buffer: VecDeque<(Envelope, usize)>,
+    bytes: usize,
+    /// Buffered envelopes dropped beyond the caps.
+    overflow: usize,
+}
+
+impl Job {
+    fn buffer(&mut self, env: &Envelope) {
+        let size = env.payload.to_string().len();
+        self.buffer.push_back((env.clone(), size));
+        self.bytes = self.bytes.saturating_add(size);
+        while self.buffer.len() > MAX_BUFFERED_ENVELOPES
+            || (self.bytes > MAX_BUFFERED_BYTES && self.buffer.len() > 1)
+        {
+            if let Some((_, n)) = self.buffer.pop_front() {
+                self.bytes = self.bytes.saturating_sub(n);
+                self.overflow += 1;
+            }
         }
     }
+}
+
+/// A backfill's result, from its thread.
+pub struct BackfillDone {
+    session: String,
+    generation: u64,
+    /// The backfill (its envelopes taken: only its dedupe index is left), its events, and the
+    /// normaliser that made them (it goes on with the buffered live envelopes). `None`: failed.
+    result: Option<(Backfill, Vec<Event>, Normalizer)>,
+}
+
+/// What [`Pipeline::admit`] decided for a chat's envelope.
+enum Admit {
+    Pass,
+    Drop,
+}
+
+/// The ingest thread's work, one envelope or command at a time (see the module docs). Pure
+/// apart from the backfill threads it starts, so tests drive it directly.
+pub struct Pipeline {
+    normalizer: Normalizer,
+    gate: Arc<Gate>,
+    jobs: HashMap<String, Job>,
+    /// Chats whose backfill waits for a free thread, in order.
+    queue: VecDeque<String>,
+    running: usize,
+    next_gen: u64,
+    done_tx: Sender<BackfillDone>,
+    done_rx: Receiver<BackfillDone>,
+}
+
+impl Pipeline {
+    /// A pipeline normalising with `normalizer` behind `gate`.
+    pub fn new(normalizer: Normalizer, gate: Arc<Gate>) -> Pipeline {
+        let (done_tx, done_rx) = unbounded();
+        Pipeline {
+            normalizer,
+            gate,
+            jobs: HashMap::new(),
+            queue: VecDeque::new(),
+            running: 0,
+            next_gen: 1,
+            done_tx,
+            done_rx,
+        }
+    }
+
+    /// Where finished backfills arrive (hand each to [`Pipeline::finish_backfill`]).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "tests drive the pipeline by hand")
+    )]
+    pub fn backfills(&self) -> &Receiver<BackfillDone> {
+        &self.done_rx
+    }
+
+    /// Backfills running or waiting.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "tests drive the pipeline by hand")
+    )]
+    pub fn backfills_pending(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Turns one envelope into UI messages.
+    pub fn handle(&mut self, env: &Envelope) -> Vec<UiMsg> {
+        if env.src == Source::Control {
+            return self.control(env);
+        }
+        let mut out = Vec::new();
+        let chat = watch::chat_info(env).map(|info| (info.session.to_string(), info));
+        if let Some((session, info)) = &chat {
+            let opt_in = watch::needs_opt_in(env);
+            if let Some((cmd, _)) = watch::chat_command(env) {
+                let cwd = info.cwd.map(str::to_string);
+                let path = info.transcript_path.map(str::to_string);
+                out.extend(self.turn(
+                    session,
+                    cmd.is_on(),
+                    true,
+                    opt_in,
+                    (cwd.as_deref(), path.as_deref()),
+                    env.ts_ms,
+                ));
+                if !cmd.is_on() {
+                    // The chat is no longer shown: not even its `/glassbox off`.
+                    return out;
+                }
+            } else if let Admit::Drop = self.admit(info, opt_in, env.ts_ms) {
+                return out;
+            }
+        }
+        if let Some((session, _)) = &chat
+            && let Some(job) = self.jobs.get_mut(session)
+        {
+            job.buffer(env);
+        }
+        let events = normalize_guarded(&mut self.normalizer, env);
+        let g = self.gate.lock();
+        out.extend(
+            events
+                .into_iter()
+                .filter(|e| g.shows_event(e))
+                .map(|e| UiMsg::Event(Box::new(e))),
+        );
+        out
+    }
+
+    /// Decides a chat's envelope that is not a command (see [`crate::chats`]).
+    fn admit(&mut self, info: &ChatInfo<'_>, opt_in: bool, ts_ms: u64) -> Admit {
+        let mut g = self.gate.lock();
+        let s = info.session;
+        if !opt_in {
+            // Demo and replay chats are shown as they come, unless turned off.
+            if g.is_hidden(s) {
+                return Admit::Drop;
+            }
+            if g.note_auto(s) {
+                drop(g);
+                self.gate.bump();
+            }
+            return Admit::Pass;
+        }
+        g.mark_hook_seen();
+        if g.watched().contains(s) {
+            let had_path = g
+                .watched()
+                .get(s)
+                .is_some_and(|e| e.transcript_path.is_some());
+            g.watched_mut().touch(s, ts_ms);
+            g.mark_touched();
+            let changed = g
+                .watched_mut()
+                .set_info(s, info.cwd, info.transcript_path, None);
+            if changed {
+                g.mark_watch_dirty();
+            }
+            drop(g);
+            if changed {
+                self.gate.bump();
+            }
+            // A chat turned on before its transcript was known (`glassbox chat on --session`)
+            // gets its history as soon as it is.
+            if !had_path && let Some(p) = info.transcript_path {
+                self.start_backfill(s, p);
+            }
+            return Admit::Pass;
+        }
+        let every = g.mode() == ChatsSetting::Every;
+        let shown = every && !g.is_hidden(s);
+        // Seen chats are the ones `glassbox chat on` and the "Show" buttons can turn on; under
+        // "every chat" they are shown all the same.
+        let changed = g.note_seen(info, ts_ms);
+        drop(g);
+        if changed {
+            self.gate.bump();
+        }
+        if shown { Admit::Pass } else { Admit::Drop }
+    }
+
+    /// Turns `session` on or off. `opt_in`: a Claude Code chat (it goes on the watch list);
+    /// otherwise a chat shown without the list (demo, replay), which is only hidden or shown
+    /// again. `known` is the chat's folder and transcript, when the request says.
+    fn turn(
+        &mut self,
+        session: &str,
+        on: bool,
+        focus: bool,
+        opt_in: bool,
+        known: (Option<&str>, Option<&str>),
+        ts_ms: u64,
+    ) -> Vec<UiMsg> {
+        let key = SessionKey::new(session);
+        let mut g = self.gate.lock();
+        if on {
+            g.unhide(session);
+            let mut path = None;
+            if opt_in {
+                let seen = g.seen_mut().remove(session);
+                if g.watched_mut().watch(session, ts_ms).is_none() {
+                    return Vec::new();
+                }
+                let cwd = known.0.or(seen.as_ref().and_then(|c| c.cwd.as_deref()));
+                let transcript = known
+                    .1
+                    .or(seen.as_ref().and_then(|c| c.transcript_path.as_deref()));
+                // Until its history names it, the chat goes by the prompt it was listed with
+                // (as the "Show" button that turned it on did).
+                let title = seen
+                    .as_ref()
+                    .and_then(|c| c.last_prompt.as_deref())
+                    .filter(|p| glassbox_core::chat_cmd::parse(p).is_none());
+                g.watched_mut().set_info(session, cwd, transcript, title);
+                g.mark_watch_dirty();
+                path = g
+                    .watched()
+                    .get(session)
+                    .and_then(|e| e.transcript_path.clone());
+            } else {
+                g.note_auto(session);
+            }
+            drop(g);
+            self.gate.bump();
+            let loading = path.is_some_and(|p| self.start_backfill(session, &p));
+            vec![UiMsg::Chat(ChatMsg::On {
+                session: key,
+                focus,
+                loading,
+            })]
+        } else {
+            let entry = g.watched_mut().unwatch(session);
+            if entry.is_some() {
+                g.mark_watch_dirty();
+            }
+            if !opt_in || g.mode() == ChatsSetting::Every {
+                g.hide(session);
+            }
+            if let Some(e) = &entry {
+                // It can be turned on again from the app.
+                let info = ChatInfo {
+                    session,
+                    event: "UserPromptSubmit",
+                    cwd: e.cwd.as_deref(),
+                    transcript_path: e.transcript_path.as_deref(),
+                    prompt: None,
+                    in_subagent: false,
+                };
+                g.note_seen(&info, ts_ms);
+            }
+            drop(g);
+            self.gate.bump();
+            self.cancel_backfill(session);
+            vec![UiMsg::Chat(ChatMsg::Off { session: key })]
+        }
+    }
+
+    fn control(&mut self, env: &Envelope) -> Vec<UiMsg> {
+        match serde_json::from_value::<ControlPayload>(env.payload.clone()) {
+            Ok(ControlPayload::Focus) => vec![UiMsg::Focus],
+            Ok(ControlPayload::Reset) => {
+                // Results of backfills under way are of the old models: drop them.
+                self.jobs.clear();
+                self.queue.clear();
+                vec![UiMsg::Reset]
+            }
+            Ok(ControlPayload::Ping) => Vec::new(),
+            Ok(ControlPayload::Watch { session, on }) => {
+                let target = match session {
+                    Some(s) => Some(s),
+                    None => {
+                        let g = self.gate.lock();
+                        watch::watch_target(on, g.watched(), g.seen()).map(str::to_string)
+                    }
+                };
+                match target {
+                    Some(s) => self.command(IngestCmd::Watch {
+                        session: s,
+                        on,
+                        focus: on,
+                    }),
+                    None => {
+                        log::info!(
+                            "glassbox chat {}: no chat to turn",
+                            if on { "on" } else { "off" }
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            Err(e) => {
+                log::debug!("ignoring malformed control payload: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Carries out a request of the UI thread (or of the `watch` control).
+    pub fn command(&mut self, cmd: IngestCmd) -> Vec<UiMsg> {
+        match cmd {
+            IngestCmd::Watch { session, on, focus } => {
+                if session.is_empty() || session.len() > watch::MAX_SESSION_BYTES {
+                    return Vec::new();
+                }
+                // A chat shown without the list stays so; any other is a Claude Code chat.
+                let auto = self.gate.lock().is_auto(&session);
+                self.turn(
+                    &session,
+                    on,
+                    focus,
+                    !auto,
+                    (None, None),
+                    glassbox_core::now_ms(),
+                )
+            }
+            IngestCmd::Backfill {
+                session,
+                transcript_path,
+            } => {
+                let fresh = !self.jobs.contains_key(&session);
+                if self.start_backfill(&session, &transcript_path) {
+                    vec![UiMsg::Backfilling {
+                        session: SessionKey::new(session),
+                        fresh,
+                    }]
+                } else {
+                    vec![UiMsg::Shard(Box::new(ShardFill {
+                        session: SessionKey::new(session),
+                        events: Vec::new(),
+                        live_at: 0,
+                        title: None,
+                        ok: false,
+                        dropped: 0,
+                    }))]
+                }
+            }
+        }
+    }
+
+    /// Starts (or queues) a backfill of `session` from `transcript_path`; its live envelopes are
+    /// buffered from now on. True when one runs or waits for it.
+    fn start_backfill(&mut self, session: &str, transcript_path: &str) -> bool {
+        if transcript_path.is_empty() {
+            return false;
+        }
+        if self.jobs.contains_key(session) {
+            return true;
+        }
+        if self.jobs.len() >= MAX_BACKFILLS {
+            return false;
+        }
+        let generation = self.next_gen;
+        self.next_gen += 1;
+        self.jobs.insert(
+            session.to_string(),
+            Job {
+                generation,
+                transcript_path: transcript_path.to_string(),
+                buffer: VecDeque::new(),
+                bytes: 0,
+                overflow: 0,
+            },
+        );
+        self.queue.push_back(session.to_string());
+        self.run_queued();
+        true
+    }
+
+    fn cancel_backfill(&mut self, session: &str) {
+        self.jobs.remove(session);
+        self.queue.retain(|s| s != session);
+    }
+
+    /// Starts waiting backfills while threads are free.
+    fn run_queued(&mut self) {
+        while self.running < MAX_RUNNING_BACKFILLS {
+            let Some(session) = self.queue.pop_front() else {
+                return;
+            };
+            let Some(job) = self.jobs.get(&session) else {
+                continue;
+            };
+            let (generation, path) = (job.generation, job.transcript_path.clone());
+            let tx = self.done_tx.clone();
+            let s = session.clone();
+            let spawned = std::thread::Builder::new()
+                .name("glassbox-backfill".into())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(|| read_history(&s, Path::new(&path)))
+                        .unwrap_or_else(|_| {
+                            log::error!("backfill panicked; the chat shows live events only");
+                            None
+                        });
+                    let _ = tx.send(BackfillDone {
+                        session: s,
+                        generation,
+                        result,
+                    });
+                });
+            match spawned {
+                Ok(_) => self.running += 1,
+                Err(e) => {
+                    log::warn!("cannot start a backfill thread: {e}");
+                    // Fails like an unreadable transcript (harmless).
+                    let _ = self.done_tx.send(BackfillDone {
+                        session,
+                        generation,
+                        result: None,
+                    });
+                    self.running += 1;
+                }
+            }
+        }
+    }
+
+    /// Takes a finished backfill: the shard of its chat, the backfill then the live envelopes
+    /// buffered meanwhile that it did not have (see the module docs).
+    pub fn finish_backfill(&mut self, done: BackfillDone) -> Vec<UiMsg> {
+        self.running = self.running.saturating_sub(1);
+        let current = self
+            .jobs
+            .get(&done.session)
+            .is_some_and(|j| j.generation == done.generation);
+        let mut out = Vec::new();
+        if current && let Some(job) = self.jobs.remove(&done.session) {
+            let session = SessionKey::new(done.session.clone());
+            match done.result {
+                Some((bf, mut events, mut n)) => {
+                    if job.overflow > 0 {
+                        log::info!(
+                            "backfill of a chat: {} live events buffered meanwhile were dropped",
+                            job.overflow
+                        );
+                    }
+                    let live = job.buffer.into_iter().map(|(e, _)| e);
+                    let live_at = events.len();
+                    for env in bf.dedupe(live) {
+                        events.extend(normalize_guarded(&mut n, &env));
+                    }
+                    let title = bf.display_title();
+                    if let Some(t) = title.as_deref() {
+                        let mut g = self.gate.lock();
+                        if g.watched_mut().set_info(&done.session, None, None, Some(t)) {
+                            g.mark_watch_dirty();
+                        }
+                    }
+                    self.gate.bump();
+                    out.push(UiMsg::Shard(Box::new(ShardFill {
+                        session,
+                        events,
+                        live_at,
+                        title,
+                        ok: true,
+                        dropped: bf.dropped,
+                    })));
+                }
+                None => out.push(UiMsg::Shard(Box::new(ShardFill {
+                    session,
+                    events: Vec::new(),
+                    live_at: 0,
+                    title: None,
+                    ok: false,
+                    dropped: 0,
+                }))),
+            }
+        }
+        self.run_queued();
+        out
+    }
+}
+
+/// Reads a chat's history: its transcript's newest events, all attributed to `session` (lines
+/// of a resumed chat may name the session they were first written in), normalised by a fresh
+/// normaliser that never reads files (the events are history). `None` when the transcript
+/// cannot be read.
+fn read_history(session: &str, path: &Path) -> Option<(Backfill, Vec<Event>, Normalizer)> {
+    let mut bf = transcript::backfill(path, transcript::DEFAULT_BACKFILL_EVENTS)
+        .map_err(|e| log::info!("no history for a chat: {e}"))
+        .ok()?;
+    let mut n = Normalizer::new();
+    let mut events = Vec::new();
+    for mut env in std::mem::take(&mut bf.envelopes) {
+        if let Some(obj) = env.payload.as_object_mut() {
+            obj.insert("session_id".into(), Value::String(session.to_string()));
+        }
+        events.extend(normalize_guarded(&mut n, &env));
+    }
+    Some((bf, events, n))
 }
 
 #[cfg(test)]
@@ -221,7 +851,8 @@ mod tests {
                         model.push(*e);
                     }
                     UiMsg::Reset => model.clear(),
-                    UiMsg::Focus => {}
+                    UiMsg::Focus | UiMsg::Chat(_) | UiMsg::Shard(_) | UiMsg::Backfilling { .. } => {
+                    }
                 }
             }
         }
@@ -255,7 +886,8 @@ mod tests {
 
     #[test]
     fn threaded_ingest_delivers_focus() {
-        let ingest = Ingest::spawn(Arc::new(AtomicBool::new(false)), Arc::new(|| {}));
+        let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, Default::default()));
+        let ingest = Ingest::spawn(Arc::new(AtomicBool::new(false)), Arc::new(|| {}), gate);
         ingest
             .envelopes
             .send(Envelope::control(&ControlPayload::Focus))
@@ -291,5 +923,521 @@ mod tests {
         assert_eq!(reader(&small.to_string_lossy()).as_deref(), Some("hello"));
         enabled.store(false, Ordering::Relaxed);
         assert_eq!(reader(&small.to_string_lossy()), None);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Chats: the opt-in gate, chat commands, the Watch control and backfills. All data is invented.
+
+    use glassbox_core::event::EventKind;
+    use glassbox_core::watch::WatchList;
+
+    fn gate(mode: ChatsSetting) -> Arc<Gate> {
+        Arc::new(Gate::new(mode, WatchList::default()))
+    }
+
+    fn pipeline(gate: &Arc<Gate>) -> Pipeline {
+        Pipeline::new(Normalizer::new(), Arc::clone(gate))
+    }
+
+    /// A Claude Code hook envelope of `session`, in the folder `/work/<session>`.
+    fn hook(session: &str, event: &str, extra: Value) -> Envelope {
+        let mut payload = json!({
+            "hook_event_name": event,
+            "session_id": session,
+            "cwd": format!("/work/{session}"),
+        });
+        if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        Envelope::new(Source::Hook, payload)
+    }
+
+    fn prompt(session: &str, text: &str) -> Envelope {
+        hook(session, "UserPromptSubmit", json!({ "prompt": text }))
+    }
+
+    fn tool(session: &str, event: &str, id: &str) -> Envelope {
+        hook(
+            session,
+            event,
+            json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": "make"}}),
+        )
+    }
+
+    fn events(out: &[UiMsg]) -> Vec<&Event> {
+        out.iter()
+            .filter_map(|m| match m {
+                UiMsg::Event(e) => Some(&**e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn chat_msgs(out: &[UiMsg]) -> Vec<&ChatMsg> {
+        out.iter()
+            .filter_map(|m| match m {
+                UiMsg::Chat(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn on(session: &str, focus: bool, loading: bool) -> ChatMsg {
+        ChatMsg::On {
+            session: SessionKey::new(session),
+            focus,
+            loading,
+        }
+    }
+
+    fn off(session: &str) -> ChatMsg {
+        ChatMsg::Off {
+            session: SessionKey::new(session),
+        }
+    }
+
+    #[test]
+    fn claude_code_chats_wait_for_glassbox_on() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let rev = g.revision();
+
+        // Not turned on: nothing reaches a model, but the chat is noted as seen.
+        let out = p.handle(&tool("alpha", "PreToolUse", "t1"));
+        assert!(out.is_empty(), "{out:?}");
+        {
+            let st = g.lock();
+            assert!(st.hook_seen(), "the hooks work, even with no chat shown");
+            assert!(!st.watched().contains("alpha"));
+            let seen = st.seen().get("alpha").expect("seen");
+            assert_eq!(seen.cwd.as_deref(), Some("/work/alpha"));
+        }
+        assert!(g.revision() > rev, "the UI hears of a newly seen chat");
+
+        // Everything not from Claude Code hooks is shown as it comes.
+        let mcp = Envelope::new(
+            Source::Mcp,
+            serde_json::to_value(McpToolPayload {
+                tool: "status_note".into(),
+                arguments: json!({"text": "hi"}),
+            })
+            .unwrap(),
+        );
+        assert!(!events(&p.handle(&mcp)).is_empty(), "MCP calls are shown");
+        let demo = Envelope::new(
+            Source::Demo,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "demo-1", "prompt": "Hi"}),
+        );
+        assert!(!events(&p.handle(&demo)).is_empty(), "demos are shown");
+        assert!(g.lock().is_auto("demo-1"));
+        let mut replay = prompt("old-chat", "Hi");
+        replay.payload["glassbox_replay"] = json!(true);
+        assert!(!events(&p.handle(&replay)).is_empty(), "replays are shown");
+        assert!(!g.lock().seen().get("old-chat").is_some());
+
+        // Usage reports of a chat that is seen but not shown are dropped; of others, kept.
+        let usage = |session: &str| Event {
+            seq: 0,
+            ts_ms: 1,
+            origin: glassbox_core::event::Origin::Telemetry,
+            session: SessionKey::new(session),
+            agent: None,
+            kind: EventKind::Status {
+                level: glassbox_core::event::Level::Info,
+                text: "usage".into(),
+            },
+        };
+        let st = g.lock();
+        assert!(!st.shows_event(&usage("alpha")));
+        assert!(st.shows_event(&usage("never-seen")));
+    }
+
+    #[test]
+    fn glassbox_on_and_off_turn_a_chat_on_and_off() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&tool("alpha", "PreToolUse", "t0"));
+
+        let out = p.handle(&prompt("alpha", "/glassbox on"));
+        assert_eq!(chat_msgs(&out), vec![&on("alpha", true, false)]);
+        let evs = events(&out);
+        assert!(
+            matches!(evs[0].kind, EventKind::SessionStart { .. }),
+            "the chat starts here: {evs:?}"
+        );
+        assert!(
+            evs.iter().any(
+                |e| matches!(&e.kind, EventKind::UserPrompt { text } if text == "/glassbox on")
+            )
+        );
+        {
+            let st = g.lock();
+            assert!(st.watched().contains("alpha"));
+            assert!(
+                !st.seen().get("alpha").is_some(),
+                "seen chats are the ones not on"
+            );
+            let e = st.watched().get("alpha").expect("entry");
+            assert_eq!(
+                e.cwd.as_deref(),
+                Some("/work/alpha"),
+                "kept from when it was seen"
+            );
+        }
+        assert!(!events(&p.handle(&tool("alpha", "PreToolUse", "t1"))).is_empty());
+
+        // Other chats stay out.
+        assert!(p.handle(&tool("beta", "PreToolUse", "b1")).is_empty());
+
+        // Off: its own command is not shown, nor anything after it.
+        let out = p.handle(&prompt("alpha", "/glassbox off"));
+        assert_eq!(chat_msgs(&out), vec![&off("alpha")]);
+        assert!(events(&out).is_empty());
+        assert!(p.handle(&tool("alpha", "PostToolUse", "t1")).is_empty());
+        let st = g.lock();
+        assert!(!st.watched().contains("alpha"));
+        assert!(
+            st.seen().get("alpha").is_some(),
+            "it can be turned on from the app again"
+        );
+        drop(st);
+
+        // A command in a subagent's prompt, or a sentence mentioning it, is not a command.
+        let out = p.handle(&prompt("beta", "what does /glassbox on do?"));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn every_chat_mode_shows_all_and_off_hides_for_the_run() {
+        let g = gate(ChatsSetting::Every);
+        let mut p = pipeline(&g);
+        assert!(!events(&p.handle(&tool("alpha", "PreToolUse", "t1"))).is_empty());
+        assert!(
+            g.lock().seen().get("alpha").is_some(),
+            "`glassbox chat on` can still find it"
+        );
+        assert!(
+            !g.lock().watched().contains("alpha"),
+            "shown without being on the list"
+        );
+
+        let out = p.handle(&prompt("alpha", "/glassbox off"));
+        assert_eq!(chat_msgs(&out), vec![&off("alpha")]);
+        assert!(p.handle(&tool("alpha", "PostToolUse", "t1")).is_empty());
+        assert!(g.lock().is_hidden("alpha"));
+
+        let out = p.handle(&prompt("alpha", "/glassbox on"));
+        assert_eq!(chat_msgs(&out), vec![&on("alpha", true, false)]);
+        assert!(!g.lock().is_hidden("alpha"));
+        assert!(!events(&p.handle(&tool("alpha", "PostToolUse", "t1"))).is_empty());
+
+        // A demo turned off is hidden too, and comes back with `/glassbox on`.
+        let demo = |text: &str| {
+            Envelope::new(
+                Source::Demo,
+                json!({"hook_event_name": "UserPromptSubmit", "session_id": "demo-2", "prompt": text}),
+            )
+        };
+        assert!(!events(&p.handle(&demo("Hi"))).is_empty());
+        assert_eq!(
+            chat_msgs(&p.handle(&demo("/glassbox off"))),
+            vec![&off("demo-2")]
+        );
+        assert!(p.handle(&demo("Still there?")).is_empty());
+        assert!(
+            !g.lock().watched().contains("demo-2"),
+            "demos never go on the list"
+        );
+    }
+
+    #[test]
+    fn the_watch_control_turns_the_likely_chat_on_and_off() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let watch = |session: Option<&str>, on: bool| {
+            Envelope::control(&ControlPayload::Watch {
+                session: session.map(str::to_string),
+                on,
+            })
+        };
+        // Nothing seen yet: nothing to turn on.
+        assert!(p.handle(&watch(None, true)).is_empty());
+
+        let mut older = tool("alpha", "PreToolUse", "a1");
+        older.ts_ms = 1_000;
+        let mut newer = tool("beta", "PreToolUse", "b1");
+        newer.ts_ms = 2_000;
+        p.handle(&older);
+        p.handle(&newer);
+        // The newest seen chat.
+        let out = p.handle(&watch(None, true));
+        assert_eq!(chat_msgs(&out), vec![&on("beta", true, false)]);
+        assert!(g.lock().watched().contains("beta"));
+        // By id, without focus for `on`... (focus follows `on`).
+        let out = p.handle(&watch(Some("alpha"), true));
+        assert_eq!(chat_msgs(&out), vec![&on("alpha", true, false)]);
+        // Off without a session: the most recently active chat that is on.
+        let mut later = tool("alpha", "PreToolUse", "a2");
+        later.ts_ms = 3_000;
+        p.handle(&later);
+        let out = p.handle(&watch(None, false));
+        assert_eq!(chat_msgs(&out), vec![&off("alpha")]);
+        assert!(g.lock().watched().contains("beta"));
+
+        // The app's buttons go through commands; they never raise the window.
+        let out = p.command(IngestCmd::Watch {
+            session: "gamma".into(),
+            on: true,
+            focus: false,
+        });
+        assert_eq!(chat_msgs(&out), vec![&on("gamma", false, false)]);
+        let out = p.command(IngestCmd::Watch {
+            session: String::new(),
+            on: true,
+            focus: false,
+        });
+        assert!(out.is_empty(), "no session, nothing to do");
+    }
+
+    /// An invented transcript line.
+    fn line(kind: &str, sec: u32, session: &str, extra: Value) -> String {
+        let mut v = json!({
+            "type": kind,
+            "timestamp": format!("2030-01-02T03:04:{sec:02}.000Z"),
+            "sessionId": session,
+            "cwd": "/work/gizmo",
+            "isSidechain": false,
+            "uuid": format!("u-{kind}-{sec}"),
+        });
+        if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        format!("{v}\n")
+    }
+
+    fn at(sec: u32) -> u64 {
+        glassbox_core::transcript::parse_rfc3339_ms(&format!("2030-01-02T03:04:{sec:02}.000Z"))
+            .expect("time")
+    }
+
+    #[test]
+    fn backfill_comes_first_and_racing_live_events_once() {
+        let session = "chat-gizmo";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("chat-gizmo.jsonl");
+        let mut text = String::new();
+        text += &line(
+            "user",
+            1,
+            session,
+            json!({"message": {"role": "user", "content": "Polish the gizmo"}}),
+        );
+        for (sec, id) in [(2, "toolu_a"), (4, "toolu_b")] {
+            text += &line(
+                "assistant",
+                sec,
+                session,
+                json!({"message": {"id": format!("m-{id}"), "role": "assistant", "model": "claude-test",
+                    "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "make"}}]}}),
+            );
+        }
+        // toolu_a finished; toolu_b still runs when the chat is turned on.
+        text += &line(
+            "user",
+            3,
+            session,
+            json!({"message": {"role": "user", "content": [
+                {"tool_use_id": "toolu_a", "type": "tool_result", "content": "ok", "is_error": false}]}}),
+        );
+        text += &line(
+            "custom-title",
+            5,
+            session,
+            json!({"customTitle": "Gizmo polish"}),
+        );
+        std::fs::write(&path, text).expect("write");
+        let path_s = path.to_string_lossy().into_owned();
+
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let mut cmd = prompt(session, "/glassbox on");
+        cmd.payload["transcript_path"] = json!(path_s);
+        cmd.ts_ms = at(6);
+        let out = p.handle(&cmd);
+        assert_eq!(
+            chat_msgs(&out),
+            vec![&on(session, true, true)],
+            "history is loading"
+        );
+        assert_eq!(p.backfills_pending(), 1);
+
+        // Live events racing the backfill: some it has, some it cannot have yet.
+        let live = [
+            (tool(session, "PreToolUse", "toolu_b"), 4), // backfilled
+            (tool(session, "PostToolUse", "toolu_a"), 3), // backfilled
+            (tool(session, "PostToolUse", "toolu_b"), 7), // new: the running call ends
+            (tool(session, "PreToolUse", "toolu_c"), 8), // new
+        ];
+        for (mut env, sec) in live {
+            env.ts_ms = at(sec);
+            let out = p.handle(&env);
+            assert!(
+                !events(&out).is_empty(),
+                "live events still reach the global model"
+            );
+        }
+
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backfill finishes");
+        let out = p.finish_backfill(done);
+        assert_eq!(p.backfills_pending(), 0);
+        let fill = match out.as_slice() {
+            [UiMsg::Shard(f)] => f,
+            other => panic!("one shard fill, got {other:?}"),
+        };
+        assert!(fill.ok);
+        assert_eq!(fill.session, SessionKey::new(session));
+        assert_eq!(fill.title.as_deref(), Some("Gizmo polish"));
+        assert_eq!(
+            g.lock()
+                .watched()
+                .get(session)
+                .and_then(|e| e.title.clone())
+                .as_deref(),
+            Some("Gizmo polish"),
+            "the title is kept with the chat"
+        );
+        assert!(fill.events.iter().all(|e| e.session.as_str() == session));
+
+        // Backfill first, then the new live events, each call once.
+        let starts: Vec<&str> = fill
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ToolStart { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["toolu_a", "toolu_b", "toolu_c"]);
+        let ends: Vec<&str> = fill
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ToolEnd { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, ["toolu_a", "toolu_b"]);
+        let pos = |want: &str| {
+            fill.events
+                .iter()
+                .position(|e| matches!(&e.kind, EventKind::ToolStart { id, .. } if id == want))
+                .expect("start")
+        };
+        assert!(pos("toolu_b") < pos("toolu_c"));
+        assert!(
+            matches!(fill.events[0].kind, EventKind::SessionStart { .. }),
+            "{:?}",
+            fill.events[0]
+        );
+
+        // A shard built from the fill knows the whole chat.
+        let mut m = crate::chats::new_shard_model();
+        for e in fill.events.clone() {
+            m.push(e);
+        }
+        assert_eq!(m.tool_calls().len(), 3);
+    }
+
+    #[test]
+    fn chats_not_shown_cost_the_ui_no_wakes() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&prompt("alpha", "Fix the login page"));
+        p.handle(&prompt("beta", "Write the release notes"));
+        let rev = g.revision();
+        // Both work at once: their order among the seen chats flips on every event, which is
+        // no news to the UI.
+        for i in 0..20 {
+            let id = format!("t{i}");
+            for s in ["alpha", "beta"] {
+                p.handle(&tool(s, "PreToolUse", &id));
+                p.handle(&tool(s, "PostToolUse", &id));
+            }
+        }
+        assert_eq!(g.revision(), rev, "activity alone never wakes the UI");
+        assert_eq!(
+            g.lock().seen().latest().map(|c| c.session.as_str()),
+            Some("beta"),
+            "the order still follows activity"
+        );
+        // A new prompt is news (the empty state lists it).
+        p.handle(&prompt("alpha", "Now the signup page"));
+        assert!(g.revision() > rev);
+    }
+
+    #[test]
+    fn a_backfill_the_ui_asks_for_says_when_it_buffers() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let ask = || IngestCmd::Backfill {
+            session: "w".into(),
+            transcript_path: "/no/such/dir/w.jsonl".into(),
+        };
+        let out = p.command(ask());
+        assert_eq!(
+            out,
+            vec![UiMsg::Backfilling {
+                session: SessionKey::new("w"),
+                fresh: true
+            }]
+        );
+        // Asked again while it runs: its fill has every live event since it started.
+        let out = p.command(ask());
+        assert_eq!(
+            out,
+            vec![UiMsg::Backfilling {
+                session: SessionKey::new("w"),
+                fresh: false
+            }]
+        );
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("done");
+        let out = p.finish_backfill(done);
+        assert!(matches!(out.as_slice(), [UiMsg::Shard(f)] if !f.ok && f.live_at == 0));
+    }
+
+    #[test]
+    fn a_missing_transcript_is_harmless() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let mut cmd = prompt("lost", "/glassbox on");
+        cmd.payload["transcript_path"] = json!("/no/such/dir/lost.jsonl");
+        let out = p.handle(&cmd);
+        assert_eq!(chat_msgs(&out), vec![&on("lost", true, true)]);
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("done");
+        let out = p.finish_backfill(done);
+        assert!(matches!(out.as_slice(), [UiMsg::Shard(f)] if !f.ok && f.events.is_empty()));
+        // Live events flow as before.
+        assert!(!events(&p.handle(&tool("lost", "PreToolUse", "t1"))).is_empty());
+
+        // A backfill the chat was turned off during is dropped.
+        let mut cmd = prompt("brief", "/glassbox on");
+        cmd.payload["transcript_path"] = json!("/no/such/dir/brief.jsonl");
+        p.handle(&cmd);
+        p.handle(&prompt("brief", "/glassbox off"));
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("done");
+        assert!(p.finish_backfill(done).is_empty());
     }
 }

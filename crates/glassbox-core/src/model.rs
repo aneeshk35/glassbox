@@ -29,6 +29,7 @@
 //! ```
 //!
 //! Additional public items: [`Model::take_open_request`], [`Model::capacity`],
+//! [`Model::with_limits`], [`Model::byte_limits`],
 //! [`Model::replay_advance`], [`Model::retained_bytes`], [`Model::run_state`],
 //! [`Model::global_run_state`], [`Model::turns`], [`Model::current_turn`], [`Model::plan`],
 //! [`Model::usage_series`], [`Model::usage_between`], [`file_key`], [`MAX_SESSIONS`],
@@ -568,6 +569,10 @@ struct FileUndo {
 #[derive(Clone)]
 pub struct Model {
     capacity: usize,
+    /// Most approximate bytes the event log keeps (see [`Model::with_limits`]).
+    max_event_bytes: usize,
+    /// Most bytes of file contents kept (see [`Model::with_limits`]).
+    max_file_bytes: usize,
     events: VecDeque<Event>,
     /// Approximate bytes held by `events` (see [`event_weight`]).
     retained_bytes: usize,
@@ -655,8 +660,18 @@ struct Change {
 impl Model {
     /// Creates an empty model retaining at most `capacity` events (at least 1).
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, MAX_RETAINED_EVENT_BYTES, MAX_RETAINED_FILE_BYTES)
+    }
+
+    /// Like [`Model::new`], but the event log keeps at most `max_event_bytes` (approximate) and
+    /// file contents at most `max_file_bytes`, each no more than the defaults
+    /// ([`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`]). A smaller model, such as one
+    /// chat's share of the app, keeps its memory down. Replays and `clear()` keep the limits.
+    pub fn with_limits(capacity: usize, max_event_bytes: usize, max_file_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_event_bytes: max_event_bytes.clamp(1, MAX_RETAINED_EVENT_BYTES),
+            max_file_bytes: max_file_bytes.clamp(1, MAX_RETAINED_FILE_BYTES),
             events: VecDeque::new(),
             retained_bytes: 0,
             next_seq: 1,
@@ -689,6 +704,11 @@ impl Model {
         self.capacity
     }
 
+    /// The byte limits: (event log, file contents); see [`Model::with_limits`].
+    pub fn byte_limits(&self) -> (usize, usize) {
+        (self.max_event_bytes, self.max_file_bytes)
+    }
+
     /// Stores the event (evicting the oldest beyond capacity), updates derived state, returns the
     /// assigned sequence number.
     pub fn push(&mut self, mut ev: Event) -> u64 {
@@ -708,7 +728,7 @@ impl Model {
         self.retained_bytes = self.retained_bytes.saturating_add(event_weight(&ev));
         self.events.push_back(ev);
         while self.events.len() > 1
-            && (self.events.len() > self.capacity || self.retained_bytes > MAX_RETAINED_EVENT_BYTES)
+            && (self.events.len() > self.capacity || self.retained_bytes > self.max_event_bytes)
         {
             if let Some(old) = self.events.pop_front() {
                 self.retained_bytes = self.retained_bytes.saturating_sub(event_weight(&old));
@@ -716,7 +736,8 @@ impl Model {
         }
     }
 
-    /// Approximate bytes held by the event log (bounded by [`MAX_RETAINED_EVENT_BYTES`]).
+    /// Approximate bytes held by the event log (bounded by [`MAX_RETAINED_EVENT_BYTES`], or the
+    /// model's own limit).
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
@@ -982,10 +1003,24 @@ impl Model {
         filter: Option<&SessionKey>,
         now_ms: u64,
     ) -> (RunStateView, usize) {
+        self.run_state_among(&|k| filter.is_none_or(|f| f == k), now_ms)
+            .unwrap_or_else(|| {
+                let key = filter.cloned().unwrap_or_else(|| SessionKey::new(""));
+                (self.run_state(&key, now_ms), 0)
+            })
+    }
+
+    /// Like [`Model::global_run_state`], among the sessions `keep` accepts (say, the chats an app
+    /// shows); `None` when none of them counts.
+    pub fn run_state_among(
+        &self,
+        keep: &dyn Fn(&SessionKey) -> bool,
+        now_ms: u64,
+    ) -> Option<(RunStateView, usize)> {
         let mut best: Option<((u8, u64), RunStateView)> = None;
         let mut urgent = 0usize;
         for s in self.sessions.values() {
-            if filter.is_some_and(|f| *f != s.key) {
+            if !keep(&s.key) {
                 continue;
             }
             let v = self.view_of(s, now_ms);
@@ -1003,16 +1038,7 @@ impl Model {
                 best = Some((rank, v));
             }
         }
-        match best {
-            Some((_, v)) => (v, urgent),
-            None => (
-                self.run_state(
-                    &filter.cloned().unwrap_or_else(|| SessionKey::new("")),
-                    now_ms,
-                ),
-                0,
-            ),
-        }
+        best.map(|(_, v)| (v, urgent))
     }
 
     fn view_of(&self, s: &Session, now_ms: u64) -> RunStateView {
@@ -1110,7 +1136,7 @@ impl Model {
 
     /// Rebuilds derived state from retained events with `seq <= seq`.
     pub fn replay_until(&self, seq: u64) -> Model {
-        let mut m = Model::new(self.capacity);
+        let mut m = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         m.replay = Some(ReplayState {
             source: self.log_id,
             pending_diffs: HashMap::new(),
@@ -1187,10 +1213,17 @@ impl Model {
         }
     }
 
+    /// Makes the sequence numbers given from now on follow `seq`: a model that takes the place of
+    /// another (a chat's history read again) keeps them increasing for the views that drew the
+    /// old one.
+    pub fn continue_after(&mut self, seq: u64) {
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
+    }
+
     /// Drops all events and derived state. Sequence numbers keep increasing.
     pub fn clear(&mut self) {
         let next_seq = self.next_seq;
-        *self = Model::new(self.capacity);
+        *self = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         self.next_seq = next_seq;
     }
 
@@ -2569,7 +2602,7 @@ impl Model {
     /// [`MAX_RETAINED_FILE_BYTES`].
     fn evict_files(&mut self, keep: &str) {
         let mut bytes = self.file_bytes();
-        while self.files.len() > MAX_FILES || bytes > MAX_RETAINED_FILE_BYTES {
+        while self.files.len() > MAX_FILES || bytes > self.max_file_bytes {
             let victim = self
                 .files
                 .iter()
@@ -3954,6 +3987,69 @@ mod tests {
         assert_eq!(recount, m.retained_bytes());
         m.clear();
         assert_eq!(m.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn smaller_limits_bound_a_model_and_its_replays() {
+        const MIB: usize = 1024 * 1024;
+        let mut m = Model::with_limits(2_000, 16 * MIB, 8 * MIB);
+        assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
+        let chunk = "y".repeat(MIB);
+        for k in 0..64 {
+            m.push(ev(k, "s", write(&format!("g{k}.txt"), &chunk)));
+            assert!(m.retained_bytes() <= 16 * MIB);
+            let file_bytes: usize = m.files().values().map(|f| f.content.len()).sum();
+            assert!(file_bytes <= 8 * MIB + 1, "{file_bytes}");
+        }
+        assert!(m.files().contains_key("g63.txt"));
+        // Replays and a clear keep the limits; limits above the defaults are cut to them.
+        assert_eq!(m.replay_until(m.last_seq()).byte_limits(), m.byte_limits());
+        m.clear();
+        assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
+        let big = Model::with_limits(10, usize::MAX, 0);
+        assert_eq!(big.byte_limits(), (MAX_RETAINED_EVENT_BYTES, 1));
+    }
+
+    #[test]
+    fn run_state_among_some_sessions_and_continued_numbers() {
+        let mut m = Model::default();
+        m.push(ev(1_000, "a", tool_start("t1")));
+        m.push(ev(
+            2_000,
+            "b",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash?".into(),
+            },
+        ));
+        let now = 3_000;
+        // Every session: the one waiting on the user wins.
+        let (all, urgent) = m.global_run_state(None, now);
+        assert_eq!(
+            (all.session.as_str(), all.kind, urgent),
+            ("b", RunKind::NeedsYou, 1)
+        );
+        // Without "b", "a" works and nothing is urgent.
+        let (v, urgent) = m
+            .run_state_among(&|k| k.as_str() != "b", now)
+            .expect("a counts");
+        assert_eq!(
+            (v.session.as_str(), v.kind, urgent),
+            ("a", RunKind::Working, 0)
+        );
+        assert!(m.run_state_among(&|_| false, now).is_none());
+        // A model taking another's place numbers its events after the other's.
+        let mut fresh = Model::default();
+        fresh.continue_after(m.last_seq());
+        assert_eq!(
+            fresh.push(ev(4_000, "a", tool_end("t1", true))),
+            m.last_seq() + 1
+        );
+        fresh.continue_after(1);
+        assert_eq!(
+            fresh.push(ev(5_000, "a", tool_start("t2"))),
+            m.last_seq() + 2
+        );
     }
 
     #[test]

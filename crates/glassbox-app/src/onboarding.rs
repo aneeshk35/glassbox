@@ -67,6 +67,24 @@ pub enum HookCheck {
     Unknown,
 }
 
+/// Whether the `glassbox` skill (the `/glassbox` command) is installed for Claude Code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillCheck {
+    /// GlassBox's skill file is there.
+    Installed,
+    /// A `glassbox` skill that is not GlassBox's is in the way.
+    Foreign,
+    /// No skill file.
+    Missing,
+    /// Claude Code's folder is unknown, or the file cannot be read.
+    Unknown,
+}
+
+/// The text that marks a skill file as GlassBox's (`glassbox_cli::skill::SKILL_MARKER`).
+pub const SKILL_MARKER: &str = "Managed by GlassBox";
+/// Largest skill file read.
+const MAX_SKILL_BYTES: u64 = 64 * 1024;
+
 /// What GlassBox's hook commands contain (`glassbox install` points them at `glassbox-hook`).
 const HOOK_MARKER: &str = "glassbox-hook";
 /// Largest Claude Code settings file the hooks check reads (it rereads on every focus).
@@ -115,9 +133,13 @@ const COPY_SIDE: f32 = 22.0;
 /// How long a row's check takes to stroke in.
 const TICK: Duration = Duration::from_millis(220);
 
+/// Rows of the checklist.
+const ROWS: usize = 5;
+
 /// The checklist, in order.
 const LISTENING: &str = "GlassBox is listening";
 const HOOKS: &str = "Claude Code hooks installed";
+const SKILL: &str = "/glassbox command installed";
 const MCP: &str = "GlassBox MCP server (optional, for 3D scenes)";
 const USAGE: &str = "Token and cost tracking (optional)";
 
@@ -167,6 +189,32 @@ fn hooks_in_file(path: Option<&Path>) -> HookCheck {
         .map_or(HookCheck::Unknown, |text| hooks_in_settings(&text))
 }
 
+/// Looks at the skill file at `path` (read-only), the way `glassbox doctor` does.
+fn skill_in_file(path: Option<&Path>) -> SkillCheck {
+    let Some(path) = path else {
+        return SkillCheck::Unknown;
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SkillCheck::Missing,
+        Err(_) => SkillCheck::Unknown,
+        Ok(_) => match crate::ingest::read_text_file_limited(path, MAX_SKILL_BYTES) {
+            Some(text) if text.contains(SKILL_MARKER) => SkillCheck::Installed,
+            Some(_) => SkillCheck::Foreign,
+            None => SkillCheck::Unknown,
+        },
+    }
+}
+
+/// The skill file the check reads (the path `glassbox install` writes). Tests never read the
+/// user's real configuration.
+fn skill_file() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        None
+    } else {
+        glassbox_core::paths::claude_code_skill_file()
+    }
+}
+
 /// The settings file the hooks check reads. Tests never read the user's real configuration.
 fn claude_settings_file() -> Option<std::path::PathBuf> {
     if cfg!(test) {
@@ -180,6 +228,8 @@ fn claude_settings_file() -> Option<std::path::PathBuf> {
 struct HookProbe {
     /// The latest answer (`None` until the first read finishes).
     result: Option<HookCheck>,
+    /// The skill's, read along with it.
+    skill: Option<SkillCheck>,
     /// A read is under way (at most one at a time).
     running: bool,
 }
@@ -187,6 +237,7 @@ struct HookProbe {
 /// The hooks check, shared by every frame (and every window) of the process.
 static HOOK_PROBE: Mutex<HookProbe> = Mutex::new(HookProbe {
     result: None,
+    skill: None,
     running: false,
 });
 
@@ -196,10 +247,43 @@ fn probe() -> MutexGuard<'static, HookProbe> {
 }
 
 /// Stores a read's answer and lets the next read start.
-fn finish_check(found: HookCheck) {
+fn finish_check((found, skill): (HookCheck, SkillCheck)) {
     let mut p = probe();
     p.result = Some(found);
+    p.skill = Some(skill);
     p.running = false;
+}
+
+/// Reads the hooks and skill checks (from the files; read-only).
+fn read_setup() -> (HookCheck, SkillCheck) {
+    (
+        hooks_in_file(claude_settings_file().as_deref()),
+        skill_in_file(skill_file().as_deref()),
+    )
+}
+
+/// The skill check's latest answer (`None` until the first read finishes).
+fn skill_check() -> Option<SkillCheck> {
+    probe().skill
+}
+
+/// Whether the `/glassbox` command is installed, for views other than the checklist (the empty
+/// state of the chats): starts the first read when there is none yet, and reads again when the
+/// window comes back into focus (say from the terminal that ran `glassbox install`). `None`
+/// until an answer arrives (it wakes the UI by itself).
+pub fn skill_status(ctx: &egui::Context) -> Option<SkillCheck> {
+    let id = egui::Id::unique("glassbox_skill_status_focus");
+    let focused = ctx.input(|i| i.focused);
+    let was = ctx.data_mut(|d| {
+        let was = d.get_temp::<bool>(id);
+        d.insert_temp(id, focused);
+        was
+    });
+    if was == Some(false) && focused {
+        recheck_hooks(ctx, Duration::ZERO);
+    }
+    hook_check(ctx);
+    skill_check()
 }
 
 /// Reads the settings again on a background thread after `delay`, then wakes the UI once.
@@ -208,7 +292,7 @@ fn finish_check(found: HookCheck) {
 fn recheck_hooks(ctx: &egui::Context, delay: Duration) {
     if cfg!(test) {
         // Never marked running, so parallel tests never see a read under way.
-        finish_check(hooks_in_file(claude_settings_file().as_deref()));
+        finish_check(read_setup());
         return;
     }
     {
@@ -223,13 +307,13 @@ fn recheck_hooks(ctx: &egui::Context, delay: Duration) {
         .name("glassbox-hooks-check".into())
         .spawn(move || {
             std::thread::sleep(delay);
-            finish_check(hooks_in_file(claude_settings_file().as_deref()));
+            finish_check(read_setup());
             // One frame to show the answer (not an animation).
             ctx.request_repaint();
         });
     if let Err(e) = spawned {
         log::warn!("could not start the hooks check: {e}");
-        finish_check(HookCheck::Unknown);
+        finish_check((HookCheck::Unknown, SkillCheck::Unknown));
     }
 }
 
@@ -301,9 +385,9 @@ fn ago(d: Duration) -> String {
 /// first event arrived.
 fn checklist(
     inputs: &OnboardingInputs,
-    hooks: Option<HookCheck>,
+    (hooks, skill): (Option<HookCheck>, Option<SkillCheck>),
     first_event_ago: Option<Duration>,
-) -> [Item; 4] {
+) -> [Item; ROWS] {
     let listening = if inputs.ipc_ok {
         Item {
             label: LISTENING,
@@ -373,6 +457,45 @@ fn checklist(
         brief,
         fix,
     };
+    let (status, caption, brief, fix) = match skill {
+        Some(SkillCheck::Installed) => (
+            Status::Done,
+            "Type /glassbox on in a chat to watch it".to_owned(),
+            "installed",
+            Fix::None,
+        ),
+        Some(SkillCheck::Foreign) => (
+            Status::Pending,
+            "Another skill named glassbox is in the way".to_owned(),
+            "in the way",
+            Fix::None,
+        ),
+        Some(SkillCheck::Missing | SkillCheck::Unknown) => (
+            Status::Pending,
+            "Not found \u{b7} glassbox\u{a0}install adds it".to_owned(),
+            "not found",
+            // One copy button for the command: the hooks row's, when it has one.
+            if hooks.fix == Fix::CopyInstall {
+                Fix::None
+            } else {
+                Fix::CopyInstall
+            },
+        ),
+        None => (
+            Status::Pending,
+            "Checking\u{2026}".to_owned(),
+            "checking\u{2026}",
+            Fix::None,
+        ),
+    };
+    let command = Item {
+        label: SKILL,
+        short: "/glassbox",
+        status,
+        caption,
+        brief,
+        fix,
+    };
     let mcp = Item {
         label: MCP,
         short: "MCP (optional)",
@@ -421,7 +544,7 @@ fn checklist(
             fix: Fix::SetUpUsage,
         }
     };
-    [listening, hooks, mcp, usage]
+    [listening, hooks, command, mcp, usage]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -431,9 +554,9 @@ fn checklist(
 #[derive(Clone, Debug, Default)]
 struct Memory {
     /// Row statuses as last drawn (`None` before the first frame).
-    last: Option<[Status; 4]>,
+    last: Option<[Status; ROWS]>,
     /// When each row's check started stroking in (`None`: not stroking).
-    ticked_at: [Option<Instant>; 4],
+    ticked_at: [Option<Instant>; ROWS],
     /// When the card started fading out.
     fade_at: Option<Instant>,
     /// The pass the card was last drawn in.
@@ -454,9 +577,14 @@ impl Memory {
     /// Notes this frame's row statuses: a row that turned [`Status::Done`] since the last frame
     /// strokes its check in over [`TICK`] (instantly with Reduce Motion). Returns each row's
     /// check progress (0..=1) and whether a stroke is still running (wants frames).
-    fn tick(&mut self, statuses: [Status; 4], now: Instant, reduce: bool) -> ([f32; 4], bool) {
+    fn tick(
+        &mut self,
+        statuses: [Status; ROWS],
+        now: Instant,
+        reduce: bool,
+    ) -> ([f32; ROWS], bool) {
         let prev = self.last.replace(statuses);
-        let mut progress = [0.0; 4];
+        let mut progress = [0.0; ROWS];
         let mut moving = false;
         for (i, status) in statuses.iter().enumerate() {
             if *status != Status::Done {
@@ -571,7 +699,7 @@ pub fn run(
         mem.first_event_at = None;
     }
     let first_event_ago = mem.first_event_at.map(|t| now.saturating_duration_since(t));
-    let items = checklist(inputs, hooks, first_event_ago);
+    let items = checklist(inputs, (hooks, skill_check()), first_event_ago);
     let (progress, moving) = mem.tick(items.clone().map(|i| i.status), now, fx.reduce_motion);
     if moving {
         fx.clock.want_in(Duration::ZERO, Class::Arrival);
@@ -731,7 +859,7 @@ fn row_colors(status: Status) -> (Color32, Color32) {
 
 /// The only-text fallback: one short line per row ("glyph Hooks · status") that fits, as a
 /// block centred in `rect`. A row whose fix is the install command names it instead.
-fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) {
+fn text_only(cx: &mut Cx, rect: Rect, items: &[Item; ROWS], progress: &[f32; ROWS]) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let fit = ((rect.height() / TEXT_ROW_H).floor() as usize).min(items.len());
     let text_w = (rect.width() - 16.0 - 16.0).max(1.0);
@@ -931,7 +1059,7 @@ impl Plan {
         painter: &Painter,
         level: Level,
         rect: Rect,
-        items: &[Item; 4],
+        items: &[Item; ROWS],
         buttons: &Buttons,
     ) -> Plan {
         let wide = level == Level::Wide;
@@ -992,7 +1120,7 @@ impl Plan {
 
 /// Paints the card centred in `rect` over skeleton panels; false (painting nothing) when even
 /// its barest form does not fit.
-fn card(cx: &mut Cx, rect: Rect, items: &[Item; 4], progress: &[f32; 4]) -> bool {
+fn card(cx: &mut Cx, rect: Rect, items: &[Item; ROWS], progress: &[f32; ROWS]) -> bool {
     let painter = cx.painter.clone();
     let buttons = Buttons::new(&painter, cx.mem.demo_copied);
     let levels: &[Level] = if rect.width() >= WIDE_MIN_W {
@@ -1086,9 +1214,9 @@ fn checklist_block(
     cx: &mut Cx,
     at: Pos2,
     width: f32,
-    items: &[Item; 4],
+    items: &[Item; ROWS],
     rows: Vec<RowLayout>,
-    progress: &[f32; 4],
+    progress: &[f32; ROWS],
 ) {
     let painter = cx.painter.clone();
     let list_h = rows.iter().map(|r| r.h).sum::<f32>();
@@ -1435,15 +1563,39 @@ mod tests {
     }
 
     #[test]
-    fn checklist_follows_the_inputs() {
-        let statuses = |items: &[Item; 4]| items.clone().map(|i| i.status);
-        let fixes = |items: &[Item; 4]| items.clone().map(|i| i.fix);
+    fn skill_check_reads_the_file_like_doctor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("skills").join("glassbox").join("SKILL.md");
+        assert_eq!(skill_in_file(None), SkillCheck::Unknown);
+        assert_eq!(skill_in_file(Some(&path)), SkillCheck::Missing);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, glassbox_cli::skill::skill_text()).expect("write");
+        assert_eq!(skill_in_file(Some(&path)), SkillCheck::Installed);
+        std::fs::write(&path, "---\nname: glassbox\n---\nmine\n").expect("write");
+        assert_eq!(skill_in_file(Some(&path)), SkillCheck::Foreign);
+        // The marker is the CLI's.
+        assert_eq!(SKILL_MARKER, glassbox_cli::skill::SKILL_MARKER);
+        // A folder where the file should be is not a skill.
+        std::fs::remove_file(&path).expect("rm");
+        std::fs::create_dir(&path).expect("mkdir");
+        assert_eq!(skill_in_file(Some(&path)), SkillCheck::Unknown);
+    }
 
-        let first_run = checklist(&inputs(), Some(HookCheck::NotFound), None);
+    #[test]
+    fn checklist_follows_the_inputs() {
+        let statuses = |items: &[Item; ROWS]| items.clone().map(|i| i.status);
+        let fixes = |items: &[Item; ROWS]| items.clone().map(|i| i.fix);
+
+        let first_run = checklist(
+            &inputs(),
+            (Some(HookCheck::NotFound), Some(SkillCheck::Missing)),
+            None,
+        );
         assert_eq!(
             statuses(&first_run),
             [
                 Status::Done,
+                Status::Pending,
                 Status::Pending,
                 Status::Pending,
                 Status::Pending
@@ -1451,19 +1603,33 @@ mod tests {
         );
         assert_eq!(
             fixes(&first_run),
-            [Fix::None, Fix::CopyInstall, Fix::None, Fix::SetUpUsage]
+            [
+                Fix::None,
+                Fix::CopyInstall,
+                Fix::None,
+                Fix::None,
+                Fix::SetUpUsage
+            ]
         );
         assert_eq!(first_run[0].label, LISTENING);
+        assert_eq!(first_run[2].label, SKILL);
         assert_eq!(
             first_run.clone().map(|i| i.short),
-            ["Listening", "Hooks", "MCP (optional)", "Usage (optional)"]
+            [
+                "Listening",
+                "Hooks",
+                "/glassbox",
+                "MCP (optional)",
+                "Usage (optional)"
+            ]
         );
+        assert!(first_run[2].caption.contains("glassbox\u{a0}install"));
 
         let broken = OnboardingInputs {
             ipc_ok: false,
             ..inputs()
         };
-        let items = checklist(&broken, None, None);
+        let items = checklist(&broken, (None, None), None);
         assert_eq!(items[0].status, Status::Failed);
         assert_eq!(items[0].fix, Fix::OpenDiagnostics);
         assert_eq!(items[0].caption, "Could not open the event pipe");
@@ -1473,15 +1639,23 @@ mod tests {
             ipc_error: Some("pipe \\\\.\\pipe\\glassbox\n  is in use".to_owned()),
             ..broken
         };
-        let items = checklist(&bind_error, None, None);
+        let items = checklist(&bind_error, (None, None), None);
         assert_eq!(
             items[0].caption, "pipe \\\\.\\pipe\\glassbox is in use",
             "the bind error, on one line"
         );
 
-        let installed = checklist(&inputs(), Some(HookCheck::Installed), None);
+        let installed = checklist(
+            &inputs(),
+            (Some(HookCheck::Installed), Some(SkillCheck::Installed)),
+            None,
+        );
         assert_eq!(installed[1].status, Status::Done);
-        let unknown = checklist(&inputs(), Some(HookCheck::Unknown), None);
+        assert_eq!(installed[2].status, Status::Done);
+        let foreign = checklist(&inputs(), (None, Some(SkillCheck::Foreign)), None);
+        assert_eq!(foreign[2].status, Status::Pending);
+        assert_eq!(foreign[2].brief, "in the way");
+        let unknown = checklist(&inputs(), (Some(HookCheck::Unknown), None), None);
         assert_eq!(unknown[1].fix, Fix::CopyInstall);
 
         let connected = OnboardingInputs {
@@ -1492,21 +1666,21 @@ mod tests {
         };
         let items = checklist(
             &connected,
-            Some(HookCheck::NotFound),
+            (Some(HookCheck::NotFound), Some(SkillCheck::Installed)),
             Some(Duration::from_millis(2400)),
         );
-        assert_eq!(statuses(&items), [Status::Done; 4]);
+        assert_eq!(statuses(&items), [Status::Done; ROWS]);
         assert_eq!(items[1].caption, "Connected \u{b7} first event 2s ago");
-        assert_eq!(fixes(&items), [Fix::None; 4]);
+        assert_eq!(fixes(&items), [Fix::None; ROWS]);
 
         let receiver = OnboardingInputs {
             otel_enabled: true,
             ..inputs()
         };
-        let items = checklist(&receiver, None, None);
-        assert!(items[3].caption.starts_with("Receiver on"));
-        assert_eq!(items[3].brief, "receiver on");
-        assert_eq!(items[3].fix, Fix::SetUpUsage);
+        let items = checklist(&receiver, (None, None), None);
+        assert!(items[4].caption.starts_with("Receiver on"));
+        assert_eq!(items[4].brief, "receiver on");
+        assert_eq!(items[4].fix, Fix::SetUpUsage);
 
         assert_eq!(ago(Duration::from_millis(300)), "just now");
         assert_eq!(ago(Duration::from_secs(150)), "2m ago");
@@ -1518,6 +1692,7 @@ mod tests {
         let mut mem = Memory::default();
         let s = [
             Status::Done,
+            Status::Pending,
             Status::Pending,
             Status::Pending,
             Status::Pending,
@@ -1534,7 +1709,13 @@ mod tests {
 
         // A row that ticks strokes its check in, then settles.
         let t0 = now + Duration::from_secs(6);
-        let ticked = [Status::Done, Status::Done, Status::Pending, Status::Pending];
+        let ticked = [
+            Status::Done,
+            Status::Done,
+            Status::Pending,
+            Status::Pending,
+            Status::Pending,
+        ];
         let (p, moving) = mem.tick(ticked, t0, false);
         assert!(moving && p[1] < 0.01);
         let (p, moving) = mem.tick(ticked, t0 + TICK / 2, false);

@@ -68,10 +68,25 @@ impl Tabs {
     }
 
     /// Records the current signatures. Call once per frame before choosing tabs.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "tests; views observe with the scene")
+    )]
     pub fn observe(&mut self, model: &Model, now_ms: u64) {
+        self.observe_with_scene(model, None, now_ms);
+    }
+
+    /// [`Tabs::observe`], with the scene's signature taken from `scene` when given (the scene is
+    /// global: a view of one chat still shows every chat's scene).
+    pub fn observe_with_scene(&mut self, model: &Model, scene: Option<&Model>, now_ms: u64) {
         self.now_ms = now_ms;
         for id in PanelId::ALL {
-            let s = signature(model, id);
+            let from = if id == PanelId::Viewport {
+                scene.unwrap_or(model)
+            } else {
+                model
+            };
+            let s = signature(from, id);
             match self.sig.get_mut(&id) {
                 Some((old, at)) if *old != s => {
                     *old = s;

@@ -1,0 +1,1932 @@
+//! Which chats the app shows, and a model per chat.
+//!
+//! # The gate (ingest thread)
+//!
+//! [`Gate`] is shared by the ingest thread and the UI thread. The ingest thread consults it for
+//! every envelope, before normalising (see [`crate::ingest::Pipeline`]):
+//!
+//! * A live Claude Code hook session needs opting in (`/glassbox on`, `glassbox chat on`, or the
+//!   "Show" buttons of the app) under the default [`ChatsSetting::TurnedOn`]. Its events are not
+//!   normalised and never reach a model until then; the gate only notes the chat in
+//!   [`SeenChats`] (at most [`watch::MAX_SEEN`], the latest prompt cut to 120 characters).
+//! * Every other source is shown without it: GlassBox's MCP tools, the proxy, OpenTelemetry,
+//!   `glassbox demo` and `glassbox replay` ([`watch::needs_opt_in`]).
+//! * Under [`ChatsSetting::Every`] every Claude Code chat is shown. Chats not on the watch list
+//!   are still noted in [`SeenChats`] there, so `glassbox chat on` (without `--session`) finds
+//!   the chat the user is in.
+//! * `/glassbox off` (or `glassbox chat off`) takes a chat off the watch list. A chat that is
+//!   shown without the list (demo, replay, MCP, or any Claude Code chat under
+//!   [`ChatsSetting::Every`]) is hidden instead, for the rest of the run (at most
+//!   [`MAX_HIDDEN`]), until it says `/glassbox on` again.
+//!
+//! The [`WatchList`] lives in the gate too: the ingest thread turns chats on and off and notes
+//! their activity, the UI thread saves it ([`Chats::persist`]: debounced, atomic, at most
+//! [`watch::MAX_WATCHED`] entries) and loads it at start.
+//!
+//! # A model per chat (UI thread)
+//!
+//! [`Chats`] keeps a [`Model`] shard per chat, fed by the same pump as the app's global model:
+//! each event goes to the global model (every chat shown this run; the 3D scene and an "every
+//! chat" view draw it) and to its chat's shard, so the panels of a view are exact per chat. The
+//! window title, the taskbar icon and the attention ladder read the global model's sessions that
+//! are still listed ([`Chats::shown_keys`]): a chat turned off keeps its events there until a
+//! clear, but no longer shows in them nor alerts. A shard keeps at most [`SHARD_CAPACITY`]
+//! events, [`SHARD_EVENT_BYTES`] of event log and [`SHARD_FILE_BYTES`] of file contents; at most
+//! [`MAX_LIVE_SHARDS`] are live at once, holding at most [`SHARDS_EVENT_BUDGET`] of event log
+//! together. A chat beyond that keeps its place in [`Chats::list`] (and the global model keeps
+//! its events); its shard is rebuilt when it is shown ([`Chats::ensure_shard`]): at once from
+//! the global model's events of that chat, then from its transcript by a backfill on a
+//! background thread when it has one. Live events that reach the shard before that backfill
+//! starts buffering them are kept and merged in ([`Chats::backfilling`]).
+//!
+//! When a chat is turned on, its history so far is backfilled from its transcript (see
+//! [`glassbox_core::transcript::backfill`]); the ingest thread buffers the chat's live events
+//! meanwhile and the shard is replaced by the backfill followed by the live events it did not
+//! already have ([`crate::ingest::ShardFill`]). Backfilled history goes to the shard only, not
+//! to the global model. A clear cuts the histories of the chats shown: no later backfill brings
+//! back what they did before it, until the clear is undone ([`Chats::clear_history`]).
+//!
+//! The HUD shows the main view's chat (its card and glance come from that chat's shard), like
+//! the main window; another chat that needs the user shows through the window title, the taskbar
+//! icon and the attention ladder, which follow every chat shown.
+//!
+//! # The main view's chat
+//!
+//! [`Chats::active`] is the chat the main window shows. `/glassbox on` (and `glassbox chat on`)
+//! makes the chat it names active and asks for the window to come forward
+//! ([`Chats::take_focus`]). Under [`ChatsSetting::TurnedOn`] the main view always shows one
+//! chat while any is shown: with none picked yet, the most recently active one (picked once, so
+//! the view does not jump between chats on its own), unless the user picks every chat in the
+//! session picker. Under [`ChatsSetting::Every`] no chat is
+//! picked by default: the main view shows every chat at once, from the global model, as 0.1 did
+//! (`None`), until a chat is picked or turned on. A chat that is turned off leaves the list, its
+//! shard is dropped and it is queued for [`Chats::take_closed`] (for its pop-out window, if
+//! any).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use glassbox_core::event::{Event, EventKind, Origin, SessionKey};
+use glassbox_core::model::{Model, RunKind, Session};
+use glassbox_core::transcript;
+use glassbox_core::watch::{self, ChatInfo, SeenChat, SeenChats, WatchList};
+
+use crate::ingest::{IngestCmd, ShardFill};
+use crate::settings::ChatsSetting;
+
+/// Most events a chat's shard keeps.
+pub const SHARD_CAPACITY: usize = 2_000;
+/// Most approximate bytes of event log a chat's shard keeps.
+pub const SHARD_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Most bytes of file contents a chat's shard keeps.
+pub const SHARD_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Most chat shards live at once.
+pub const MAX_LIVE_SHARDS: usize = 8;
+/// Most shards kept whatever the frame ([`Chats::keep_shards`]): one less than
+/// [`MAX_LIVE_SHARDS`], so the main view's chat always has room.
+pub const MAX_KEPT_SHARDS: usize = MAX_LIVE_SHARDS - 1;
+/// Most approximate bytes of event log all live shards keep together: beyond it the least
+/// recently used shard no view draws goes (it is rebuilt when shown).
+pub const SHARDS_EVENT_BUDGET: usize = 48 * 1024 * 1024;
+/// Most live events kept for a shard while the backfill the UI asked for has not started.
+const MAX_EARLY_EVENTS: usize = 1_000;
+/// Most chats whose history a clear cut ([`Chats::clear_history`]).
+const MAX_CLEARED: usize = 256;
+/// Most chats hidden for the rest of the run (`/glassbox off` of a chat shown without the list).
+pub const MAX_HIDDEN: usize = 64;
+/// Most demo and replay chats remembered as shown this run.
+pub const MAX_AUTO: usize = 64;
+/// Most turned-off chats waiting for [`Chats::take_closed`].
+pub const MAX_CLOSED: usize = 16;
+/// The watch list is saved this long after the last change to it.
+pub const WATCH_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// A watch list whose chats only showed activity is saved this long after the first of it.
+pub const WATCH_TOUCH_SAVE_AFTER: Duration = Duration::from_secs(60);
+/// A shard neither shown nor fed for this many frames may make room for a new chat's shard.
+const SHARD_IDLE_TICKS: u64 = 60 * 60 * 15;
+
+// -------------------------------------------------------------------------------------------------
+// The gate
+// -------------------------------------------------------------------------------------------------
+
+/// What the gate knows: the setting, the watch list, the chats seen but not shown, and the chats
+/// hidden or shown without the list this run.
+#[derive(Debug, Default)]
+pub struct GateState {
+    mode: ChatsSetting,
+    watched: WatchList,
+    seen: SeenChats,
+    /// Chats hidden for the rest of the run, most recent first.
+    hidden: VecDeque<String>,
+    /// Demo and replay chats shown this run, most recent first.
+    auto: VecDeque<String>,
+    /// The watch list changed (a chat on or off, what is known about one): save it soon.
+    watch_dirty: bool,
+    /// Only activity times of watched chats changed: save it eventually.
+    touch_dirty: bool,
+    /// A live Claude Code hook event arrived (shown or not).
+    hook_seen: bool,
+}
+
+impl GateState {
+    /// The `chats` setting.
+    pub fn mode(&self) -> ChatsSetting {
+        self.mode
+    }
+
+    /// The chats turned on.
+    pub fn watched(&self) -> &WatchList {
+        &self.watched
+    }
+
+    /// The Claude Code chats seen but not on the watch list.
+    pub fn seen(&self) -> &SeenChats {
+        &self.seen
+    }
+
+    /// True when `session` is hidden for the rest of the run.
+    pub fn is_hidden(&self, session: &str) -> bool {
+        self.hidden.iter().any(|s| s == session)
+    }
+
+    /// True when `session` is a demo or replay chat shown this run.
+    pub fn is_auto(&self, session: &str) -> bool {
+        self.auto.iter().any(|s| s == session)
+    }
+
+    /// A live Claude Code hook event arrived this run.
+    pub fn hook_seen(&self) -> bool {
+        self.hook_seen
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: ChatsSetting) -> bool {
+        let changed = self.mode != mode;
+        self.mode = mode;
+        changed
+    }
+
+    pub(crate) fn watched_mut(&mut self) -> &mut WatchList {
+        &mut self.watched
+    }
+
+    pub(crate) fn seen_mut(&mut self) -> &mut SeenChats {
+        &mut self.seen
+    }
+
+    pub(crate) fn hide(&mut self, session: &str) {
+        self.hidden.retain(|s| s != session);
+        self.hidden.push_front(session.to_string());
+        self.hidden.truncate(MAX_HIDDEN);
+    }
+
+    pub(crate) fn unhide(&mut self, session: &str) -> bool {
+        let before = self.hidden.len();
+        self.hidden.retain(|s| s != session);
+        before != self.hidden.len()
+    }
+
+    /// Notes a demo or replay chat as shown; true when it is new.
+    pub(crate) fn note_auto(&mut self, session: &str) -> bool {
+        if self.auto.front().is_some_and(|s| s == session) {
+            return false;
+        }
+        let known = self.is_auto(session);
+        self.auto.retain(|s| s != session);
+        self.auto.push_front(session.to_string());
+        self.auto.truncate(MAX_AUTO);
+        !known
+    }
+
+    pub(crate) fn mark_watch_dirty(&mut self) {
+        self.watch_dirty = true;
+    }
+
+    pub(crate) fn mark_touched(&mut self) {
+        self.touch_dirty = true;
+    }
+
+    pub(crate) fn mark_hook_seen(&mut self) {
+        self.hook_seen = true;
+    }
+
+    /// Notes an unshown chat; true when what the app lists of it changed (a new chat, a new
+    /// prompt or folder). Mere activity, which only reorders the seen chats, is not news: chats
+    /// that are not shown cost the UI no frames.
+    pub(crate) fn note_seen(&mut self, info: &ChatInfo<'_>, ts_ms: u64) -> bool {
+        let fields = |seen: &SeenChats| {
+            seen.get(info.session)
+                .map(|c| (c.last_prompt.clone(), c.cwd.clone()))
+        };
+        let before = fields(&self.seen);
+        self.seen.note(info, ts_ms);
+        before != fields(&self.seen)
+    }
+
+    /// Takes the save flags: (the list changed, only activity changed).
+    fn take_dirty(&mut self) -> (bool, bool) {
+        let out = (self.watch_dirty, self.touch_dirty);
+        self.watch_dirty = false;
+        self.touch_dirty = false;
+        out
+    }
+
+    /// Whether an event that reached the app is shown: never one of a hidden chat, nor a usage
+    /// report of a Claude Code chat that is not shown.
+    pub fn shows_event(&self, ev: &Event) -> bool {
+        let s = ev.session.as_str();
+        if self.is_hidden(s) {
+            return false;
+        }
+        !(ev.origin == Origin::Telemetry
+            && self.mode == ChatsSetting::TurnedOn
+            && !self.watched.contains(s)
+            && self.seen.get(s).is_some())
+    }
+}
+
+/// The gate between producers and models, shared by the ingest and UI threads (see the module
+/// docs). Lock it briefly; never across a frame.
+#[derive(Debug)]
+pub struct Gate {
+    state: Mutex<GateState>,
+    revision: AtomicU64,
+}
+
+impl Gate {
+    /// A gate for `mode` with the chats of `watched` turned on.
+    pub fn new(mode: ChatsSetting, watched: WatchList) -> Gate {
+        Gate {
+            state: Mutex::new(GateState {
+                mode,
+                watched,
+                ..GateState::default()
+            }),
+            revision: AtomicU64::new(1),
+        }
+    }
+
+    /// The state (a panicked holder leaves usable data behind).
+    pub fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes whenever the chats the app lists change (turned on or off, seen, hidden, titled);
+    /// not for mere activity.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Notes a change of what the app lists.
+    pub fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// The chats
+// -------------------------------------------------------------------------------------------------
+
+/// One chat, as the chat strip, the overview and pop-outs show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatRow {
+    /// The chat (its Claude Code session id, `mcp:<pid>`, a proxied server, …).
+    pub key: SessionKey,
+    /// Its title: the desktop app's title for it, else its first prompt, else its folder, else
+    /// the source's label ("Claude Desktop", …).
+    pub title: String,
+    /// Its project folder's name, when known.
+    pub project: Option<String>,
+    /// Where it comes from, when its events say.
+    pub origin: Option<Origin>,
+    /// What it is doing now.
+    pub state: RunKind,
+    /// Since when (see [`glassbox_core::model::RunStateView::since_ms`]); 0 when unknown.
+    pub state_since_ms: u64,
+    /// It waits on the user (a permission prompt or a question).
+    pub needs_you: bool,
+    /// Its latest activity, ms since the Unix epoch (0: none known).
+    pub last_ms: u64,
+    /// It has a live shard ([`Chats::model_for`] gives it).
+    pub live_shard: bool,
+    /// Its history is being read from its transcript.
+    pub loading: bool,
+    /// It is on the watch list (turned on with `/glassbox on`); false for chats shown without it.
+    pub watched: bool,
+}
+
+/// One chat's model.
+struct Shard {
+    model: Model,
+    /// The frame tick it was last shown or fed on.
+    used: u64,
+    /// A backfill for it runs.
+    loading: bool,
+    /// The UI asked for its backfill, which has not started buffering the chat's live events
+    /// yet ([`Chats::backfilling`]): the events routed meanwhile go to `early` too.
+    early_open: bool,
+    /// Live events its fill will not have (at most [`MAX_EARLY_EVENTS`], see
+    /// [`Chats::apply_fill`]).
+    early: Vec<Event>,
+}
+
+impl Shard {
+    fn new(tick: u64) -> Shard {
+        Shard {
+            model: new_shard_model(),
+            used: tick,
+            loading: false,
+            early_open: false,
+            early: Vec::new(),
+        }
+    }
+}
+
+/// When each chat's history was cleared (see [`Chats::clear_history`]): what a backfill reads
+/// from before then stays out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClearMarks(HashMap<SessionKey, u64>);
+
+/// An empty model with a shard's limits.
+pub fn new_shard_model() -> Model {
+    Model::with_limits(SHARD_CAPACITY, SHARD_EVENT_BYTES, SHARD_FILE_BYTES)
+}
+
+/// The chats the app shows, their shards, and the main view's chat (see the module docs).
+pub struct Chats {
+    gate: Arc<Gate>,
+    cmd: Option<Sender<IngestCmd>>,
+    shards: HashMap<SessionKey, Shard>,
+    active: Option<SessionKey>,
+    /// The user picked "every chat" (`None`) on purpose: do not pick one for them.
+    chose_all: bool,
+    focus: Option<SessionKey>,
+    closed: VecDeque<SessionKey>,
+    /// Shards replaced by a backfill since the last [`Chats::take_replaced`].
+    replaced: Vec<SessionKey>,
+    /// Shards drawn this frame (pop-outs, the main view): never evicted while in use.
+    in_use: HashSet<SessionKey>,
+    /// Shards kept whatever the frame (the pop-outs' chats, see [`Chats::keep_shards`]): never
+    /// evicted, also while events are drained before the pop-outs say they draw them. At most
+    /// [`MAX_KEPT_SHARDS`].
+    kept: HashSet<SessionKey>,
+    tick: u64,
+    watch_path: Option<PathBuf>,
+    save_due: Option<Instant>,
+    /// When the first unsaved structural change came (the debounce never waits longer than
+    /// [`WATCH_TOUCH_SAVE_AFTER`] after it).
+    dirty_since: Option<Instant>,
+    /// The gate revision and global model state [`Chats::settle`] last looked at.
+    settled: Option<(u64, u64, ChatsSetting)>,
+    /// When the chats shown were last cleared: a backfill brings back nothing older.
+    cleared: ClearMarks,
+}
+
+impl Chats {
+    /// The chats behind `gate`. `cmd` reaches the ingest thread (watch, backfill); `watch_path`
+    /// is where the watch list is saved (`None`: never saved).
+    pub fn new(
+        gate: Arc<Gate>,
+        cmd: Option<Sender<IngestCmd>>,
+        watch_path: Option<PathBuf>,
+    ) -> Self {
+        Chats {
+            gate,
+            cmd,
+            shards: HashMap::new(),
+            active: None,
+            chose_all: false,
+            focus: None,
+            closed: VecDeque::new(),
+            replaced: Vec::new(),
+            in_use: HashSet::new(),
+            kept: HashSet::new(),
+            tick: 0,
+            watch_path,
+            save_due: None,
+            dirty_since: None,
+            settled: None,
+            cleared: ClearMarks::default(),
+        }
+    }
+
+    /// The shared gate.
+    pub fn gate(&self) -> &Arc<Gate> {
+        &self.gate
+    }
+
+    /// The `chats` setting in force.
+    pub fn mode(&self) -> ChatsSetting {
+        self.gate.lock().mode()
+    }
+
+    /// Applies the `chats` setting.
+    pub fn set_mode(&mut self, mode: ChatsSetting) {
+        if self.gate.lock().set_mode(mode) {
+            self.gate.bump();
+            self.settled = None;
+            if mode == ChatsSetting::TurnedOn {
+                // "Every chat" is not a choice there.
+                self.chose_all = false;
+            }
+        }
+    }
+
+    /// Starts a frame: shards drawn last frame stay in use until this one ends.
+    pub fn begin_frame(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        self.in_use.clear();
+        if let Some(a) = self.active.clone() {
+            self.in_use.insert(a);
+        }
+        self.in_use.extend(self.kept.iter().cloned());
+    }
+
+    /// The shards to keep from now on, whatever the frame (the pop-outs' chats): they are never
+    /// evicted, and one rebuilt anyway is reported by [`Chats::take_replaced`]. At most
+    /// [`MAX_KEPT_SHARDS`] are kept (the first ones given), so the main view always has room.
+    pub fn keep_shards(&mut self, keys: impl IntoIterator<Item = SessionKey>) {
+        self.kept.clear();
+        for k in keys.into_iter().take(MAX_KEPT_SHARDS) {
+            self.in_use.insert(k.clone());
+            self.kept.insert(k);
+        }
+    }
+
+    /// Notes that a view draws `key`'s shard this frame (it is not evicted meanwhile).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "for the chat strip, pop-outs and overview (next)")
+    )]
+    pub fn use_shard(&mut self, key: &SessionKey) {
+        if let Some(s) = self.shards.get_mut(key) {
+            s.used = self.tick;
+        }
+        self.in_use.insert(key.clone());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Events
+
+    /// Routes an event that the global model `global` already took to its chat's shard: the live
+    /// shard, or a new one (built from `global`) while fewer than [`MAX_LIVE_SHARDS`] are live or
+    /// one has been idle long. A `Reset` clears every shard, as it does the global model.
+    pub fn route(&mut self, ev: Event, global: &Model) {
+        if matches!(ev.kind, EventKind::Reset) {
+            self.clear_history(global, ev.ts_ms);
+            self.clear();
+            return;
+        }
+        if ev.origin == Origin::Telemetry && !self.shards.contains_key(&ev.session) {
+            // Usage alone does not make a chat.
+            return;
+        }
+        let tick = self.tick;
+        if let Some(s) = self.shards.get_mut(&ev.session) {
+            s.used = tick;
+            if s.early_open {
+                if s.early.len() >= MAX_EARLY_EVENTS {
+                    s.early.remove(0);
+                }
+                s.early.push(ev.clone());
+            }
+            let key = ev.session.clone();
+            s.model.push(ev);
+            self.keep_budget(&key);
+            return;
+        }
+        if self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(Some(SHARD_IDLE_TICKS)) {
+            return;
+        }
+        // Built from the global model, which holds this event already.
+        let key = ev.session;
+        self.create_shard(key, global);
+    }
+
+    /// The model of `key`'s chat when it has a live shard.
+    pub fn model_for(&self, key: &SessionKey) -> Option<&Model> {
+        self.shards.get(key).map(|s| &s.model)
+    }
+
+    /// The model the main view shows: the active chat's shard, else `global` (every chat).
+    pub fn main_model<'a>(&'a self, global: &'a Model) -> &'a Model {
+        self.active
+            .as_ref()
+            .and_then(|k| self.model_for(k))
+            .unwrap_or(global)
+    }
+
+    /// Number of live shards.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "for the chat strip, pop-outs and overview (next)")
+    )]
+    pub fn live_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Approximate bytes the live shards hold (event logs; file contents are bounded apart).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "for the chat strip, pop-outs and overview (next)")
+    )]
+    pub fn shard_bytes(&self) -> usize {
+        self.shards.values().map(|s| s.model.retained_bytes()).sum()
+    }
+
+    /// Makes sure `key` has a live shard (evicting the least recently used one not in use if
+    /// needed): built at once from `global`, then replaced by a backfill from the chat's
+    /// transcript when it has one. Returns false when no room could be made.
+    pub fn ensure_shard(&mut self, key: &SessionKey, global: &Model) -> bool {
+        if let Some(s) = self.shards.get_mut(key) {
+            s.used = self.tick;
+            return true;
+        }
+        if self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(None) {
+            return false;
+        }
+        self.create_shard(key.clone(), global);
+        true
+    }
+
+    fn create_shard(&mut self, key: SessionKey, global: &Model) {
+        let mut shard = Shard::new(self.tick);
+        // Numbered after the global model, which a view may have drawn meanwhile: nothing it
+        // caches by those numbers is taken for this history.
+        shard.model.continue_after(global.last_seq());
+        for e in global.events().iter().filter(|e| e.session == key) {
+            shard.model.push(e.clone());
+        }
+        if let Some(t) = global.sessions().get(&key).and_then(|s| s.title.as_deref()) {
+            shard.model.set_session_title(&key, Some(t));
+        }
+        if let Some(path) = self.transcript_of(&key, global) {
+            shard.loading = self.send(IngestCmd::Backfill {
+                session: key.0.clone(),
+                transcript_path: path,
+            });
+            // Until the ingest thread takes the request, live events miss the fill.
+            shard.early_open = shard.loading;
+        }
+        if self.kept.contains(&key) && !self.replaced.contains(&key) {
+            // A kept shard that had to be rebuilt: the view drawing it starts over on it.
+            self.replaced.push(key.clone());
+        }
+        self.shards.insert(key.clone(), shard);
+        self.keep_budget(&key);
+    }
+
+    /// Drops the least recently used shards no view draws (never `spare`'s) while all live
+    /// shards hold more than [`SHARDS_EVENT_BUDGET`] of event log together.
+    fn keep_budget(&mut self, spare: &SessionKey) {
+        while self.shard_bytes() > SHARDS_EVENT_BUDGET {
+            let victim = self
+                .shards
+                .iter()
+                .filter(|(k, _)| {
+                    *k != spare && !self.in_use.contains(*k) && self.active.as_ref() != Some(*k)
+                })
+                .min_by_key(|(k, s)| (s.used, (*k).clone()))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.shards.remove(&k);
+                }
+                None => return,
+            }
+        }
+    }
+
+    /// The ingest thread started buffering the live events of `key` for the backfill the UI asked
+    /// for ([`crate::ingest::UiMsg::Backfilling`]): the live events routed to its shard before
+    /// this are kept for [`Chats::apply_fill`] (`fresh`), or are in the fill already (a backfill
+    /// that was running).
+    pub fn backfilling(&mut self, key: &SessionKey, fresh: bool) {
+        if let Some(s) = self.shards.get_mut(key) {
+            s.early_open = false;
+            if !fresh {
+                s.early.clear();
+            }
+        }
+    }
+
+    /// Drops the least recently used shard that is not in use (and, with `idle`, not used for
+    /// that many ticks). True when one was dropped.
+    fn evict_one(&mut self, idle: Option<u64>) -> bool {
+        let tick = self.tick;
+        let victim = self
+            .shards
+            .iter()
+            .filter(|(k, _)| !self.in_use.contains(*k) && self.active.as_ref() != Some(*k))
+            .filter(|(_, s)| idle.is_none_or(|t| tick.saturating_sub(s.used) >= t))
+            .min_by_key(|(k, s)| (s.used, (*k).clone()))
+            .map(|(k, _)| k.clone());
+        match victim {
+            Some(k) => {
+                self.shards.remove(&k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The transcript a Claude Code chat's history can be read from.
+    fn transcript_of(&self, key: &SessionKey, global: &Model) -> Option<String> {
+        let g = self.gate.lock();
+        let from_list = g
+            .watched()
+            .get(key.as_str())
+            .and_then(|e| e.transcript_path.clone());
+        drop(g);
+        from_list
+            .or_else(|| {
+                global
+                    .sessions()
+                    .get(key)
+                    .and_then(|s| s.transcript_path.clone())
+            })
+            .filter(|p| !p.is_empty())
+    }
+
+    fn send(&self, cmd: IngestCmd) -> bool {
+        self.cmd.as_ref().is_some_and(|tx| tx.try_send(cmd).is_ok())
+    }
+
+    /// Takes a backfill's result: the chat's shard becomes the backfilled history, then the live
+    /// events routed before the backfill started buffering them (those it did not read from the
+    /// transcript), then the live events it buffered (when the chat still has a shard, or is the
+    /// active one). Nothing from before the chat's last clear comes back
+    /// ([`Chats::clear_history`]). The title goes to the global model too. A failed backfill
+    /// only ends the loading.
+    pub fn apply_fill(&mut self, fill: ShardFill, global: &mut Model) {
+        let ShardFill {
+            session,
+            mut events,
+            live_at,
+            title,
+            ok,
+            ..
+        } = fill;
+        if let Some(t) = title.as_deref() {
+            global.set_session_title(&session, Some(t));
+        }
+        let wanted = self.shards.contains_key(&session) || self.active.as_ref() == Some(&session);
+        if !ok || !wanted {
+            if let Some(s) = self.shards.get_mut(&session) {
+                s.loading = false;
+                s.early_open = false;
+                s.early = Vec::new();
+            }
+            return;
+        }
+        let old = self.shards.remove(&session);
+        if old.is_none() && self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(None) {
+            return;
+        }
+        if let Some(early) = old.as_ref().map(|s| &s.early).filter(|e| !e.is_empty()) {
+            let at = live_at.min(events.len());
+            let missing = not_in_history(&events[..at], early);
+            events.splice(at..at, missing);
+        }
+        if let Some(&at) = self.cleared.0.get(&session) {
+            events.retain(|e| e.ts_ms > at);
+        }
+        let mut model = new_shard_model();
+        // A view that drew the old shard (or the global model) sees the numbers go on, so
+        // nothing it caches by them is taken for the new history.
+        let floor = old.as_ref().map_or(0, |s| s.model.last_seq());
+        model.continue_after(floor.max(global.last_seq()));
+        for e in events {
+            model.push(e);
+        }
+        if let Some(t) = title.as_deref() {
+            model.set_session_title(&session, Some(t));
+        }
+        let tick = self.tick;
+        self.shards.insert(
+            session.clone(),
+            Shard {
+                model,
+                used: tick,
+                ..Shard::new(tick)
+            },
+        );
+        self.keep_budget(&session);
+        if !self.replaced.contains(&session) {
+            self.replaced.push(session);
+        }
+    }
+
+    /// Shards replaced by a backfill since last asked: a view showing one starts over on it
+    /// (its sequence numbers start again).
+    pub fn take_replaced(&mut self) -> Vec<SessionKey> {
+        std::mem::take(&mut self.replaced)
+    }
+
+    /// Drops every shard (the models were cleared).
+    pub fn clear(&mut self) {
+        self.shards.clear();
+    }
+
+    /// Notes that what the chats shown did until `now_ms` was cleared (the Clear button, a
+    /// control `reset`): a backfill (of a chat watched, shown again, or rebuilt) brings back
+    /// nothing older for them. Chats that were not shown are not cut. Call it before the models
+    /// are cleared; returns the marks before, for an undo ([`Chats::restore_history`]).
+    pub fn clear_history(&mut self, global: &Model, now_ms: u64) -> ClearMarks {
+        let before = self.cleared.clone();
+        let mut keys: Vec<SessionKey> = self.shards.keys().cloned().collect();
+        {
+            let g = self.gate.lock();
+            keys.extend(
+                g.watched()
+                    .entries()
+                    .iter()
+                    .map(|e| SessionKey::new(e.session.clone())),
+            );
+        }
+        // Only Claude Code chats have a transcript to read their history from.
+        keys.extend(
+            global
+                .sessions()
+                .values()
+                .filter(|s| s.origin == Origin::ClaudeCode)
+                .map(|s| s.key.clone()),
+        );
+        for k in keys {
+            if self.cleared.0.len() >= MAX_CLEARED && !self.cleared.0.contains_key(&k) {
+                break;
+            }
+            self.cleared.0.insert(k, now_ms);
+        }
+        before
+    }
+
+    /// Takes back a clear: histories come back as they were before it ([`Chats::clear_history`]
+    /// returned `marks`).
+    pub fn restore_history(&mut self, marks: ClearMarks) {
+        self.cleared = marks;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Turning chats on and off
+
+    /// A chat was turned on (`/glassbox on`, `glassbox chat on`, a "Show" button): it becomes the
+    /// main view's chat, with a shard, and (`focus`) the window is asked to come forward.
+    /// `loading`: the ingest thread already reads its history.
+    pub fn turned_on(&mut self, key: SessionKey, focus: bool, loading: bool, global: &Model) {
+        self.gate.bump();
+        self.active = Some(key.clone());
+        self.chose_all = false;
+        if loading && !self.shards.contains_key(&key) {
+            // The backfill on its way replaces it: no second one.
+            if self.shards.len() < MAX_LIVE_SHARDS || self.evict_one(None) {
+                let mut shard = Shard::new(self.tick);
+                for e in global.events().iter().filter(|e| e.session == key) {
+                    shard.model.push(e.clone());
+                }
+                shard.loading = true;
+                self.shards.insert(key.clone(), shard);
+            }
+        } else {
+            self.ensure_shard(&key, global);
+            if loading && let Some(s) = self.shards.get_mut(&key) {
+                s.loading = true;
+            }
+        }
+        if focus {
+            self.focus = Some(key);
+        }
+    }
+
+    /// A chat was turned off: it leaves the list, its shard goes, a pop-out of it closes
+    /// ([`Chats::take_closed`]). The main view moves to the next chat (or every chat).
+    pub fn turned_off(&mut self, key: &SessionKey, global: &Model, now_ms: u64) {
+        self.gate.bump();
+        self.shards.remove(key);
+        self.closed.retain(|k| k != key);
+        self.closed.push_back(key.clone());
+        while self.closed.len() > MAX_CLOSED {
+            self.closed.pop_front();
+        }
+        if self.focus.as_ref() == Some(key) {
+            self.focus = None;
+        }
+        if self.active.as_ref() == Some(key) {
+            self.active = None;
+            self.settled = None;
+            self.settle(global, now_ms);
+        }
+    }
+
+    /// Turns `key` on from inside the app (its window is already in front).
+    pub fn watch(&self, key: &SessionKey) -> bool {
+        self.send(IngestCmd::Watch {
+            session: key.0.clone(),
+            on: true,
+            focus: false,
+        })
+    }
+
+    /// Turns `key` off from inside the app.
+    pub fn unwatch(&self, key: &SessionKey) -> bool {
+        self.send(IngestCmd::Watch {
+            session: key.0.clone(),
+            on: false,
+            focus: false,
+        })
+    }
+
+    /// The chat the window was asked to bring forward (taken once).
+    pub fn take_focus(&mut self) -> Option<SessionKey> {
+        self.focus.take()
+    }
+
+    /// Chats turned off since last asked, oldest first: their pop-outs close.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "for the chat strip, pop-outs and overview (next)")
+    )]
+    pub fn take_closed(&mut self) -> Vec<SessionKey> {
+        self.closed.drain(..).collect()
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // The main view's chat
+
+    /// The chat the main view shows (`None`: every chat at once).
+    pub fn active(&self) -> Option<&SessionKey> {
+        self.active.as_ref()
+    }
+
+    /// Picks the main view's chat (`None`: every chat at once, from the global model).
+    pub fn set_active(&mut self, key: Option<SessionKey>, global: &Model) {
+        if key == self.active {
+            return;
+        }
+        self.chose_all = key.is_none();
+        if let Some(k) = &key {
+            self.ensure_shard(k, global);
+        }
+        self.active = key;
+    }
+
+    /// Keeps the main view's chat valid: a chat that is no longer listed is let go, and under
+    /// [`ChatsSetting::TurnedOn`] (or when none was picked on purpose) the most recently active
+    /// chat is picked once when none is. Cheap when nothing changed.
+    pub fn settle(&mut self, global: &Model, now_ms: u64) {
+        let mode = self.mode();
+        let key = (self.gate.revision(), global.last_seq(), mode);
+        if self.settled == Some(key) {
+            return;
+        }
+        self.settled = Some(key);
+        let rows = self.list(global, now_ms);
+        if let Some(a) = &self.active
+            && !rows.iter().any(|r| &r.key == a)
+        {
+            self.active = None;
+        }
+        if self.active.is_none()
+            && mode == ChatsSetting::TurnedOn
+            && !self.chose_all
+            && let Some(first) = rows.first()
+        {
+            let k = first.key.clone();
+            self.ensure_shard(&k, global);
+            self.active = Some(k);
+        }
+        // The shards of chats no longer listed go.
+        if self.shards.len() > rows.len() {
+            let listed: HashSet<&SessionKey> = rows.iter().map(|r| &r.key).collect();
+            self.shards.retain(|k, _| listed.contains(k));
+        }
+    }
+
+    /// The chats shown, most recently active first: the watched chats (also those silent this
+    /// run) and every chat with events in `global` that is shown without the list.
+    pub fn list(&self, global: &Model, now_ms: u64) -> Vec<ChatRow> {
+        let g = self.gate.lock();
+        let mode = g.mode();
+        let mut rows: Vec<ChatRow> = Vec::new();
+        for s in global.sessions().values() {
+            if listed(&g, mode, s) {
+                rows.push(self.row(&s.key, global, &g, now_ms));
+            }
+        }
+        for e in g.watched().entries() {
+            let key = SessionKey::new(e.session.clone());
+            if global.sessions().contains_key(&key) || g.is_hidden(&e.session) {
+                continue;
+            }
+            rows.push(self.row(&key, global, &g, now_ms));
+        }
+        drop(g);
+        rows.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then_with(|| a.key.cmp(&b.key)));
+        rows
+    }
+
+    fn row(&self, key: &SessionKey, global: &Model, g: &GateState, now_ms: u64) -> ChatRow {
+        let shard = self.shards.get(key);
+        let entry = g.watched().get(key.as_str());
+        // The shard knows the backfilled history; the global model every live event.
+        let model = shard
+            .map(|s| &s.model)
+            .filter(|m| m.sessions().contains_key(key))
+            .unwrap_or(global);
+        let session = model
+            .sessions()
+            .get(key)
+            .or_else(|| global.sessions().get(key));
+        let cwd = session
+            .and_then(|s| s.cwd.clone())
+            .or_else(|| entry.and_then(|e| e.cwd.clone()));
+        let explicit = entry
+            .and_then(|e| e.title.clone())
+            .or_else(|| session.and_then(|s| s.title.clone()));
+        let first_prompt = model
+            .turns()
+            .iter()
+            .filter(|t| &t.session == key && !t.implicit && !t.prompt.is_empty())
+            .find(|t| glassbox_core::chat_cmd::parse(&t.prompt).is_none())
+            .map(|t| t.prompt.clone());
+        let title = watch::chat_title(explicit.as_deref(), first_prompt.as_deref(), cwd.as_deref())
+            .or_else(|| session.map(|s| s.label.clone()).filter(|l| !l.is_empty()))
+            .unwrap_or_else(|| key.as_str().to_string());
+        let (state, since, needs_you) = if model.sessions().contains_key(key) {
+            let v = model.run_state(key, now_ms);
+            (v.kind, v.since_ms, v.kind == RunKind::NeedsYou)
+        } else {
+            (RunKind::Idle, 0, false)
+        };
+        let last_ms = session
+            .map(|s| s.last_ms)
+            .unwrap_or(0)
+            .max(entry.map_or(0, |e| e.last_seen_ms));
+        ChatRow {
+            key: key.clone(),
+            title,
+            project: cwd.as_deref().and_then(folder_name),
+            origin: session.map(|s| s.origin),
+            state,
+            state_since_ms: since,
+            needs_you,
+            last_ms,
+            live_shard: shard.is_some(),
+            loading: shard.is_some_and(|s| s.loading),
+            watched: entry.is_some(),
+        }
+    }
+
+    /// The sessions of `global` that [`Chats::list`] lists: the window title, the taskbar icon,
+    /// the attention ladder and an "every chat" view's glance only count these, so a chat turned
+    /// off (its events stay in the global model until a clear) neither shows nor alerts.
+    pub fn shown_keys(&self, global: &Model) -> HashSet<SessionKey> {
+        let g = self.gate.lock();
+        let mode = g.mode();
+        global
+            .sessions()
+            .values()
+            .filter(|s| listed(&g, mode, s))
+            .map(|s| s.key.clone())
+            .collect()
+    }
+
+    /// The Claude Code chats seen but not on the watch list, most recently active first (the
+    /// empty state and the strip's "+" menu offer to show them).
+    pub fn seen(&self) -> Vec<SeenChat> {
+        self.gate.lock().seen().recent().cloned().collect()
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Persistence
+
+    /// Saves the watch list when due: [`WATCH_SAVE_DEBOUNCE`] after the last change to it (at
+    /// most [`WATCH_TOUCH_SAVE_AFTER`] after the first unsaved one), or
+    /// [`WATCH_TOUCH_SAVE_AFTER`] after mere activity. Returns when to look again, and the save
+    /// error, if any.
+    pub fn persist(&mut self, now: Instant) -> (Option<Instant>, Option<String>) {
+        let (structural, touched) = self.gate.lock().take_dirty();
+        if self.watch_path.is_none() {
+            return (None, None);
+        }
+        if structural {
+            let first = *self.dirty_since.get_or_insert(now);
+            let due = (now + WATCH_SAVE_DEBOUNCE).min(first + WATCH_TOUCH_SAVE_AFTER);
+            self.save_due = Some(due);
+        } else if touched && self.save_due.is_none() {
+            self.save_due = Some(now + WATCH_TOUCH_SAVE_AFTER);
+        }
+        match self.save_due {
+            Some(due) if now >= due => (None, self.save_now().err()),
+            due => (due, None),
+        }
+    }
+
+    /// Saves the watch list now (on exit, or when due).
+    pub fn save_now(&mut self) -> Result<(), String> {
+        self.save_due = None;
+        self.dirty_since = None;
+        let Some(path) = self.watch_path.clone() else {
+            return Ok(());
+        };
+        let list = self.gate.lock().watched().clone();
+        list.save(&path)
+            .map_err(|e| format!("cannot save the watched chats: {e}"))
+    }
+
+    /// A save is waiting (on exit it is done at once).
+    pub fn save_pending(&self) -> bool {
+        self.save_due.is_some()
+    }
+}
+
+/// Whether the session `s` of the global model is listed: never a hidden chat nor a usage
+/// pseudo-session; Claude Code chats once turned on (replays are noted as auto, and under
+/// [`ChatsSetting::Every`] all are); demos, MCP clients and proxies always.
+fn listed(g: &GateState, mode: ChatsSetting, s: &Session) -> bool {
+    let k = s.key.as_str();
+    if g.is_hidden(k) || s.origin == Origin::Telemetry {
+        return false;
+    }
+    s.origin != Origin::ClaudeCode
+        || g.watched().contains(k)
+        || g.is_auto(k)
+        || mode == ChatsSetting::Every
+}
+
+/// The events of `early` (live events a backfill did not buffer) that `history` (what it read
+/// from the transcript) does not have: tool calls by id, prompts by text within
+/// [`transcript::BACKFILL_PROMPT_WINDOW_MS`], as [`glassbox_core::transcript::Backfill::dedupe`]
+/// does for the live events it buffered. An envelope's events share their time: one of them
+/// found drops them all (a tool's end takes its file write or command output along).
+fn not_in_history(history: &[Event], early: &[Event]) -> Vec<Event> {
+    let mut starts = HashSet::new();
+    let mut ends = HashSet::new();
+    let mut prompts = Vec::new();
+    for e in history {
+        match &e.kind {
+            EventKind::ToolStart { id, .. } => {
+                starts.insert(id.as_str());
+            }
+            EventKind::ToolEnd { id, .. } => {
+                ends.insert(id.as_str());
+            }
+            EventKind::UserPrompt { text } => prompts.push((text.trim(), e.ts_ms)),
+            _ => {}
+        }
+    }
+    let known = |e: &Event| match &e.kind {
+        EventKind::ToolStart { id, .. } => starts.contains(id.as_str()),
+        EventKind::ToolEnd { id, .. } => ends.contains(id.as_str()),
+        EventKind::UserPrompt { text } => prompts.iter().any(|(p, ts)| {
+            *p == text.trim() && ts.abs_diff(e.ts_ms) <= transcript::BACKFILL_PROMPT_WINDOW_MS
+        }),
+        _ => false,
+    };
+    early
+        .chunk_by(|a, b| a.ts_ms == b.ts_ms)
+        .filter(|envelope| !envelope.iter().any(known))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// The last component of a folder path.
+pub fn folder_name(path: &str) -> Option<String> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::Pipeline;
+    use glassbox_core::normalize::Normalizer;
+    use glassbox_core::protocol::{Envelope, Source};
+    use serde_json::{Value, json};
+
+    /// Feeds invented envelopes through the real pipeline into a global model and the shards,
+    /// as the app's pump does.
+    struct Rig {
+        chats: Chats,
+        global: Model,
+        pipe: Pipeline,
+        cmds: crossbeam_channel::Receiver<IngestCmd>,
+        ts: u64,
+    }
+
+    impl Rig {
+        fn new(mode: ChatsSetting) -> Rig {
+            let gate = Arc::new(Gate::new(mode, WatchList::default()));
+            let (tx, rx) = crossbeam_channel::bounded(64);
+            Rig {
+                chats: Chats::new(Arc::clone(&gate), Some(tx), None),
+                global: Model::new(5_000),
+                pipe: Pipeline::new(Normalizer::new(), gate),
+                cmds: rx,
+                ts: 1_000_000,
+            }
+        }
+
+        fn send(&mut self, src: Source, session: &str, event: &str, extra: Value) {
+            self.ts += 1_000;
+            let mut payload = json!({
+                "hook_event_name": event,
+                "session_id": session,
+                "cwd": format!("/work/{session}"),
+            });
+            if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            let mut env = Envelope::new(src, payload);
+            env.ts_ms = self.ts;
+            self.chats.begin_frame();
+            for msg in self.pipe.handle(&env) {
+                self.apply(msg);
+            }
+            self.chats.settle(&self.global, self.ts);
+        }
+
+        fn apply(&mut self, msg: UiMsg) {
+            match msg {
+                UiMsg::Event(e) => {
+                    self.global.push((*e).clone());
+                    self.chats.route(*e, &self.global);
+                }
+                UiMsg::Chat(ChatMsg::On {
+                    session,
+                    focus,
+                    loading,
+                }) => self.chats.turned_on(session, focus, loading, &self.global),
+                UiMsg::Chat(ChatMsg::Off { session }) => {
+                    self.chats.turned_off(&session, &self.global, self.ts);
+                }
+                UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.global),
+                UiMsg::Backfilling { session, fresh } => self.chats.backfilling(&session, fresh),
+                UiMsg::Reset => {
+                    self.chats.clear_history(&self.global, self.ts);
+                    self.global.clear();
+                    self.chats.clear();
+                }
+                UiMsg::Focus => {}
+            }
+        }
+
+        fn prompt(&mut self, src: Source, session: &str, text: &str) {
+            self.send(src, session, "UserPromptSubmit", json!({ "prompt": text }));
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.chats
+                .list(&self.global, self.ts)
+                .into_iter()
+                .map(|r| r.key.0)
+                .collect()
+        }
+    }
+
+    use crate::ingest::{ChatMsg, UiMsg};
+
+    #[test]
+    fn the_main_view_follows_glassbox_on() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Hook, "alpha", "Fix the login page");
+        assert!(r.keys().is_empty(), "nothing shown before /glassbox on");
+        assert!(r.chats.list(&r.global, r.ts).is_empty());
+        assert_eq!(r.chats.seen().len(), 1);
+        assert_eq!(r.chats.active(), None);
+
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        assert_eq!(r.keys(), ["alpha"]);
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("alpha"));
+        assert_eq!(
+            r.chats.take_focus().map(|k| k.0),
+            Some("alpha".into()),
+            "the window is asked to come forward"
+        );
+        assert!(r.chats.take_focus().is_none(), "once");
+        let rows = r.chats.list(&r.global, r.ts);
+        assert!(rows[0].watched && rows[0].live_shard);
+        assert_eq!(rows[0].project.as_deref(), Some("alpha"));
+        assert_eq!(rows[0].origin, Some(Origin::ClaudeCode));
+
+        r.prompt(Source::Hook, "beta", "/glassbox on");
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("beta"));
+        r.send(
+            Source::Hook,
+            "alpha",
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "a1"}),
+        );
+        assert_eq!(
+            r.chats.active().map(|k| k.as_str()),
+            Some("beta"),
+            "activity elsewhere does not move the view"
+        );
+        assert_eq!(r.keys(), ["alpha", "beta"], "most recently active first");
+        // The view's model is the chat's own.
+        let beta = r.chats.main_model(&r.global);
+        assert!(beta.events().iter().all(|e| e.session.as_str() == "beta"));
+        assert!(
+            r.global
+                .events()
+                .iter()
+                .any(|e| e.session.as_str() == "alpha")
+        );
+
+        // Off: the view moves to the chat left, its pop-out (if any) closes.
+        r.prompt(Source::Hook, "beta", "/glassbox off");
+        assert_eq!(r.keys(), ["alpha"]);
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("alpha"));
+        assert_eq!(r.chats.take_closed(), [SessionKey::new("beta")]);
+        assert!(r.chats.model_for(&SessionKey::new("beta")).is_none());
+
+        // The app's own buttons go through the ingest thread, without raising the window.
+        assert!(r.chats.watch(&SessionKey::new("beta")));
+        let cmd = r.cmds.try_recv().expect("a command");
+        for msg in r.pipe.command(cmd) {
+            r.apply(msg);
+        }
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("beta"));
+        assert!(r.chats.take_focus().is_none());
+        assert!(r.chats.unwatch(&SessionKey::new("beta")));
+        let cmd = r.cmds.try_recv().expect("a command");
+        for msg in r.pipe.command(cmd) {
+            r.apply(msg);
+        }
+        assert_eq!(r.keys(), ["alpha"]);
+    }
+
+    #[test]
+    fn every_chat_mode_shows_every_chat_at_once() {
+        let mut r = Rig::new(ChatsSetting::Every);
+        r.prompt(Source::Hook, "alpha", "Fix the login page");
+        r.prompt(Source::Hook, "beta", "Write the docs");
+        assert_eq!(r.keys(), ["beta", "alpha"]);
+        assert_eq!(r.chats.active(), None, "every chat at once");
+        assert!(std::ptr::eq(r.chats.main_model(&r.global), &r.global));
+
+        r.chats
+            .set_active(Some(SessionKey::new("alpha")), &r.global);
+        let m = r.chats.main_model(&r.global);
+        assert!(!std::ptr::eq(m, &r.global));
+        assert!(m.events().iter().all(|e| e.session.as_str() == "alpha"));
+        r.chats.set_active(None, &r.global);
+        r.chats.settle(&r.global, r.ts);
+        assert_eq!(r.chats.active(), None, "picking every chat sticks");
+
+        // Back to the default: only chats turned on, and the view picks one of them.
+        r.chats.set_mode(ChatsSetting::TurnedOn);
+        r.chats.settle(&r.global, r.ts);
+        assert!(r.keys().is_empty());
+        assert_eq!(r.chats.active(), None);
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        assert_eq!(r.keys(), ["alpha"]);
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("alpha"));
+    }
+
+    #[test]
+    fn demos_show_without_glassbox_on() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Demo, "demo-chat-1", "Hi");
+        r.prompt(Source::Demo, "demo-chat-2", "Hi");
+        assert_eq!(r.keys(), ["demo-chat-2", "demo-chat-1"]);
+        assert_eq!(
+            r.chats.active().map(|k| k.as_str()),
+            Some("demo-chat-1"),
+            "the first chat is picked once; a newer one does not take the view"
+        );
+        r.prompt(Source::Demo, "demo-chat-2", "Again");
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("demo-chat-1"));
+        // `/glassbox on` does.
+        r.prompt(Source::Demo, "demo-chat-2", "/glassbox on");
+        assert_eq!(r.chats.active().map(|k| k.as_str()), Some("demo-chat-2"));
+        assert!(!r.chats.gate().lock().watched().contains("demo-chat-1"));
+    }
+
+    #[test]
+    fn shards_are_capped_and_rebuilt_when_shown() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        let n = MAX_LIVE_SHARDS + 4;
+        for i in 0..n {
+            r.prompt(Source::Demo, &format!("demo-{i:02}"), &format!("Task {i}"));
+        }
+        assert_eq!(r.keys().len(), n, "every chat keeps its place in the list");
+        assert_eq!(r.chats.live_shards(), MAX_LIVE_SHARDS);
+        let rows = r.chats.list(&r.global, r.ts);
+        assert_eq!(
+            rows.iter().filter(|r| r.live_shard).count(),
+            MAX_LIVE_SHARDS
+        );
+
+        // Showing a chat without a shard rebuilds it from the global model, dropping the least
+        // recently used one that is not shown.
+        let last = SessionKey::new(format!("demo-{:02}", n - 1));
+        assert!(r.chats.model_for(&last).is_none());
+        let active = r.chats.active().cloned().expect("one is shown");
+        r.chats.begin_frame();
+        r.chats.set_active(Some(last.clone()), &r.global);
+        assert_eq!(r.chats.live_shards(), MAX_LIVE_SHARDS);
+        let m = r.chats.model_for(&last).expect("rebuilt");
+        assert!(
+            m.turns()
+                .iter()
+                .any(|t| t.prompt == format!("Task {}", n - 1))
+        );
+        assert!(m.events().iter().all(|e| e.session == last));
+        assert!(
+            r.chats.model_for(&active).is_some(),
+            "the chat shown last frame is in use: kept"
+        );
+
+        // A shard in use by a view (a pop-out) is never dropped either.
+        let pinned: Vec<SessionKey> = r
+            .chats
+            .list(&r.global, r.ts)
+            .into_iter()
+            .filter(|row| row.live_shard)
+            .map(|row| row.key)
+            .collect();
+        r.chats.begin_frame();
+        for k in &pinned {
+            r.chats.use_shard(k);
+        }
+        let other = r
+            .chats
+            .list(&r.global, r.ts)
+            .into_iter()
+            .find(|row| !row.live_shard)
+            .expect("a chat without a shard")
+            .key;
+        assert!(
+            !r.chats.ensure_shard(&other, &r.global),
+            "no room while all are in use"
+        );
+        assert_eq!(r.chats.live_shards(), MAX_LIVE_SHARDS);
+    }
+
+    #[test]
+    fn shards_stay_within_their_byte_caps() {
+        let mut chats = Chats::new(
+            Arc::new(Gate::new(ChatsSetting::Every, WatchList::default())),
+            None,
+            None,
+        );
+        let mut global = Model::new(DEFAULT_TEST_CAPACITY);
+        let big = "x".repeat(256 * 1024);
+        let key = SessionKey::new("demo-big");
+        for i in 0..200u64 {
+            let ev = Event {
+                seq: 0,
+                ts_ms: 1_000 + i,
+                origin: Origin::Demo,
+                session: key.clone(),
+                agent: None,
+                kind: EventKind::UserPrompt { text: big.clone() },
+            };
+            global.push(ev.clone());
+            chats.route(ev, &global);
+        }
+        // 200 events of 256 KiB = 50 MiB offered; the shard keeps its cap.
+        let held = chats.shard_bytes();
+        assert!(held <= SHARD_EVENT_BYTES, "{held} bytes held");
+        assert!(
+            held >= SHARD_EVENT_BYTES / 2,
+            "{held} bytes held: it does keep recent ones"
+        );
+        let m = chats.model_for(&key).expect("shard");
+        assert!(m.events().len() < 200);
+        assert_eq!(m.byte_limits(), (SHARD_EVENT_BYTES, SHARD_FILE_BYTES));
+
+        // And its event count.
+        let small = SessionKey::new("demo-small");
+        for i in 0..(SHARD_CAPACITY as u64 + 500) {
+            let ev = Event {
+                seq: 0,
+                ts_ms: 10_000 + i,
+                origin: Origin::Demo,
+                session: small.clone(),
+                agent: None,
+                kind: EventKind::UserPrompt {
+                    text: format!("p{i}"),
+                },
+            };
+            global.push(ev.clone());
+            chats.route(ev, &global);
+        }
+        assert_eq!(
+            chats.model_for(&small).expect("shard").events().len(),
+            SHARD_CAPACITY
+        );
+        // Every live shard together: within their shared budget.
+        assert!(chats.shard_bytes() <= SHARDS_EVENT_BUDGET);
+    }
+
+    #[test]
+    fn all_shards_together_stay_within_their_budget() {
+        let mut chats = Chats::new(
+            Arc::new(Gate::new(ChatsSetting::Every, WatchList::default())),
+            None,
+            None,
+        );
+        let mut global = Model::new(DEFAULT_TEST_CAPACITY);
+        let big = "z".repeat(512 * 1024);
+        // Eight chats of up to a full shard each would hold 128 MiB; the budget is less.
+        for round in 0..40u64 {
+            for c in 0..MAX_LIVE_SHARDS as u64 {
+                chats.begin_frame();
+                let ev = Event {
+                    seq: 0,
+                    ts_ms: 1_000 + round * 100 + c,
+                    origin: Origin::Demo,
+                    session: SessionKey::new(format!("demo-{c}")),
+                    agent: None,
+                    kind: EventKind::UserPrompt { text: big.clone() },
+                };
+                global.push(ev.clone());
+                chats.route(ev, &global);
+                let held = chats.shard_bytes();
+                assert!(held <= SHARDS_EVENT_BUDGET, "{held} bytes held");
+            }
+        }
+        assert!(chats.live_shards() >= 2, "recent chats keep their shards");
+        assert!(chats.shard_bytes() >= SHARDS_EVENT_BUDGET / 2);
+        const { assert!(SHARD_FILE_BYTES * MAX_LIVE_SHARDS <= 32 * 1024 * 1024) };
+    }
+
+    /// The pop-outs' shards are kept whatever the frame: events drained before a pop-out says
+    /// it draws its shard never evict it to stay within the budget. One rebuilt anyway (after a
+    /// reset) is numbered after the global model and reported, so its view starts over.
+    #[test]
+    fn kept_shards_survive_the_budget() {
+        let mut chats = Chats::new(
+            Arc::new(Gate::new(ChatsSetting::Every, WatchList::default())),
+            None,
+            None,
+        );
+        let mut global = Model::new(DEFAULT_TEST_CAPACITY);
+        let big = "k".repeat(512 * 1024);
+        let key = |c: u64| SessionKey::new(format!("demo-{c}"));
+        let push = |chats: &mut Chats, global: &mut Model, c: u64, ts: u64| {
+            let ev = Event {
+                seq: 0,
+                ts_ms: ts,
+                origin: Origin::Demo,
+                session: key(c),
+                agent: None,
+                kind: EventKind::UserPrompt { text: big.clone() },
+            };
+            global.push(ev.clone());
+            chats.route(ev, global);
+        };
+        push(&mut chats, &mut global, 0, 1_000);
+        push(&mut chats, &mut global, 1, 1_001);
+        chats.keep_shards([key(0), key(1)]);
+        let first = |chats: &Chats, c: u64| {
+            chats
+                .model_for(&key(c))
+                .and_then(|m| m.events().front().map(|e| e.ts_ms))
+        };
+        // Four chats of up to a full shard each: more than the budget, every frame.
+        for round in 0..40u64 {
+            for c in 0..4u64 {
+                // A frame starts; its events are drained before any view draws.
+                chats.begin_frame();
+                push(&mut chats, &mut global, c, 2_000 + round * 10 + c);
+                assert!(first(&chats, 0).is_some(), "round {round}: kept");
+                assert!(first(&chats, 1).is_some(), "round {round}: kept");
+            }
+        }
+        assert!(chats.take_replaced().is_empty(), "never rebuilt");
+        assert!(chats.shard_bytes() <= SHARDS_EVENT_BUDGET + 2 * SHARD_EVENT_BYTES);
+
+        // Rebuilt anyway (the models were cleared): numbered after the global model, reported.
+        chats.clear();
+        assert!(chats.ensure_shard(&key(0), &global));
+        let m = chats.model_for(&key(0)).expect("rebuilt");
+        assert!(m.events().iter().all(|e| e.seq > global.last_seq()));
+        assert_eq!(chats.take_replaced(), [key(0)]);
+        // A chat no longer kept goes back to the usual rule.
+        chats.keep_shards([]);
+        chats.begin_frame();
+        assert!(chats.ensure_shard(&key(1), &global));
+        assert!(chats.take_replaced().is_empty());
+    }
+
+    fn ev_at(session: &str, ts_ms: u64, kind: EventKind) -> Event {
+        Event {
+            seq: 0,
+            ts_ms,
+            origin: Origin::ClaudeCode,
+            session: SessionKey::new(session),
+            agent: None,
+            kind,
+        }
+    }
+
+    fn start(id: &str) -> EventKind {
+        EventKind::ToolStart {
+            id: id.into(),
+            tool: "Read".into(),
+            summary: "notes.md".into(),
+            input: serde_json::json!({"file_path": "/work/notes.md"}),
+        }
+    }
+
+    fn end(id: &str) -> EventKind {
+        EventKind::ToolEnd {
+            id: id.into(),
+            tool: "Read".into(),
+            ok: true,
+            output_preview: "ok".into(),
+            duration_ms: Some(3),
+            detail: None,
+        }
+    }
+
+    fn said(text: &str) -> EventKind {
+        EventKind::UserPrompt { text: text.into() }
+    }
+
+    /// A chat watched with a known transcript, shown in the main view (its shard asked for a
+    /// backfill).
+    fn watched_rig() -> (
+        Chats,
+        Model,
+        crossbeam_channel::Receiver<IngestCmd>,
+        SessionKey,
+    ) {
+        let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, WatchList::default()));
+        {
+            let mut g = gate.lock();
+            g.watched_mut().watch("w", 500);
+            g.watched_mut()
+                .set_info("w", Some("/work/w"), Some("/t/w.jsonl"), None);
+        }
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        (
+            Chats::new(gate, Some(tx), None),
+            Model::new(1_000),
+            rx,
+            SessionKey::new("w"),
+        )
+    }
+
+    fn feed(chats: &mut Chats, global: &mut Model, ev: Event) {
+        global.push(ev.clone());
+        chats.route(ev, global);
+    }
+
+    fn fill(key: &SessionKey, history: Vec<Event>, live: Vec<Event>) -> ShardFill {
+        let live_at = history.len();
+        let mut events = history;
+        events.extend(live);
+        ShardFill {
+            session: key.clone(),
+            events,
+            live_at,
+            title: None,
+            ok: true,
+            dropped: 0,
+        }
+    }
+
+    fn kinds(m: &Model) -> Vec<String> {
+        m.events()
+            .iter()
+            .map(|e| match &e.kind {
+                EventKind::ToolStart { id, .. } => format!("start {id}"),
+                EventKind::ToolEnd { id, .. } => format!("end {id}"),
+                EventKind::UserPrompt { text } => format!("prompt {text}"),
+                k => format!("{k:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_clear_stays_cleared_when_a_watched_chat_is_rebuilt() {
+        let (mut chats, mut global, cmds, w) = watched_rig();
+        feed(
+            &mut chats,
+            &mut global,
+            ev_at("w", 1_000, said("Tidy the notes")),
+        );
+        feed(&mut chats, &mut global, ev_at("w", 2_000, start("t1")));
+        chats.settle(&global, 2_500);
+        assert_eq!(chats.active(), Some(&w));
+        let history = vec![
+            ev_at("w", 1_000, said("Tidy the notes")),
+            ev_at("w", 2_000, start("t1")),
+        ];
+        chats.apply_fill(fill(&w, history.clone(), Vec::new()), &mut global);
+        while cmds.try_recv().is_ok() {}
+
+        // The Clear button: the models go, and the chat's history before now with them.
+        let marks = chats.clear_history(&global, 5_000);
+        global.clear();
+        chats.clear();
+        // Its next live event rebuilds its shard, which asks for its transcript again …
+        feed(&mut chats, &mut global, ev_at("w", 6_000, end("t1")));
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(IngestCmd::Backfill { session, .. }) if session == "w"
+        ));
+        // … but what the transcript has from before the clear stays out.
+        let mut transcript = history.clone();
+        transcript.push(ev_at("w", 6_000, end("t1")));
+        chats.apply_fill(fill(&w, transcript.clone(), Vec::new()), &mut global);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!(kinds(m), ["end t1"]);
+        assert!(
+            m.turns().iter().all(|t| t.prompt != "Tidy the notes"),
+            "the old prompt stays cleared"
+        );
+
+        // Undo brings the whole history back.
+        chats.restore_history(marks);
+        chats.clear();
+        assert!(chats.ensure_shard(&w, &global));
+        assert!(matches!(cmds.try_recv(), Ok(IngestCmd::Backfill { .. })));
+        chats.apply_fill(fill(&w, transcript, Vec::new()), &mut global);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!(kinds(m), ["prompt Tidy the notes", "start t1", "end t1"]);
+
+        // Only the chats shown are cut: one seen but not shown keeps its whole history for
+        // when it is turned on.
+        let before = chats.clear_history(&global, 9_000);
+        assert!(before.0.is_empty(), "the undo took the marks back");
+        assert!(chats.cleared.0.contains_key(&w));
+        assert_eq!(chats.cleared.0.len(), 1);
+    }
+
+    #[test]
+    fn live_events_before_a_rebuild_backfill_starts_are_kept() {
+        let (mut chats, mut global, cmds, w) = watched_rig();
+        feed(&mut chats, &mut global, ev_at("w", 1_000, start("t0")));
+        chats.settle(&global, 1_500);
+        assert!(matches!(cmds.try_recv(), Ok(IngestCmd::Backfill { .. })));
+        // Before the ingest thread takes the request: a call starts and a prompt comes.
+        feed(&mut chats, &mut global, ev_at("w", 2_000, start("t1")));
+        feed(
+            &mut chats,
+            &mut global,
+            ev_at("w", 2_500, said("And the index too")),
+        );
+        chats.backfilling(&w, true);
+        // From here on the backfill buffers them.
+        feed(&mut chats, &mut global, ev_at("w", 3_000, end("t1")));
+        // The transcript had t0 and the prompt (written at a slightly other time), not t1.
+        let history = vec![
+            ev_at("w", 1_000, start("t0")),
+            ev_at("w", 2_400, said("And the index too")),
+        ];
+        let live = vec![ev_at("w", 3_000, end("t1"))];
+        chats.apply_fill(fill(&w, history, live), &mut global);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!(
+            kinds(m),
+            ["start t0", "prompt And the index too", "start t1", "end t1"]
+        );
+        assert!(m.tool("t1").is_some_and(|t| t.ended_ms.is_some()));
+
+        // A backfill that was running already buffered everything: nothing is kept twice.
+        chats.clear();
+        assert!(chats.ensure_shard(&w, &global));
+        assert!(matches!(cmds.try_recv(), Ok(IngestCmd::Backfill { .. })));
+        feed(&mut chats, &mut global, ev_at("w", 4_000, start("t2")));
+        chats.backfilling(&w, false);
+        let history = vec![ev_at("w", 1_000, start("t0"))];
+        let live = vec![ev_at("w", 4_000, start("t2"))];
+        chats.apply_fill(fill(&w, history, live), &mut global);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!(kinds(m), ["start t0", "start t2"]);
+    }
+
+    #[test]
+    fn a_chat_turned_off_neither_shows_nor_alerts() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Hook, "alpha", "/glassbox on");
+        r.prompt(Source::Hook, "beta", "/glassbox on");
+        r.send(
+            Source::Hook,
+            "alpha",
+            "PermissionRequest",
+            json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+        );
+        let alpha = SessionKey::new("alpha");
+        let shown = r.chats.shown_keys(&r.global);
+        assert!(shown.contains(&alpha));
+        let g = crate::glance::build_among(&r.global, &shown, r.ts);
+        assert_eq!(g.view.kind, RunKind::NeedsYou);
+
+        r.prompt(Source::Hook, "alpha", "/glassbox off");
+        let shown = r.chats.shown_keys(&r.global);
+        assert!(!shown.contains(&alpha), "turned off");
+        assert!(
+            r.global.sessions().contains_key(&alpha),
+            "its events stay in the global model"
+        );
+        let g = crate::glance::build_among(&r.global, &shown, r.ts);
+        assert_ne!(
+            g.view.kind,
+            RunKind::NeedsYou,
+            "the title and alerts let it go"
+        );
+        assert_eq!(g.urgent, 0);
+        assert!(g.sessions.len() <= 1);
+        // Every chat, as 0.1 had it, would still say it waits.
+        assert_eq!(
+            crate::glance::build(&r.global, None, r.ts).view.kind,
+            RunKind::NeedsYou
+        );
+        assert_eq!(r.keys(), ["beta"]);
+    }
+
+    const DEFAULT_TEST_CAPACITY: usize = 5_000;
+
+    #[test]
+    fn a_backfill_replaces_the_shard_and_names_the_chat() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        r.prompt(Source::Demo, "demo-1", "Hi");
+        let key = SessionKey::new("demo-1");
+        let seq_before = r.chats.model_for(&key).expect("shard").last_seq();
+        let history: Vec<Event> = (0..3u64)
+            .map(|i| Event {
+                seq: 0,
+                ts_ms: 10 + i,
+                origin: Origin::ClaudeCode,
+                session: key.clone(),
+                agent: None,
+                kind: EventKind::UserPrompt {
+                    text: format!("old {i}"),
+                },
+            })
+            .collect();
+        r.chats.apply_fill(
+            ShardFill {
+                session: key.clone(),
+                live_at: history.len(),
+                events: history,
+                title: Some("Old work".into()),
+                ok: true,
+                dropped: 0,
+            },
+            &mut r.global,
+        );
+        assert_eq!(r.chats.take_replaced(), std::slice::from_ref(&key));
+        let m = r.chats.model_for(&key).expect("shard");
+        assert_eq!(m.turns().len(), 3);
+        // Numbered after the old shard and the global model: views' caches see a new model.
+        assert_eq!(m.first_seq(), seq_before.max(r.global.last_seq()) + 1);
+        assert_eq!(
+            r.global
+                .sessions()
+                .get(&key)
+                .and_then(|s| s.title.as_deref()),
+            Some("Old work"),
+            "the title goes to the global model too"
+        );
+        assert_eq!(r.chats.list(&r.global, r.ts)[0].title, "Old work");
+
+        // A failed backfill changes nothing but the loading flag.
+        r.chats.apply_fill(
+            ShardFill {
+                session: key.clone(),
+                events: Vec::new(),
+                live_at: 0,
+                title: None,
+                ok: false,
+                dropped: 0,
+            },
+            &mut r.global,
+        );
+        assert!(r.chats.take_replaced().is_empty());
+        assert_eq!(r.chats.model_for(&key).expect("shard").turns().len(), 3);
+        assert!(!r.chats.list(&r.global, r.ts)[0].loading);
+
+        // A fill for a chat with no shard that is not shown is dropped.
+        let gone = SessionKey::new("demo-gone");
+        r.chats.apply_fill(
+            ShardFill {
+                session: gone.clone(),
+                events: Vec::new(),
+                live_at: 0,
+                title: None,
+                ok: true,
+                dropped: 0,
+            },
+            &mut r.global,
+        );
+        assert!(r.chats.model_for(&gone).is_none());
+    }
+
+    #[test]
+    fn a_watched_chat_asks_for_its_history_when_shown() {
+        let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, WatchList::default()));
+        {
+            let mut g = gate.lock();
+            g.watched_mut().watch("quiet", 5_000);
+            g.watched_mut().set_info(
+                "quiet",
+                Some("/work/quiet"),
+                Some("/t/quiet.jsonl"),
+                Some("Quiet one"),
+            );
+        }
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut chats = Chats::new(gate, Some(tx), None);
+        let global = Model::new(100);
+        // Watched in an earlier run, silent in this one: listed, and picked.
+        let rows = chats.list(&global, 6_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Quiet one");
+        assert_eq!(rows[0].project.as_deref(), Some("quiet"));
+        assert_eq!(rows[0].last_ms, 5_000);
+        chats.settle(&global, 6_000);
+        assert_eq!(chats.active().map(|k| k.as_str()), Some("quiet"));
+        match rx.try_recv() {
+            Ok(IngestCmd::Backfill {
+                session,
+                transcript_path,
+            }) => {
+                assert_eq!(session, "quiet");
+                assert_eq!(transcript_path, "/t/quiet.jsonl");
+            }
+            other => panic!("a backfill request, got {other:?}"),
+        }
+        assert!(chats.list(&global, 6_000)[0].loading);
+    }
+
+    #[test]
+    fn the_watch_list_is_saved_debounced_and_loaded_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("watch.json");
+        let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, WatchList::default()));
+        let mut chats = Chats::new(Arc::clone(&gate), None, Some(path.clone()));
+        let t0 = Instant::now();
+        assert_eq!(chats.persist(t0), (None, None), "nothing to save");
+
+        {
+            let mut g = gate.lock();
+            g.watched_mut().watch("alpha", 1_000);
+            g.watched_mut().set_info(
+                "alpha",
+                Some("/work/alpha"),
+                Some("/t/alpha.jsonl"),
+                Some("Alpha"),
+            );
+            g.mark_watch_dirty();
+        }
+        let (due, err) = chats.persist(t0);
+        assert_eq!(due, Some(t0 + WATCH_SAVE_DEBOUNCE));
+        assert!(err.is_none());
+        assert!(chats.save_pending());
+        assert!(!path.exists(), "debounced");
+        // Another change pushes the save back, but never past a minute after the first.
+        gate.lock().mark_watch_dirty();
+        let (due, _) = chats.persist(t0 + Duration::from_secs(1));
+        assert_eq!(due, Some(t0 + Duration::from_secs(1) + WATCH_SAVE_DEBOUNCE));
+        gate.lock().mark_watch_dirty();
+        let late = t0 + WATCH_TOUCH_SAVE_AFTER - Duration::from_millis(500);
+        let (due, _) = chats.persist(late);
+        assert_eq!(due, Some(t0 + WATCH_TOUCH_SAVE_AFTER));
+        let (due, err) = chats.persist(t0 + WATCH_TOUCH_SAVE_AFTER);
+        assert_eq!((due, err), (None, None));
+        assert!(!chats.save_pending());
+
+        let loaded = WatchList::load(&path, 2_000);
+        let e = loaded.get("alpha").expect("kept");
+        assert_eq!(e.title.as_deref(), Some("Alpha"));
+        assert_eq!(e.cwd.as_deref(), Some("/work/alpha"));
+        assert_eq!(e.transcript_path.as_deref(), Some("/t/alpha.jsonl"));
+
+        // Mere activity is saved, but only a minute later.
+        let t1 = t0 + Duration::from_secs(120);
+        gate.lock().mark_touched();
+        assert_eq!(chats.persist(t1).0, Some(t1 + WATCH_TOUCH_SAVE_AFTER));
+
+        // A save that fails says so, once.
+        let bad = dir.path().join("a-folder");
+        std::fs::create_dir(&bad).expect("mkdir");
+        let mut chats = Chats::new(Arc::clone(&gate), None, Some(bad));
+        gate.lock().mark_watch_dirty();
+        chats.persist(t0);
+        let (due, err) = chats.persist(t0 + WATCH_SAVE_DEBOUNCE);
+        assert!(due.is_none());
+        assert!(err.expect("an error").contains("cannot save"));
+    }
+
+    #[test]
+    fn folder_names() {
+        assert_eq!(folder_name("/work/alpha").as_deref(), Some("alpha"));
+        assert_eq!(folder_name("C:\\work\\beta\\").as_deref(), Some("beta"));
+        assert_eq!(folder_name("/"), None);
+        assert_eq!(folder_name(""), None);
+    }
+}

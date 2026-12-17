@@ -3,6 +3,7 @@
 //! Drawing never mutates app state directly (the model being drawn may be borrowed); panels push
 //! [`UiAction`]s that the app applies after the frame's panels are drawn.
 
+use glassbox_core::event::SessionKey;
 use glassbox_core::layout::PanelId;
 
 use crate::hotkeys::HotkeyAction;
@@ -65,6 +66,22 @@ pub enum UiAction {
     RetryPreview,
     /// Set the UI zoom.
     SetZoom(f32),
+    /// Turn a chat on (it goes on the watch list and becomes the main view's chat).
+    WatchChat(SessionKey),
+    /// Turn a chat off (it leaves the list; its pop-out closes).
+    UnwatchChat(SessionKey),
+    /// Show a chat in the main view (`None`: every chat at once); it leaves the overview.
+    ShowChat(Option<SessionKey>),
+    /// Open a chat in its own window (or bring its window forward).
+    PopOut(SessionKey),
+    /// Close a chat's window and show the chat in the main view.
+    PopIn(SessionKey),
+    /// Close a chat's window.
+    ClosePopOut(SessionKey),
+    /// Keep a chat's window on top of others (or not).
+    PinPopOut(SessionKey, bool),
+    /// Show (or leave) the overview of every chat in the main window.
+    SetOverview(bool),
 }
 
 impl UiAction {

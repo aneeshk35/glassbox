@@ -9,7 +9,9 @@ use egui::{Color32, CornerRadius, Sense, Stroke, vec2};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
-use crate::settings::{Corner, Density, GraphicsSetting, ReduceMotionSetting, Settings};
+use crate::settings::{
+    ChatsSetting, Corner, Density, GraphicsSetting, ReduceMotionSetting, Settings,
+};
 use crate::theme;
 
 /// A part of the settings window that can be opened directly.
@@ -17,6 +19,8 @@ use crate::theme;
 pub enum SettingsSection {
     /// Display, motion, HUD and graphics.
     General,
+    /// Which Claude Code chats are shown.
+    Chats,
     /// Keyboard shortcuts.
     Hotkeys,
     /// Token and cost usage.
@@ -154,6 +158,20 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+/// What the `chats` setting means, under its menu.
+pub fn chats_hint(c: ChatsSetting) -> &'static str {
+    match c {
+        ChatsSetting::TurnedOn => {
+            "Type /glassbox on in a Claude Code chat to show it, /glassbox off to stop. \
+             Claude Desktop, wrapped MCP servers, demos and replays always show."
+        }
+        ChatsSetting::Every => {
+            "Every Claude Code chat shows as it works. /glassbox off hides a chat until it says \
+             /glassbox on again."
+        }
+    }
+}
+
 /// Shows the settings window when `state.open`. Edits `settings` in place and returns what the
 /// app must act on.
 pub fn settings_window(
@@ -251,6 +269,20 @@ pub fn settings_window(
                                 .text("Zoom (Ctrl+= / Ctrl+- / Ctrl+0)"),
                             )
                             .changed();
+                    });
+
+                    heading(ui, theme::icon::CHAT_TEXT, "Chats", at(SettingsSection::Chats));
+                    group(ui, |ui| {
+                        egui::ComboBox::from_label("Show")
+                            .selected_text(settings.chats.label())
+                            .show_ui(ui, |ui| {
+                                for c in ChatsSetting::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut settings.chats, c, c.label())
+                                        .changed();
+                                }
+                            });
+                        hint(ui, chats_hint(settings.chats));
                     });
 
                     heading(ui, theme::icon::BELL, "Alerts", false);

@@ -12,6 +12,8 @@ mod activity;
 mod app;
 mod args;
 mod attention;
+mod chats;
+mod chats_ui;
 mod chrome;
 mod code_panel;
 mod glance;
@@ -25,13 +27,17 @@ mod md;
 mod motion;
 mod onboarding;
 mod otel;
+mod overview;
 mod panels;
 mod plan;
+mod popout;
 mod preview;
 mod scene_panel;
 mod settings;
 mod settings_ui;
 mod status;
+mod strip;
+mod switcher;
 mod theme;
 mod toasts;
 mod typing;
@@ -113,6 +119,7 @@ fn main() -> ExitCode {
         ipc,
         transparent_surface: !use_gl,
         headless: false,
+        watch_path: Some(glassbox_core::paths::watch_list_file()),
     };
     let result = eframe::run_native(
         "glassbox",

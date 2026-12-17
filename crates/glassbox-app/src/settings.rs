@@ -164,6 +164,30 @@ impl Density {
     }
 }
 
+/// Which Claude Code chats GlassBox shows (the `chats` setting).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatsSetting {
+    /// Only chats turned on with `/glassbox on` (or `glassbox chat on`); the default.
+    #[default]
+    TurnedOn,
+    /// Every Claude Code chat (the 0.1 behavior).
+    Every,
+}
+
+impl ChatsSetting {
+    /// Every option, in menu order.
+    pub const ALL: [ChatsSetting; 2] = [Self::TurnedOn, Self::Every];
+
+    /// UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TurnedOn => "Only chats turned on with /glassbox on",
+            Self::Every => "Every Claude Code chat",
+        }
+    }
+}
+
 /// A screen corner (where the HUD docks).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -254,6 +278,8 @@ pub struct Settings {
     /// Width of the inspector docked on the right, [`Settings::MIN_INSPECTOR_W`] ..=
     /// [`Settings::MAX_INSPECTOR_W`] points.
     pub inspector_w: f32,
+    /// Which Claude Code chats are shown.
+    pub chats: ChatsSetting,
 }
 
 impl Default for Settings {
@@ -283,6 +309,7 @@ impl Default for Settings {
             hud_expanded_on_hover: true,
             zoom_hint_shown: false,
             inspector_w: 400.0,
+            chats: ChatsSetting::TurnedOn,
         }
     }
 }
@@ -461,6 +488,7 @@ mod tests {
             hud_expanded_on_hover: false,
             zoom_hint_shown: true,
             inspector_w: 420.0,
+            chats: ChatsSetting::Every,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -502,6 +530,32 @@ mod tests {
         assert_eq!(s.hud_corner, Corner::TopRight);
         assert!(s.alert_permission && s.alert_done && !s.alert_error && !s.dnd);
         assert_eq!(s.flash_done_after_s, 60);
+        assert_eq!(
+            s.chats,
+            ChatsSetting::TurnedOn,
+            "only chats turned on by default"
+        );
+    }
+
+    #[test]
+    fn chats_setting_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"chats":"every"}"#).unwrap();
+        assert_eq!(Settings::load(&path).chats, ChatsSetting::Every);
+        std::fs::write(&path, br#"{"chats":"turned_on","pinned":true}"#).unwrap();
+        assert_eq!(Settings::load(&path).chats, ChatsSetting::TurnedOn);
+        // A value from another build keeps the default, and only that field.
+        std::fs::write(&path, br#"{"chats":"some","pinned":true}"#).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!((s.chats, s.pinned), (ChatsSetting::TurnedOn, true));
+        assert_eq!(
+            ChatsSetting::ALL.map(ChatsSetting::label),
+            [
+                "Only chats turned on with /glassbox on",
+                "Every Claude Code chat"
+            ]
+        );
     }
 
     #[test]

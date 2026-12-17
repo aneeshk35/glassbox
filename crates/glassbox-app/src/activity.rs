@@ -1980,6 +1980,13 @@ impl ActivityView {
         *self = ActivityView::default();
     }
 
+    /// The model the feed draws took another's place (a chat's history read again, numbered
+    /// after the old one): nothing in it counts as just arrived. What the user unfolded,
+    /// scrolled to and dismissed stays.
+    pub fn model_replaced(&mut self) {
+        self.tail = LiveTail::default();
+    }
+
     /// Scrolls the feed to the call `id` and flashes its row (from `JumpToTool`), unfolding
     /// whatever hides it.
     pub fn jump_to(&mut self, id: &str) {

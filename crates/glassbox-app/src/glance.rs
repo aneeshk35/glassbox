@@ -6,6 +6,7 @@
 //! the turn's cost and the plan step. [`paint_pill`] draws it as a capsule whose colour is always
 //! paired with a shape; the window title ([`TitleTracker`]) and the taskbar badge mirror it.
 
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,9 +92,34 @@ pub struct Glance {
 /// Builds the glance for the sessions passing `filter` (all when `None`) as of `now_ms`.
 pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
     let (picked, urgent) = view.global_run_state(filter, now_ms);
+    let keep = |k: &SessionKey| filter.is_none_or(|f| f == k);
+    build_from(view, picked, urgent, &keep, &|_| true, now_ms)
+}
+
+/// Builds the glance for the sessions in `shown` only (the chats the app lists: a chat turned
+/// off, still in the model, neither shows nor alerts) as of `now_ms`.
+pub fn build_among(view: &Model, shown: &HashSet<SessionKey>, now_ms: u64) -> Glance {
+    let keep = |k: &SessionKey| shown.contains(k);
+    let (picked, urgent) = view.run_state_among(&keep, now_ms).unwrap_or_else(|| {
+        // Nothing shown counts: idle.
+        (view.run_state(&SessionKey::new(""), now_ms), 0)
+    });
+    build_from(view, picked, urgent, &keep, &keep, now_ms)
+}
+
+/// The glance of `picked` (the most urgent session `keep` accepts); the tooltip lists the
+/// recent sessions `list` accepts.
+fn build_from(
+    view: &Model,
+    picked: RunStateView,
+    urgent: usize,
+    keep: &dyn Fn(&SessionKey) -> bool,
+    list: &dyn Fn(&SessionKey) -> bool,
+    now_ms: u64,
+) -> Glance {
     // An implicit turn that only waits to be settled must not hide a session that has news.
     let state = if is_settling(view, &picked, now_ms) {
-        pick_unsettled(view, filter, now_ms).unwrap_or(picked)
+        pick_unsettled(view, keep, now_ms).unwrap_or(picked)
     } else {
         picked
     };
@@ -159,7 +185,7 @@ pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
     let mut recent: Vec<&Session> = view
         .sessions()
         .values()
-        .filter(|s| s.tool_count > 0 || view.current_turn(&s.key).is_some())
+        .filter(|s| list(&s.key) && (s.tool_count > 0 || view.current_turn(&s.key).is_some()))
         .collect();
     recent.sort_by_key(|s| std::cmp::Reverse(s.last_ms));
     let sessions = recent
@@ -217,10 +243,14 @@ pub fn is_settling(view: &Model, v: &RunStateView, now_ms: u64) -> bool {
 
 /// The most urgent shown session that is neither settling nor idle (ties: the most recent), as
 /// [`Model::global_run_state`] would pick it.
-fn pick_unsettled(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Option<RunStateView> {
+fn pick_unsettled(
+    view: &Model,
+    keep: &dyn Fn(&SessionKey) -> bool,
+    now_ms: u64,
+) -> Option<RunStateView> {
     view.sessions()
         .values()
-        .filter(|s| filter.is_none_or(|f| *f == s.key))
+        .filter(|s| keep(&s.key))
         .map(|s| (view.run_state(&s.key, now_ms), s))
         .filter(|(v, s)| {
             (v.kind == RunKind::NeedsYou || s.tool_count > 0 || view.current_turn(&s.key).is_some())

@@ -248,6 +248,7 @@ fn build_harness(
                 ipc: Err("headless".into()),
                 transparent_surface: true,
                 headless: true,
+                watch_path: None,
             },
         )
     })
@@ -2707,6 +2708,7 @@ fn hud_on_an_opaque_surface() {
                     ipc: Err("headless".into()),
                     transparent_surface: false,
                     headless: true,
+                    watch_path: None,
                 },
             )
         });
@@ -3670,8 +3672,13 @@ fn alert_and_hud_settings_are_editable() {
     );
 
     assert!(h.query_by_label_contains("Leave the HUD with").is_none());
-    h.get_by_label("Click-through (clicks reach the windows below)")
-        .click();
+    // Below the fold of the settings window (the Chats section is above it).
+    let click_through = "Click-through (clicks reach the windows below)";
+    h.get_by_label(click_through).scroll_to_me();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label(click_through).click();
     for _ in 0..3 {
         h.step();
     }
@@ -4946,5 +4953,1117 @@ fn replay_transcript(path: &std::path::Path, limit: Option<usize>) {
         s.pending_at_end,
         if s.limited { ", limited" } else { "" },
         slowest.as_secs_f64() * 1000.0,
+    );
+}
+
+/// Sends one live Claude Code hook payload (`Source::Hook`: it needs `/glassbox on`) for
+/// `session`, in the folder `/work/<folder>`. Invented data.
+fn send_claude_hook(
+    h: &Harness<'static, GlassBoxApp>,
+    session: &str,
+    folder: &str,
+    event: &str,
+    extra: serde_json::Value,
+) {
+    use glassbox_core::protocol::{Envelope, Source};
+    let mut p = serde_json::json!({
+        "session_id": session,
+        "cwd": format!("/work/{folder}"),
+        "hook_event_name": event,
+    });
+    if let (Some(o), serde_json::Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    h.state().test_send(Envelope::new(Source::Hook, p));
+}
+
+/// With no chat turned on, the main view says how to turn one on and lists the chats seen so
+/// far; "Show" turns one on, and the view shows that chat alone.
+#[test]
+fn empty_state_lists_seen_chats_and_shows_one() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        seen_first_event: true,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data.path(), settings, false);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label_contains("in any Claude Code chat to watch it here")
+            .is_some(),
+        "the empty state shows before any chat is seen"
+    );
+    save(&mut h, "chats_empty_state_nothing_seen_1440x900");
+
+    send_claude_hook(
+        &h,
+        "chat-parser",
+        "parser",
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "Make the parser accept trailing commas"}),
+    );
+    send_claude_hook(
+        &h,
+        "chat-docs",
+        "handbook",
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "Tidy up the install guide"}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(
+        h.state().test_model().events().is_empty(),
+        "nothing shown yet"
+    );
+    assert!(
+        h.state()
+            .test_chats()
+            .list(h.state().test_model(), 0)
+            .is_empty()
+    );
+    assert_eq!(h.state().test_chats().seen().len(), 2);
+    save(&mut h, "chats_empty_state_seen_1440x900");
+    assert!(
+        h.query_by_label_contains(crate::chats_ui::SKILL_MISSING)
+            .is_none(),
+        "no word on the command while it is installed (or unknown)"
+    );
+    // The command is not installed: the empty state says so (it would not work).
+    h.state_mut()
+        .test_set_skill(Some(crate::onboarding::SkillCheck::Missing));
+    h.step();
+    h.step();
+    assert!(
+        h.query_by_label_contains(crate::chats_ui::SKILL_MISSING)
+            .is_some()
+    );
+    save(&mut h, "chats_empty_state_skill_missing_1440x900");
+    for name in [
+        "min_window_360x260",
+        "side_strip_360x900",
+        "wide_short_1600x360",
+    ] {
+        let shape = SHAPES.iter().find(|sh| sh.name == name).expect("shape");
+        resize(&mut h, shape);
+        save(&mut h, &format!("chats_empty_state_seen_{name}"));
+        // What shows fits above the status bar: the link to the setting always, and every
+        // seen chat listed whole.
+        let bottom = shape.h - crate::theme::STATUS_H;
+        let link = h
+            .get_by_label_contains("Show every Claude Code chat instead")
+            .rect();
+        assert!(link.max.y <= bottom, "{name}: link at {link:?}");
+        for row in h.query_all_by_label_contains("Show ") {
+            let r = row.rect();
+            assert!(r.max.y <= bottom, "{name}: a row at {r:?}");
+        }
+        assert!(
+            h.query_by_label_contains("Show Tidy up the install guide")
+                .is_some(),
+            "{name}: the latest chat is listed"
+        );
+    }
+    h.state_mut().test_set_skill(None);
+    let desktop = SHAPES
+        .iter()
+        .find(|sh| sh.name == "desktop_1440x900")
+        .expect("shape");
+    resize(&mut h, desktop);
+    let show = h
+        .query_by_label_contains("Show Make the parser accept trailing commas")
+        .expect("a Show button per seen chat");
+    show.click();
+    for _ in 0..3 {
+        h.step();
+    }
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    let st = h.state();
+    assert_eq!(
+        st.test_main_session().map(|k| k.as_str()),
+        Some("chat-parser")
+    );
+    assert!(
+        st.test_chats()
+            .gate()
+            .lock()
+            .watched()
+            .contains("chat-parser")
+    );
+    assert!(
+        h.query_by_label_contains("in any Claude Code chat to watch it here")
+            .is_none(),
+        "a chat is shown"
+    );
+    let picker: Vec<String> = h
+        .query_all_by_role(egui::Role::ComboBox)
+        .filter_map(|n| n.accesskit_node().value())
+        .collect();
+    assert!(
+        picker.iter().any(|v| v.starts_with("Make the parser")),
+        "the session picker names the chat by its title: {picker:?}"
+    );
+    // The other chat's events stay out until it is turned on too.
+    send_claude_hook(
+        &h,
+        "chat-docs",
+        "handbook",
+        "PreToolUse",
+        serde_json::json!({"tool_name": "Read", "tool_use_id": "toolu_docs_1",
+                           "tool_input": {"file_path": "/work/handbook/install.md"}}),
+    );
+    send_claude_hook(
+        &h,
+        "chat-parser",
+        "parser",
+        "PreToolUse",
+        serde_json::json!({"tool_name": "Read", "tool_use_id": "toolu_parser_1",
+                           "tool_input": {"file_path": "/work/parser/src/lib.rs"}}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..6 {
+        h.step();
+    }
+    let st = h.state();
+    assert!(
+        st.test_model()
+            .events()
+            .iter()
+            .all(|e| e.session.as_str() == "chat-parser")
+    );
+    assert!(
+        st.test_main_model()
+            .tool_calls()
+            .iter()
+            .any(|c| c.id == "toolu_parser_1")
+    );
+    save(&mut h, "chats_parser_shown_1440x900");
+}
+
+/// The demo's "chats" scenario shows its three chats under the default setting, and the main
+/// view shows one of them at a time; `/glassbox on` in a chat brings the view to it.
+#[test]
+fn demo_chats_scenario_shows_three_chats() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let steps = demo_steps(Scenario::Chats);
+    // The chat that turned on last is shown.
+    let last_on = steps
+        .iter()
+        .filter(|s| s.envelope.payload["prompt"] == "/glassbox on")
+        .filter_map(|s| s.envelope.payload["session_id"].as_str())
+        .next_back()
+        .expect("a chat turned on")
+        .to_string();
+    play_steps(&mut h, steps, 2);
+    let st = h.state();
+    let rows = st.test_chats().list(st.test_model(), st.test_now_ms());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| r.key.as_str().starts_with("demo-snapshot-chat-"))
+    );
+    assert_eq!(
+        st.test_main_session().map(|k| k.as_str()),
+        Some(last_on.as_str())
+    );
+    let main = st.test_main_model();
+    assert!(!main.events().is_empty());
+    assert!(main.events().iter().all(|e| e.session.as_str() == last_on));
+    assert!(rows.iter().all(|r| r.live_shard));
+    // The window title and attention follow every chat.
+    assert_eq!(st.test_model().sessions().len(), 3);
+}
+
+/// `/glassbox on` brings the window forward and shows that chat; in the HUD it only switches
+/// the chat the HUD shows. `/glassbox off` takes the chat away.
+#[test]
+fn glassbox_on_brings_the_window_forward_but_keeps_the_hud() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        seen_first_event: true,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data.path(), settings, false);
+    h.step();
+    let prompt = |text: &str| serde_json::json!({ "prompt": text });
+    send_claude_hook(
+        &h,
+        "chat-one",
+        "one",
+        "UserPromptSubmit",
+        prompt("/glassbox on"),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    assert_eq!(h.state().test_chat_focus(), 1);
+    assert_eq!(
+        h.state().test_main_session().map(|k| k.as_str()),
+        Some("chat-one")
+    );
+
+    h.state_mut().test_set_hud(true);
+    h.step();
+    send_claude_hook(
+        &h,
+        "chat-two",
+        "two",
+        "UserPromptSubmit",
+        prompt("/glassbox on"),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    assert_eq!(h.state().test_chat_focus(), 1, "the HUD is not raised");
+    assert_eq!(
+        h.state().test_main_session().map(|k| k.as_str()),
+        Some("chat-two"),
+        "the HUD shows the chat turned on"
+    );
+
+    send_claude_hook(
+        &h,
+        "chat-two",
+        "two",
+        "UserPromptSubmit",
+        prompt("/glassbox off"),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    assert_eq!(
+        h.state().test_main_session().map(|k| k.as_str()),
+        Some("chat-one"),
+        "back to the chat left"
+    );
+    assert_eq!(h.state().test_chat_focus(), 1);
+}
+
+// -------------------------------------------------------------------------------------------------
+// The chat strip, switching, the overview and pop-outs (invented chats)
+
+/// Prompts and folders of invented chats.
+const CHATS: [(&str, &str); 12] = [
+    ("Make the parser accept trailing commas", "parser"),
+    ("Tidy up the install guide", "handbook"),
+    ("Speed up the image resizer", "imaging"),
+    ("Add paging to the orders endpoint", "shop-api"),
+    ("Fix the flaky login test", "auth"),
+    ("Port the CLI to the new arg parser", "cli"),
+    ("Write the release notes for 2.3", "release"),
+    ("Cache the font atlas between runs", "render"),
+    ("Rename the old config keys", "config"),
+    ("Check every sitemap link", "site"),
+    ("Profile the startup path", "startup"),
+    ("Move the docs to the new site", "docs"),
+];
+
+/// The session id of invented chat `i`.
+fn chat_id(i: usize) -> String {
+    format!("chat-{i:02}-{}", CHATS[i].1)
+}
+
+/// Turns invented chats `range` on (`/glassbox on`, then a prompt and a finished Read); those in
+/// `needs` then wait on a permission, those in `working` run a command.
+fn turn_on_chats(
+    h: &mut Harness<'static, GlassBoxApp>,
+    range: std::ops::Range<usize>,
+    needs: &[usize],
+    working: &[usize],
+) {
+    use serde_json::json;
+    for i in range {
+        let (prompt, folder) = CHATS[i];
+        let id = chat_id(i);
+        let hook = |event: &str, extra: serde_json::Value| {
+            send_claude_hook(h, &id, folder, event, extra);
+        };
+        hook("UserPromptSubmit", json!({"prompt": "/glassbox on"}));
+        hook("UserPromptSubmit", json!({"prompt": prompt}));
+        let file = format!("/work/{folder}/README.md");
+        let read = json!({"tool_name": "Read", "tool_use_id": format!("toolu_{i}_read"),
+                          "tool_input": {"file_path": file}});
+        hook("PreToolUse", read.clone());
+        let mut done = read;
+        done["tool_response"] = json!({"type": "text", "file": {"filePath": file,
+            "content": "# Notes\n", "numLines": 1, "startLine": 1, "totalLines": 1}});
+        hook("PostToolUse", done);
+        if needs.contains(&i) {
+            let input = json!({"command": "git push --force", "description": "Push the branch"});
+            hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": format!("toolu_{i}_push"),
+                       "tool_input": input}),
+            );
+            hook(
+                "PermissionRequest",
+                json!({"tool_name": "Bash", "tool_input": input, "permission_suggestions": []}),
+            );
+        }
+        if !needs.contains(&i) && !working.contains(&i) {
+            hook(
+                "Stop",
+                json!({"stop_hook_active": false, "last_assistant_message": "Done."}),
+            );
+        }
+        if working.contains(&i) {
+            hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": format!("toolu_{i}_test"),
+                       "tool_input": {"command": "cargo test", "description": "Run the tests"}}),
+            );
+        }
+        // Each chat a moment after the last, so the strip's order is known.
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    wait_ingest(h);
+    for _ in 0..6 {
+        h.step();
+    }
+}
+
+/// A harness past onboarding, without a 3D view.
+fn chats_harness(data: &std::path::Path) -> Harness<'static, GlassBoxApp> {
+    let settings = Settings {
+        seen_first_event: true,
+        ..Settings::default()
+    };
+    let mut h = build_harness(1440.0, 900.0, 1.0, data, settings, false);
+    h.step();
+    h
+}
+
+/// The chips in the strip, by their accessible names ("Chat: <title> (<state>)").
+fn chips(h: &Harness<'static, GlassBoxApp>) -> Vec<String> {
+    h.query_all_by_label_contains("Chat: ")
+        .filter_map(|n| n.accesskit_node().label())
+        .collect()
+}
+
+fn main_chat(h: &Harness<'static, GlassBoxApp>) -> Option<String> {
+    h.state().test_main_session().map(|k| k.as_str().to_owned())
+}
+
+/// The strip under the header with 1, 3 and 12 chats: a chip each (state, title, project), the
+/// active one raised, a "+N" count once they overflow, a chat that needs the user marked; it
+/// switches the main view, turns chats off from its hover button and adds seen ones from "+".
+#[test]
+fn chat_strip_with_one_three_and_twelve_chats() {
+    // It renders (snapshots): one graphics device at a time.
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    assert!(chips(&h).is_empty(), "no strip without a chat");
+    turn_on_chats(&mut h, 0..1, &[], &[]);
+    assert_eq!(chips(&h).len(), 1, "{:?}", chips(&h));
+    assert!(h.query_by_label(crate::strip::OVERVIEW).is_some());
+    save(&mut h, "strip_1_chat_1440x900");
+
+    turn_on_chats(&mut h, 1..3, &[1], &[2]);
+    let names = chips(&h);
+    assert_eq!(names.len(), 3, "{names:?}");
+    // Most recently active first; the chat turned on last is shown.
+    assert!(names[0].contains(CHATS[2].0), "{names:?}");
+    assert!(names[0].contains("working"), "{names:?}");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains(CHATS[1].0) && n.contains("needs you")),
+        "{names:?}"
+    );
+    assert_eq!(main_chat(&h), Some(chat_id(2)));
+    assert!(
+        h.query_by_label_contains("more chat").is_none(),
+        "three fit"
+    );
+    save(&mut h, "strip_3_chats_needs_you_1440x900");
+
+    // A click on a chip shows its chat.
+    h.get_by_label_contains(&format!("Chat: {}", CHATS[0].0))
+        .click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(main_chat(&h), Some(chat_id(0)));
+
+    turn_on_chats(&mut h, 3..12, &[5], &[7]);
+    let order = h.state().test_strip_order().to_vec();
+    assert_eq!(order.len(), 12);
+    let more = h
+        .query_by_label_contains("more chat")
+        .expect("a count of the chips out of view");
+    let n: usize = more
+        .accesskit_node()
+        .label()
+        .and_then(|l| l.split_whitespace().next().and_then(|n| n.parse().ok()))
+        .expect("a number");
+    assert!((1..12).contains(&n), "{n}");
+    save(&mut h, "strip_12_chats_overflow_1440x900");
+
+    // Turned off from the chip's hover button: its chip goes.
+    let last = CHATS[11].0;
+    let chip = h.get_by_label_contains(&format!("Chat: {last}")).rect();
+    h.hover_at(chip.center());
+    h.step();
+    h.step();
+    h.get_by_label("Turn off").click();
+    wait_ingest(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        !chips(&h).iter().any(|c| c.contains(last)),
+        "{:?}",
+        chips(&h)
+    );
+    assert_eq!(h.state().test_strip_order().len(), 11);
+
+    // "+" lists a chat seen but not shown, and how to add one.
+    send_claude_hook(
+        &h,
+        "chat-unwatched",
+        "notes",
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "Sort the meeting notes"}),
+    );
+    wait_ingest(&mut h);
+    h.step();
+    h.get_by_label("Add a chat").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label_contains(crate::strip::ADD_HINT).is_some());
+    save(&mut h, "strip_plus_menu_1440x900");
+    h.get_by_label("Show Sort the meeting notes").click();
+    wait_ingest(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(main_chat(&h).as_deref(), Some("chat-unwatched"));
+    assert!(
+        chips(&h)
+            .iter()
+            .any(|c| c.contains("Sort the meeting notes"))
+    );
+
+    // The compact strip of a tall, narrow window, under its state card.
+    for name in ["side_strip_360x900", "tall_narrow_480x1000"] {
+        let shape = SHAPES.iter().find(|s| s.name == name).expect("shape");
+        resize(&mut h, shape);
+        assert!(!chips(&h).is_empty(), "{name}");
+        save(&mut h, &format!("strip_compact_{name}"));
+    }
+}
+
+/// The chip of a chat that starts to need the user pulses once, then holds still: the strip asks
+/// for no frames when nothing moves.
+#[test]
+fn strip_needs_you_pulses_once_then_rests() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..3, &[], &[]);
+    settle_idle(&mut h, "three idle chats");
+    turn_on_chats(&mut h, 3..4, &[3], &[]);
+    // The wave runs on arrival frames for a moment...
+    h.step();
+    let pending = h.state().test_pending_frame();
+    assert!(pending.is_some(), "the pulse asks for frames");
+    // ...and the strip is still once it is over. (The main view shows a chat at rest: the
+    // waiting command of the one that needs the user would keep its own spinner going.)
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::ShowChat(Some(glassbox_core::event::SessionKey::new(chat_id(0)))),
+    );
+    settle_idle(&mut h, "a chat that needs the user");
+    assert!(
+        chips(&h)
+            .iter()
+            .any(|c| c.contains(CHATS[3].0) && c.contains("needs you"))
+    );
+}
+
+/// A chip's context menu stays with its chat: the strip holds its order while the menu is open
+/// (the pointer below the strip, on the menu), even when another chat becomes the most recent;
+/// "Copy session id" copies that chat's id.
+#[test]
+fn a_chip_menu_stays_with_its_chat() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..3, &[], &[]);
+    let before = h.state().test_strip_order().to_vec();
+    assert_eq!(before.len(), 3);
+    let index = |id: &str| (0..3).find(|&i| chat_id(i) == id).expect("one of ours");
+    let second = before[1].as_str().to_owned();
+    h.get_by_label_contains(&format!("Chat: {}", CHATS[index(&second)].0))
+        .click_secondary();
+    for _ in 0..2 {
+        h.step();
+    }
+    // The pointer goes down to the menu, out of the strip...
+    let copy = h.get_by_label("Copy session id").rect();
+    h.hover_at(copy.center());
+    h.step();
+    // ...while the chat last in the strip becomes the most recent.
+    let last = before[2].as_str().to_owned();
+    send_claude_hook(
+        &h,
+        &last,
+        CHATS[index(&last)].1,
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "One more thing"}),
+    );
+    wait_ingest(&mut h);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_strip_order(),
+        before.as_slice(),
+        "held while the menu is open"
+    );
+    h.get_by_label("Copy session id").click();
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copied,
+        std::slice::from_ref(&second),
+        "the chat the menu was opened on"
+    );
+    // The menu closed and the pointer away: the live order.
+    h.hover_at(egui::pos2(700.0, 600.0));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("Copy session id").is_none());
+    assert_eq!(h.state().test_strip_order()[0].as_str(), last);
+}
+
+/// The overview chip shows every chat even while the main view replays: the replay ends.
+#[test]
+fn the_overview_ends_a_replay() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..2, &[], &[]);
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::ReplayFrom(1));
+    h.step();
+    assert!(
+        h.state_mut()
+            .test_main_view_mut()
+            .timeline
+            .replay_seq
+            .is_some()
+    );
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_overview());
+    assert!(
+        h.state_mut()
+            .test_main_view_mut()
+            .timeline
+            .replay_seq
+            .is_none(),
+        "live, as the overview shows"
+    );
+    assert!(
+        h.state().test_main_rect().0.is_none(),
+        "the overview, not the replayed chat"
+    );
+}
+
+/// Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9 and Alt+arrows switch the main view through the strip's
+/// chats; a dialog keeps them.
+#[test]
+fn keys_switch_chats() {
+    use egui::{Key, Modifiers};
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..4, &[], &[]);
+    let order: Vec<String> = h
+        .state()
+        .test_strip_order()
+        .iter()
+        .map(|k| k.as_str().to_owned())
+        .collect();
+    assert_eq!(order.len(), 4);
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[0]));
+    let press = |h: &mut Harness<'static, GlassBoxApp>, m: Modifiers, k: Key| {
+        h.key_press_modifiers(m, k);
+        h.step();
+        h.step();
+        main_chat(h).expect("a chat")
+    };
+    h.key_press_modifiers(Modifiers::CTRL, Key::Tab);
+    h.step();
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[1]));
+    assert!(h.state().test_sliding(), "the view slides in");
+    for _ in 0..12 {
+        h.step();
+    }
+    assert!(!h.state().test_sliding(), "and lands");
+    assert_eq!(press(&mut h, Modifiers::CTRL, Key::Tab), order[2]);
+    assert_eq!(
+        press(&mut h, Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),
+        order[1]
+    );
+    assert_eq!(press(&mut h, Modifiers::ALT, Key::ArrowRight), order[2]);
+    assert_eq!(press(&mut h, Modifiers::ALT, Key::ArrowLeft), order[1]);
+    assert_eq!(press(&mut h, Modifiers::CTRL, Key::Num1), order[0]);
+    assert_eq!(press(&mut h, Modifiers::CTRL, Key::Num9), order[3]);
+    assert_eq!(
+        press(&mut h, Modifiers::CTRL, Key::Tab),
+        order[0],
+        "wraps around"
+    );
+    // The settings window owns the keys.
+    h.state_mut().test_open_settings();
+    h.step();
+    assert_eq!(press(&mut h, Modifiers::CTRL, Key::Tab), order[0]);
+}
+
+/// Sends a frame of wheel travel at `pos`.
+fn wheel_at(
+    h: &mut Harness<'static, GlassBoxApp>,
+    pos: egui::Pos2,
+    delta: egui::Vec2,
+    mods: egui::Modifiers,
+) {
+    h.hover_at(pos);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: mods,
+    });
+    h.step();
+}
+
+/// A deliberate sideways swipe over the main view switches chat once per gesture (with a slide);
+/// one over the code panel or the strip does not, nor does scrolling down.
+#[test]
+fn swipes_switch_chats() {
+    use egui::{Modifiers, vec2};
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..3, &[], &[]);
+    let order: Vec<String> = h
+        .state()
+        .test_strip_order()
+        .iter()
+        .map(|k| k.as_str().to_owned())
+        .collect();
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[0]));
+    let (rect, blocked) = h.state().test_main_rect();
+    let rect = rect.expect("the main view is drawn");
+    let blocked = blocked.to_vec();
+    // A point of the main view where nothing scrolls sideways.
+    let spot = (0..40)
+        .flat_map(|i| (0..20).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            rect.min
+                + vec2(
+                    rect.width() * (i as f32 + 0.5) / 40.0,
+                    rect.height() * (j as f32 + 0.5) / 20.0,
+                )
+        })
+        .find(|p| !blocked.iter().any(|b| b.contains(*p)))
+        .expect("a spot to swipe on");
+    // Scrolling down is no swipe.
+    for _ in 0..10 {
+        wheel_at(&mut h, spot, vec2(-4.0, -60.0), Modifiers::NONE);
+    }
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[0]));
+    for _ in 0..10 {
+        h.step();
+    }
+    // A swipe to the left: the next chat, once.
+    for _ in 0..14 {
+        wheel_at(&mut h, spot, vec2(-25.0, 1.0), Modifiers::NONE);
+    }
+    assert_eq!(
+        main_chat(&h).as_ref(),
+        Some(&order[1]),
+        "one switch per gesture"
+    );
+    // The gesture ends; Shift+wheel down swipes on to the next one.
+    for _ in 0..10 {
+        h.step();
+    }
+    for _ in 0..8 {
+        wheel_at(&mut h, spot, vec2(0.0, -30.0), Modifiers::SHIFT);
+    }
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[2]));
+    for _ in 0..10 {
+        h.step();
+    }
+    // To the right: back.
+    for _ in 0..8 {
+        wheel_at(&mut h, spot, vec2(30.0, 0.0), Modifiers::NONE);
+    }
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[1]));
+    for _ in 0..10 {
+        h.step();
+    }
+    // Over a panel that scrolls sideways, and over the strip: no switch.
+    let (_, blocked) = h.state().test_main_rect();
+    if let Some(code) = blocked.first().copied() {
+        for _ in 0..8 {
+            wheel_at(&mut h, code.center(), vec2(-30.0, 0.0), Modifiers::NONE);
+        }
+        assert_eq!(
+            main_chat(&h).as_ref(),
+            Some(&order[1]),
+            "the code panel scrolls"
+        );
+        for _ in 0..10 {
+            h.step();
+        }
+    }
+    let chip = h
+        .query_all_by_label_contains("Chat: ")
+        .next()
+        .expect("a chip")
+        .rect();
+    for _ in 0..8 {
+        wheel_at(&mut h, chip.center(), vec2(-30.0, 0.0), Modifiers::NONE);
+    }
+    assert_eq!(main_chat(&h).as_ref(), Some(&order[1]), "the strip scrolls");
+}
+
+/// The overview's tiles (buttons named "Open <title>"; not the preview's "Open the live
+/// preview").
+fn tile_count(h: &Harness<'static, GlassBoxApp>) -> usize {
+    h.query_all_by_label_contains("Open ")
+        .filter_map(|n| n.accesskit_node().label())
+        .filter(|l| l.starts_with("Open ") && !l.starts_with("Open the live preview"))
+        .count()
+}
+
+/// The overview shows every chat as a live tile (state, title, project, what it does, its last
+/// calls, its research when recent); a click opens a chat; it fits narrow windows in fewer
+/// columns and scrolls beyond three rows.
+#[test]
+fn overview_grid_at_desktop_and_narrow_sizes() {
+    // It renders (snapshots): one graphics device at a time.
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    play_steps(&mut h, demo_steps(Scenario::Chats), 2);
+    turn_on_chats(&mut h, 0..2, &[1], &[0]);
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_overview());
+    let tiles = tile_count(&h);
+    let st = h.state();
+    let rows = st
+        .test_chats()
+        .list(st.test_model(), st.test_now_ms())
+        .len();
+    assert!(rows >= 5, "{rows}");
+    assert_eq!(tiles, rows, "a tile per chat");
+    // The chat that researched shows its latest step on its tile.
+    let st = h.state();
+    let now = st.test_now_ms();
+    let researched = st
+        .test_chats()
+        .list(st.test_model(), now)
+        .into_iter()
+        .filter(|r| r.key.as_str().starts_with("demo-snapshot-chat-"))
+        .filter_map(|r| {
+            let m = st.test_chats().model_for(&r.key).unwrap_or(st.test_model());
+            let mut cache = crate::overview::OverviewState::default();
+            crate::overview::research_line(&mut cache, m, &r.key, now)
+        })
+        .count();
+    assert_eq!(researched, 1, "one demo chat researches");
+    save(&mut h, "overview_desktop_1440x900");
+    for name in [
+        "small_800x500",
+        "tall_narrow_480x1000",
+        "side_strip_360x900",
+    ] {
+        let shape = SHAPES.iter().find(|s| s.name == name).expect("shape");
+        resize(&mut h, shape);
+        assert!(tile_count(&h) >= 1, "{name}");
+        save(&mut h, &format!("overview_{name}"));
+    }
+    resize(
+        &mut h,
+        SHAPES
+            .iter()
+            .find(|s| s.name == "desktop_1440x900")
+            .expect("shape"),
+    );
+    // Twelve more chats: three rows show, the rest scroll.
+    turn_on_chats(&mut h, 2..12, &[], &[]);
+    h.get_by_label(crate::strip::OVERVIEW).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_overview());
+    let shown = tile_count(&h);
+    assert!((9..15).contains(&shown), "{shown}");
+    save(&mut h, "overview_15_chats_1440x900");
+    // A click on a tile shows its chat and leaves the overview.
+    h.get_by_label(&format!("Open {}", CHATS[4].0)).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_overview());
+    assert_eq!(main_chat(&h), Some(chat_id(4)));
+}
+
+/// A chat pops out into a window of its own (embedded as a window in tests): its own header and
+/// view, its size remembered, pinned on top, popped back in, closed when the chat is turned off.
+/// With a pop-out open the app still goes idle, and keys go to the view under the pointer.
+#[test]
+fn popout_window_embedded() {
+    // It renders (snapshots): one graphics device at a time.
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..3, &[], &[1]);
+    let key = glassbox_core::event::SessionKey::new(chat_id(1));
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key.clone()));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().test_popouts().contains(&key));
+    assert!(h.query_by_label(crate::popout::POP_IN_TIP).is_some());
+    assert!(h.query_by_label(crate::popout::PIN_TIP).is_some());
+    save(&mut h, "popout_default_1440x900");
+    // The pop-out shows its own chat, whatever the main view shows.
+    assert_eq!(
+        h.state().test_popouts().list[0].view.session.as_ref(),
+        Some(&key)
+    );
+    assert_ne!(main_chat(&h), Some(chat_id(1)));
+
+    // Pinned: its builder asks to stay on top.
+    h.get_by_label(crate::popout::PIN_TIP).click();
+    for _ in 0..2 {
+        h.step();
+    }
+    let p = &h.state().test_popouts().list[0];
+    assert!(p.pinned);
+    assert_eq!(
+        p.builder().window_level,
+        Some(egui::WindowLevel::AlwaysOnTop)
+    );
+
+    // Keys go to the view under the pointer: over the pop-out, its view's selection moves; the
+    // main view's stays.
+    let main_sel = format!(
+        "toolu_{}_read",
+        main_chat(&h).expect("a chat")[5..7]
+            .parse::<usize>()
+            .expect("n")
+    );
+    h.state_mut().test_main_view_mut().selected = Some(main_sel.clone());
+    h.state_mut().test_popouts_mut().list[0].view.selected = Some("toolu_1_read".into());
+    let pin = h.get_by_label(crate::popout::PIN_TIP).rect();
+    h.hover_at(pin.center() + egui::vec2(-120.0, 200.0));
+    h.step();
+    h.key_press(egui::Key::J);
+    for _ in 0..2 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_popouts().list[0].view.selected.as_deref(),
+        Some("toolu_1_test"),
+        "j moved the pop-out's selection"
+    );
+    assert_eq!(
+        h.state().test_selected(),
+        Some(main_sel.as_str()),
+        "not the main view's"
+    );
+    // Off the pop-out, over the main view: the main view's (Esc clears its selection; its chat
+    // has one row, so j and k would not show a move).
+    let (main_rect, _) = h.state().test_main_rect();
+    let main_rect = main_rect.expect("the main view is drawn");
+    h.hover_at(egui::pos2(main_rect.max.x - 40.0, main_rect.max.y - 40.0));
+    h.step();
+    h.key_press(egui::Key::K);
+    h.key_press(egui::Key::Escape);
+    for _ in 0..2 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_popouts().list[0].view.selected.as_deref(),
+        Some("toolu_1_test"),
+        "not the pop-out's"
+    );
+    assert_eq!(
+        h.state().test_selected(),
+        None,
+        "the main view's selection took the keys"
+    );
+
+    // Idle with a pop-out open, once its chat is done.
+    send_claude_hook(
+        &h,
+        &chat_id(1),
+        CHATS[1].1,
+        "PostToolUse",
+        serde_json::json!({"tool_name": "Bash", "tool_use_id": "toolu_1_test",
+            "tool_input": {"command": "cargo test", "description": "Run the tests"},
+            "tool_response": {"stdout": "ok", "stderr": "", "interrupted": false, "isImage": false}}),
+    );
+    send_claude_hook(
+        &h,
+        &chat_id(1),
+        CHATS[1].1,
+        "Stop",
+        serde_json::json!({"stop_hook_active": false, "last_assistant_message": "Done."}),
+    );
+    wait_ingest(&mut h);
+    settle_idle(&mut h, "a pop-out open");
+    save(&mut h, "popout_idle_1440x900");
+
+    // Pop back in: the window goes, the main view shows the chat.
+    let had = h.state().test_popouts().size_for(&key);
+    h.get_by_label(crate::popout::POP_IN_TIP).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_popouts().contains(&key));
+    assert_eq!(main_chat(&h), Some(chat_id(1)));
+
+    // Popped out again, it opens at the size it had; a chat turned off takes its window along.
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key.clone()));
+    assert_eq!(
+        h.state().test_popouts().list[0].builder().inner_size,
+        Some(had),
+        "opens at the size it had"
+    );
+    h.step();
+    h.step();
+    assert!(h.state().test_popouts().contains(&key));
+    let embedded = h.state().test_popouts().size_for(&key);
+    assert!((embedded - had).length() < 1.0, "{embedded:?}, had {had:?}");
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::UnwatchChat(key.clone()));
+    wait_ingest(&mut h);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_popouts().contains(&key));
+}
+
+/// A tiny pop-out shows the micro tier, a short wide one the ticker; at most six open at once.
+#[test]
+fn popout_tiny_and_the_limit() {
+    // It renders (snapshots): one graphics device at a time.
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..8, &[2], &[0]);
+    let ctx = h.ctx.clone();
+    let key = |i: usize| glassbox_core::event::SessionKey::new(chat_id(i));
+    h.state_mut()
+        .test_popouts_mut()
+        .remember(&key(2), egui::vec2(190.0, 130.0));
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key(2)));
+    for _ in 0..4 {
+        h.step();
+    }
+    let p = &h.state().test_popouts().list[0];
+    assert_eq!(
+        p.view.tier,
+        Some(crate::hud::Tier::Micro),
+        "{:?}",
+        p.view.tier
+    );
+    assert!(
+        h.query_by_label_contains("Claude state: needs you")
+            .is_some()
+    );
+    save(&mut h, "popout_tiny_micro_1440x900");
+    // Too small for the header's buttons: its context menu has them.
+    h.get_by_label_contains("Claude state: needs you")
+        .click_secondary();
+    for _ in 0..2 {
+        h.step();
+    }
+    assert!(h.query_by_label(crate::popout::PIN_TIP).is_some());
+    save(&mut h, "popout_tiny_menu_1440x900");
+    h.get_by_label(crate::popout::POP_IN_TIP).click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_popouts().contains(&key(2)));
+    assert_eq!(main_chat(&h), Some(chat_id(2)));
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key(2)));
+    for _ in 0..3 {
+        h.step();
+    }
+    // A short, wide one: the ticker.
+    h.state_mut()
+        .test_popouts_mut()
+        .remember(&key(0), egui::vec2(620.0, 96.0));
+    h.state_mut()
+        .test_apply(&ctx, crate::actions::UiAction::PopOut(key(0)));
+    for _ in 0..4 {
+        h.step();
+    }
+    let p = h
+        .state()
+        .test_popouts()
+        .list
+        .iter()
+        .find(|p| p.key == key(0))
+        .expect("popped out");
+    assert_eq!(
+        p.view.tier,
+        Some(crate::hud::Tier::Ticker),
+        "{:?}",
+        p.view.tier
+    );
+    save(&mut h, "popout_short_ticker_1440x900");
+    for i in [1, 3, 4, 5, 6] {
+        h.state_mut()
+            .test_apply(&ctx, crate::actions::UiAction::PopOut(key(i)));
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(
+        h.state().test_popouts().list.len(),
+        crate::popout::MAX_POPOUTS
+    );
+    assert!(
+        !h.state().test_popouts().contains(&key(6)),
+        "the seventh waits"
     );
 }
