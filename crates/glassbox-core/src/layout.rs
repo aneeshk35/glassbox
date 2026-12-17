@@ -305,7 +305,7 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
             layout.slots = vec![single(main)];
         }
         place_research(&mut layout.slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
-        return finish(layout, input.scene_available);
+        return finish(layout, input);
     }
 
     // Weights that shift with activity, inside a column.
@@ -449,7 +449,7 @@ pub fn compute(input: &LayoutInput, previous: Option<Orientation>) -> Layout {
         vec![single(main)]
     };
     place_research(&mut layout.slots, main.w < RESEARCH_WITH_SCENE_MIN_W);
-    finish(layout, input.scene_available)
+    finish(layout, input)
 }
 
 /// Adds the Research panel: as a tab right after the Scene; in a `narrow` window, after the
@@ -500,9 +500,9 @@ fn split_last_vertically(out: &mut Vec<Slot>, tracks: &[Track]) {
 
 /// Drops degenerate slots (their panels move to a neighbour so nothing becomes unreachable), and
 /// the Scene panel where the view has no scene.
-fn finish(mut layout: Layout, scene_available: bool) -> Layout {
-    if !scene_available {
-        without_scene(&mut layout.slots);
+fn finish(mut layout: Layout, input: &LayoutInput) -> Layout {
+    if !input.scene_available {
+        without_scene(&mut layout.slots, input.research_active);
     }
     let mut orphans = Vec::new();
     layout.slots.retain(|s| {
@@ -525,7 +525,11 @@ fn finish(mut layout: Layout, scene_available: bool) -> Layout {
 /// Takes the Scene panel out of `slots`. A slot left empty gets the Research panel when it shares
 /// a slot with others, else the last tab of the slot with the most tabs; where every slot has one
 /// panel, it joins the neighbour it shares a whole edge with.
-fn without_scene(slots: &mut Vec<Slot>) {
+///
+/// With no research yet (`research_active` false), a slot left showing only Research gives its
+/// room to a neighbour instead, and Research waits as a tab (next to Terminal/Files when they
+/// share a slot), so an empty "No research yet" never takes a third of a pop-out.
+fn without_scene(slots: &mut Vec<Slot>, research_active: bool) {
     for s in slots.iter_mut() {
         s.panels.retain(|p| *p != Viewport);
     }
@@ -550,6 +554,23 @@ fn without_scene(slots: &mut Vec<Slot>) {
         let empty = slots.remove(k);
         if let Some(n) = slots.iter_mut().find(|s| share_edge(&s.rect, &empty.rect)) {
             n.rect = union(&n.rect, &empty.rect);
+        }
+    }
+    if !research_active && let Some(k) = slots.iter().position(|s| s.panels == [Research]) {
+        let rect = slots[k].rect;
+        if let Some(n) = (0..slots.len()).find(|n| *n != k && share_edge(&slots[*n].rect, &rect)) {
+            let host = (0..slots.len())
+                .find(|h| {
+                    *h != k
+                        && slots[*h]
+                            .panels
+                            .iter()
+                            .any(|p| [Terminal, Files].contains(p))
+                })
+                .unwrap_or(n);
+            slots[host].panels.push(Research);
+            slots[n].rect = union(&slots[n].rect, &rect);
+            slots.remove(k);
         }
     }
 }
@@ -751,6 +772,7 @@ mod tests {
                 let mut i = input(w, h);
                 i.hud_mode = hud;
                 i.scene_active = false;
+                i.research_active = true;
                 let with = compute(&i, None);
                 i.scene_available = false;
                 let l = compute(&i, None);
@@ -780,13 +802,50 @@ mod tests {
                         "research in the scene's place at {w}x{h}: {l:?}"
                     );
                 }
+                // With no research yet, nothing is lost and no area is left blank either.
+                i.research_active = false;
+                let quiet = compute(&i, None);
+                check_panels(&quiet, w, h, &rest);
+                assert!(
+                    area(&quiet) >= area(&with) - 0.5,
+                    "blank area without research at {w}x{h}: {quiet:?}"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn a_view_without_the_scene_or_research_gives_the_slot_to_a_neighbour() {
+        // A pop-out, portrait: no "No research yet" slot above the code.
+        for (w, h) in [
+            (560.0, 720.0),
+            (1424.0, 800.0),
+            (360.0, 900.0),
+            (900.0, 500.0),
+        ] {
+            let mut i = input(w, h);
+            i.scene_active = false;
+            i.scene_available = false;
+            let l = compute(&i, None);
+            let research = l.slot_of(Research).expect("research stays reachable");
+            assert!(
+                research.panels.len() > 1,
+                "{w}x{h}: research waits as a tab: {l:?}"
+            );
+            i.research_active = true;
+            let busy = compute(&i, None);
+            assert!(
+                l.slots.len() < busy.slots.len()
+                    || busy.slot_of(Research).expect("r").panels.len() > 1,
+                "{w}x{h}: the quiet layout has one slot fewer: {l:?} vs {busy:?}"
+            );
         }
     }
 
     #[test]
     fn a_view_without_the_scene_gives_its_slot_away() {
         let mut i = input(1424.0, 800.0);
+        i.research_active = true;
         i.scene_active = false;
         let with = compute(&i, None);
         assert_eq!(
@@ -807,6 +866,7 @@ mod tests {
         assert_eq!(l.slots.len(), with.slots.len());
         // A side strip: research leaves the terminal's tabs for the scene's slot.
         let mut i = input(360.0, 900.0);
+        i.research_active = true;
         i.scene_active = false;
         let with = compute(&i, None);
         assert_eq!(
