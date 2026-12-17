@@ -124,6 +124,29 @@ turn cards, the inspector and markdown layout caches. The HUD no longer draws th
 stays near its idle footprint while a scene builds. Before the redesign: 51.6 MB after the full
 demo, 55.8 MB after 20 demos and 49.0 MB in HUD mode after the city demo.
 
+### 0.2: several chats, pop-outs and the Research panel
+
+Same machine and method, GlassBox 0.2 (the `multichat` work), measured 2026-12-16 with
+`./scripts/measure-ram.ps1 -Demos chats,research -PopOuts 2`. The app ran on its own IPC endpoint
+(`GLASSBOX_SOCKET`) and data folder (`GLASSBOX_DATA_DIR`), so live hook traffic from Claude Code on
+the same machine could not reach it. The `chats` demo plays three Claude Code chats, each turned
+on with `/glassbox on`; two of them pop out into windows of their own (`-PopOuts 2`; the script
+counted 6 visible windows of the app against 4 without pop-outs).
+
+| Scenario | Private working set | Working set | Private bytes | CPU |
+|---|---|---|---|---|
+| Idle, 60 s after start | **47.7 MB** | 103.6 MB | 100.4 MB | 0.00% |
+| While the three chats play, two popped out | **51.3 MB** (peak 51.3) | 107.2 MB | 119.6 MB | 16.3% |
+| After the chats | **50.7 MB** | 106.7 MB | 119.3 MB | 0.00% |
+| While the research demo plays | **50.9 MB** (peak 51.4) | 106.9 MB | 118.6 MB | 4.2% |
+| After the research demo | **51.2 MB** | 107.2 MB | 115.2 MB | 0.00% |
+| Shared endpoint, after `chats`, `research` and `all` with live hook traffic | **61.4 MB** | 118.2 MB | 160.3 MB | 0.9% |
+
+Both budgets hold: idle under 60 MB, active under 160 MB. While the chats play, CPU is higher than
+the 0.1 single-chat demos because three windows draw. On the shared endpoint, the app also received
+hook events from other Claude Code chats running on the machine at the time. Those chats were not
+turned on, so nothing was drawn for them, but parsing their envelopes cost about 1% CPU.
+
 ### Graphics backend and memory
 
 | Backend (Windows) | Private working set, idle | Working set, idle |

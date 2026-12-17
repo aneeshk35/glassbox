@@ -375,6 +375,9 @@ pub struct GlassBoxApp {
     #[cfg(test)]
     test_skew: Duration,
     /// Test hook: the window commands sent for the HUD (there is no real window in tests).
+    /// Chats still to pop out on their own, for memory measurements only
+    /// (`GLASSBOX_MEASURE_POPOUTS=N`, set by `scripts/measure-ram.ps1 -PopOuts N`; 0 otherwise).
+    measure_popouts: usize,
     #[cfg(test)]
     test_commands: Vec<ViewportCommand>,
     /// Test hook: how often a chat turned on brought the window forward.
@@ -551,6 +554,14 @@ impl GlassBoxApp {
             onboarding_live: false,
             #[cfg(test)]
             test_skew: Duration::ZERO,
+            measure_popouts: if cfg!(test) {
+                0
+            } else {
+                std::env::var("GLASSBOX_MEASURE_POPOUTS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .map_or(0, |n| n.min(crate::popout::MAX_POPOUTS))
+            },
             #[cfg(test)]
             test_commands: Vec::new(),
             #[cfg(test)]
@@ -1632,6 +1643,21 @@ impl GlassBoxApp {
         true
     }
 
+    /// Memory measurements: pops out listed chats, one per frame, until the asked number of
+    /// windows are open.
+    fn measure_pop_out(&mut self, ctx: &egui::Context, now_ms: u64) {
+        let next = self
+            .chats
+            .list(&self.model, now_ms)
+            .into_iter()
+            .map(|r| r.key)
+            .find(|k| !self.popouts.contains(k));
+        if let Some(key) = next {
+            self.pop_out(ctx, key);
+            self.measure_popouts -= 1;
+        }
+    }
+
     /// Opens `key`'s chat in a window of its own, or brings its window forward.
     fn pop_out(&mut self, ctx: &egui::Context, key: SessionKey) {
         let (_, now_ms) = self.now();
@@ -1810,6 +1836,9 @@ impl GlassBoxApp {
             Self::focus_window(ctx);
         }
         self.sync_chats(ctx, now, now_ms);
+        if self.measure_popouts > 0 {
+            self.measure_pop_out(ctx, now_ms);
+        }
 
         for action in self.hotkeys.poll() {
             self.apply_action(ctx, action);

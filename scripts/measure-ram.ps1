@@ -13,6 +13,7 @@
   ./scripts/measure-ram.ps1                                   # idle, code demo, city demo
   ./scripts/measure-ram.ps1 -AppArgs '--hud' -Demos city -Label hud
   ./scripts/measure-ram.ps1 -Demos (@('all') * 20) -Speed 50 -Quiet -Label soak
+  ./scripts/measure-ram.ps1 -Demos chats,research -PopOuts 2 -Label chats   # 3 chats, 2 windows
 #>
 param(
   # Folder with glassbox-app.exe and glassbox.exe (default: the workspace's release build).
@@ -30,7 +31,9 @@ param(
   # Demo playback speed (0.1 to 50).
   [double]$Speed = 1,
   # Play the demos back to back without sampling during them, then measure once at the end.
-  [switch]$Quiet
+  [switch]$Quiet,
+  # Chats to pop out into windows of their own as they appear (memory with pop-outs; max 6).
+  [int]$PopOuts = 0
 )
 $ErrorActionPreference = 'Stop'
 
@@ -57,6 +60,18 @@ public static class HiddenDesk {
     PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSetSize, SharedCommitUsage; }
   [DllImport("psapi.dll", SetLastError=true)] public static extern bool GetProcessMemoryInfo(IntPtr p, ref PMC2 c, uint cb);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lp);
+  [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr desk, EnumProc cb, IntPtr lp);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  // Visible top-level windows of `pid` on the hidden desktop (the main window plus pop-outs).
+  public static int Windows(int pid) {
+    int n = 0;
+    EnumDesktopWindows(Desk, (h, lp) => { int p; GetWindowThreadProcessId(h, out p);
+      if (p == pid && IsWindowVisible(h)) n++; return true; }, IntPtr.Zero);
+    return n;
+  }
 
   public static IntPtr Desk;
   public static int Launch(string desk, string exe, string args) {
@@ -111,8 +126,11 @@ function Start-Demo([string]$scenario) {
 
 $desk = "GlassBoxBench$PID"
 $appExe = (Resolve-Path (Join-Path $Bin 'glassbox-app.exe')).Path
+# The app inherits this process's environment: ask it for pop-outs (memory with several windows).
+$env:GLASSBOX_MEASURE_POPOUTS = "$PopOuts"
 $appPid = [HiddenDesk]::Launch($desk, $appExe, $AppArgs)
-"launched glassbox-app pid $appPid on hidden desktop $desk ($AppArgs)"
+Remove-Item Env:GLASSBOX_MEASURE_POPOUTS -ErrorAction SilentlyContinue
+"launched glassbox-app pid $appPid on hidden desktop $desk ($AppArgs, $PopOuts pop-outs)"
 try {
   Start-Sleep -Seconds $IdleWait
   Measure-Phase $appPid 'idle' $Samples
@@ -126,6 +144,7 @@ try {
     'demo {0}: exit {1} {2}' -f $d, $demo.ExitCode, ($demo.StandardError.ReadToEnd().Trim() -replace '\s+', ' ')
     Start-Sleep -Seconds 10
     Measure-Phase $appPid "after-$d" 10
+    "windows after ${d}: $([HiddenDesk]::Windows($appPid))"
   }
   if ($Quiet) { Start-Sleep -Seconds 10; Measure-Phase $appPid "after-$($Demos.Count)-demos" 10 }
 } finally {
