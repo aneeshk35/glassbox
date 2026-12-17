@@ -774,7 +774,11 @@ fn disconnect(dsh: bool, codewhale: bool, dry_run: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// An install path that needs no quoting on this OS (a `\\` would need it under `sh -c`).
+    #[cfg(windows)]
     const HOOK: &str = r"C:\Users\x\AppData\Local\GlassBox\bin\glassbox-hook.exe";
+    #[cfg(not(windows))]
+    const HOOK: &str = "/home/x/.local/share/glassbox/bin/glassbox-hook";
 
     #[test]
     fn commands_quote_only_what_needs_it() {
