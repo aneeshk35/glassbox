@@ -27,6 +27,7 @@ use glassbox_viewport::Viewport;
 use crate::actions::UiAction;
 use crate::attention::{self, Ladder};
 use crate::chats::{ChatRow, Chats, ClearMarks, Gate};
+use crate::favicons::Favicons;
 use crate::glance::{self, Glance, TitleTracker};
 use crate::header::{HeaderInfo, PickChat, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
@@ -38,6 +39,7 @@ use crate::otel::OtelReceiver;
 use crate::overview::{OverviewCx, OverviewState};
 use crate::popout::PopOuts;
 use crate::preview::{PreviewServer, guess_entry};
+use crate::research_panel::ResearchPrefs;
 use crate::settings::{ChatsSetting, QualitySetting, ReduceMotionSetting, Settings};
 use crate::settings_ui::{
     SettingsAction, SettingsCx, SettingsSection, SettingsUiState, UsageReceiver,
@@ -411,6 +413,8 @@ pub struct GlassBoxApp {
     /// Chats still to pop out on their own, for memory measurements only
     /// (`GLASSBOX_MEASURE_POPOUTS=N`, set by `scripts/measure-ram.ps1 -PopOuts N`; 0 otherwise).
     measure_popouts: usize,
+    /// Site icons for the research views (fetched only with `research.site_icons` on).
+    favicons: Favicons,
     #[cfg(test)]
     test_commands: Vec<ViewportCommand>,
     /// Test hook: how often a chat turned on brought the window forward.
@@ -538,6 +542,14 @@ impl GlassBoxApp {
             log::warn!("no tray icon: {e}");
         }
 
+        // Site icons live beside the settings, in the data folder (headless renders never fetch).
+        let favicons = Favicons::new(
+            opts.settings_path
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("favicons"),
+            Favicons::platform_fetcher().filter(|_| !opts.headless),
+        );
         let config = crate::config::ConfigFile::new(opts.settings_path, opts.settings.clone());
         // Headless renders never write it.
         let mut ui_state = crate::ui_state::StateStore::load(
@@ -643,6 +655,7 @@ impl GlassBoxApp {
             onboarding_live: false,
             #[cfg(test)]
             test_skew: Duration::ZERO,
+            favicons,
             measure_popouts: if cfg!(test) {
                 0
             } else {
@@ -2041,6 +2054,7 @@ impl GlassBoxApp {
         let rows = self.chats.list(&self.model, now_ms);
         let mut pops = std::mem::take(&mut self.popouts.list);
         let mut closed = Vec::new();
+        let research = ResearchPrefs::from_settings(&self.settings, &self.favicons);
         for p in &mut pops {
             let model = self.chats.model_for(&p.key).unwrap_or(&self.model);
             let row = rows.iter().find(|r| r.key == p.key);
@@ -2053,6 +2067,7 @@ impl GlassBoxApp {
                 badge: badge.as_deref(),
                 inspector_w: self.settings.inspector_w,
                 keys: !embedded || keys_to == p.view.id,
+                research: &research,
             };
             let mut actions = Vec::new();
             let clock = &mut self.clock;
@@ -2794,6 +2809,8 @@ impl eframe::App for GlassBoxApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.wake_pending.store(false, Ordering::Release);
         let ctx = ui.ctx().clone();
+        self.favicons
+            .begin_frame(&ctx, self.settings.research_site_icons);
         let (now, now_ms) = self.now();
         let dt = self
             .last_frame_at
@@ -3072,8 +3089,9 @@ impl eframe::App for GlassBoxApp {
                                 .and_then(|_| view.ts_span().map(|(_, last)| last))
                                 .unwrap_or(now_ms),
                             shown.running_tool.as_deref(),
+                            &ResearchPrefs::from_settings(&self.settings, &self.favicons),
                         );
-                        hud::expanded_ui(ui, rect, view, shown, research.as_deref(), &look, &mut fx)
+                        hud::expanded_ui(ui, rect, view, shown, research.as_ref(), &look, &mut fx)
                     } else {
                         hud::capsule_ui(ui, rect, shown, &look, &mut fx)
                     };
@@ -3219,6 +3237,7 @@ impl eframe::App for GlassBoxApp {
                             }),
                             keys: keys_to == ViewId::MAIN,
                             shown: shown.as_ref(),
+                            research: ResearchPrefs::from_settings(&self.settings, &self.favicons),
                         };
                         // The chrome's requests so far go first, as they were asked.
                         routed.extend(fx.actions.drain(..).map(|a| (ViewId::MAIN, a)));
@@ -3311,6 +3330,9 @@ impl eframe::App for GlassBoxApp {
         // the HUD window takes its new size now (nothing is sent when it has it).
         self.sync_hud(&ctx);
         self.sync_passthrough(&ctx);
+        // Site icons asked for this frame load in the background (one thread, which wakes the
+        // UI once when done).
+        self.favicons.end_frame();
         self.clock.flush(&ctx);
     }
 

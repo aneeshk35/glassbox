@@ -228,6 +228,8 @@ pub struct PopCx<'a> {
     pub inspector_w: f32,
     /// The window's view takes the selection keys (always, in a window of its own).
     pub keys: bool,
+    /// Plain-English errors and site icons for the Research panel.
+    pub research: &'a crate::research_panel::ResearchPrefs,
 }
 
 /// What a pop-out asked for.
@@ -365,6 +367,7 @@ pub fn popout_ui(
                 scene: None,
                 keys: cx.keys,
                 shown: None,
+                research: cx.research.clone(),
             };
             let selected = p.view.selected.clone();
             let mut vfx = FrameCtx {

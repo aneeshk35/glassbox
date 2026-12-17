@@ -407,6 +407,34 @@ pub fn settings_window(
                         );
                     });
 
+                    heading(ui, theme::icon::BINOCULARS, "Research", false);
+                    group(ui, |ui| {
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.research_friendly_errors,
+                                "Plain-English errors (\"Not found\", \"Blocked\")",
+                            )
+                            .changed();
+                        hint(
+                            ui,
+                            "Status codes, sizes and the exact error show on hover and when you \
+                             click a card.",
+                        );
+                        changed |= ui
+                            .checkbox(&mut settings.research_site_icons, "Show site icons")
+                            .changed();
+                        hint(
+                            ui,
+                            if cfg!(windows) {
+                                "Off by default: GlassBox then asks each site shown for its icon \
+                                 (https://<site>/favicon.ico), so those sites see a request from \
+                                 this computer. Icons are kept on disk (200 at most)."
+                            } else {
+                                "Windows only for now: elsewhere sites keep their letter badges."
+                            },
+                        );
+                    });
+
                     heading(
                         ui,
                         theme::icon::COINS,
@@ -450,7 +478,7 @@ pub fn settings_window(
                             "After an Edit, the full file is shown only if it is readable from disk (otherwise only the edited snippets).",
                             "The 3D view shows only what Claude sends through the GlassBox scene_apply tool.",
                             "Proxied MCP servers show their JSON-RPC traffic, not what the server does internally.",
-                            "Everything stays on this machine: no network calls except the localhost preview and usage receiver.",
+                            "Everything stays on this machine: no network calls except the localhost preview, the usage receiver and, if you turn them on, site icons.",
                         ] {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new("•").color(theme::FAINT));

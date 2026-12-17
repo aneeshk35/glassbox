@@ -20,6 +20,7 @@ mod code_panel;
 mod config;
 mod desktop;
 mod dock_ui;
+mod favicons;
 mod glance;
 mod header;
 mod hlcache;

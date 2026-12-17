@@ -4,6 +4,75 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- **Codex (CLI and desktop app).** `glassbox install --codex` (or a plain `install` when
+  `$CODEX_HOME` exists) registers `glassbox-hook --client codex` in `$CODEX_HOME/hooks.json`
+  and writes the `$glassbox` skill to `~/.agents/skills/glassbox/SKILL.md`. `$glassbox on|off`
+  is answered by the hook, which blocks the prompt (no model call). The user trusts the hooks
+  once in Codex; GlassBox never writes that trust, and `glassbox doctor` reports it. History,
+  web searches and page opens come from the chat's rollout log (`.jsonl` and `.jsonl.zst`),
+  read only for chats turned on and tailed only while such a chat works. `apply_patch` is read
+  as per-file edits.
+- **DeepSeek.** Claude Code on DeepSeek's API is detected from the host of
+  `ANTHROPIC_BASE_URL` (only `api.deepseek.com`; the URL itself is never forwarded) or a
+  `deepseek-*` model, badged "Claude · DeepSeek", and its Anthropic-priced cost figures are
+  hidden. DeepSeek Harness (`install --dsh`, experimental) connects through its Claude Code
+  hook bridge; Codewhale (`install --codewhale`) through its environment-variable hooks. Both
+  are off until turned on in `[providers]`.
+- **A provider badge** on chips, tiles and pop-outs. `[providers]` turns an agent off.
+- **Overview tiles in three sizes** (Small, Medium, Large), moved by dragging and resized by a
+  corner grip or the right-click menu, packed into a grid. Panels get the same sizes and dock
+  left, right, at the bottom or as a tab; empty panels join a neighbour as a tab.
+- **`config.toml`**, a commented settings file edited in place (comments and unknown keys
+  kept), applied while the app runs; the 0.2 `settings.json` is migrated and kept as
+  `settings.json.v2-backup`. **`state.json`** keeps the layout, chip order and window
+  positions (restored with `[layout] restore_last`; pop-outs open at exit reopen). Every key
+  is in [docs/CONFIG.md](docs/CONFIG.md).
+- **Customization:** light theme and a System theme that follows the OS; accent, background
+  tint and state colours; UI zoom; reduce motion; density. Chips can be pinned, renamed and
+  dragged into order (`[chats] order`). Zen mode (Ctrl+Shift+Z, `appearance.zen`) does not
+  create the 3D scene at all.
+- **Notifications and tray.** "Needs you" (and, opt-in, long turns finishing or failing) can
+  raise a native notification (Windows toast, Linux D-Bus) and play a short chime (`[notifications]
+  chime`: off, subtle or system), coalesced per chat and never for the chat already in front;
+  Do Not Disturb is respected. A tray icon offers Auto-watch new chats (`[chats] auto_watch_new`,
+  which turns new chats on as if `/glassbox on` had been typed, and never brings back a chat you
+  turned off), Zen mode, Show GlassBox and Quit. `glassbox uninstall` removes the notification
+  registration.
+- **Jump to chat.** A chat that needs you gets a Jump button (chip hover, tile, pop-out header
+  and the alert menu) that brings its terminal, VS Code window, Codex thread or Claude Desktop to
+  the front, falling back to flashing it on the taskbar. The hook records where a chat runs (the
+  process chain, kept in memory only).
+- **Research: plain-English failures** (`[research] friendly_errors`, on by default). A failed
+  search or page read is named Blocked, Not found, Timed out, Rate limited, Site error,
+  Couldn't reach, Redirected or Failed, from a pure classifier in `glassbox-core`
+  (`friendly.rs`) tested against real error strings from Claude Code, Codex and common MCP
+  servers. The raw error, status line and URL move to the card's hover and its details (click
+  the card to keep them open).
+- **Research: site pills.** Sites show as a pill (letter badge and domain) on cards, in the
+  sources list and on the HUD's research line. Sources are grouped by registrable domain
+  (`docs.rs`, `bbc.co.uk`), with the owner on code hosts (`github.com/rust-lang`)
+  (`sites.rs`).
+- **Research: site icons, opt-in** (`[research] site_icons`, off by default; Windows only).
+  Fetches `https://<site>/favicon.ico` for sites shown, on a short-lived background thread per
+  batch (never at idle or on the UI thread), through WinHTTP: 16 KB cap, about 3 s per site, no
+  cookies or credentials, public host names only (redirects followed by hand, each target
+  checked the same way). Turning it off drops the queue and stops the running batch. PNG and ICO are decoded with decoders
+  already in the build; up to 200 icons are cached under the data folder's `favicons`, least
+  recently used removed first. macOS and Linux keep letter badges.
+- [docs/AGENTS.md](docs/AGENTS.md) (Codex, Claude Code on DeepSeek, DeepSeek Harness,
+  Codewhale) and [docs/CONFIG.md](docs/CONFIG.md).
+
+### Changed
+
+- **Turned-off chats clear at once** from the title, taskbar badge, status bar, header cost and
+  loop alerts.
+- The Research rollup counts distinct sites rather than distinct host names.
+- Colours come from a runtime palette (dark and light), with contrast tests on both.
+
 ## [0.2.0] - Unreleased
 
 ### Added

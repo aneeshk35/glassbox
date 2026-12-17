@@ -1105,7 +1105,8 @@ fn capsule_row(
 
 /// The expanded HUD card filling `rect` (380×260, wider when the capsule is): the capsule row,
 /// the research running now (`research`, as [`crate::research_panel::ResearchView::hud_line`]
-/// gives it: its line, or its counts when the capsule already names the step), the last tool calls of the shown session (read-only), and the pending request
+/// gives it: its line, or its counts when the capsule already names the step; a page's site as
+/// a pill), the last tool calls of the shown session (read-only), and the pending request
 /// (needs you), the error, the look's alert, or the turn's files and diffstat (done). Docked at
 /// a bottom corner (`look.grow_up`) the capsule row is at the bottom, where the capsule was.
 pub fn expanded_ui(
@@ -1113,7 +1114,7 @@ pub fn expanded_ui(
     rect: Rect,
     view: &Model,
     g: &Glance,
-    research: Option<&str>,
+    research: Option<&crate::research_panel::HudResearch>,
     look: &Look,
     fx: &mut FrameCtx,
 ) -> HudOut {
@@ -1209,8 +1210,14 @@ pub fn expanded_ui(
 }
 
 /// The research running now, on a tinted line: a spinner, then its line ("Searching
-/// "egui viewports"…" or "So far: 2 searches · 1 page").
-fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameCtx) {
+/// "egui viewports"…" or "So far: 2 searches · 1 page"), or its verb and the site's pill
+/// ("Reading [docs.rs]").
+fn research_row(
+    painter: &egui::Painter,
+    rect: Rect,
+    line: &crate::research_panel::HudResearch,
+    fx: &mut FrameCtx,
+) {
     let r = rect.shrink2(vec2(0.0, 2.0));
     painter.rect_filled(
         r.expand2(vec2(6.0, 0.0)),
@@ -1236,15 +1243,30 @@ fn research_row(painter: &egui::Painter, rect: Rect, line: &str, fx: &mut FrameC
         egui::FontId::proportional(13.0),
         *theme::INFO,
     );
-    text_at(
+    let x = r.min.x + 38.0;
+    let room = r.width() - 40.0;
+    let w = text_at(
         painter,
-        r.min.x + 38.0,
+        x,
         cy,
-        line,
+        &line.text,
         theme::small(),
         *theme::TEXT,
-        r.width() - 40.0,
+        room,
     );
+    if let Some(site) = &line.site
+        && let Some(pill) =
+            crate::research_panel::site_pill(painter, site, theme::caption(), room - w - 6.0)
+    {
+        crate::research_panel::paint_site_pill(
+            painter,
+            pos2(x + w + 6.0, cy),
+            site,
+            pill,
+            line.icon,
+            *theme::TEXT,
+        );
+    }
 }
 
 /// The newest `n` tool calls of the glance's session, oldest first.

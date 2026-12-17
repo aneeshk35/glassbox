@@ -30,7 +30,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::event::{BrowseAction, SessionKey, ToolDetail, WebLink};
+use crate::friendly::{self, Failure};
 use crate::model::{Model, SPIN_LIMIT_MS, ToolCall};
+use crate::sites;
 use crate::tool_detail;
 
 /// Most steps kept per trail (the newest).
@@ -184,20 +186,39 @@ impl Step {
         self.status == StepStatus::Running && now_ms.saturating_sub(self.started_ms) < SPIN_LIMIT_MS
     }
 
-    /// One plain line about the step: "Searching \"egui viewports\"", "Read docs.rs",
-    /// "Visiting example.com", or for a failed one "Couldn't read docs.rs".
-    pub fn line(&self) -> String {
-        let running = self.status == StepStatus::Running;
+    /// What went wrong, in plain words ([`friendly::classify`] of its status code and error):
+    /// for a failed step, and for a page read that stopped at a redirect to another host
+    /// ([`Failure::Redirected`]). `None` otherwise.
+    pub fn failure(&self) -> Option<Failure> {
+        match self.status {
+            StepStatus::Failed => Some(friendly::classify(
+                self.code(),
+                self.error.as_deref().unwrap_or(""),
+            )),
+            StepStatus::Done if self.redirect_to().is_some() => Some(Failure::Redirected),
+            _ => None,
+        }
+    }
+
+    /// The verb of [`Step::line`]: "Searching", "Read", "Couldn't open"…
+    pub fn verb(&self) -> &'static str {
         let (verb_now, verb_done, verb_failed) = match self.kind {
             StepKind::Search => ("Searching", "Searched", "Couldn't search"),
             StepKind::Read => ("Reading", "Read", "Couldn't read"),
             StepKind::Visit => ("Visiting", "Visited", "Couldn't open"),
         };
-        let verb = match self.status {
+        match self.status {
             StepStatus::Running => verb_now,
             StepStatus::Done => verb_done,
             StepStatus::Failed => verb_failed,
-        };
+        }
+    }
+
+    /// One plain line about the step: "Searching \"egui viewports\"", "Read docs.rs",
+    /// "Visiting example.com", or for a failed one "Couldn't read docs.rs".
+    pub fn line(&self) -> String {
+        let running = self.status == StepStatus::Running;
+        let verb = self.verb();
         let what = match self.kind {
             StepKind::Search if !self.target.is_empty() => {
                 format!("\"{}\"", crate::normalize::truncate_chars(&self.target, 60))
@@ -235,10 +256,11 @@ pub struct SourceUrl {
     pub read: bool,
 }
 
-/// A domain the trail touched.
+/// A site the trail touched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceStat {
-    /// Host without `www.`, lowercase.
+    /// The site ([`sites::site`]): the registrable domain, lowercase, and on a code host the
+    /// owner (`github.com/rust-lang`).
     pub domain: String,
     /// Search results that pointed here.
     pub results: u32,
@@ -256,7 +278,7 @@ pub struct Rollup {
     pub reads: u32,
     pub visits: u32,
     pub failed: u32,
-    /// Distinct domains (including those beyond [`MAX_SOURCES`]).
+    /// Distinct sites (including those beyond [`MAX_SOURCES`]).
     pub sources: u32,
     /// The latest step start or end.
     pub last_ms: Option<u64>,
@@ -607,7 +629,7 @@ fn sources_of(steps: &[Step]) -> (Vec<SourceStat>, usize) {
     // Per source (same index as `out`): [`url_key`] of each kept URL -> its index in `urls`.
     let mut kept: Vec<HashMap<String, usize>> = Vec::new();
     let mut add = |url: &str, title: &str, read: bool| {
-        let d = domain(url);
+        let d = sites::site(url);
         if d.is_empty() {
             return;
         }
@@ -833,6 +855,77 @@ mod tests {
         assert!(t.is_empty());
         assert_eq!(t.rollup, Rollup::default());
         assert!(t.sources.is_empty());
+    }
+
+    #[test]
+    fn failures_read_plainly_and_sources_group_by_site() {
+        let mut f = Feed::new();
+        let fetch = |url: &str| json!({"url": url, "prompt": "?"});
+        f.pre(None, "f1", "WebFetch", fetch("https://docs.rs/nope"));
+        f.fail(
+            None,
+            "f1",
+            "WebFetch",
+            fetch("https://docs.rs/nope"),
+            "Request failed with status code 404",
+        );
+        f.pre(None, "f2", "WebFetch", fetch("https://nosuch.example/"));
+        f.fail(
+            None,
+            "f2",
+            "WebFetch",
+            fetch("https://nosuch.example/"),
+            "getaddrinfo ENOTFOUND nosuch.example",
+        );
+        // A read that stopped at a redirect to another host.
+        f.call(
+            None,
+            "f3",
+            "WebFetch",
+            fetch("https://old.example.org/a"),
+            json!({"url": "https://old.example.org/a", "code": 301, "bytes": 120,
+                "result": "REDIRECT DETECTED: The URL redirects to a different host.\n\nOriginal URL: https://old.example.org/a\nRedirect URL: https://new.example.net/a\nStatus: 301 Moved Permanently"}),
+        );
+        f.call(
+            None,
+            "s1",
+            "WebSearch",
+            json!({"query": "egui"}),
+            search_response(
+                "egui",
+                &[
+                    "https://github.com/emilk/egui",
+                    "https://github.com/emilk/eframe_template",
+                    "https://github.com/rust-lang/rust",
+                    "https://developer.mozilla.org/en-US/docs/Web",
+                ],
+            ),
+        );
+        let t = f.trail();
+        let failures: Vec<Option<Failure>> = t.steps.iter().map(Step::failure).collect();
+        assert_eq!(
+            failures,
+            vec![
+                Some(Failure::NotFound),
+                Some(Failure::Unreachable),
+                Some(Failure::Redirected),
+                None
+            ]
+        );
+        assert_eq!(t.steps[0].verb(), "Couldn't read");
+        assert_eq!(t.steps[3].verb(), "Searched");
+        let sites: Vec<&str> = t.sources.iter().map(|s| s.domain.as_str()).collect();
+        // The redirected read counts (it read the page that redirected); the failed ones do not.
+        assert_eq!(
+            sites,
+            [
+                "github.com/emilk",
+                "old.example.org",
+                "github.com/rust-lang",
+                "mozilla.org"
+            ]
+        );
+        assert_eq!(t.sources[0].urls.len(), 2);
     }
 
     #[test]

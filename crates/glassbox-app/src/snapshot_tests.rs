@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod chips;
 mod layout;
 mod light;
+mod research_cards;
 
 /// One window shape to render: `w`×`h` physical pixels at `ppp` pixels per point.
 struct Shape {

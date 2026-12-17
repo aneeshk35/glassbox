@@ -3,8 +3,9 @@
 **Watch Claude work, live.** GlassBox is a small native app that shows what Claude is doing while
 it does it: every tool call, the code it writes (replayed with a typing animation), the commands
 it runs and their output, its subagents, the files it touches, and 3D scenes it builds block by
-block. It works with **Claude Code** (through hooks) and **Claude Desktop** (through a GlassBox
-MCP server and an optional MCP proxy).
+block. It works with **Claude Code** (through hooks), **Claude Desktop** (through a GlassBox
+MCP server and an optional MCP proxy) and, since 0.3, **Codex** and DeepSeek's agents (see
+[docs/AGENTS.md](docs/AGENTS.md)).
 
 - Native Rust + egui + wgpu. No Electron, no web view inside the app, small memory footprint.
 - Everything stays on your machine. No accounts, no telemetry, no LLM or API calls.
@@ -29,6 +30,7 @@ not exact positions.)
 
 ## Contents
 
+- [What's new in 0.3](#whats-new-in-03)
 - [What you can see](#what-you-can-see)
 - [The window](#the-window)
 - [Honest limitations](#honest-limitations)
@@ -50,6 +52,46 @@ not exact positions.)
 - [Building from source](#building-from-source)
 - [Project layout](#project-layout)
 - [License](#license)
+
+## What's new in 0.3
+
+- **Codex.** `glassbox install --codex` adds hooks to Codex (CLI and desktop app) and a
+  `$glassbox` skill. Trust the hooks once in Codex (Settings > Hooks, or `/hooks`), then type
+  `$glassbox on` in a chat. History and web research come from Codex's session log, read only
+  for chats you turned on. See [docs/AGENTS.md](docs/AGENTS.md#codex).
+- **DeepSeek.** Claude Code on DeepSeek's API needs no setup: its chats are badged
+  "Claude · DeepSeek" and their cost figures are hidden (GlassBox's prices are Anthropic's).
+  DeepSeek Harness (`install --dsh`) is experimental and Codewhale (`install --codewhale`) is
+  behind a flag; both are off in `[providers]` until you turn them on.
+- **Agent badges.** Every chip, tile and pop-out names its agent ("Claude", "Codex", "DeepSeek
+  Harness", "Codewhale").
+- **Widgets and layout.** Overview tiles come in three sizes (Small 1×1, Medium 2×1, Large
+  2×2 cells): drag a tile to move it, drag its corner grip or use its right-click menu to
+  resize. Panels get the same sizes (right-click a panel's title row; Small folds it to a
+  header bar with its live line) and can be dragged by the title row to dock left, right, at
+  the bottom or as a tab next to another panel; Esc cancels a drag. A panel with nothing to show joins a neighbour as a
+  tab until it has content. The layout, the chip order and window positions are kept in
+  `state.json` and restored on start (`[layout] restore_last`); Settings > Layout > Reset
+  layout goes back to the automatic layout.
+- **Customization.** A light theme and a System setting that follows the OS; accent and state
+  colours; UI zoom; reduce motion; compact density. Chips can be pinned, renamed and dragged
+  into order. Zen mode (Ctrl+Shift+Z) drops the 3D scene entirely.
+- **Settings in `config.toml`.** A commented file you can edit by hand while GlassBox runs; the
+  0.2 `settings.json` is migrated on the first start. Every key is listed in
+  [docs/CONFIG.md](docs/CONFIG.md).
+- **Turned-off chats clear at once** from the title, taskbar badge, status bar, header cost
+  and alerts.
+- **Research panel.** Failed searches and page reads say what happened in plain English
+  ("Not found", "Blocked", "Timed out", "Rate limited", "Site error", "Couldn't reach",
+  "Redirected"); the exact error is in the card's hover and its details (click the card).
+  Sites show as the same pill (letter badge and domain) on cards, in the sources list and on
+  the HUD's research line, and sources are grouped by site (`github.com/owner` on code hosts).
+  Site icons are opt-in (`[research] site_icons`, Windows only): see [Privacy](#privacy).
+- **Tray and notifications.** Alerts can raise an OS notification and play a short chime, and
+  respect Do Not Disturb; the tray icon offers Auto-watch new chats, Show GlassBox, Zen mode
+  and Quit. A **Jump** button on a chat that needs you brings its terminal, editor or
+  app to the front. The keys are under `[notifications]` and `[chats]` in `config.toml` (see
+  [docs/CONFIG.md](docs/CONFIG.md#notifications)).
 
 ## What you can see
 
@@ -105,8 +147,9 @@ Arabic, Devanagari...) are drawn with a matching system font, looked up when fir
 - **Cowork is not supported.**
 - **Blender MCP (and similar) sends Python, not geometry.** When wrapped, GlassBox shows the
   script Claude sent and the server's reply; it cannot render the Blender scene.
-- **Hooks see Claude Code only.** Other agents and IDE integrations that do not run Claude Code
-  hooks are invisible.
+- **Hooks see only the agents GlassBox connects to:** Claude Code, Codex, DeepSeek Harness and
+  Codewhale (see [docs/AGENTS.md](docs/AGENTS.md)). Other agents and IDE integrations (aider,
+  Continue, OpenCode, Cline) are invisible.
 - Claude Desktop must be fully restarted after its config changes.
 - **The MCP server starts the app only once.** On its first tool call `glassbox-mcp` starts the
   app if it is not running. If you quit the app later in the same Claude Desktop session, it is
@@ -487,7 +530,8 @@ The app's settings are: 3D quality (Low, Medium, High), always-on-top, start in 
 opacity, reading edited files from disk to show them in full (up to 2 MiB), following the newest
 file in the code panel, the optional usage receiver, and **Graphics (next start)**. They are
 saved to `config.toml` in the data directory (see [Privacy](#privacy)): a commented file you can
-also edit by hand. Edits apply while GlassBox runs (it looks when its window gains focus), and the
+also edit by hand. [docs/CONFIG.md](docs/CONFIG.md) lists every key with its default, and the
+`state.json` layout file. Edits apply while GlassBox runs (it looks when its window gains focus), and the
 app keeps your comments and any keys it does not know when it writes the file. A 0.2
 `settings.json` is converted on the first start and kept as `settings.json.v2-backup`. The
 remembered layout goes to `state.json` next to it.
@@ -593,7 +637,15 @@ macOS and Linux have not been measured yet (see [Platform status](#platform-stat
   Unix socket (macOS, Linux) in a directory only you can access, and both ends check that the
   other belongs to the same user; see [docs/SECURITY.md](docs/SECURITY.md).
 - No network access except the optional preview server and OTLP receiver, both bound to
-  `127.0.0.1`.
+  `127.0.0.1`, and the opt-in site icons below.
+- **Site icons are off by default.** With `[research] site_icons = true` (Settings > Research >
+  Show site icons), GlassBox asks each site shown in the Research panel for its
+  `/favicon.ico`: only sites on screen, once per run, on a short background thread (never at
+  idle), at most 16 KB each and about 3 s per site, no cookies or credentials, never an IP
+  address or a local name (redirects included). Turning it off stops fetching at once. PNG and ICO icons
+  are cached in the data directory's `favicons` folder (at most 200, least recently used
+  removed first). This is Windows only in 0.3 (it uses WinHTTP); on macOS and Linux sites keep
+  their letter badges.
 - No LLM or API calls, no telemetry, no update checks.
 - Events live in memory (bounded) and are gone when the app quits. Preview files stay in the
   sandbox until you delete them (`uninstall.ps1 -RemoveData` / `uninstall.sh --remove-data`).
