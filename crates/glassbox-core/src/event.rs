@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::provider::Provider;
 use crate::scene::SceneOp;
 
 /// Which host or channel an event came from.
@@ -92,6 +93,14 @@ pub enum EventKind {
         /// The session's transcript file, when known (every Claude Code hook payload names it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript_path: Option<String>,
+        /// The coding agent of a hook-shaped session (see [`crate::provider`]); `None` for MCP
+        /// clients, proxied servers and telemetry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<Provider>,
+        /// The model backend the agent runs on, when it is not the agent's own (e.g.
+        /// "DeepSeek").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
     },
     /// The session ended (Claude Code `SessionEnd`, proxy child exit).
     SessionEnd { reason: Option<String> },
@@ -483,6 +492,31 @@ mod tests {
         assert_eq!(language_for_path(r"C:\x\main.rs"), "rust");
         assert_eq!(language_for_path("Makefile"), "text");
         assert_eq!(language_for_path("dir.v2/file"), "text");
+    }
+
+    #[test]
+    fn session_start_without_provider_fields_still_parses() {
+        let v = serde_json::json!({"type": "session_start", "cwd": null, "label": "Claude Code"});
+        let k: EventKind = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            k,
+            EventKind::SessionStart {
+                provider: None,
+                backend: None,
+                ..
+            }
+        ));
+        let k = EventKind::SessionStart {
+            cwd: None,
+            label: "Codex".into(),
+            transcript_path: None,
+            provider: Some(Provider::Codex),
+            backend: Some("DeepSeek".into()),
+        };
+        let v = serde_json::to_value(&k).unwrap();
+        assert_eq!(v["provider"], "codex");
+        assert_eq!(v["backend"], "DeepSeek");
+        assert_eq!(serde_json::from_value::<EventKind>(v).unwrap(), k);
     }
 
     #[test]

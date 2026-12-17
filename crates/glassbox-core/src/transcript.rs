@@ -112,6 +112,7 @@
 //! "customTitle":…}`, `{"type":"agent-name","agentName":…}`); the latest one is
 //! [`ReplayStats::title`] and [`Backfill::title`].
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -430,6 +431,21 @@ pub fn convert_reader<R: BufRead>(reader: R, opts: &ReplayOptions) -> Conversion
 // Backfill
 // ---------------------------------------------------------------------------------------------
 
+/// The options of reading a live chat's transcript inside the app ([`backfill`],
+/// [`LineConverter`]): what is still open at the end stays open (the chat is live), payloads,
+/// lines and pending inputs get the smaller backfill caps, and pauses do not matter.
+pub fn live_options(transcript_path: &Path) -> ReplayOptions {
+    let mut opts = ReplayOptions::new(transcript_path.to_string_lossy());
+    opts.close_at_end = false;
+    opts.max_payload_bytes = MAX_BACKFILL_PAYLOAD_BYTES;
+    // It runs in the app, next to the live chats: keep its transient buffers small too.
+    opts.max_line_bytes = MAX_BACKFILL_LINE_BYTES;
+    opts.max_pending_input_bytes = MAX_BACKFILL_PENDING_INPUT_BYTES;
+    // Pauses do not matter here.
+    opts.max_gap = Duration::ZERO;
+    opts
+}
+
 /// The history of a chat, read from its transcript when it is turned on (see [`backfill`]).
 #[derive(Clone, Debug, Default)]
 pub struct Backfill {
@@ -497,6 +513,19 @@ impl Backfill {
         live.into_iter().filter(|e| !self.is_duplicate(e)).collect()
     }
 
+    /// A history of `envelopes` (hook-shaped, oldest first) that another agent's log reader made
+    /// (see [`crate::logs::LogAdapter::backfill`]), `dropped` older events left out; indexed for
+    /// [`Self::is_duplicate`]. The other fields start empty for the reader to fill in.
+    pub fn from_envelopes(envelopes: Vec<Envelope>, dropped: usize) -> Self {
+        let mut out = Self {
+            envelopes,
+            dropped,
+            ..Self::default()
+        };
+        out.index();
+        out
+    }
+
     fn index(&mut self) {
         self.tool_keys.clear();
         self.prompts.clear();
@@ -534,14 +563,7 @@ fn tool_key(event: &str, id: &str) -> u64 {
 /// open at the end of the file (the running turn, subagents) stays open. Fails only if the
 /// transcript cannot be opened; memory stays bounded by the caps whatever the transcript's size.
 pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfill> {
-    let mut opts = ReplayOptions::new(transcript_path.to_string_lossy());
-    opts.close_at_end = false;
-    opts.max_payload_bytes = MAX_BACKFILL_PAYLOAD_BYTES;
-    // It runs in the app, next to the live chats: keep its transient buffers small too.
-    opts.max_line_bytes = MAX_BACKFILL_LINE_BYTES;
-    opts.max_pending_input_bytes = MAX_BACKFILL_PENDING_INPUT_BYTES;
-    // Pauses do not matter here.
-    opts.max_gap = Duration::ZERO;
+    let opts = live_options(transcript_path);
     let mut replay = open_file(transcript_path, &opts)?;
     let mut kept: VecDeque<(Envelope, usize)> = VecDeque::new();
     let mut bytes = 0usize;
@@ -587,7 +609,7 @@ impl<'a, R: LineSource> Replay<'a, R> {
     pub fn new(reader: R, opts: &'a ReplayOptions) -> Self {
         Self {
             reader,
-            conv: Converter::new(opts),
+            conv: Converter::new(Cow::Borrowed(opts)),
             buf: Vec::new(),
             first: true,
             finished: false,
@@ -679,6 +701,58 @@ impl<R: LineSource> Iterator for Replay<'_, R> {
             }
             self.advance();
         }
+    }
+}
+
+/// Converts a transcript line by line as lines are handed to it (a log being appended to),
+/// keeping [`Replay`]'s state between lines: the steps of one line come out as soon as it is
+/// given. A line longer than [`ReplayOptions::max_line_bytes`] is salvaged, as [`Replay`] does.
+/// Subagent files are not merged: each file is converted on its own.
+pub struct LineConverter {
+    conv: Converter<'static>,
+    first: bool,
+}
+
+impl LineConverter {
+    /// Starts converting a transcript with `opts`.
+    pub fn new(opts: ReplayOptions) -> Self {
+        Self {
+            conv: Converter::new(Cow::Owned(opts)),
+            first: true,
+        }
+    }
+
+    /// Converts one line (without or with its `\n` / `\r\n`) and appends its steps to `out`.
+    pub fn push_line(&mut self, line: &[u8], out: &mut Vec<Step>) {
+        if self.conv.full {
+            return;
+        }
+        let mut line = line.strip_suffix(b"\n").unwrap_or(line);
+        line = line.strip_suffix(b"\r").unwrap_or(line);
+        if self.first {
+            line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+            self.first = false;
+        }
+        let total = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        let cap = self.conv.opts.max_line_bytes;
+        let truncated = line.len() > cap;
+        let kept = if truncated { &line[..cap] } else { line };
+        if let Some(obj) = self.conv.parse(kept, total, truncated) {
+            self.conv.convert(obj, kept.len());
+        }
+        out.extend(self.conv.out.drain(..));
+    }
+
+    /// The end of the transcript as far as it goes (see [`ReplayOptions::close_at_end`]):
+    /// appends the steps still held back (a turn's end waiting for its next line) to `out`.
+    pub fn finish(&mut self, out: &mut Vec<Step>) {
+        self.conv.finish();
+        out.extend(self.conv.out.drain(..));
+    }
+
+    /// What was read and skipped so far.
+    pub fn stats(&self) -> &ReplayStats {
+        &self.conv.stats
     }
 }
 
@@ -1018,7 +1092,8 @@ struct AgentState {
 }
 
 struct Converter<'a> {
-    opts: &'a ReplayOptions,
+    /// Borrowed by [`Replay`]; owned by [`LineConverter`].
+    opts: Cow<'a, ReplayOptions>,
     /// Steps made and not yet handed out (those of the line being converted).
     out: VecDeque<Step>,
     /// Steps made so far (for [`ReplayOptions::limit`]).
@@ -1060,13 +1135,13 @@ struct LineCtx {
 }
 
 impl<'a> Converter<'a> {
-    fn new(opts: &'a ReplayOptions) -> Self {
+    fn new(opts: Cow<'a, ReplayOptions>) -> Self {
         Self {
+            full: opts.limit == Some(0),
             opts,
             out: VecDeque::new(),
             emitted: 0,
             stats: ReplayStats::default(),
-            full: opts.limit == Some(0),
             last_ts: None,
             session_id: None,
             cwd: None,

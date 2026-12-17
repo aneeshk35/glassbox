@@ -33,6 +33,7 @@ use crate::event::{
     WebLink,
 };
 use crate::normalize::is_glassbox_tool;
+use crate::provider::ToolKind;
 
 /// Most result links kept per search.
 pub const MAX_SEARCH_LINKS: usize = 25;
@@ -73,15 +74,17 @@ pub enum ToolClass {
     Agent,
 }
 
-/// Classifies a tool by name. `None` for tools that are not research.
+/// Classifies a tool by name (by its [`ToolKind`], or for an MCP tool by the words in its name).
+/// `None` for tools that are not research.
 pub fn classify(tool: &str) -> Option<ToolClass> {
-    match tool {
-        "WebSearch" => return Some(ToolClass::WebSearch),
-        "WebFetch" => return Some(ToolClass::WebFetch),
-        "Agent" | "Task" => return Some(ToolClass::Agent),
-        _ => {}
-    }
-    let rest = tool.strip_prefix("mcp__")?;
+    let Some(rest) = tool.strip_prefix("mcp__") else {
+        return match ToolKind::of(tool) {
+            ToolKind::Search => Some(ToolClass::WebSearch),
+            ToolKind::Fetch => Some(ToolClass::WebFetch),
+            ToolKind::Agent => Some(ToolClass::Agent),
+            _ => None,
+        };
+    };
     if is_glassbox_tool(tool) {
         return None;
     }

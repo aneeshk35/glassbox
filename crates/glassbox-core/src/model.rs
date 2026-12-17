@@ -98,6 +98,7 @@ use crate::event::{
     AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
 };
 use crate::normalize::{truncate_chars, truncate_value};
+use crate::provider::{self, Provider, ToolKind};
 use crate::scene::{ApplySummary, SceneOp, SceneState, Shape};
 
 pub const DEFAULT_CAPACITY: usize = 5_000;
@@ -383,6 +384,28 @@ pub struct Session {
     /// The chat's title, when known (set with [`Model::set_session_title`], e.g. from the
     /// transcript's `custom-title` line).
     pub title: Option<String>,
+    /// The coding agent of a hook-shaped session (`SessionStart.provider`; Claude Code for a
+    /// [`Origin::ClaudeCode`] session that did not say); `None` for MCP clients, proxied servers
+    /// and telemetry.
+    pub provider: Option<Provider>,
+    /// The model backend the agent runs on when it is not its own (`SessionStart.backend`).
+    pub backend: Option<String>,
+}
+
+impl Session {
+    /// The agent of a live agent chat (one that came through hooks, not the demo): such a chat
+    /// is shown once turned on, and its agent says what it has (turn ends, a history log).
+    pub fn hook_agent(&self) -> Option<Provider> {
+        (self.origin == Origin::ClaudeCode).then(|| self.provider.unwrap_or_default())
+    }
+
+    /// Whether the cost Claude Code reports for this session (priced at Anthropic's rates) is
+    /// right: true unless it runs in another agent or on another backend (see
+    /// [`provider::anthropic_priced`]).
+    pub fn anthropic_priced(&self) -> bool {
+        self.provider
+            .is_none_or(|p| provider::anthropic_priced(p, self.backend.as_deref()))
+    }
 }
 
 /// A tool call, correlated from start to end.
@@ -390,6 +413,8 @@ pub struct Session {
 pub struct ToolCall {
     pub id: String,
     pub tool: String,
+    /// What the tool does ([`ToolKind::of`] its name, computed once).
+    pub kind: ToolKind,
     pub summary: String,
     pub input: Value,
     pub session: SessionKey,
@@ -872,9 +897,7 @@ impl Model {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                t.session == *session
-                    && t.agent.is_none()
-                    && matches!(t.tool.as_str(), "Agent" | "Task")
+                t.session == *session && t.agent.is_none() && t.kind == ToolKind::Agent
             })
             .map(|(i, _)| i)
             .collect();
@@ -995,6 +1018,12 @@ impl Model {
         &self.usage_series
     }
 
+    /// Whether the cost reported for session `key` is right to show (see
+    /// [`Session::anthropic_priced`]); true for a session the model does not know.
+    pub fn anthropic_priced(&self, key: &SessionKey) -> bool {
+        self.sessions.get(key).is_none_or(Session::anthropic_priced)
+    }
+
     /// Usage reported with timestamps in `[from_ms, to_ms]`, for one session or all.
     pub fn usage_between(
         &self,
@@ -1096,7 +1125,7 @@ impl Model {
         // nothing runs for a while.
         // A request left unanswered for SPIN_LIMIT_MS probably lost its end: it does not hold the
         // turn open (the scan only runs once all else says settled).
-        let settled = s.origin != Origin::ClaudeCode
+        let settled = !s.hook_agent().is_some_and(Provider::ends_turns)
             && idle_for >= IMPLICIT_SETTLE_MS
             && turn.is_some_and(|t| t.implicit && t.end_ms.is_none())
             && (s.open_tools == 0 || !self.has_running_tool(&s.key, now_ms));
@@ -1331,9 +1360,15 @@ impl Model {
                 cwd,
                 label,
                 transcript_path,
+                provider,
+                backend,
             } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.label.clone_from(label);
+                    if provider.is_some() {
+                        s.provider = *provider;
+                        s.backend.clone_from(backend);
+                    }
                     if cwd.is_some() {
                         s.cwd.clone_from(cwd);
                     }
@@ -1403,7 +1438,7 @@ impl Model {
                         s.open_tools = s.open_tools.saturating_add(1);
                     }
                 }
-                if matches!(tool.as_str(), "Bash" | "PowerShell")
+                if ToolKind::of(tool) == ToolKind::Shell
                     && let Some(t) = self.turn_mut(&ev.session)
                 {
                     t.last_bash = Some(summary.clone());
@@ -1416,6 +1451,7 @@ impl Model {
                         .find(|t| t.id == *id && t.session == ev.session)
                 {
                     t.tool.clone_from(tool);
+                    t.kind = ToolKind::of(tool);
                     t.summary = summary;
                     t.input = truncate_value(input, MAX_TOOL_INPUT_BYTES);
                     t.target_key = file_tool_target(tool, input);
@@ -1441,6 +1477,7 @@ impl Model {
                 self.tool_calls.push_back(ToolCall {
                     id: id.clone(),
                     tool: tool.clone(),
+                    kind: ToolKind::of(tool),
                     summary,
                     input: truncate_value(input, MAX_TOOL_INPUT_BYTES),
                     session: ev.session.clone(),
@@ -2094,6 +2131,8 @@ impl Model {
                 shell_commands: 0,
                 transcript_path: None,
                 title: None,
+                provider: (ev.origin == Origin::ClaudeCode).then_some(Provider::ClaudeCode),
+                backend: None,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -2168,6 +2207,7 @@ impl Model {
                 self.tool_calls.push_back(ToolCall {
                     id: id.to_string(),
                     tool: tool.to_string(),
+                    kind: ToolKind::of(tool),
                     summary: String::new(),
                     input: Value::Null,
                     session: ev.session.clone(),
@@ -2749,7 +2789,7 @@ struct ToolEndArgs<'a> {
 /// [`file_key`] of the file a file tool call (`Edit`, `MultiEdit`, `Write`) targets, from its
 /// full `file_path` input (at most [`MAX_TARGET_PATH_BYTES`]).
 fn file_tool_target(tool: &str, input: &Value) -> Option<String> {
-    if !matches!(tool, "Edit" | "MultiEdit" | "Write") {
+    if !ToolKind::of(tool).changes_files() {
         return None;
     }
     let path = input.get("file_path").and_then(Value::as_str)?;
@@ -2898,7 +2938,14 @@ fn event_weight(ev: &Event) -> usize {
             cwd,
             label,
             transcript_path,
-        } => opt_len(cwd.as_ref()) + label.len() + opt_len(transcript_path.as_ref()),
+            backend,
+            ..
+        } => {
+            opt_len(cwd.as_ref())
+                + label.len()
+                + opt_len(transcript_path.as_ref())
+                + opt_len(backend.as_ref())
+        }
         EventKind::SessionEnd { reason } => opt_len(reason.as_ref()),
         EventKind::UserPrompt { text } => text.len(),
         EventKind::AssistantText {
@@ -3323,6 +3370,75 @@ mod tests {
         Event::new(ts, Origin::ClaudeCode, SessionKey::new(session), kind)
     }
 
+    #[test]
+    fn sessions_know_their_agent_and_backend() {
+        let mut m = Model::new(100);
+        // A hook session that never said: Claude Code.
+        m.push(ev(1, "a", EventKind::UserPrompt { text: "hi".into() }));
+        let a = &m.sessions()[&SessionKey::new("a")];
+        assert_eq!(
+            (a.provider, a.hook_agent()),
+            (Some(Provider::ClaudeCode), Some(Provider::ClaudeCode))
+        );
+        assert!(a.anthropic_priced());
+        m.push(ev(
+            2,
+            "b",
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Codex".into(),
+                transcript_path: None,
+                provider: Some(Provider::Codex),
+                backend: Some("DeepSeek".into()),
+            },
+        ));
+        let b = &m.sessions()[&SessionKey::new("b")];
+        assert_eq!(b.provider, Some(Provider::Codex));
+        assert_eq!(b.backend.as_deref(), Some("DeepSeek"));
+        assert_eq!(b.hook_agent(), Some(Provider::Codex));
+        assert!(!b.anthropic_priced());
+        // MCP clients and the demo have no agent of their own.
+        m.push(Event::new(
+            3,
+            Origin::McpClient,
+            SessionKey::new("mcp:1"),
+            EventKind::UserPrompt { text: "x".into() },
+        ));
+        let c = &m.sessions()[&SessionKey::new("mcp:1")];
+        assert_eq!((c.provider, c.hook_agent()), (None, None));
+        assert!(c.anthropic_priced());
+    }
+
+    #[test]
+    fn tool_calls_get_their_kind_once() {
+        let mut m = Model::new(100);
+        for (i, tool) in ["Bash", "Edit", "mcp__github__x", "Frobnicate"]
+            .iter()
+            .enumerate()
+        {
+            m.push(ev(
+                10 + i as u64,
+                "s",
+                EventKind::ToolStart {
+                    id: format!("t{i}"),
+                    tool: (*tool).into(),
+                    summary: String::new(),
+                    input: json!({}),
+                },
+            ));
+        }
+        let kinds: Vec<ToolKind> = m.tool_calls().iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ToolKind::Shell,
+                ToolKind::Edit,
+                ToolKind::Mcp,
+                ToolKind::Other
+            ]
+        );
+    }
+
     fn write(path: &str, content: &str) -> EventKind {
         EventKind::FileWrite {
             path: path.into(),
@@ -3403,6 +3519,8 @@ mod tests {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
                 transcript_path: Some("/home/u/.claude/projects/w/s.jsonl".into()),
+                provider: None,
+                backend: None,
             },
         ));
         // A later SessionStart without a path keeps the known one.
@@ -3413,6 +3531,8 @@ mod tests {
                 cwd: None,
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         let key = SessionKey::new("s");
@@ -3444,6 +3564,8 @@ mod tests {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         m.push(ev(
@@ -3838,6 +3960,8 @@ mod tests {
                     cwd: Some("/w".into()),
                     label: "Claude Code".into(),
                     transcript_path: None,
+                    provider: None,
+                    backend: None,
                 },
             ),
             ev(
@@ -4461,6 +4585,8 @@ mod tests {
                 cwd: None,
                 label: "Claude Code".into(),
                 transcript_path: None,
+                provider: None,
+                backend: None,
             },
         ));
         assert_eq!(m.sessions()[&key("s")].state, RunState::Idle);

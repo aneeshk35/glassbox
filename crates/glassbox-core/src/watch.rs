@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use crate::chat_cmd::{self, ChatCmd};
 use crate::protocol::{Envelope, Source};
+use crate::provider::{self, Provider};
 
 /// Most chats on the watch list; the least recently active is dropped beyond it.
 pub const MAX_WATCHED: usize = 50;
@@ -89,6 +90,10 @@ pub struct ChatInfo<'a> {
     pub prompt: Option<&'a str>,
     /// The event happened inside a subagent (`agent_id` is set).
     pub in_subagent: bool,
+    /// The coding agent the payload names (see [`provider::of_payload`]).
+    pub provider: Provider,
+    /// The model backend the payload names, when not the agent's own.
+    pub backend: Option<&'a str>,
 }
 
 /// The chat a hook-shaped payload (from `glassbox-hook`, `glassbox demo` or `glassbox replay`)
@@ -102,6 +107,7 @@ pub fn chat_info(env: &Envelope) -> Option<ChatInfo<'_>> {
     let event = text("hook_event_name")?;
     let session = text("session_id").filter(|s| s.len() <= MAX_SESSION_BYTES)?;
     let path = |k: &str| text(k).filter(|s| s.len() <= MAX_PATH_BYTES);
+    let (provider, backend) = provider::of_payload(&env.payload);
     Some(ChatInfo {
         session,
         event,
@@ -111,6 +117,8 @@ pub fn chat_info(env: &Envelope) -> Option<ChatInfo<'_>> {
             .then(|| text("prompt"))
             .flatten(),
         in_subagent: text("agent_id").is_some(),
+        provider,
+        backend,
     })
 }
 
@@ -193,6 +201,17 @@ pub struct WatchEntry {
     pub transcript_path: Option<String>,
     /// Its latest activity, ms since the Unix epoch.
     pub last_seen_ms: u64,
+    /// Its coding agent. Absent (lists written before there were others) or unknown: Claude
+    /// Code.
+    #[serde(
+        default,
+        skip_serializing_if = "provider::is_claude_code",
+        deserialize_with = "provider::deserialize_lenient"
+    )]
+    pub provider: Provider,
+    /// The model backend it runs on, when not its agent's own (e.g. "DeepSeek").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 /// The watch list file's shape.
@@ -275,6 +294,8 @@ impl WatchList {
                     cwd: None,
                     transcript_path: None,
                     last_seen_ms: now_ms,
+                    provider: Provider::default(),
+                    backend: None,
                 });
                 self.evict_beyond_cap(session);
                 self.entries.iter().position(|e| e.session == session)?
@@ -331,6 +352,27 @@ impl WatchList {
                 .filter(|t| !t.is_empty())
                 .map(|t| clip_chars(t, MAX_TITLE_CHARS)),
         );
+        changed
+    }
+
+    /// Records the coding agent of a watched chat, and its backend when `backend` names one (a
+    /// payload without it keeps the known one). Returns true when something changed.
+    pub fn set_provider(
+        &mut self,
+        session: &str,
+        provider: Provider,
+        backend: Option<&str>,
+    ) -> bool {
+        let Some(e) = self.entries.iter_mut().find(|e| e.session == session) else {
+            return false;
+        };
+        let backend = clip_opt(backend, provider::MAX_BACKEND_BYTES);
+        let mut changed = e.provider != provider;
+        e.provider = provider;
+        if backend.is_some() && e.backend != backend {
+            e.backend = backend;
+            changed = true;
+        }
         changed
     }
 
@@ -396,6 +438,7 @@ impl WatchList {
                 cwd: clip_opt(e.cwd.as_deref(), MAX_PATH_BYTES),
                 transcript_path: clip_opt(e.transcript_path.as_deref(), MAX_PATH_BYTES),
                 last_seen_ms: e.last_seen_ms.max(e.since_ms),
+                backend: clip_opt(e.backend.as_deref(), provider::MAX_BACKEND_BYTES),
                 ..e
             });
         }
@@ -791,6 +834,54 @@ mod tests {
     }
 
     #[test]
+    fn provider_and_backend_round_trip_and_old_files_load() {
+        // A file written before providers existed: every chat is Claude Code.
+        let old = json!({"version": 1, "chats": [
+            {"session": "a", "since_ms": 1, "last_seen_ms": 2, "cwd": "/w"}
+        ]})
+        .to_string();
+        let w = WatchList::from_json(&old, 10);
+        let a = w.get("a").unwrap();
+        assert_eq!(
+            (a.provider, a.backend.as_deref()),
+            (Provider::ClaudeCode, None)
+        );
+        // Claude Code without a backend writes the file as before.
+        assert!(!w.to_json().contains("provider") && !w.to_json().contains("backend"));
+
+        let mut w = WatchList::new();
+        w.watch("c", 5);
+        w.watch("d", 6);
+        assert!(w.set_provider("c", Provider::Codex, Some("DeepSeek")));
+        assert!(
+            !w.set_provider("c", Provider::Codex, None),
+            "no backend keeps the known one"
+        );
+        assert!(!w.set_provider("zz", Provider::Codex, None));
+        let text = w.to_json();
+        assert!(text.contains("\"provider\": \"codex\""), "{text}");
+        let back = WatchList::from_json(&text, 10);
+        let c = back.get("c").unwrap();
+        assert_eq!(
+            (c.provider, c.backend.as_deref()),
+            (Provider::Codex, Some("DeepSeek"))
+        );
+        assert_eq!(back.get("d").unwrap().provider, Provider::ClaudeCode);
+
+        // An agent this version does not know, or a bad value, still loads (as Claude Code).
+        let newer = json!({"version": 1, "chats": [
+            {"session": "e", "since_ms": 1, "last_seen_ms": 2, "provider": "aider"},
+            {"session": "f", "since_ms": 1, "last_seen_ms": 2, "provider": 7,
+             "backend": "b".repeat(500)}
+        ]})
+        .to_string();
+        let w = WatchList::from_json(&newer, 10);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w.get("e").unwrap().provider, Provider::ClaudeCode);
+        assert_eq!(w.get("f").unwrap().backend, None);
+    }
+
+    #[test]
     fn json_round_trip_and_sanitising() {
         let mut w = WatchList::new();
         w.watch("a", 5 * DAY);
@@ -906,6 +997,8 @@ mod tests {
             transcript_path: Some("/t.jsonl"),
             prompt,
             in_subagent: false,
+            provider: Provider::ClaudeCode,
+            backend: None,
         }
     }
 
@@ -934,6 +1027,8 @@ mod tests {
             transcript_path: None,
             prompt: Some("task for the subagent"),
             in_subagent: true,
+            provider: Provider::ClaudeCode,
+            backend: None,
         };
         seen.note(&sub, 40);
         let b = seen.get("b").unwrap();

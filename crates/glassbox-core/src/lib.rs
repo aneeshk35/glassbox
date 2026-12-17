@@ -28,6 +28,10 @@
 //! * [`launch`]: starting the app detached and waiting for it (CLI and hook).
 //! * [`transcript`]: converts a Claude Code transcript into the hook payloads it would have sent
 //!   (`glassbox replay`, and the app's backfill of a chat's history).
+//! * [`provider`]: which coding agent a chat runs in ([`provider::Provider`], on which backend)
+//!   and what each tool does ([`provider::ToolKind`]).
+//! * [`logs`]: the [`logs::LogAdapter`] contract every agent's session log reader follows, and
+//!   its Claude Code transcript implementation.
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
@@ -39,12 +43,14 @@ pub mod ipc;
 mod ipc_auth;
 pub mod launch;
 pub mod layout;
+pub mod logs;
 pub mod loopwatch;
 pub mod mcp_tools;
 pub mod model;
 pub mod normalize;
 pub mod paths;
 pub mod protocol;
+pub mod provider;
 pub mod research;
 pub mod scene;
 pub mod testparse;
