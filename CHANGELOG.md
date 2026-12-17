@@ -4,7 +4,7 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-17
 
 ### Added
 
@@ -101,7 +101,7 @@ All notable changes to GlassBox are documented here. The format follows
 - The Research rollup counts distinct sites rather than distinct host names.
 - Colours come from a runtime palette (dark and light), with contrast tests on both.
 
-## [0.2.0] - Unreleased
+## [0.2.0] - not released on its own (shipped in 0.3.0)
 
 ### Added
 
