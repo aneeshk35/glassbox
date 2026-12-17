@@ -9,7 +9,8 @@
 //!   AppUserModelID registered under `HKCU\Software\Classes\AppUserModelId\<id>` (a display name
 //!   and an icon); it is written the first time a toast is actually shown, and a marker file in
 //!   the data folder tells `glassbox uninstall` to remove it
-//!   ([`glassbox_core::paths::notifications_marker`]). Linux:
+//!   ([`glassbox_core::paths::notifications_marker`]). Registering and showing toasts run on a
+//!   thread of their own, started with the first one, never inside a frame. Linux:
 //!   `org.freedesktop.Notifications` over D-Bus, best-effort. macOS: none in 0.3 (the chime and a
 //!   dock bounce instead).
 //! - **Chime.** "subtle" is a 150 ms two-tone sine GlassBox synthesises itself
@@ -25,7 +26,7 @@
 #[cfg(any(windows, test))]
 use std::sync::OnceLock;
 
-use glassbox_core::jump::JumpStep;
+use glassbox_core::jump::{JumpStep, Raised};
 
 use crate::settings::ChimeSetting;
 
@@ -70,8 +71,8 @@ pub trait Desktop {
     fn chime(&mut self, chime: ChimeSetting);
     /// Opens a deep link with the app registered for its scheme; true when one took it.
     fn open_url(&mut self, url: &str) -> bool;
-    /// Raises what a jump step names; true when something came forward.
-    fn raise(&mut self, step: &JumpStep) -> bool;
+    /// Raises what a jump step names.
+    fn raise(&mut self, step: &JumpStep) -> Raised;
 }
 
 /// Nothing reaches the OS (headless renders and tests).
@@ -89,8 +90,8 @@ impl Desktop for Disabled {
     fn open_url(&mut self, _url: &str) -> bool {
         false
     }
-    fn raise(&mut self, _step: &JumpStep) -> bool {
-        false
+    fn raise(&mut self, _step: &JumpStep) -> Raised {
+        Raised::No
     }
 }
 
@@ -114,17 +115,18 @@ pub fn url_allowed(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Tries `steps` in order until one brings something forward; the step that did, or `None`
-/// (the last step, a flash, is GlassBox's own).
-pub fn jump(desk: &mut dyn Desktop, steps: &[JumpStep]) -> Option<JumpStep> {
+/// Tries `steps` in order until one finds the chat: the step that did and what it did
+/// ([`Raised::Flashed`]: the window was found but the OS kept it back, so it flashes and no
+/// other window is tried), or `None` (the last step, a flash, is GlassBox's own).
+pub fn jump(desk: &mut dyn Desktop, steps: &[JumpStep]) -> Option<(JumpStep, Raised)> {
     for step in steps {
         let done = match step {
-            JumpStep::OpenUrl(url) => url_allowed(url) && desk.open_url(url),
-            JumpStep::Flash => false,
+            JumpStep::OpenUrl(url) if url_allowed(url) && desk.open_url(url) => Raised::Front,
+            JumpStep::OpenUrl(_) | JumpStep::Flash => Raised::No,
             other => desk.raise(other),
         };
-        if done {
-            return Some(step.clone());
+        if done != Raised::No {
+            return Some((step.clone(), done));
         }
     }
     None
@@ -265,7 +267,7 @@ mod imp {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
-    use glassbox_core::jump::{self, JumpStep};
+    use glassbox_core::jump::{self, JumpStep, Raised};
     use windows_sys::Win32::Media::Audio::{
         PlaySoundW, SND_ALIAS, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYSTEM,
     };
@@ -274,9 +276,7 @@ mod imp {
         QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_NOT_PRESENT,
         SHQueryUserNotificationState, ShellExecuteW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     use super::{APP_NAME, AUMID, Desktop, ToastText, Toasted};
     use crate::settings::ChimeSetting;
@@ -289,49 +289,105 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Most notifications waiting for the toast thread (more are dropped: a burst is
+    /// coalesced before it gets here, so this is never reached in practice).
+    const TOAST_QUEUE: usize = 4;
+
+    /// A notification for the toast thread: its text, and whether it carries the system sound.
+    type ToastJob = (ToastText, bool);
+
     /// The real Windows desktop.
     #[derive(Debug, Default)]
     pub struct System {
-        /// The AppUserModelID was registered this run (or found registered by the marker).
-        registered: bool,
+        /// The toast thread, started with the first notification shown.
+        toasts: Option<std::sync::mpsc::SyncSender<ToastJob>>,
     }
 
     impl System {
-        /// Registers GlassBox's AppUserModelID under HKCU (once): a display name and an icon,
-        /// written by `reg.exe` (no console window), and the marker `glassbox uninstall` reads.
-        fn ensure_registered(&mut self) {
-            if self.registered {
-                return;
+        /// The toast thread: it registers the AppUserModelID first (`reg.exe`, twice) and then
+        /// shows each notification (WinRT, which also waits a moment after each), so neither
+        /// runs inside a frame. It waits on its queue (no polling) and ends with the app.
+        fn toast_thread(&mut self) -> Option<&std::sync::mpsc::SyncSender<ToastJob>> {
+            if self.toasts.is_none() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<ToastJob>(TOAST_QUEUE);
+                let started = std::thread::Builder::new()
+                    .name("glassbox-toast".into())
+                    .spawn(move || {
+                        register();
+                        for (text, sound) in rx {
+                            show(&text, sound);
+                        }
+                    });
+                match started {
+                    Ok(_) => self.toasts = Some(tx),
+                    Err(e) => log::warn!("notifications unavailable: {e}"),
+                }
             }
-            self.registered = true;
-            let dir = glassbox_core::paths::data_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let icon_path = dir.join("glassbox.ico");
-            if let Some(ico) = super::ico_bytes(&crate::attention::badge_icon(
-                glassbox_core::model::RunKind::Idle,
-            )) {
-                let _ = crate::settings::atomic_write(&icon_path, &ico);
+            self.toasts.as_ref()
+        }
+    }
+
+    /// Shows one notification (on the toast thread). When it cannot be shown, the system sound
+    /// it would have carried plays alone, so the alert is still heard.
+    fn show(text: &ToastText, sound: bool) {
+        use tauri_winrt_notification::{Sound, Toast};
+        let shown = Toast::new(AUMID)
+            .title(&text.title)
+            .text1(&text.body)
+            .sound(sound.then_some(Sound::Default))
+            .show();
+        if let Err(e) = shown {
+            log::warn!("notification not shown: {e}");
+            if sound {
+                play_alias("SystemAsterisk");
             }
-            let key = format!(r"HKCU\Software\Classes\AppUserModelId\{AUMID}");
-            let icon = icon_path.to_string_lossy().into_owned();
-            let ok = reg(&[
-                "add",
-                &key,
-                "/v",
-                "DisplayName",
-                "/t",
-                "REG_SZ",
-                "/d",
-                APP_NAME,
-                "/f",
-            ]) && reg(&[
-                "add", &key, "/v", "IconUri", "/t", "REG_SZ", "/d", &icon, "/f",
-            ]);
-            if ok {
-                let _ = std::fs::write(glassbox_core::paths::notifications_marker(), AUMID);
-            } else {
-                log::warn!("could not register GlassBox for notifications");
-            }
+        }
+    }
+
+    /// Plays a system sound by its alias, asynchronously.
+    fn play_alias(name: &str) {
+        let alias = wide(name);
+        // SAFETY: `alias` is NUL-terminated; SND_ALIAS copies the name.
+        unsafe {
+            PlaySoundW(
+                alias.as_ptr(),
+                std::ptr::null_mut(),
+                SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM,
+            );
+        }
+    }
+
+    /// Registers GlassBox's AppUserModelID under HKCU: a display name and an icon, written by
+    /// `reg.exe` (no console window), and the marker `glassbox uninstall` reads. Runs once a
+    /// run, on the toast thread, before its first notification.
+    fn register() {
+        let dir = glassbox_core::paths::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let icon_path = dir.join("glassbox.ico");
+        if let Some(ico) = super::ico_bytes(&crate::attention::badge_icon(
+            glassbox_core::model::RunKind::Idle,
+        )) {
+            let _ = crate::settings::atomic_write(&icon_path, &ico);
+        }
+        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{AUMID}");
+        let icon = icon_path.to_string_lossy().into_owned();
+        let ok = reg(&[
+            "add",
+            &key,
+            "/v",
+            "DisplayName",
+            "/t",
+            "REG_SZ",
+            "/d",
+            APP_NAME,
+            "/f",
+        ]) && reg(&[
+            "add", &key, "/v", "IconUri", "/t", "REG_SZ", "/d", &icon, "/f",
+        ]);
+        if ok {
+            let _ = std::fs::write(glassbox_core::paths::notifications_marker(), AUMID);
+        } else {
+            log::warn!("could not register GlassBox for notifications");
         }
     }
 
@@ -384,23 +440,16 @@ mod imp {
         }
 
         fn toast(&mut self, text: &ToastText, chime: ChimeSetting) -> Toasted {
-            use tauri_winrt_notification::{Sound, Toast};
-            self.ensure_registered();
-            // The system sound rides on the toast; GlassBox's own chime plays beside a silent
-            // one.
+            // The system sound rides on the toast (or plays alone if it fails, see `show`);
+            // GlassBox's own chime plays beside a silent one.
             let sound = chime == ChimeSetting::System;
-            let shown = Toast::new(AUMID)
-                .title(&text.title)
-                .text1(&text.body)
-                .sound(sound.then_some(Sound::Default))
-                .show();
-            match shown {
-                Ok(()) if sound => Toasted::WithSound,
-                Ok(()) => Toasted::Silent,
-                Err(e) => {
-                    log::warn!("notification not shown: {e}");
-                    Toasted::No
-                }
+            let queued = self
+                .toast_thread()
+                .is_some_and(|tx| tx.try_send((text.clone(), sound)).is_ok());
+            match queued {
+                true if sound => Toasted::WithSound,
+                true => Toasted::Silent,
+                false => Toasted::No,
             }
         }
 
@@ -419,17 +468,7 @@ mod imp {
                         );
                     }
                 }
-                ChimeSetting::System => {
-                    let alias = wide("SystemAsterisk");
-                    // SAFETY: `alias` is NUL-terminated; SND_ALIAS copies the name.
-                    unsafe {
-                        PlaySoundW(
-                            alias.as_ptr(),
-                            std::ptr::null_mut(),
-                            SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM,
-                        );
-                    }
-                }
+                ChimeSetting::System => play_alias("SystemAsterisk"),
             }
         }
 
@@ -438,10 +477,10 @@ mod imp {
                 return false;
             }
             let (verb, file) = (wide("open"), wide(url));
-            // SAFETY: plain calls; the strings are NUL-terminated and outlive them. GlassBox is
-            // the foreground app (a click in it), so the app the link opens may come forward.
+            // SAFETY: plain call; the strings are NUL-terminated and outlive it. GlassBox is the
+            // foreground app (a click in it), so the handler ShellExecute starts may come
+            // forward; no other process is allowed to (no `AllowSetForegroundWindow(ASFW_ANY)`).
             let r = unsafe {
-                AllowSetForegroundWindow(ASFW_ANY);
                 ShellExecuteW(
                     std::ptr::null_mut(),
                     verb.as_ptr(),
@@ -454,12 +493,12 @@ mod imp {
             r as usize > 32
         }
 
-        fn raise(&mut self, step: &JumpStep) -> bool {
+        fn raise(&mut self, step: &JumpStep) -> Raised {
             match step {
                 JumpStep::RaiseWindow(w) => jump::raise_window(w),
                 JumpStep::RaiseProcess(p) => jump::raise_pid_window(p),
                 JumpStep::RaiseApp(exes) => jump::raise_any(&jump::app_pids(exes)),
-                JumpStep::OpenUrl(_) | JumpStep::Flash => false,
+                JumpStep::OpenUrl(_) | JumpStep::Flash => Raised::No,
             }
         }
     }
@@ -468,7 +507,7 @@ mod imp {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod imp {
-    use glassbox_core::jump::{self, JumpStep};
+    use glassbox_core::jump::{self, JumpStep, Raised};
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSSound};
     use objc2_foundation::NSString;
 
@@ -520,14 +559,14 @@ mod imp {
             super::spawn_opener("/usr/bin/open", url)
         }
 
-        fn raise(&mut self, step: &JumpStep) -> bool {
-            match step {
+        fn raise(&mut self, step: &JumpStep) -> Raised {
+            let front = match step {
                 JumpStep::RaiseProcess(p) => {
                     let Ok(pid) = i32::try_from(p.pid) else {
-                        return false;
+                        return Raised::No;
                     };
                     if jump::process_created(p.pid) != Some(p.created) {
-                        return false;
+                        return Raised::No;
                     }
                     // SAFETY: AppKit calls on the main thread.
                     unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
@@ -545,7 +584,8 @@ mod imp {
                     first.is_some_and(|app| activate(&app))
                 }
                 JumpStep::RaiseWindow(_) | JumpStep::OpenUrl(_) | JumpStep::Flash => false,
-            }
+            };
+            if front { Raised::Front } else { Raised::No }
         }
     }
 }
@@ -554,7 +594,7 @@ mod imp {
 mod imp {
     use std::collections::HashMap;
 
-    use glassbox_core::jump::JumpStep;
+    use glassbox_core::jump::{JumpStep, Raised};
 
     use super::{APP_NAME, Desktop, ToastText, Toasted};
     use crate::settings::ChimeSetting;
@@ -628,8 +668,8 @@ mod imp {
             super::spawn_opener("xdg-open", url)
         }
 
-        fn raise(&mut self, _step: &JumpStep) -> bool {
-            false
+        fn raise(&mut self, _step: &JumpStep) -> Raised {
+            Raised::No
         }
     }
 }
@@ -639,12 +679,17 @@ mod imp {
     pub type System = super::Disabled;
 }
 
-/// Runs `opener url` (no shell: the URL is one argument) and waits briefly: true when it
-/// succeeded or is still running after the wait (an opener that hands over and stays).
+/// How long a click waits for the opener to say it has no app for the link.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const OPENER_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs `opener url` (no shell: the URL is one argument). A thread of its own waits for it (so
+/// it never lingers as a zombie); the click waits at most [`OPENER_WAIT`] for its answer: true
+/// when it succeeded or is still running then (an opener that runs the handler in the
+/// foreground, as `xdg-open` may).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_opener(opener: &str, url: &str) -> bool {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
     let Ok(mut child) = Command::new(opener)
         .arg(url)
         .stdin(Stdio::null())
@@ -654,14 +699,21 @@ fn spawn_opener(opener: &str, url: &str) -> bool {
     else {
         return false;
     };
-    let until = Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => return true,
-            Err(_) => return false,
-        }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let reaper = std::thread::Builder::new()
+        .name("glassbox-opener".into())
+        .spawn(move || {
+            let ok = child.wait().is_ok_and(|s| s.success());
+            let _ = tx.send(ok);
+        });
+    if reaper.is_err() {
+        // No thread: hand the link over and do not wait (the child is reaped at exit).
+        return true;
+    }
+    match rx.recv_timeout(OPENER_WAIT) {
+        Ok(ok) => ok,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
     }
 }
 
@@ -671,7 +723,7 @@ pub mod fake {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use glassbox_core::jump::JumpStep;
+    use glassbox_core::jump::{JumpStep, Raised};
 
     use super::{Desktop, ToastText, Toasted};
     use crate::settings::ChimeSetting;
@@ -699,6 +751,8 @@ pub mod fake {
         pub schemes: Vec<String>,
         /// Steps that raise something.
         pub raises: Vec<JumpStep>,
+        /// Steps whose window is found but kept back by the OS (it flashes).
+        pub flashes: Vec<JumpStep>,
     }
 
     /// The fake desktop and its shared log.
@@ -732,10 +786,16 @@ pub mod fake {
             l.calls.push(Call::OpenUrl(url.to_string()));
             l.schemes.iter().any(|s| url.starts_with(s.as_str()))
         }
-        fn raise(&mut self, step: &JumpStep) -> bool {
+        fn raise(&mut self, step: &JumpStep) -> Raised {
             let mut l = self.0.borrow_mut();
             l.calls.push(Call::Raise(step.clone()));
-            l.raises.contains(step)
+            if l.raises.contains(step) {
+                Raised::Front
+            } else if l.flashes.contains(step) {
+                Raised::Flashed
+            } else {
+                Raised::No
+            }
         }
     }
 }
@@ -850,7 +910,7 @@ mod tests {
         log.borrow_mut().raises = vec![JumpStep::RaiseProcess(proc.clone())];
         assert_eq!(
             jump(desk.as_mut(), &steps),
-            Some(JumpStep::RaiseProcess(proc))
+            Some((JumpStep::RaiseProcess(proc.clone()), Raised::Front))
         );
         assert_eq!(
             log.borrow().calls,
@@ -867,5 +927,18 @@ mod tests {
         assert!(log.borrow().calls.is_empty());
         // The disabled desktop does nothing at all.
         assert_eq!(jump(disabled().as_mut(), &steps), None);
+        // The recorded window is found but Windows keeps it back: it flashes, and no other
+        // window is raised or flashed.
+        let (mut desk, log) = fake::desktop();
+        log.borrow_mut().flashes = vec![JumpStep::RaiseWindow(window)];
+        log.borrow_mut().raises = vec![JumpStep::RaiseProcess(proc)];
+        assert_eq!(
+            jump(desk.as_mut(), &steps[2..]),
+            Some((JumpStep::RaiseWindow(window), Raised::Flashed))
+        );
+        assert_eq!(
+            log.borrow().calls,
+            vec![fake::Call::Raise(JumpStep::RaiseWindow(window))]
+        );
     }
 }

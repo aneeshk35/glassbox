@@ -11,10 +11,14 @@
 //!
 //! 1. Codex: `codex://threads/<id>` when the chat is a Codex chat with a UUID id.
 //! 2. VS Code: `vscode://file/<folder>/` when the chat runs in its terminal.
-//! 3. The recorded window (the terminal the hook's console belongs to).
+//! 3. The recorded window (the terminal the hook's console belongs to, when it is a visible
+//!    window: other ConPTY hosts give the hook a hidden pseudo-console window).
 //! 4. The first window of the parent processes, nearest first.
 //! 5. Claude Desktop's window, for chats that run in it.
 //! 6. Otherwise a flash: GlassBox only highlights the chat.
+//!
+//! A window found that the OS will not bring forward (the foreground lock) flashes on the
+//! taskbar instead, and the jump stops there ([`Raised::Flashed`]): it is the chat's window.
 //!
 //! A window or process is only raised after its process's creation time is checked again
 //! ([`process_created`]): a PID (or window handle) the OS has since reused is never raised.
@@ -267,6 +271,18 @@ pub enum JumpStep {
     Flash,
 }
 
+/// What raising a window did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raised {
+    /// Nothing found (or the process changed): the next step is tried.
+    No,
+    /// It came forward.
+    Front,
+    /// Found, but the OS refused to bring it forward: its taskbar button flashes instead. The
+    /// chat's window is known, so no further step is tried.
+    Flashed,
+}
+
 /// What [`plan`] knows of a chat.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JumpChat<'a> {
@@ -411,7 +427,7 @@ mod sys {
         IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
 
-    use super::{Proc, WindowRef, walk_chain};
+    use super::{Proc, Raised, WindowRef, walk_chain};
 
     /// Most processes read from one snapshot (a bound on the hook's work).
     const MAX_SNAPSHOT: usize = 4096;
@@ -479,6 +495,9 @@ mod sys {
     }
 
     /// The root owner of this process's console window (under Windows Terminal, its window).
+    /// None when that is not a visible window: under other ConPTY hosts (WezTerm, Alacritty,
+    /// VS Code, …) the console is a hidden pseudo window that only Windows Terminal makes its own
+    /// child, and raising it would take focus to nothing; the parent processes are tried instead.
     fn console_root() -> Option<WindowRef> {
         // SAFETY: no preconditions; null without a console.
         let console = unsafe { GetConsoleWindow() };
@@ -488,6 +507,9 @@ mod sys {
         // SAFETY: `console` is a window handle from the system.
         let root = unsafe { GetAncestor(console, GA_ROOTOWNER) };
         let root = if root.is_null() { console } else { root };
+        if !shown(root) {
+            return None;
+        }
         let pid = window_pid(root)?;
         Some(WindowRef {
             handle: root as usize as u64,
@@ -503,9 +525,15 @@ mod sys {
         (pid != 0).then_some(pid)
     }
 
+    /// A window a user can see: visible (a minimised window still is) and with a title. Hidden
+    /// pseudo-console windows are neither.
+    fn shown(h: HWND) -> bool {
+        // SAFETY: both accept any handle; a stale one reads as not visible, no title.
+        unsafe { IsWindowVisible(h) != 0 && GetWindowTextLengthW(h) > 0 }
+    }
+
     /// Restores and brings `h` forward; flashes its taskbar button when Windows refuses.
-    /// Returns true when it is in front.
-    fn bring_forward(h: HWND) -> bool {
+    fn bring_forward(h: HWND) -> Raised {
         // SAFETY: `h` was checked to be a live window just before; these calls take it by value
         // and fail harmlessly if it went away meanwhile.
         unsafe {
@@ -513,7 +541,7 @@ mod sys {
                 ShowWindow(h, SW_RESTORE);
             }
             if SetForegroundWindow(h) != 0 {
-                return true;
+                return Raised::Front;
             }
             let info = FLASHWINFO {
                 cbSize: u32::try_from(std::mem::size_of::<FLASHWINFO>()).unwrap_or(0),
@@ -524,21 +552,23 @@ mod sys {
             };
             FlashWindowEx(&info);
         }
-        false
+        Raised::Flashed
     }
 
-    /// Raises `w` if it is still a window of the same process.
-    pub fn raise_window(w: &WindowRef) -> bool {
+    /// Raises `w` if it is still a visible window of the same process (a block recorded before
+    /// [`console_root`] skipped hidden windows may name one).
+    pub fn raise_window(w: &WindowRef) -> Raised {
         let Ok(raw) = usize::try_from(w.handle) else {
-            return false;
+            return Raised::No;
         };
         let h = raw as HWND;
         // SAFETY: IsWindow accepts any value.
         if unsafe { IsWindow(h) } == 0
+            || !shown(h)
             || window_pid(h) != Some(w.pid)
             || process_created(w.pid) != Some(w.created)
         {
-            return false;
+            return Raised::No;
         }
         bring_forward(h)
     }
@@ -553,11 +583,7 @@ mod sys {
             // SAFETY: `data` is the `Search` passed to EnumWindows below, alive for its call.
             let s = unsafe { &mut *(data as *mut Search<'_>) };
             // SAFETY: `h` is a window the system enumerates.
-            let candidate = unsafe {
-                IsWindowVisible(h) != 0
-                    && GetWindow(h, GW_OWNER).is_null()
-                    && GetWindowTextLengthW(h) > 0
-            };
+            let candidate = shown(h) && unsafe { GetWindow(h, GW_OWNER).is_null() };
             if candidate && window_pid(h).is_some_and(|p| s.pids.contains(&p)) {
                 s.found = h;
                 return 0;
@@ -574,11 +600,11 @@ mod sys {
     }
 
     /// Raises the first window of `p` once its creation time checks out.
-    pub fn raise_pid_window(p: &Proc) -> bool {
+    pub fn raise_pid_window(p: &Proc) -> Raised {
         if p.created == 0 || process_created(p.pid) != Some(p.created) {
-            return false;
+            return Raised::No;
         }
-        first_window(&[p.pid]).is_some_and(bring_forward)
+        first_window(&[p.pid]).map_or(Raised::No, bring_forward)
     }
 
     /// The running processes with one of these executable names (lowercase).
@@ -591,8 +617,8 @@ mod sys {
     }
 
     /// Raises the first window of any of `pids`.
-    pub fn raise_any(pids: &[u32]) -> bool {
-        first_window(pids).is_some_and(bring_forward)
+    pub fn raise_any(pids: &[u32]) -> Raised {
+        first_window(pids).map_or(Raised::No, bring_forward)
     }
 }
 

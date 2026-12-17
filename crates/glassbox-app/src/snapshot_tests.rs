@@ -780,6 +780,30 @@ fn settings_and_toasts_render() {
             .is_some(),
         "the error is listed under Diagnostics"
     );
+    // The Notifications section, scrolled into view. Its test button goes to the disabled
+    // desktop of headless renders: no notification, no sound on this machine.
+    h.get_by_label("Test notification").scroll_to_me();
+    for _ in 0..10 {
+        h.step();
+    }
+    save(&mut h, "settings_notifications_360x260");
+    let window = h
+        .ctx
+        .memory(|m| m.area_rect(egui::Id::unique("glassbox_settings")))
+        .expect("the settings window is open");
+    let test = h.get_by_label("Test notification").rect();
+    assert!(
+        window.contains_rect(test),
+        "the test button is in view: {test:?} in {window:?}"
+    );
+    assert!(
+        h.query_by_label("Stay quiet while the system's Do Not Disturb is on")
+            .is_some()
+    );
+    h.get_by_label("Test notification").click();
+    for _ in 0..2 {
+        h.step();
+    }
 }
 
 /// True when the "Shortcuts" section heading lies inside the settings window's visible body
@@ -6817,7 +6841,12 @@ fn a_chat_that_needs_you_notifies_unless_it_is_in_front() {
         panic!("a notification first: {calls:?}");
     };
     assert_eq!(text.body, "Needs you");
-    assert_eq!(text.title, CHATS[0].0, "the chat's name, nothing else");
+    // Its agent and folder, never its prompt (Notification Center keeps a history).
+    assert_eq!(
+        text.title, "Claude Code in parser",
+        "the chat's name, nothing else"
+    );
+    assert!(!text.title.contains(CHATS[0].0));
     assert!(matches!(calls[1], Call::Chime(_)));
 
     // In front: the focused main window shows chat 1 (the last turned on).

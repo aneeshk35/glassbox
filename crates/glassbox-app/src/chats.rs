@@ -1229,6 +1229,36 @@ impl Chats {
         }
     }
 
+    /// The name a system notification gives `key`'s chat: its nickname, else its agent and
+    /// folder ("Codex in api"), else its agent. Never its title, which may be the user's first
+    /// prompt: the OS keeps notifications in a history (its Notification Center).
+    pub fn notice_name(&self, key: &SessionKey, global: &Model) -> String {
+        let g = self.gate.lock();
+        let entry = g.watched().get(key.as_str());
+        if let Some(nick) = entry.and_then(|e| e.nickname.clone()) {
+            return nick;
+        }
+        let session = self
+            .shards
+            .get(key)
+            .and_then(|s| s.model.sessions().get(key))
+            .or_else(|| global.sessions().get(key));
+        let agent = session
+            .and_then(|s| s.provider)
+            .or(entry.map(|e| e.provider))
+            .map(Provider::name)
+            .or_else(|| session.map(|s| s.label.as_str()).filter(|l| !l.is_empty()))
+            .unwrap_or("A chat");
+        let folder = session
+            .and_then(|s| s.cwd.as_deref())
+            .or_else(|| entry.and_then(|e| e.cwd.as_deref()))
+            .and_then(folder_name);
+        match folder {
+            Some(f) => format!("{agent} in {f}"),
+            None => agent.to_string(),
+        }
+    }
+
     /// Pins or unpins a watched chat (its chip comes first); saved with the watch list. Returns
     /// whether it changed.
     pub fn set_pinned(&self, key: &SessionKey, pinned: bool) -> bool {
@@ -2250,6 +2280,49 @@ mod tests {
             other => panic!("a backfill request, got {other:?}"),
         }
         assert!(chats.list(&global, 6_000)[0].loading);
+    }
+
+    #[test]
+    fn a_notification_names_a_chat_without_its_prompt() {
+        let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, WatchList::default()));
+        {
+            let mut g = gate.lock();
+            g.watched_mut().watch("p", 5_000);
+            // Titled by its first prompt, as a chat turned on from the seen list is.
+            g.watched_mut().set_info(
+                "p",
+                Some("/work/api"),
+                None,
+                Some("use token sk-secret to deploy"),
+            );
+            g.watched_mut().set_provider("p", Provider::Codex, None);
+            g.watched_mut().watch("bare", 5_000);
+        }
+        let chats = Chats::new(Arc::clone(&gate), None, None);
+        let global = Model::new(100);
+        assert_eq!(
+            chats
+                .list(&global, 6_000)
+                .iter()
+                .find(|r| r.key.as_str() == "p")
+                .map(|r| r.title.as_str()),
+            Some("use token sk-secret to deploy"),
+            "the chip's title is the prompt"
+        );
+        assert_eq!(
+            chats.notice_name(&SessionKey::new("p"), &global),
+            "Codex in api"
+        );
+        assert_eq!(
+            chats.notice_name(&SessionKey::new("bare"), &global),
+            "Claude Code"
+        );
+        assert_eq!(
+            chats.notice_name(&SessionKey::new("unknown"), &global),
+            "A chat"
+        );
+        assert!(chats.set_nickname(&SessionKey::new("p"), "Deploys"));
+        assert_eq!(chats.notice_name(&SessionKey::new("p"), &global), "Deploys");
     }
 
     #[test]

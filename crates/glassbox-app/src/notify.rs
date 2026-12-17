@@ -4,7 +4,8 @@
 //! [`Rules`] decides, purely:
 //!
 //! - **What.** A chat that changes to *Needs you* (`notifications.needs_you`) or *Done*
-//!   (`notifications.done`). A chat's first state seen is only noted (a chat just turned on, a
+//!   (`notifications.done`), the latter only for a turn that ran at least
+//!   `notifications.done_after_s` (as the in-app alert). A chat's first state seen is only noted (a chat just turned on, a
 //!   history read back, does not notify), and so is a state that began more than [`FRESH_MS`]
 //!   ago.
 //! - **Not for what is in front of the user.** Never for the chat GlassBox shows in its focused
@@ -96,6 +97,8 @@ pub struct ChatNow {
     pub kind: RunKind,
     /// Since when (ms since the Unix epoch; 0: unknown).
     pub since_ms: u64,
+    /// Done: how long the turn ran, when known.
+    pub took_ms: Option<u64>,
 }
 
 /// What the rules are told of the settings.
@@ -105,6 +108,8 @@ pub struct Prefs {
     pub needs_you: bool,
     /// Notify when a chat finishes.
     pub done: bool,
+    /// Only for turns that ran at least this long (ms); a turn of unknown length only at 0.
+    pub done_after_ms: u64,
     /// GlassBox's own Do Not Disturb: nothing at all.
     pub dnd: bool,
 }
@@ -115,8 +120,14 @@ impl Prefs {
         Prefs {
             needs_you: s.alert_permission,
             done: s.alert_done,
+            done_after_ms: u64::from(s.flash_done_after_s) * 1000,
             dnd: s.dnd,
         }
+    }
+
+    /// A finished turn of `took_ms` is long enough to notify.
+    fn long_enough(self, took_ms: Option<u64>) -> bool {
+        took_ms.map_or(self.done_after_ms == 0, |t| t >= self.done_after_ms)
     }
 
     fn wants(self, kind: NoticeKind) -> bool {
@@ -172,7 +183,14 @@ impl Rules {
         self.last.retain(|k, _| shown(k));
         for c in chats {
             let state = (c.kind, c.since_ms);
-            let before = self.seen.insert(c.key.clone(), state);
+            // In place: a chat already seen costs no allocation (this runs every frame).
+            let before = match self.seen.get_mut(&c.key) {
+                Some(slot) => Some(std::mem::replace(slot, state)),
+                None => {
+                    self.seen.insert(c.key.clone(), state);
+                    None
+                }
+            };
             if before.is_none() || before == Some(state) {
                 continue;
             }
@@ -181,6 +199,9 @@ impl Rules {
             };
             let fresh = c.since_ms != 0 && now_ms.saturating_sub(c.since_ms) < FRESH_MS;
             if !fresh || !prefs.wants(kind) || prefs.dnd {
+                continue;
+            }
+            if kind == NoticeKind::Done && !prefs.long_enough(c.took_ms) {
                 continue;
             }
             if focus.covers(&c.key) {
@@ -395,12 +416,14 @@ mod tests {
             key: key(k),
             kind,
             since_ms: since,
+            took_ms: (kind == RunKind::Done).then_some(60_000),
         }
     }
 
     const ALL_ON: Prefs = Prefs {
         needs_you: true,
         done: true,
+        done_after_ms: 0,
         dnd: false,
     };
 
@@ -479,6 +502,54 @@ mod tests {
             dnd,
         );
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn done_is_only_for_turns_as_long_as_the_setting_asks() {
+        let long = Prefs {
+            done_after_ms: 60_000,
+            ..ALL_ON
+        };
+        let done = |took: Option<u64>, since: u64| ChatNow {
+            took_ms: took,
+            ..now("a", RunKind::Done, since)
+        };
+        let mut r = Rules::default();
+        r.observe(&[now("a", RunKind::Working, T0)], Focus::Away, T0, long);
+        // A 3-second turn: no notice.
+        let t = T0 + 3_000;
+        let (b, _) = r.observe(&[done(Some(3_000), t)], Focus::Away, t, long);
+        assert!(b.is_empty());
+        // A turn of unknown length: none either, unless any length will do.
+        let t = t + 1_000;
+        r.observe(&[now("a", RunKind::Working, t)], Focus::Away, t, long);
+        let (b, _) = r.observe(&[done(None, t + 1)], Focus::Away, t + 1, long);
+        assert!(b.is_empty());
+        // A minute-long turn: one.
+        let t = t + 10;
+        r.observe(&[now("a", RunKind::Working, t)], Focus::Away, t, long);
+        let (b, _) = r.observe(&[done(Some(60_000), t + 1)], Focus::Away, t + 1, long);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, NoticeKind::Done);
+        // At 0 every finished turn counts, its length known or not.
+        let mut r = Rules::default();
+        r.observe(&[now("b", RunKind::Working, T0)], Focus::Away, T0, ALL_ON);
+        let (b, _) = r.observe(
+            &[ChatNow {
+                took_ms: None,
+                ..now("b", RunKind::Done, T0 + 1)
+            }],
+            Focus::Away,
+            T0 + 1,
+            ALL_ON,
+        );
+        assert_eq!(b.len(), 1);
+        // The settings carry the threshold in seconds.
+        let s = Settings {
+            flash_done_after_s: 45,
+            ..Settings::default()
+        };
+        assert_eq!(Prefs::of(&s).done_after_ms, 45_000);
     }
 
     #[test]

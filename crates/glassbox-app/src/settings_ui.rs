@@ -881,12 +881,6 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     changed
 }
 
-/// One colour of the appearance: its name, a picker and a reset to the default. A colour at its
-/// default shows the theme's own (`theme_color`), the colour actually in use.
-///
-/// A colour dragged in the picker is held until the pointer is released and only then set: every
-/// new colour rebuilds the palettes (which live for the rest of the process), so a drag sets one,
-/// not one per frame.
 /// The notifications section: when to alert, how (a system notification, the chime), and
 /// quiet times. Returns whether a setting changed.
 fn notifications(
@@ -957,12 +951,19 @@ fn notifications(
     hint(
         ui,
         "Alerts glow the window edge and flash the taskbar; they never take focus. A \
-         notification says only the chat's name and its state, and none comes for the chat \
-         you are looking at in GlassBox.",
+         notification says only the chat's nickname (else its folder) and its state. None \
+         comes for a turn shorter than \"long\" above, or for the chat you are looking at in \
+         GlassBox.",
     );
     changed
 }
 
+/// One colour of the appearance: its name, a picker and a reset to the default. A colour at its
+/// default shows the theme's own (`theme_color`), the colour actually in use.
+///
+/// A colour dragged in the picker is held until the pointer is released and only then set: every
+/// new colour rebuilds the palettes (which live for the rest of the process), so a drag sets one,
+/// not one per frame.
 fn color_row(
     ui: &mut egui::Ui,
     label: &str,

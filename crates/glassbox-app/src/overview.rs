@@ -799,23 +799,22 @@ fn tile_ui(
             theme::icon_button(ui, icon::PICTURE_IN_PICTURE, tile.popped, true, tip).clicked()
         })
         .inner;
-    // A chat that waits on the user: "Jump to chat" left of it.
-    let jumped = (row.needs_you || kind == RunKind::NeedsYou)
-        && ui
-            .scope_builder(
-                UiBuilder::new().max_rect(btn.translate(vec2(-btn.width() - 2.0, 0.0))),
-                |ui| {
-                    theme::icon_button(
-                        ui,
-                        icon::ARROW_SQUARE_OUT,
-                        false,
-                        true,
-                        crate::strip::JUMP_TIP,
-                    )
-                    .clicked()
-                },
+    // A chat that waits on the user: "Jump to chat" left of it (the header ends before it).
+    let jump_btn = (row.needs_you || kind == RunKind::NeedsYou)
+        .then(|| btn.translate(vec2(-btn.width() - 2.0, 0.0)));
+    let jumped = jump_btn.is_some_and(|jb| {
+        ui.scope_builder(UiBuilder::new().max_rect(jb), |ui| {
+            theme::icon_button(
+                ui,
+                icon::ARROW_SQUARE_OUT,
+                false,
+                true,
+                crate::strip::JUMP_TIP,
             )
-            .inner;
+            .clicked()
+        })
+        .inner
+    });
     if jumped {
         fx.actions.push(UiAction::JumpToChat(key.clone()));
     } else if popped {
@@ -864,7 +863,7 @@ fn tile_ui(
         theme::with_opacity(color, opacity),
     );
     let mut x = inner.min.x + 2.0 * r + 8.0;
-    let mut right = btn.min.x - 6.0;
+    let mut right = jump_btn.unwrap_or(btn).min.x - 6.0;
     if let Some(b) = row.badge() {
         let left = badge::paint_right(&painter, x, right, cy, &b, 120.0, opacity);
         if left < right {

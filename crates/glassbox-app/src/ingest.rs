@@ -777,12 +777,14 @@ impl Pipeline {
             return Admit::Pass;
         }
         let every = g.mode() == ChatsSetting::Every;
-        // Auto-watch: a chat's first start or prompt, never seen before (a chat turned off is
-        // noted as seen, so it stays off), is turned on by itself.
+        // Auto-watch: a chat's first start or prompt, never seen before, is turned on by itself.
+        // A chat the user turned off stays off: the watch list remembers it (saved, so after a
+        // restart too, when nothing is "seen" yet).
         let new_chat = matches!(info.event, "SessionStart" | "UserPromptSubmit")
             && !info.in_subagent
             && !every
             && !g.is_hidden(s)
+            && !g.watched().is_off(s)
             && g.seen().get(s).is_none();
         if new_chat && self.gate.auto_watch() {
             return Admit::TurnOn;
@@ -984,8 +986,15 @@ impl Pipeline {
                 loading,
             })]
         } else {
-            let entry = g.watched_mut().unwatch(session);
-            if entry.is_some() {
+            // An agent chat is remembered as turned off (auto-watch leaves it alone).
+            let (entry, changed) = if opt_in {
+                g.watched_mut().turn_off(session, ts_ms)
+            } else {
+                let entry = g.watched_mut().unwatch(session);
+                let changed = entry.is_some();
+                (entry, changed)
+            };
+            if changed {
                 g.mark_watch_dirty();
             }
             if !opt_in || g.mode() == ChatsSetting::Every {
@@ -1656,6 +1665,19 @@ mod tests {
         let out = p.handle(&prompt("fresh", "/glassbox off"));
         assert_eq!(chat_msgs(&out), vec![&off("fresh")]);
         assert!(p.handle(&prompt("fresh", "next")).is_empty(), "stays off");
+        // After a restart (nothing seen yet, the watch list read back), still off; so is one
+        // whose "seen" entry went (more than MAX_SEEN other chats since).
+        let saved = WatchList::from_json(&g.lock().watched().to_json(), glassbox_core::now_ms());
+        let g2 = Arc::new(Gate::new(ChatsSetting::TurnedOn, saved));
+        g2.set_auto_watch(true);
+        let mut p2 = pipeline(&g2);
+        assert!(p2.handle(&prompt("fresh", "after a restart")).is_empty());
+        assert!(!g2.lock().watched().contains("fresh"));
+        let out = p2.handle(&prompt("other", "a new one"));
+        assert_eq!(chat_msgs(&out), vec![&on("other", false, false)]);
+        // Turned on again by the user: no longer remembered as off.
+        p2.handle(&prompt("fresh", "/glassbox on"));
+        assert!(g2.lock().watched().contains("fresh") && !g2.lock().watched().is_off("fresh"));
         // A tool call is not a chat's start; a subagent's start is not a new chat.
         assert!(p.handle(&tool("mid", "PreToolUse", "m1")).is_empty());
         let sub = hook("sub", "SessionStart", json!({"agent_id": "a1"}));

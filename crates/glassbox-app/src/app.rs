@@ -1421,30 +1421,40 @@ impl GlassBoxApp {
         now: Instant,
         now_ms: u64,
     ) {
+        // Both buffers are kept from frame to frame and updated in place: a key is only copied
+        // when a chat comes into them, so a frame with nothing new allocates nothing here.
         let mut chats = std::mem::take(&mut self.notify_buf);
-        chats.clear();
+        chats.retain(|c| shown.contains(&c.key));
         for key in shown {
-            let v = self.model.run_state(key, now_ms);
-            chats.push(crate::notify::ChatNow {
-                key: key.clone(),
-                kind: v.kind,
-                since_ms: v.since_ms,
-            });
+            let (kind, since_ms, took_ms) = self.model.run_brief(key, now_ms);
+            match chats.iter_mut().find(|c| &c.key == key) {
+                Some(c) => {
+                    c.kind = kind;
+                    c.since_ms = since_ms;
+                    c.took_ms = took_ms;
+                }
+                None => chats.push(crate::notify::ChatNow {
+                    key: key.clone(),
+                    kind,
+                    since_ms,
+                    took_ms,
+                }),
+            }
         }
         let main_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         let mut in_front = std::mem::take(&mut self.notify_front);
-        in_front.clear();
-        in_front.extend(
-            self.popouts
-                .list
-                .iter()
-                .filter(|p| ctx.input_for(p.id, |i| i.viewport().focused.unwrap_or(false)))
-                .map(|p| p.key.clone()),
-        );
-        let all = main_focused && (self.overview || self.main.session.is_none());
-        if main_focused && let Some(k) = &self.main.session {
-            in_front.push(k.clone());
+        let front = self
+            .popouts
+            .list
+            .iter()
+            .filter(|p| ctx.input_for(p.id, |i| i.viewport().focused.unwrap_or(false)))
+            .map(|p| &p.key)
+            .chain(self.main.session.iter().filter(|_| main_focused));
+        if !front.clone().eq(in_front.iter()) {
+            in_front.clear();
+            in_front.extend(front.cloned());
         }
+        let all = main_focused && (self.overview || self.main.session.is_none());
         let focus = if all {
             crate::notify::Focus::All
         } else if in_front.is_empty() {
@@ -1452,13 +1462,11 @@ impl GlassBoxApp {
         } else {
             crate::notify::Focus::Chats(&in_front)
         };
+        // The name a notification gives: never the chat's prompt (Notification Center keeps a
+        // history), see `Chats::notice_name`.
         let (chats_ref, model, settings) = (&self.chats, &self.model, &self.settings);
         let wake = self.notifier.step(&chats, focus, now_ms, settings, |key| {
-            chats_ref
-                .list(model, now_ms)
-                .into_iter()
-                .find(|r| &r.key == key)
-                .map_or_else(|| key.as_str().to_string(), |r| r.title)
+            chats_ref.notice_name(key, model)
         });
         self.notify_buf = chats;
         self.notify_front = in_front;
@@ -1489,14 +1497,22 @@ impl GlassBoxApp {
     fn jump_to_chat(&mut self, key: &SessionKey) {
         let target = self.chats.jump_target(key, &self.model);
         let steps = glassbox_core::jump::plan(&target.chat(key.as_str()));
-        if crate::desktop::jump(self.notifier.desk(), &steps).is_none() {
-            self.overview = false;
-            self.show_chat(Some(key.clone()));
-            self.notice(
-                "Couldn't find that chat's window: it is shown here instead",
+        match crate::desktop::jump(self.notifier.desk(), &steps) {
+            Some((_, glassbox_core::jump::Raised::Flashed)) => self.notice(
+                "Windows kept that chat's window back: it is flashing on the taskbar",
                 Level::Info,
                 None,
-            );
+            ),
+            Some(_) => {}
+            None => {
+                self.overview = false;
+                self.show_chat(Some(key.clone()));
+                self.notice(
+                    "Couldn't find that chat's window: it is shown here instead",
+                    Level::Info,
+                    None,
+                );
+            }
         }
     }
 

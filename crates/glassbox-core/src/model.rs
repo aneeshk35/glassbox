@@ -1330,7 +1330,35 @@ impl Model {
         best.map(|(_, v)| (v, urgent))
     }
 
+    /// A session's run state kind, its start (see [`RunStateView::since_ms`]) and, when it is
+    /// done, how long the turn took: what [`Model::run_state`] says, without copying its text
+    /// (for checks made every frame). An unknown session is idle since 0.
+    pub fn run_brief(&self, key: &SessionKey, now_ms: u64) -> (RunKind, u64, Option<u64>) {
+        let Some(s) = self.sessions.get(key) else {
+            return (RunKind::Idle, 0, None);
+        };
+        let (kind, since_ms, ..) = self.parts_of(s, now_ms);
+        let took = match &s.state {
+            RunState::Done { took_ms, .. } if kind == RunKind::Done => Some(*took_ms),
+            _ => None,
+        };
+        (kind, since_ms, took)
+    }
+
     fn view_of(&self, s: &Session, now_ms: u64) -> RunStateView {
+        let (kind, since_ms, text, tools, failed) = self.parts_of(s, now_ms);
+        RunStateView {
+            kind,
+            since_ms,
+            text: text.to_string(),
+            tools,
+            failed,
+            session: s.key.clone(),
+        }
+    }
+
+    /// [`Model::view_of`]'s parts, borrowed: kind, start, text, tools, failed tools.
+    fn parts_of<'a>(&'a self, s: &'a Session, now_ms: u64) -> (RunKind, u64, &'a str, u32, u32) {
         let turn = self.current_turn(&s.key);
         let (tools, failed) = turn.map_or((0, 0), |t| (t.tools, t.failed));
         let idle_for = now_ms.saturating_sub(s.last_ms);
@@ -1343,7 +1371,7 @@ impl Model {
             && idle_for >= IMPLICIT_SETTLE_MS
             && turn.is_some_and(|t| t.implicit && t.end_ms.is_none())
             && (s.open_tools == 0 || !self.has_running_tool(&s.key, now_ms));
-        let (kind, since_ms, text, tools, failed) = match &s.state {
+        match &s.state {
             RunState::Idle => (RunKind::Idle, s.last_ms, "", tools, failed),
             RunState::Working { .. } if settled => {
                 let error = turn.and_then(|t| t.last_error.as_deref());
@@ -1390,14 +1418,6 @@ impl Model {
             RunState::Error { text, at_ms } => {
                 (RunKind::Error, *at_ms, text.as_str(), tools, failed)
             }
-        };
-        RunStateView {
-            kind,
-            since_ms,
-            text: text.to_string(),
-            tools,
-            failed,
-            session: s.key.clone(),
         }
     }
 

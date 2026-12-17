@@ -11,7 +11,9 @@
 //! * [`chat_info`] / [`chat_command`]: the session, folder, transcript and prompt a hook payload
 //!   names, and the `/glassbox on|off` command it carries.
 //! * [`WatchList`]: the chats turned on, persisted as JSON (at most [`MAX_WATCHED`] entries,
-//!   dropped after [`WATCH_EXPIRY_MS`] without activity), so they survive app restarts.
+//!   dropped after [`WATCH_EXPIRY_MS`] without activity), so they survive app restarts. It also
+//!   keeps the chats the user turned off (at most [`MAX_OFF`], for as long), so that auto-watch
+//!   never turns one back on, after a restart either.
 //! * [`SeenChats`]: a small map (at most [`MAX_SEEN`]) of chats seen but not shown, so the app can
 //!   offer to show them.
 //! * [`watch_target`]: the chat a `watch` control without a session (`glassbox chat on|off`)
@@ -40,6 +42,9 @@ pub const WATCH_EXPIRY_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
 /// Largest watch list file read; a larger one is ignored (treated as empty).
 pub const MAX_WATCH_FILE_BYTES: u64 = 256 * 1024;
+
+/// Most chats remembered as turned off by the user (the oldest is forgotten beyond it).
+pub const MAX_OFF: usize = 100;
 
 /// Most chats remembered as seen but not shown.
 pub const MAX_SEEN: usize = 32;
@@ -271,20 +276,36 @@ pub fn clean_nickname(name: &str) -> Option<String> {
     (!name.is_empty()).then(|| clip_chars(name, MAX_NICKNAME_CHARS).trim_end().to_string())
 }
 
+/// A chat the user turned off, and when.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct OffChat {
+    session: String,
+    #[serde(default)]
+    at_ms: u64,
+}
+
 /// The watch list file's shape.
 #[derive(Serialize, Deserialize)]
 struct WatchFile {
     version: u32,
     #[serde(default)]
     chats: Vec<WatchEntry>,
+    /// Chats turned off, most recent first (older files have none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    off: Vec<OffChat>,
 }
 
 /// The Claude Code chats turned on with `/glassbox on`: at most [`MAX_WATCHED`], each dropped
 /// after [`WATCH_EXPIRY_MS`] without activity. Pure data; the app persists it with
 /// [`WatchList::save`] (debounced) and [`WatchList::load`].
+///
+/// It also remembers the chats the user turned off ([`WatchList::turn_off`], at most
+/// [`MAX_OFF`], each for [`WATCH_EXPIRY_MS`]): auto-watch leaves those alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchList {
     entries: Vec<WatchEntry>,
+    /// Chats turned off, most recent first.
+    off: Vec<OffChat>,
 }
 
 impl WatchList {
@@ -337,6 +358,8 @@ impl WatchList {
         if session.is_empty() || session.len() > MAX_SESSION_BYTES {
             return None;
         }
+        // Turned on again: no longer off.
+        self.off.retain(|o| o.session != session);
         let at = match self.entries.iter().position(|e| e.session == session) {
             Some(i) => {
                 let e = &mut self.entries[i];
@@ -363,10 +386,38 @@ impl WatchList {
         self.entries.get_mut(at)
     }
 
-    /// Turns `session` off; returns its entry if it was on.
+    /// Takes `session` off the list; returns its entry if it was on. (The user turning a chat
+    /// off is [`Self::turn_off`], which also remembers it.)
     pub fn unwatch(&mut self, session: &str) -> Option<WatchEntry> {
         let i = self.entries.iter().position(|e| e.session == session)?;
         Some(self.entries.swap_remove(i))
+    }
+
+    /// The user turned `session` off at `now_ms`: it leaves the list and is remembered as off
+    /// (see [`Self::is_off`]) until turned on again. Returns its entry if it was on, and whether
+    /// the list changed.
+    pub fn turn_off(&mut self, session: &str, now_ms: u64) -> (Option<WatchEntry>, bool) {
+        let entry = self.unwatch(session);
+        let mut changed = entry.is_some();
+        if !session.is_empty() && session.len() <= MAX_SESSION_BYTES {
+            let fresh = self.off.first().is_none_or(|o| o.session != session);
+            self.off.retain(|o| o.session != session);
+            self.off.insert(
+                0,
+                OffChat {
+                    session: session.to_string(),
+                    at_ms: now_ms,
+                },
+            );
+            self.off.truncate(MAX_OFF);
+            changed |= fresh;
+        }
+        (entry, changed)
+    }
+
+    /// The user turned `session` off (and has not turned it on since).
+    pub fn is_off(&self, session: &str) -> bool {
+        self.off.iter().any(|o| o.session == session)
     }
 
     /// Notes activity of a watched chat at `ts_ms`. Returns false if it is not watched.
@@ -460,10 +511,13 @@ impl WatchList {
     }
 
     /// Drops chats inactive for longer than [`WATCH_EXPIRY_MS`] at `now_ms`; returns how many.
+    /// Chats turned off longer ago than that are forgotten too (not counted).
     pub fn prune(&mut self, now_ms: u64) -> usize {
         let before = self.entries.len();
         self.entries
             .retain(|e| now_ms.saturating_sub(e.last_seen_ms) <= WATCH_EXPIRY_MS);
+        self.off
+            .retain(|o| now_ms.saturating_sub(o.at_ms) <= WATCH_EXPIRY_MS);
         before - self.entries.len()
     }
 
@@ -492,6 +546,7 @@ impl WatchList {
         let file = WatchFile {
             version: FILE_VERSION,
             chats: entries,
+            off: self.off.clone(),
         };
         serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{}".to_string())
     }
@@ -526,6 +581,19 @@ impl WatchList {
                 ..e
             });
         }
+        for o in file.off {
+            if o.session.is_empty()
+                || o.session.len() > MAX_SESSION_BYTES
+                || list.contains(&o.session)
+                || list.is_off(&o.session)
+            {
+                continue;
+            }
+            list.off.push(o);
+            if list.off.len() >= MAX_OFF {
+                break;
+            }
+        }
         list.prune(now_ms);
         // Keep the most recently active ones.
         list.evict_beyond_cap("");
@@ -553,14 +621,15 @@ impl WatchList {
         write_atomic(path, self.to_json().as_bytes())
     }
 
-    /// Takes `session` off the list saved at `path`, for a `/glassbox off` typed while the app
-    /// is not running (the hook does it, so the chat does not come back at the next start).
-    /// True when it was on the list and the file was rewritten; a missing file, or one without
-    /// the chat, is left alone. Not locked: the app, which also writes the file, is not running,
-    /// and two hooks taking different chats off at the same instant is the only lost update.
+    /// Turns `session` off in the list saved at `path`, for a `/glassbox off` typed while the
+    /// app is not running (the hook does it, so the chat does not come back at the next start,
+    /// nor through auto-watch). True when the file was rewritten (the chat was on the list, or
+    /// not yet remembered as off). Not locked: the app, which also writes the file, is not
+    /// running, and two hooks turning different chats off at the same instant is the only lost
+    /// update.
     pub fn unwatch_in_file(path: &Path, session: &str, now_ms: u64) -> io::Result<bool> {
         let mut list = Self::load(path, now_ms);
-        if list.unwatch(session).is_none() {
+        if !list.turn_off(session, now_ms).1 {
             return Ok(false);
         }
         list.save(path)?;
@@ -1081,9 +1150,6 @@ mod tests {
     fn a_chat_is_taken_off_the_saved_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("watched-chats.json");
-        // No file: nothing to do, and none is made.
-        assert!(!WatchList::unwatch_in_file(&path, "a", 2000).unwrap());
-        assert!(!path.exists());
         let mut w = WatchList::new();
         w.watch("a", 1000);
         w.watch("b", 1000);
@@ -1091,9 +1157,46 @@ mod tests {
         assert!(WatchList::unwatch_in_file(&path, "a", 2000).unwrap());
         let left = WatchList::load(&path, 2000);
         assert!(!left.contains("a") && left.contains("b"));
-        // Not on the list: the file is not touched.
-        assert!(!WatchList::unwatch_in_file(&path, "zz", 2000).unwrap());
-        assert_eq!(WatchList::load(&path, 2000), left);
+        assert!(left.is_off("a"), "remembered as turned off");
+        // Off already: the file is not touched again.
+        assert!(!WatchList::unwatch_in_file(&path, "a", 2100).unwrap());
+        assert_eq!(WatchList::load(&path, 2100), left);
+        // Not on the list (or no file yet): still remembered, so auto-watch leaves it alone.
+        let fresh = dir.path().join("new").join("watched-chats.json");
+        assert!(WatchList::unwatch_in_file(&fresh, "zz", 2000).unwrap());
+        assert!(WatchList::load(&fresh, 2000).is_off("zz"));
+    }
+
+    #[test]
+    fn chats_turned_off_are_remembered_until_turned_on_again() {
+        let mut w = WatchList::new();
+        w.watch("a", 1_000);
+        let (entry, changed) = w.turn_off("a", 2_000);
+        assert_eq!(entry.map(|e| e.session).as_deref(), Some("a"));
+        assert!(changed && w.is_off("a") && !w.contains("a"));
+        // Saved and read back (an app restart).
+        let back = WatchList::from_json(&w.to_json(), 3_000);
+        assert!(back.is_off("a"));
+        assert_eq!(back, w);
+        // Turned on again: no longer off.
+        let mut back = back;
+        back.watch("a", 4_000);
+        assert!(!back.is_off("a"));
+        // At most MAX_OFF, the oldest forgotten; and each only for WATCH_EXPIRY_MS.
+        let mut w = WatchList::new();
+        for i in 0..MAX_OFF + 3 {
+            w.turn_off(&format!("s{i}"), 1_000 + i as u64);
+        }
+        assert!(!w.is_off("s0") && !w.is_off("s2") && w.is_off("s3"));
+        assert!(w.is_off(&format!("s{}", MAX_OFF + 2)));
+        let later = WatchList::from_json(&w.to_json(), 1_000 + MAX_OFF as u64 + WATCH_EXPIRY_MS);
+        assert!(!later.is_off("s3") && later.is_off(&format!("s{}", MAX_OFF + 2)));
+        // Bad ids are not kept; an old file without the field reads as nothing off.
+        assert!(!w.turn_off("", 1).1);
+        let old = r#"{"version":1,"chats":[]}"#;
+        assert!(!WatchList::from_json(old, 0).is_off("a"));
+        // An empty off list is not written.
+        assert!(!WatchList::new().to_json().contains("\"off\""));
     }
 
     fn info<'a>(session: &'a str, prompt: Option<&'a str>) -> ChatInfo<'a> {
