@@ -26,7 +26,7 @@ use glassbox_viewport::Viewport;
 
 use crate::actions::UiAction;
 use crate::attention::{self, Ladder};
-use crate::chats::{Chats, ClearMarks, Gate};
+use crate::chats::{ChatRow, Chats, ClearMarks, Gate};
 use crate::glance::{self, Glance, TitleTracker};
 use crate::header::{HeaderInfo, PickChat, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
@@ -505,8 +505,10 @@ impl GlassBoxApp {
         if !opts.settings.restore_layout {
             ui_state.forget_layout();
         }
-        let place =
-            crate::place::Placer::new(ui_state.state().windows.main.clone().filter(|_| !opts.hud));
+        let place = crate::place::Placer::new(
+            ui_state.state().windows.main.clone().filter(|_| !opts.hud),
+            ui_state.state().windows.popouts.clone(),
+        );
         let dock = crate::dock_ui::prefs_of(ui_state.state());
         let mut app = GlassBoxApp {
             model: Model::new(DEFAULT_CAPACITY),
@@ -1818,8 +1820,10 @@ impl GlassBoxApp {
         {
             Ok(true) => {
                 self.chats.keep_shards(self.popouts.keys());
-                // Where its window was last (this run, or before with `layout.restore_last`).
+                // Where its window was last, pinned as it was (this run, or before with
+                // `layout.restore_last`).
                 if let Some(saved) = self.ui_state.state().remembered_popout(key.as_str()) {
+                    let pinned = saved.pinned;
                     let monitors = self.place.monitors();
                     let (pos, size) = crate::place::popout_place(
                         saved,
@@ -1827,6 +1831,7 @@ impl GlassBoxApp {
                         monitors.as_deref(),
                     );
                     self.popouts.place(&key, pos, size);
+                    self.popouts.set_pinned(&key, pinned);
                 }
             }
             Ok(false) => {
@@ -2311,9 +2316,30 @@ impl GlassBoxApp {
         }
     }
 
+    /// Reopens the pop-outs open at the last exit (`layout.restore_last`) as their chats show up
+    /// in `rows` (see [`crate::place::Placer::take_reopen`]), where they were and pinned as they
+    /// were.
+    fn reopen_popouts(&mut self, ctx: &egui::Context, rows: &[ChatRow]) {
+        let now = self.now().0;
+        let listed = |chat: &str| rows.iter().any(|r| r.key.as_str() == chat);
+        for w in self.place.take_reopen(now, listed) {
+            let key = SessionKey::new(w.chat.clone());
+            self.pop_out(ctx, key.clone());
+            if self.popouts.contains(&key) {
+                let monitors = self.place.monitors();
+                let (pos, size) =
+                    crate::place::popout_place(&w, ctx.pixels_per_point(), monitors.as_deref());
+                self.popouts.place(&key, pos, size);
+                self.popouts.set_pinned(&key, w.pinned);
+                // Where it is, until its window says.
+                self.ui_state.update(now, |s| s.remember_popout(w));
+            }
+        }
+    }
+
     /// What changed in the layout this frame, into `state.json` (saved debounced): the
-    /// overview's tiles, the main view's panels and the main window's geometry; and on the first
-    /// frame, the main window put back where it was.
+    /// overview's tiles, the main view's panels, the pop-outs open and the main window's
+    /// geometry; and on the first frame, the main window put back where it was.
     fn layout_changes(&mut self, ctx: &egui::Context, now: Instant) {
         if let Some(tiles) = self.overview_state.take_commit() {
             self.ui_state.update(now, |s| s.overview.tiles = tiles);
@@ -2322,6 +2348,11 @@ impl GlassBoxApp {
             self.ui_state
                 .update(now, |s| crate::dock_ui::apply(s, change));
             self.main.dock = crate::dock_ui::prefs_of(self.ui_state.state());
+        }
+        // The pop-outs open now, for the next start (not while the last ones wait to reopen).
+        if self.place.reopen.is_empty() {
+            let open = self.popouts.list.iter().map(|p| p.key.as_str());
+            self.ui_state.set_open_popouts(now, open);
         }
         if self.hud {
             return;
@@ -2524,6 +2555,11 @@ impl eframe::App for GlassBoxApp {
         // embedded in this window).
         let keys_to = self.key_focus.target(&ctx, ViewId::MAIN);
         self.chat_switching(ui, reduce_motion);
+        // The pop-outs open at the last exit, as their chats show up.
+        if !self.place.reopen.is_empty() {
+            let rows = self.chats.list(&self.model, now_ms);
+            self.reopen_popouts(&ctx, &rows);
+        }
 
         // Replay playback, in the main view and in each pop-out.
         if self.main.timeline.playing {

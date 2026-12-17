@@ -5,14 +5,19 @@
 //!   compared with the last one noted (no allocation; the state is written debounced by
 //!   [`crate::ui_state::StateStore`], never per frame). A maximized window keeps the geometry it
 //!   had before, to come back to; a minimized or fullscreen one is not noted. Pop-outs note
-//!   where they are the same way, and the ones open at exit are reopened on the next start.
+//!   where they are (and whether pinned) the same way, kept per chat for when it pops out again
+//!   (`windows.remembered`); the ones open (`windows.popouts`) are reopened on the next start.
 //! - **Restoring.** `main.rs` creates the window at the saved size and position; on the first
 //!   frame, once the monitors are known, [`restore_commands`] moves it onto a monitor that is
 //!   still there ([`glassbox_core::winplace::clamp`], egui-winit's rules) and maximizes it after
-//!   positioning, as egui-winit does.
+//!   positioning, as egui-winit does. The pop-outs open at exit reopen as their chats are
+//!   listed, during [`REOPEN_WITHIN`] after start (a chat that never shows up again is
+//!   dropped), where they were and pinned as they were.
 //!
 //! Positions are in physical pixels; the main window's size in points without the UI zoom (so a
 //! zoomed UI does not change the window), a pop-out's in the UI's points.
+
+use std::time::{Duration, Instant};
 
 use egui::{Pos2, ViewportCommand, ViewportInfo, pos2, vec2};
 use glassbox_core::winplace::{self, PxRect};
@@ -138,24 +143,53 @@ pub fn popout_geometry(info: &ViewportInfo, ppp: f32) -> Option<([i32; 2], [f32;
     Some((pos_px, [inner.width().round(), inner.height().round()]))
 }
 
+/// How long after start a pop-out open at the last exit waits for its chat to be listed.
+pub const REOPEN_WITHIN: Duration = Duration::from_secs(15);
+
 /// What the app keeps about window placement between frames.
 #[derive(Default)]
 pub struct Placer {
     /// The main window's saved geometry, put back on the first frame.
     pub pending: Option<MainWindow>,
+    /// The pop-outs open at the last exit, still to reopen.
+    pub reopen: Vec<PopoutWindow>,
+    /// Until when they wait for their chats (set on the first frame).
+    pub reopen_until: Option<Instant>,
     /// Test hook: the monitors (tests never ask the platform).
     #[cfg(test)]
     pub test_monitors: Option<Vec<PxRect>>,
 }
 
 impl Placer {
-    /// Puts the main window back as `pending` says on the first frame.
-    pub fn new(pending: Option<MainWindow>) -> Placer {
+    /// Puts the main window back as `pending` says on the first frame, and reopens the pop-outs
+    /// in `reopen`.
+    pub fn new(pending: Option<MainWindow>, reopen: Vec<PopoutWindow>) -> Placer {
         Placer {
             pending,
+            reopen,
+            reopen_until: None,
             #[cfg(test)]
             test_monitors: None,
         }
+    }
+
+    /// The pop-outs to reopen now at `now`: those whose chat `listed` says is listed (taken out
+    /// of [`Placer::reopen`]); after [`REOPEN_WITHIN`] the rest are dropped.
+    pub fn take_reopen(
+        &mut self,
+        now: Instant,
+        listed: impl Fn(&str) -> bool,
+    ) -> Vec<PopoutWindow> {
+        let until = *self.reopen_until.get_or_insert(now + REOPEN_WITHIN);
+        if now >= until {
+            self.reopen.clear();
+            return Vec::new();
+        }
+        let (ready, rest) = std::mem::take(&mut self.reopen)
+            .into_iter()
+            .partition(|w| listed(&w.chat));
+        self.reopen = rest;
+        ready
     }
 
     /// The monitors' work areas now (asked of the platform each time: only on start and when a
@@ -247,6 +281,25 @@ mod tests {
         );
         assert_eq!(cmds[0], ViewportCommand::OuterPosition(pos2(3000.0, 100.0)));
         assert_eq!(cmds.len(), 2);
+    }
+
+    /// Pop-outs reopen as their chats show up, and stop waiting after a while.
+    #[test]
+    fn popouts_reopen_as_their_chats_show_up() {
+        let win = |chat: &str| PopoutWindow {
+            chat: chat.into(),
+            pos_px: [10, 10],
+            size_pt: [500.0, 600.0],
+            pinned: chat == "b",
+        };
+        let mut p = Placer::new(None, vec![win("a"), win("b"), win("c")]);
+        let t0 = Instant::now();
+        assert!(p.take_reopen(t0, |_| false).is_empty());
+        let ready = p.take_reopen(t0 + Duration::from_secs(1), |c| c != "c");
+        assert_eq!(ready, [win("a"), win("b")]);
+        assert_eq!(p.reopen, [win("c")]);
+        assert!(p.take_reopen(t0 + REOPEN_WITHIN, |_| true).is_empty());
+        assert!(p.reopen.is_empty(), "dropped");
     }
 
     #[test]

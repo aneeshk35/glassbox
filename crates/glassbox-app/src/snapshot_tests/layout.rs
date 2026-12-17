@@ -431,3 +431,78 @@ fn window_restored_on_a_monitor_and_noted() {
         Some([400, 50])
     );
 }
+
+/// The pop-outs open are noted (where each was and whether pinned) for the next start, which
+/// reopens them as their chats show up, where they were and pinned as they were; one closed is
+/// no longer noted, and one whose chat never shows up stops waiting.
+#[test]
+fn popouts_open_at_exit_reopen_pinned() {
+    use crate::actions::UiAction;
+    use crate::ui_state::PopoutWindow;
+    use glassbox_core::event::SessionKey;
+    let _gpu = gpu_lock();
+    if !gpu_available() {
+        return;
+    }
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..3, &[], &[]);
+    let win = |chat: String, pinned| PopoutWindow {
+        chat,
+        pos_px: [200, 100],
+        size_pt: [520.0, 640.0],
+        pinned,
+    };
+    // Where chat 1's pop-out was last (embedded in tests, it notes no geometry of its own).
+    h.state_mut()
+        .test_update_ui_state(|s| s.remember_popout(win(chat_id(1), true)));
+    let key = SessionKey::new(chat_id(1));
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, UiAction::PopOut(key.clone()));
+    for _ in 0..3 {
+        h.step();
+    }
+    let pinned = |h: &Harness<'static, GlassBoxApp>, key: &SessionKey| {
+        h.state()
+            .test_popouts()
+            .list
+            .iter()
+            .find(|p| &p.key == key)
+            .map(|p| (p.pinned, p.builder().position.is_some()))
+    };
+    assert_eq!(pinned(&h, &key), Some((true, true)), "pinned, where it was");
+    let noted = || h.state().test_ui_state().state().windows.popouts.clone();
+    assert_eq!(noted(), [win(chat_id(1), true)]);
+    let due = h.state().test_ui_state().due();
+    assert!(due.is_some(), "a save is asked for");
+    h.step();
+    assert_eq!(h.state().test_ui_state().due(), due, "not again per frame");
+    // Closed: no longer noted.
+    h.state_mut().test_apply(&ctx, UiAction::ClosePopOut(key));
+    h.step();
+    assert!(h.state().test_ui_state().state().windows.popouts.is_empty());
+
+    // The next start: chat 2's pop-out reopens pinned; a chat gone waits, then is dropped.
+    h.state_mut().test_place_mut().reopen =
+        vec![win(chat_id(2), true), win("chat-gone".into(), false)];
+    for _ in 0..2 {
+        h.step();
+    }
+    let two = SessionKey::new(chat_id(2));
+    assert_eq!(pinned(&h, &two), Some((true, true)));
+    assert_eq!(h.state_mut().test_place_mut().reopen.len(), 1, "waits");
+    assert!(
+        h.state().test_ui_state().state().windows.popouts.is_empty(),
+        "not noted while others wait to reopen"
+    );
+    h.state_mut()
+        .test_skip_time(crate::place::REOPEN_WITHIN + Duration::from_secs(1));
+    h.step();
+    h.step();
+    assert!(h.state_mut().test_place_mut().reopen.is_empty(), "dropped");
+    assert_eq!(
+        h.state().test_ui_state().state().windows.popouts,
+        [win(chat_id(2), true)]
+    );
+}

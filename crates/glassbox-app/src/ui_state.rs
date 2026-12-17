@@ -450,6 +450,27 @@ impl StateStore {
         true
     }
 
+    /// Notes which pop-outs are open (`open`: their chats, in order), each as it was last noted
+    /// (`windows.remembered`: where, and whether pinned; one not noted yet is left out), for the
+    /// next start to reopen. It compares first, so asking every frame costs nothing. Returns
+    /// whether it changed.
+    pub fn set_open_popouts<'a>(
+        &mut self,
+        now: Instant,
+        open: impl Iterator<Item = &'a str> + Clone,
+    ) -> bool {
+        let s = &self.state;
+        let noted = open.filter_map(|c| s.remembered_popout(c));
+        if noted.clone().eq(s.windows.popouts.iter()) {
+            return false;
+        }
+        let list: Vec<PopoutWindow> = noted.cloned().collect();
+        self.state.windows.popouts = list;
+        self.state.cap();
+        self.request_save(now);
+        true
+    }
+
     /// Asks for a save: written [`SAVE_AFTER`] after the first request not written yet.
     pub fn request_save(&mut self, now: Instant) {
         self.pending_since.get_or_insert(now);
