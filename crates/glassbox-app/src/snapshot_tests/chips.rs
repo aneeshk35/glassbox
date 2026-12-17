@@ -435,7 +435,7 @@ fn settings_appearance_section_renders() {
         "Theme",
         "Accent",
         "Needs you",
-        "Zen mode: no 3D scene (Ctrl+Shift+Z)",
+        crate::settings_ui::zen_label(crate::settings_ui::Os::CURRENT),
     ] {
         assert!(h.query_all_by_label(label).next().is_some(), "{label}");
     }

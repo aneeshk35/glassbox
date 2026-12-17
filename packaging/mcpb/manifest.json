@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "glassbox",
   "display_name": "GlassBox",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Show Claude's work live in the GlassBox app: 3D scenes, streamed code, web previews and status notes.",
   "long_description": "GlassBox is a native, low-memory visualizer for what Claude is doing. This extension installs only the GlassBox MCP server, which gives Claude four tools: scene_apply (build a 3D scene block by block), code_show (stream a file into the code panel), preview_write (write HTML/CSS/JS into a private sandbox and show it live in your browser) and status_note. The GlassBox app itself, the Claude Code hook and the MCP proxy come from the main GlassBox installer. Everything stays on your machine: no network access except the localhost preview server, and no LLM calls.",
   "author": {

@@ -54,7 +54,7 @@ Every key, with its default:
 | `accent` | `"#E8833A"` | Accent colour (`#RRGGBB`). |
 | `background_tint` | `"#0E1116"` | Window background tint (`#RRGGBB`). |
 | `translucency` | `0.0` | Read and kept, but not supported yet: the window stays solid. |
-| `zen` | `false` | Zen mode: no 3D scene anywhere (it is not created at all). Ctrl+Shift+Z toggles it. |
+| `zen` | `false` | Zen mode: no 3D scene anywhere (it is not created at all). Ctrl+Shift+Z (Cmd+Shift+Z on macOS) toggles it. |
 | `ui_scale` | `1.0` | UI zoom, 0.9 to 1.6. |
 | `reduce_motion` | `"auto"` | `auto` follows the OS animation setting; `on`; `off`. |
 | `density` | `"comfortable"` | Row density: `comfortable` or `compact`. |
@@ -96,10 +96,10 @@ arrive.
 |---|---|---|
 | `needs_you` | `true` | Alert when a chat needs you (a permission prompt or a question). |
 | `done` | `false` | Alert when a long turn finishes (see `done_after_s`). |
-| `native` | `true` | Alerts also raise an OS notification (Windows toast, Linux D-Bus; none on macOS in 0.3). |
-| `chime` | `"subtle"` | `off`, `subtle` (GlassBox's own soft two-tone chime) or `system` (the system alert sound). Older `true`/`false` values still load. |
-| `respect_do_not_disturb` | `true` | No alerts while the OS is in Do Not Disturb or Focus. |
-| `failed` | `false` | Alert when a turn ends in an error. |
+| `native` | `true` | `needs_you` and `done` alerts also raise an OS notification (Windows toast, Linux D-Bus; none on macOS in 0.3). |
+| `chime` | `"subtle"` | The sound of `needs_you` and `done` alerts: `off`, `subtle` or `system`. Windows: `subtle` is GlassBox's own soft two-tone chime, `system` the system notification sound. macOS: built-in system sounds, "Tink" for `subtle` and "Glass" for `system`. Linux: GlassBox has no sound of its own; the notification asks the notification server for its "new message" sound (`subtle` and `system` sound the same), so there is no sound with `native = false`. Older `true`/`false` values still load. |
+| `respect_do_not_disturb` | `true` | No notifications or sounds while Windows' Do Not Disturb or Focus is on (also presentations and full-screen apps). **Windows only in 0.3:** GlassBox does not read the system's setting on macOS or Linux. On macOS its alert sounds still play. On Linux the only sound is the notification's own, so the notification server decides (GNOME and KDE silence notifications under their Do Not Disturb). |
+| `failed` | `false` | Alert when a turn ends in an error: inside GlassBox only (the window edge glows and, on Windows, the taskbar flashes). No OS notification and no chime. |
 | `done_after_s` | `60` | A turn counts as long, for `done`, when it ran at least this many seconds (0 to 3600). |
 | `do_not_disturb` | `false` | GlassBox's own switch: no alerts at all. |
 
@@ -224,7 +224,7 @@ panels and windows to the automatic layout.
 | `version` | Schema version (1). |
 | `overview.tiles` | Overview tiles in order: the chat, its size (`s`, `m`, `l` for 1×1, 2×1, 2×2 cells), and `unplaced: true` when only its size was chosen (it then follows the chip order). |
 | `overview.dense` | Dense packing. |
-| `panels.<name>` | A panel's size (`s` collapses it to its header bar, `m` is the default, `l` takes the bigger share) and its dock: `{"tab_with": "<panel>"}`, `{"left": f}`, `{"right": f}`, `{"bottom": f}` (a fraction of the window) or `"popped_out"`. No dock: the automatic layout places it. |
+| `panels.<name>` | A panel's size (`s` collapses it to its header bar, `m` is the default, `l` takes the bigger share) and its dock: `{"tab_with": "<panel>"}`, `{"left": f}`, `{"right": f}`, `{"bottom": f}` (a fraction of the window). No dock: the automatic layout places it. (`"popped_out"` is reserved: 0.3 reads it as no dock.) |
 | `strip.order` | Chat ids in chip order. |
 | `windows.main` | The main window: outer position in physical pixels, inner size in points, the scale it was saved at, maximized. Restored on the monitor it was on, or moved onto one that is still there. |
 | `windows.popouts` | The pop-outs open at exit, reopened when their chats show up. |
