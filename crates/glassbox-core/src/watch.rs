@@ -209,8 +209,13 @@ pub struct WatchEntry {
         deserialize_with = "provider::deserialize_lenient"
     )]
     pub provider: Provider,
-    /// The model backend it runs on, when not its agent's own (e.g. "DeepSeek").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The model backend it runs on, when not its agent's own (e.g. "DeepSeek"). A malformed
+    /// value is none (the rest of the list still loads).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "provider::deserialize_backend_lenient"
+    )]
     pub backend: Option<String>,
 }
 
@@ -534,6 +539,10 @@ pub struct SeenChat {
     pub last_prompt: Option<String>,
     /// Its latest activity, ms since the Unix epoch.
     pub last_ms: u64,
+    /// Its coding agent, as its latest payload named it.
+    pub provider: Provider,
+    /// The model backend it runs on, when a payload named one.
+    pub backend: Option<String>,
 }
 
 /// The chats seen but not shown, most recently active first, at most [`MAX_SEEN`].
@@ -598,6 +607,11 @@ impl SeenChats {
         {
             chat.last_prompt = Some(clip_chars(p, MAX_SEEN_PROMPT_CHARS));
         }
+        // As on the watch list: the agent every payload names, the backend when one does.
+        chat.provider = info.provider;
+        if let Some(b) = clip_opt(info.backend, provider::MAX_BACKEND_BYTES) {
+            chat.backend = Some(b);
+        }
         self.chats.push_front(chat);
         self.chats.truncate(MAX_SEEN);
     }
@@ -646,6 +660,8 @@ fn empty_seen(session: &str) -> SeenChat {
         transcript_path: None,
         last_prompt: None,
         last_ms: 0,
+        provider: Provider::default(),
+        backend: None,
     }
 }
 
@@ -879,6 +895,18 @@ mod tests {
         assert_eq!(w.len(), 2);
         assert_eq!(w.get("e").unwrap().provider, Provider::ClaudeCode);
         assert_eq!(w.get("f").unwrap().backend, None);
+        // A malformed backend loses only itself, not the list.
+        let odd = json!({"version": 1, "chats": [
+            {"session": "g", "since_ms": 1, "last_seen_ms": 2, "backend": {"name": "DeepSeek"}},
+            {"session": "h", "since_ms": 1, "last_seen_ms": 2, "backend": 3},
+            {"session": "i", "since_ms": 1, "last_seen_ms": 2, "backend": " DeepSeek "}
+        ]})
+        .to_string();
+        let w = WatchList::from_json(&odd, 10);
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.get("g").unwrap().backend, None);
+        assert_eq!(w.get("h").unwrap().backend, None);
+        assert_eq!(w.get("i").unwrap().backend.as_deref(), Some("DeepSeek"));
     }
 
     #[test]
@@ -1034,7 +1062,30 @@ mod tests {
         let b = seen.get("b").unwrap();
         assert_eq!((b.last_ms, b.last_prompt.as_deref()), (40, None));
         assert_eq!(b.transcript_path.as_deref(), Some("/t.jsonl"));
+        assert_eq!(
+            (b.provider, b.backend.as_deref()),
+            (Provider::ClaudeCode, None)
+        );
         assert_eq!(seen.latest().map(|c| c.session.as_str()), Some("b"));
+        // The agent and backend its payloads name are kept, the backend while none is named.
+        let codex = ChatInfo {
+            provider: Provider::Codex,
+            backend: Some("DeepSeek"),
+            ..info("b", None)
+        };
+        seen.note(&codex, 41);
+        seen.note(
+            &ChatInfo {
+                provider: Provider::Codex,
+                ..info("b", None)
+            },
+            42,
+        );
+        let b = seen.get("b").unwrap();
+        assert_eq!(
+            (b.provider, b.backend.as_deref()),
+            (Provider::Codex, Some("DeepSeek"))
+        );
 
         for i in 0..MAX_SEEN + 5 {
             seen.note(&info(&format!("s{i}"), None), 100 + i as u64);

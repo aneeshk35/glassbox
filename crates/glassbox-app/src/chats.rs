@@ -589,6 +589,8 @@ impl Chats {
         for e in global.events().iter().filter(|e| e.session == key) {
             shard.model.push(e.clone());
         }
+        // Its `SessionStart` may be gone (cleared, or evicted from the log).
+        shard.model.adopt_agent(global, &key);
         if let Some(t) = global.sessions().get(&key).and_then(|s| s.title.as_deref()) {
             shard.model.set_session_title(&key, Some(t));
         }
@@ -736,6 +738,8 @@ impl Chats {
         for e in events {
             model.push(e);
         }
+        // The live events said the chat's agent and backend; its history may not.
+        model.adopt_agent(global, &session);
         if let Some(t) = title.as_deref() {
             model.set_session_title(&session, Some(t));
         }

@@ -33,7 +33,7 @@ use glassbox_core::event::{Event, SessionKey};
 use glassbox_core::logs;
 use glassbox_core::normalize::{FileReader, Normalizer};
 use glassbox_core::protocol::{ControlPayload, Envelope, Source};
-use glassbox_core::provider::Provider;
+use glassbox_core::provider::{BACKEND_KEY, PROVIDER_KEY, Provider};
 use glassbox_core::transcript::{self, Backfill};
 use glassbox_core::watch::{self, ChatInfo};
 use serde_json::Value;
@@ -322,12 +322,25 @@ fn normalize_guarded(normalizer: &mut Normalizer, env: &Envelope) -> Vec<Event> 
 // The pipeline
 // -------------------------------------------------------------------------------------------------
 
+/// What a request to turn a chat on says of it (each `None`: as it was seen).
+#[derive(Clone, Copy, Debug, Default)]
+struct Known<'a> {
+    /// Its working directory.
+    cwd: Option<&'a str>,
+    /// Its transcript (or other session log).
+    transcript_path: Option<&'a str>,
+    /// Its agent, and the backend when named.
+    agent: Option<(Provider, Option<&'a str>)>,
+}
+
 /// A backfill running or waiting, and the live envelopes of its chat buffered meanwhile.
 struct Job {
     generation: u64,
     transcript_path: String,
     /// The chat's agent, whose log adapter reads its history.
     provider: Provider,
+    /// The model backend the chat runs on, when known: its history is tagged with it.
+    backend: Option<String>,
     buffer: VecDeque<(Envelope, usize)>,
     bytes: usize,
     /// Buffered envelopes dropped beyond the caps.
@@ -445,20 +458,16 @@ impl Pipeline {
                     cmd.is_on(),
                     true,
                     opt_in,
-                    (cwd.as_deref(), path.as_deref()),
+                    Known {
+                        cwd: cwd.as_deref(),
+                        transcript_path: path.as_deref(),
+                        agent: Some((info.provider, info.backend)),
+                    },
                     env.ts_ms,
                 ));
                 if !cmd.is_on() {
                     // The chat is no longer shown: not even its `/glassbox off`.
                     return out;
-                }
-                if opt_in {
-                    let mut g = self.gate.lock();
-                    if g.watched_mut()
-                        .set_provider(session, info.provider, info.backend)
-                    {
-                        g.mark_watch_dirty();
-                    }
                 }
             } else {
                 if opt_in {
@@ -573,47 +582,47 @@ impl Pipeline {
             return Vec::new();
         };
         if ended {
-            // The new session started first: it knew its own folder and transcript.
-            let (path, cwd) = {
+            // The new session started first: it knew its own folder, transcript and agent.
+            let (path, cwd, agent) = {
                 let g = self.gate.lock();
                 let seen = g.seen().get(&other.session);
                 (
                     seen.and_then(|c| c.transcript_path.clone()),
                     seen.and_then(|c| c.cwd.clone()),
+                    seen.map(|c| (c.provider, c.backend.clone())),
                 )
             };
-            self.move_watch(
-                info.session,
-                &other.session,
-                (cwd.as_deref(), path.as_deref()),
-                ts,
-            )
+            let known = Known {
+                cwd: cwd.as_deref(),
+                transcript_path: path.as_deref(),
+                agent: agent.as_ref().map(|(p, b)| (*p, b.as_deref())),
+            };
+            self.move_watch(info.session, &other.session, known, ts)
         } else {
-            self.move_watch(
-                &other.session,
-                info.session,
-                (info.cwd, info.transcript_path),
-                ts,
-            )
+            let known = Known {
+                cwd: info.cwd,
+                transcript_path: info.transcript_path,
+                agent: Some((info.provider, info.backend)),
+            };
+            self.move_watch(&other.session, info.session, known, ts)
         }
     }
 
     /// Shows `to` in place of `from` (see [`Pipeline::follow_clear`]): `from` is turned off,
-    /// `to` on (with `from`'s title until its own history names it).
-    fn move_watch(
-        &mut self,
-        from: &str,
-        to: &str,
-        known: (Option<&str>, Option<&str>),
-        ts_ms: u64,
-    ) -> Vec<UiMsg> {
-        let title = self
-            .gate
-            .lock()
-            .watched()
-            .get(from)
-            .and_then(|e| e.title.clone());
-        let off = self.turn(from, false, false, true, (None, None), ts_ms);
+    /// `to` on (with `from`'s title until its own history names it, and `from`'s agent unless
+    /// `known` says).
+    fn move_watch(&mut self, from: &str, to: &str, known: Known<'_>, ts_ms: u64) -> Vec<UiMsg> {
+        let (title, agent) = self.gate.lock().watched().get(from).map_or_else(
+            || (None, None),
+            |e| (e.title.clone(), Some((e.provider, e.backend.clone()))),
+        );
+        let off = self.turn(from, false, false, true, Known::default(), ts_ms);
+        let known = Known {
+            agent: known
+                .agent
+                .or_else(|| agent.as_ref().map(|(p, b)| (*p, b.as_deref()))),
+            ..known
+        };
         let on = self.turn(to, true, false, true, known, ts_ms);
         let Some(UiMsg::Chat(ChatMsg::On { loading, .. })) = on.first() else {
             return off;
@@ -632,16 +641,16 @@ impl Pipeline {
         })]
     }
 
-    /// Turns `session` on or off. `opt_in`: a Claude Code chat (it goes on the watch list);
+    /// Turns `session` on or off. `opt_in`: an agent chat (it goes on the watch list);
     /// otherwise a chat shown without the list (demo, replay), which is only hidden or shown
-    /// again. `known` is the chat's folder and transcript, when the request says.
+    /// again. `known` is what the request says of the chat; the rest comes from when it was seen.
     fn turn(
         &mut self,
         session: &str,
         on: bool,
         focus: bool,
         opt_in: bool,
-        known: (Option<&str>, Option<&str>),
+        known: Known<'_>,
         ts_ms: u64,
     ) -> Vec<UiMsg> {
         let key = SessionKey::new(session);
@@ -657,10 +666,17 @@ impl Pipeline {
                 if g.watched_mut().watch(session, ts_ms).is_none() {
                     return Vec::new();
                 }
-                let cwd = known.0.or(seen.as_ref().and_then(|c| c.cwd.as_deref()));
+                let cwd = known.cwd.or(seen.as_ref().and_then(|c| c.cwd.as_deref()));
                 let transcript = known
-                    .1
+                    .transcript_path
                     .or(seen.as_ref().and_then(|c| c.transcript_path.as_deref()));
+                // Its agent, before the backfill picks the log adapter by it.
+                let agent = known
+                    .agent
+                    .or_else(|| seen.as_ref().map(|c| (c.provider, c.backend.as_deref())));
+                if let Some((provider, backend)) = agent {
+                    g.watched_mut().set_provider(session, provider, backend);
+                }
                 // Until its history names it, the chat goes by the prompt it was listed with
                 // (as the "Show" button that turned it on did).
                 let title = seen
@@ -769,7 +785,7 @@ impl Pipeline {
                     on,
                     focus,
                     !auto,
-                    (None, None),
+                    Known::default(),
                     glassbox_core::now_ms(),
                 )
             }
@@ -811,19 +827,23 @@ impl Pipeline {
         }
         let generation = self.next_gen;
         self.next_gen += 1;
-        let provider = self
-            .gate
-            .lock()
-            .watched()
-            .get(session)
-            .map(|e| e.provider)
-            .unwrap_or_default();
+        // The chat's agent: as its watch entry says, else as it was seen (a chat shown without
+        // the list), else Claude Code.
+        let (provider, backend) = {
+            let g = self.gate.lock();
+            match (g.watched().get(session), g.seen().get(session)) {
+                (Some(e), _) => (e.provider, e.backend.clone()),
+                (None, Some(c)) => (c.provider, c.backend.clone()),
+                (None, None) => (Provider::default(), None),
+            }
+        };
         self.jobs.insert(
             session.to_string(),
             Job {
                 generation,
                 transcript_path: transcript_path.to_string(),
                 provider,
+                backend,
                 buffer: VecDeque::new(),
                 bytes: 0,
                 overflow: 0,
@@ -848,15 +868,15 @@ impl Pipeline {
             let Some(job) = self.jobs.get(&session) else {
                 continue;
             };
-            let (generation, path, provider) =
-                (job.generation, job.transcript_path.clone(), job.provider);
+            let (generation, path) = (job.generation, job.transcript_path.clone());
+            let agent = (job.provider, job.backend.clone());
             let tx = self.done_tx.clone();
             let s = session.clone();
             let spawned = std::thread::Builder::new()
                 .name("glassbox-backfill".into())
                 .spawn(move || {
                     let result =
-                        std::panic::catch_unwind(|| read_history(&s, Path::new(&path), provider))
+                        std::panic::catch_unwind(|| read_history(&s, Path::new(&path), &agent))
                             .unwrap_or_else(|_| {
                                 log::error!("backfill panicked; the chat shows live events only");
                                 None
@@ -944,15 +964,17 @@ impl Pipeline {
 }
 
 /// Reads a chat's history with its agent's log adapter: its log's newest events, all attributed
-/// to `session` (lines of a resumed chat may name the session they were first written in),
-/// normalised by a fresh normaliser that never reads files (the events are history). `None`
-/// when the log cannot be read, or the agent keeps none GlassBox reads.
+/// to `session` (lines of a resumed chat may name the session they were first written in) and
+/// to the chat's agent and backend (`agent`; a log line may not say them), normalised by a fresh
+/// normaliser that never reads files (the events are history). `None` when the log cannot be
+/// read, or the agent keeps none GlassBox reads.
 fn read_history(
     session: &str,
     path: &Path,
-    provider: Provider,
+    agent: &(Provider, Option<String>),
 ) -> Option<(Backfill, Vec<Event>, Normalizer)> {
-    let mut bf = logs::adapter(provider)?
+    let (provider, backend) = agent;
+    let mut bf = logs::adapter(*provider)?
         .backfill(path, transcript::DEFAULT_BACKFILL_EVENTS)
         .map_err(|e| log::info!("no history for a chat: {e}"))
         .ok()?;
@@ -961,6 +983,12 @@ fn read_history(
     for mut env in std::mem::take(&mut bf.envelopes) {
         if let Some(obj) = env.payload.as_object_mut() {
             obj.insert("session_id".into(), Value::String(session.to_string()));
+            obj.entry(PROVIDER_KEY)
+                .or_insert_with(|| Value::String(provider.wire().to_string()));
+            if let Some(b) = backend {
+                obj.entry(BACKEND_KEY)
+                    .or_insert_with(|| Value::String(b.clone()));
+            }
         }
         events.extend(normalize_guarded(&mut n, &env));
     }
@@ -1666,5 +1694,103 @@ mod tests {
         p.handle(&prompt(session, "/glassbox off"));
         assert_eq!(turn_on(&mut p), vec![on(session, true, true)]);
         assert!(matches!(finish(&mut p).as_slice(), [UiMsg::Shard(f)] if f.ok));
+    }
+
+    #[test]
+    fn a_chats_agent_and_backend_reach_its_backfill() {
+        let session = "chat-ds";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("chat-ds.jsonl");
+        std::fs::write(
+            &path,
+            line(
+                "user",
+                1,
+                session,
+                json!({"message": {"role": "user", "content": "Port the parser"}}),
+            ),
+        )
+        .expect("write");
+        let path_s = path.to_string_lossy().into_owned();
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let agent = |g: &Arc<Gate>| {
+            g.lock()
+                .watched()
+                .get(session)
+                .map(|e| (e.provider, e.backend.clone()))
+        };
+        // Seen on DeepSeek, not shown.
+        let mut seen = prompt(session, "Port the parser");
+        seen.payload["transcript_path"] = json!(path_s);
+        seen.payload["glassbox_backend"] = json!("DeepSeek");
+        assert!(p.handle(&seen).is_empty());
+        // Turned on from the app: the watch entry and the history know the backend.
+        let out = p.command(IngestCmd::Watch {
+            session: session.into(),
+            on: true,
+            focus: false,
+        });
+        assert_eq!(chat_msgs(&out), vec![&on(session, false, true)]);
+        assert_eq!(
+            agent(&g),
+            Some((Provider::ClaudeCode, Some("DeepSeek".into())))
+        );
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backfill finishes");
+        let fill = match p.finish_backfill(done).as_slice() {
+            [UiMsg::Shard(f)] => f.clone(),
+            other => panic!("one shard fill, got {other:?}"),
+        };
+        assert!(
+            matches!(&fill.events[0].kind, EventKind::SessionStart { backend: Some(b), .. } if b == "DeepSeek"),
+            "{:?}",
+            fill.events[0]
+        );
+        let mut m = crate::chats::new_shard_model();
+        for e in fill.events {
+            m.push(e);
+        }
+        assert!(!m.anthropic_priced(&SessionKey::new(session)));
+        // Off, then on again from the app: still on DeepSeek.
+        p.command(IngestCmd::Watch {
+            session: session.into(),
+            on: false,
+            focus: false,
+        });
+        assert_eq!(
+            g.lock()
+                .seen()
+                .get(session)
+                .and_then(|c| c.backend.as_deref()),
+            Some("DeepSeek")
+        );
+        p.command(IngestCmd::Watch {
+            session: session.into(),
+            on: true,
+            focus: false,
+        });
+        assert_eq!(
+            agent(&g),
+            Some((Provider::ClaudeCode, Some("DeepSeek".into())))
+        );
+    }
+
+    #[test]
+    fn a_chat_turned_on_by_its_own_command_backfills_with_its_agent() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let mut cmd = prompt("cx", "/glassbox on");
+        cmd.payload["transcript_path"] = json!("/no/such/rollout.jsonl");
+        cmd.payload["glassbox_provider"] = json!("codex");
+        p.handle(&cmd);
+        let job = p.jobs.get("cx").expect("a backfill");
+        assert_eq!(job.provider, Provider::Codex);
+        assert_eq!(
+            g.lock().watched().get("cx").map(|e| e.provider),
+            Some(Provider::Codex)
+        );
     }
 }

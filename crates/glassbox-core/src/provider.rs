@@ -125,6 +125,20 @@ where
     Ok(v.as_str().and_then(Provider::from_wire).unwrap_or_default())
 }
 
+/// For `deserialize_with`: reads a backend name leniently, so one malformed value (not a string,
+/// blank, or longer than [`MAX_BACKEND_BYTES`]) is no backend rather than a file that fails to
+/// load.
+pub fn deserialize_backend_lenient<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(d)?;
+    Ok(v.as_str()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && b.len() <= MAX_BACKEND_BYTES)
+        .map(str::to_string))
+}
+
 /// The provider and backend a hook-shaped payload names: [`PROVIDER_KEY`] (absent, not a string
 /// or unknown: Claude Code) and [`BACKEND_KEY`] (absent, blank or longer than
 /// [`MAX_BACKEND_BYTES`]: none).

@@ -397,6 +397,8 @@ mod tests {
             transcript_path: None,
             last_prompt: Some("Add paging to the orders endpoint".into()),
             last_ms: 0,
+            provider: glassbox_core::provider::Provider::ClaudeCode,
+            backend: None,
         };
         assert_eq!(seen_title(&c), "Add paging to the orders endpoint");
         let c = SeenChat {

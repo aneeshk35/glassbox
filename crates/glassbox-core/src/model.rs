@@ -618,6 +618,10 @@ pub struct Model {
     orphan_tool_ends: HashSet<(SessionKey, String)>,
     /// (session, id) of terminal entries created by an early `CommandOutput`.
     orphan_outputs: HashSet<(SessionKey, String)>,
+    /// The agents (provider, backend) of hook sessions whose `SessionStart` this model no longer
+    /// has (dropped by [`Model::clear`], or before a replay's first event): a session that comes
+    /// back without a new one keeps its agent. At most [`MAX_SESSIONS`].
+    remembered_agents: HashMap<SessionKey, (Provider, Option<String>)>,
     sessions: BTreeMap<SessionKey, Session>,
     tool_calls: VecDeque<ToolCall>,
     files: HashMap<String, FileState>,
@@ -730,6 +734,7 @@ impl Model {
             orphan_tool_ends: HashSet::new(),
             task_creates: HashMap::new(),
             orphan_outputs: HashSet::new(),
+            remembered_agents: HashMap::new(),
             sessions: BTreeMap::new(),
             tool_calls: VecDeque::new(),
             files: HashMap::new(),
@@ -847,6 +852,41 @@ impl Model {
             .map(|t| t.chars().take(MAX_SESSION_TITLE_CHARS).collect());
         true
     }
+
+    /// The agent and backend of hook session `key`: its own, or the one remembered for it (see
+    /// [`Model::clear`]).
+    pub fn session_agent(&self, key: &SessionKey) -> Option<(Provider, Option<&str>)> {
+        match self.sessions.get(key) {
+            Some(s) => s.provider.map(|p| (p, s.backend.as_deref())),
+            None => self
+                .remembered_agents
+                .get(key)
+                .map(|(p, b)| (*p, b.as_deref())),
+        }
+    }
+
+    /// Takes `from`'s agent of hook session `key` ([`Model::session_agent`]), for a model built
+    /// from part of a chat's events (a shard): its history may not say the backend, or start
+    /// after a clear without its `SessionStart`. A later `SessionStart` that names an agent
+    /// still wins.
+    pub fn adopt_agent(&mut self, from: &Model, key: &SessionKey) {
+        let Some((provider, backend)) = from.session_agent(key) else {
+            return;
+        };
+        let backend = backend.map(str::to_string);
+        if let Some(s) = self.sessions.get_mut(key) {
+            if s.provider.is_some() {
+                s.provider = Some(provider);
+                s.backend.clone_from(&backend);
+            }
+        } else if self.remembered_agents.len() < MAX_SESSIONS
+            || self.remembered_agents.contains_key(key)
+        {
+            self.remembered_agents
+                .insert(key.clone(), (provider, backend));
+        }
+    }
+
     pub fn tool_calls(&self) -> &VecDeque<ToolCall> {
         &self.tool_calls
     }
@@ -1022,6 +1062,34 @@ impl Model {
     /// [`Session::anthropic_priced`]); true for a session the model does not know.
     pub fn anthropic_priced(&self, key: &SessionKey) -> bool {
         self.sessions.get(key).is_none_or(Session::anthropic_priced)
+    }
+
+    /// The cost reported with timestamps in `[from_ms, to_ms]`, for one session or all, of the
+    /// sessions whose cost is right to show ([`Model::anthropic_priced`]); `None` when none of
+    /// them reported in the span.
+    pub fn priced_cost_between(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        filter: Option<&SessionKey>,
+    ) -> Option<f64> {
+        let mut cost = None;
+        // Reports come in runs of one session: look each run's session up once.
+        let mut last: Option<(&SessionKey, bool)> = None;
+        for p in &self.usage_series {
+            if p.ts_ms < from_ms || p.ts_ms > to_ms || filter.is_some_and(|f| *f != p.session) {
+                continue;
+            }
+            let priced = match last {
+                Some((k, priced)) if *k == p.session => priced,
+                _ => self.anthropic_priced(&p.session),
+            };
+            last = Some((&p.session, priced));
+            if priced {
+                *cost.get_or_insert(0.0) += p.cost_usd;
+            }
+        }
+        cost
     }
 
     /// Usage reported with timestamps in `[from_ms, to_ms]`, for one session or all.
@@ -1216,6 +1284,7 @@ impl Model {
             source: self.log_id,
             pending_diffs: HashMap::new(),
         });
+        m.remembered_agents = self.known_agents();
         let end = self.events.partition_point(|e| e.seq <= seq);
         for e in self.events.range(..end) {
             m.push_with_seq(e.clone());
@@ -1298,8 +1367,29 @@ impl Model {
     /// Drops all events and derived state. Sequence numbers keep increasing.
     pub fn clear(&mut self) {
         let next_seq = self.next_seq;
+        // The normaliser announced these sessions already: their next events come without a
+        // `SessionStart`, and they keep their agent all the same.
+        let agents = self.known_agents();
         *self = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         self.next_seq = next_seq;
+        self.remembered_agents = agents;
+    }
+
+    /// The agents of the hook sessions known (see [`Model::remembered_agents`]): those of the
+    /// sessions, then those remembered, at most [`MAX_SESSIONS`].
+    fn known_agents(&self) -> HashMap<SessionKey, (Provider, Option<String>)> {
+        let mut out: HashMap<SessionKey, (Provider, Option<String>)> = self
+            .sessions
+            .values()
+            .filter_map(|s| Some((s.key.clone(), (s.provider?, s.backend.clone()))))
+            .collect();
+        for (k, v) in &self.remembered_agents {
+            if out.len() >= MAX_SESSIONS {
+                break;
+            }
+            out.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        out
     }
 
     /// Clears derived state but keeps the event log (the `Reset` event).
@@ -2112,6 +2202,17 @@ impl Model {
             Origin::Telemetry => "telemetry",
             Origin::Demo => "demo",
         };
+        let (provider, backend) = match self.remembered_agents.get(&ev.session) {
+            Some((p, b)) => (Some(*p), b.clone()),
+            None => (
+                (ev.origin == Origin::ClaudeCode).then_some(Provider::ClaudeCode),
+                None,
+            ),
+        };
+        let label = match provider {
+            Some(p) if ev.origin == Origin::ClaudeCode => p.name(),
+            _ => label,
+        };
         self.sessions.insert(
             ev.session.clone(),
             Session {
@@ -2131,8 +2232,8 @@ impl Model {
                 shell_commands: 0,
                 transcript_path: None,
                 title: None,
-                provider: (ev.origin == Origin::ClaudeCode).then_some(Provider::ClaudeCode),
-                backend: None,
+                provider,
+                backend,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -3407,6 +3508,95 @@ mod tests {
         let c = &m.sessions()[&SessionKey::new("mcp:1")];
         assert_eq!((c.provider, c.hook_agent()), (None, None));
         assert!(c.anthropic_priced());
+    }
+
+    #[test]
+    fn sessions_keep_their_agent_through_a_clear_and_into_shards() {
+        let start = |provider, backend: Option<&str>| EventKind::SessionStart {
+            cwd: None,
+            label: "Codex".into(),
+            transcript_path: None,
+            provider: Some(provider),
+            backend: backend.map(str::to_string),
+        };
+        let prompt = || EventKind::UserPrompt { text: "hi".into() };
+        let key = SessionKey::new("x");
+        let mut m = Model::new(100);
+        m.push(ev(1, "x", start(Provider::Codex, Some("DeepSeek"))));
+        m.push(ev(2, "plain", prompt()));
+        assert!(!m.anthropic_priced(&key));
+        // The normaliser announced the session before the clear: its next event comes alone.
+        m.clear();
+        assert_eq!(
+            m.session_agent(&key),
+            Some((Provider::Codex, Some("DeepSeek")))
+        );
+        m.push(ev(3, "x", prompt()));
+        let x = &m.sessions()[&key];
+        assert_eq!(
+            (x.provider, x.backend.as_deref(), x.label.as_str()),
+            (Some(Provider::Codex), Some("DeepSeek"), "Codex")
+        );
+        assert!(!m.anthropic_priced(&key));
+        // And through a second clear, before it came back.
+        m.clear();
+        m.clear();
+        m.push(ev(4, "x", prompt()));
+        assert!(!m.anthropic_priced(&key));
+        assert_eq!(
+            m.sessions()[&SessionKey::new("x")].provider,
+            Some(Provider::Codex)
+        );
+
+        // A shard whose history says Claude Code on Anthropic takes the live model's agent;
+        // a later SessionStart that names one still wins.
+        let mut shard = Model::new(100);
+        shard.push(ev(1, "x", start(Provider::ClaudeCode, None)));
+        shard.adopt_agent(&m, &key);
+        assert!(!shard.anthropic_priced(&key));
+        shard.push(ev(5, "x", start(Provider::ClaudeCode, None)));
+        assert!(shard.anthropic_priced(&key));
+        // A shard with no event of the chat yet gets it on its first.
+        let mut empty = Model::new(100);
+        empty.adopt_agent(&m, &key);
+        empty.push(ev(6, "x", prompt()));
+        assert_eq!(empty.sessions()[&key].provider, Some(Provider::Codex));
+        // Unknown sessions and non-agent ones change nothing.
+        empty.adopt_agent(&m, &SessionKey::new("nobody"));
+        assert_eq!(empty.session_agent(&SessionKey::new("nobody")), None);
+    }
+
+    #[test]
+    fn priced_cost_leaves_out_chats_on_another_backend() {
+        let usage = |cost_usd| EventKind::Usage {
+            model: None,
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cost_usd,
+        };
+        let mut m = Model::new(100);
+        m.push(ev(
+            1,
+            "ds",
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Claude Code".into(),
+                transcript_path: None,
+                provider: Some(Provider::ClaudeCode),
+                backend: Some("DeepSeek".into()),
+            },
+        ));
+        m.push(ev(2, "a", usage(0.25)));
+        m.push(ev(3, "ds", usage(2.0)));
+        m.push(ev(4, "ds", usage(1.0)));
+        let all = m.priced_cost_between(0, u64::MAX, None).unwrap();
+        assert!((all - 0.25).abs() < 1e-9);
+        let ds = SessionKey::new("ds");
+        assert_eq!(m.priced_cost_between(0, u64::MAX, Some(&ds)), None);
+        assert_eq!(m.priced_cost_between(3, 4, None), None);
+        let a = m.priced_cost_between(0, 2, Some(&SessionKey::new("a")));
+        assert!(a.is_some_and(|c| (c - 0.25).abs() < 1e-9));
     }
 
     #[test]

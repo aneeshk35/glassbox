@@ -576,6 +576,9 @@ struct CostSummary {
     last_ts: Option<u64>,
     /// A session's totals count only the retained reports, and some may have been dropped.
     capped: bool,
+    /// Requests in `totals` of chats on another backend (all sessions): no turn of the breakdown
+    /// lists them.
+    unpriced_requests: u64,
 }
 
 impl CostSummary {
@@ -592,8 +595,10 @@ impl CostSummary {
         };
         // All chats: the cost of those on another backend is left out (their tokens count).
         let priced = |p: &&UsagePoint| filter.is_some() || view.anthropic_priced(&p.session);
+        let mut unpriced_requests = 0u64;
         for p in series.iter().filter(|p| !priced(p)) {
             totals.cost_usd = (totals.cost_usd - p.cost_usd).max(0.0);
+            unpriced_requests = unpriced_requests.saturating_add(1);
         }
         let last_ts = series
             .iter()
@@ -605,6 +610,7 @@ impl CostSummary {
             per_minute: minute_buckets(series.iter().filter(priced), filter, now_ms, SPARK_MINUTES),
             last_ts,
             capped: filter.is_some() && series.len() >= MAX_USAGE_POINTS,
+            unpriced_requests,
         }
     }
 
@@ -1016,12 +1022,13 @@ struct TurnCost {
 }
 
 /// Spend of the last `n` turns of the shown sessions, oldest first. A turn owns the reports from
-/// its prompt up to the session's next prompt, since reports can trail the turn's end.
+/// its prompt up to the session's next prompt, since reports can trail the turn's end. Turns of
+/// chats on another backend than Anthropic's are left out (their reported cost is not theirs).
 fn turn_costs(view: &Model, filter: Option<&SessionKey>, n: usize) -> Vec<TurnCost> {
     let shown: Vec<&Turn> = view
         .turns()
         .iter()
-        .filter(|t| filter.is_none_or(|f| *f == t.session))
+        .filter(|t| filter.is_none_or(|f| *f == t.session) && view.anthropic_priced(&t.session))
         .collect();
     let first = shown.len().saturating_sub(n);
     shown
@@ -1145,7 +1152,12 @@ fn breakdown_body(ui: &mut egui::Ui, cost: &CostSummary, cv: &CostView) {
                 .color(theme::DIM),
         );
     }
-    let rest = unattributed(u, &turns);
+    // The turns of chats on another backend are not listed: neither are their requests.
+    let priced = UsageTotals {
+        requests: u.requests.saturating_sub(cost.unpriced_requests),
+        ..u.clone()
+    };
+    let rest = unattributed(&priced, &turns);
     let max = turns
         .iter()
         .chain(&rest)
@@ -2360,6 +2372,20 @@ mod tests {
         // A chat on Anthropic's API is unchanged.
         let a = CostSummary::build(&m, Some(&SessionKey::new("a")), now);
         assert!((a.totals.cost_usd - 0.25).abs() < 1e-9);
+        // The breakdown lists no turn of it, and its spend is not "earlier" spend.
+        m.push(prompt_ev(at(1, 1), "ds", "Port it"));
+        m.push(usage_ev(at(1, 6), "ds", 1.0, "deepseek-chat"));
+        let all = CostSummary::build(&m, None, now);
+        assert_eq!(all.unpriced_requests, 2);
+        let turns = turn_costs(&m, None, BREAKDOWN_TURNS);
+        let labels: Vec<&str> = turns.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["Fix it"]);
+        assert!(turn_costs(&m, Some(&ds), BREAKDOWN_TURNS).is_empty());
+        let priced = UsageTotals {
+            requests: all.totals.requests - all.unpriced_requests,
+            ..all.totals.clone()
+        };
+        assert_eq!(unattributed(&priced, &turns), None);
     }
 
     #[test]
