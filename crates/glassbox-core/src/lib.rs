@@ -23,14 +23,21 @@
 //!   fetch, browser and docs MCP tools) and of subagent launches.
 //! * [`research`]: the research trail of a session (searches, pages read, sources), derived from
 //!   the model.
+//! * [`chat_cmd`]: recognises the `/glassbox on|off` chat command in a prompt.
+//! * [`watch`]: which Claude Code chats are shown (watch list, seen chats, opt-in rule).
+//! * [`launch`]: starting the app detached and waiting for it (CLI and hook).
+//! * [`transcript`]: converts a Claude Code transcript into the hook payloads it would have sent
+//!   (`glassbox replay`, and the app's backfill of a chat's history).
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
 
+pub mod chat_cmd;
 pub mod event;
 pub mod highlight;
 pub mod ipc;
 mod ipc_auth;
+pub mod launch;
 pub mod layout;
 pub mod loopwatch;
 pub mod mcp_tools;
@@ -42,6 +49,8 @@ pub mod research;
 pub mod scene;
 pub mod testparse;
 pub mod tool_detail;
+pub mod transcript;
+pub mod watch;
 
 /// Milliseconds since the Unix epoch, saturating to 0 if the clock is before 1970.
 pub fn now_ms() -> u64 {

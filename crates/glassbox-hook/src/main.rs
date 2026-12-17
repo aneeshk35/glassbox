@@ -10,6 +10,13 @@
 //! * it gives up on the app after `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms),
 //! * it starts fast: no argument parser, no logging framework, one read of stdin.
 //!
+//! One event starts the app: a `UserPromptSubmit` whose prompt is `/glassbox on` (see
+//! [`glassbox_core::chat_cmd`]). When the app is not running, the hook starts the
+//! `glassbox-app` installed next to it, detached, waits up to 3 s for it to listen and then
+//! sends the event, so typing `/glassbox on` opens GlassBox on that chat. Every other event (and
+//! `/glassbox off`) costs one string comparison more than before and never starts anything.
+//! `GLASSBOX_HOOK_NO_LAUNCH=1` turns launching off.
+//!
 //! Manual use: `glassbox-hook --version` and `glassbox-hook --check` (the latter prints whether
 //! the app is reachable to stdout and exits 0 if it is, 1 otherwise; it is meant for `glassbox
 //! doctor`, never for a hook configuration).
@@ -18,13 +25,18 @@ mod json_repair;
 mod payload;
 
 use std::io::{IsTerminal, Write};
+use std::time::Duration;
 
+use glassbox_core::chat_cmd::ChatCmd;
 use glassbox_core::ipc;
+use glassbox_core::protocol::Envelope;
 
 /// Environment variable with the send deadline in milliseconds.
 const ENV_TIMEOUT: &str = "GLASSBOX_HOOK_TIMEOUT_MS";
 /// Environment variable that enables a single diagnostic line on stderr when set to `1`.
 const ENV_DEBUG: &str = "GLASSBOX_HOOK_DEBUG";
+/// Environment variable that stops `/glassbox on` from starting the app when set to `1`.
+const ENV_NO_LAUNCH: &str = "GLASSBOX_HOOK_NO_LAUNCH";
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
@@ -70,17 +82,130 @@ fn main() {
     drop(input);
 
     let deadline = payload::deadline_from(std::env::var(ENV_TIMEOUT).ok().as_deref());
-    let sent = ipc::send_with_deadline(vec![env], deadline);
+    let want = launch_wanted(&env, std::env::var(ENV_NO_LAUNCH).ok().as_deref());
+    let (sent, launch) = deliver(env, deadline, want, &mut RealSystem);
 
     if std::env::var_os(ENV_DEBUG).is_some_and(|v| v == "1") {
         let _ = writeln!(
             std::io::stderr(),
-            "glassbox-hook: {bytes} bytes{} -> {}",
+            "glassbox-hook: {bytes} bytes{} -> {}{}",
             if truncated { " (truncated)" } else { "" },
-            if sent { "sent" } else { "app not reachable" }
+            if sent { "sent" } else { "app not reachable" },
+            launch.note()
         );
     }
     // Returning from `main` ends the process even if the sender thread is still trying to connect.
+}
+
+/// Whether an envelope asks for the app to be started when it is not running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchWant {
+    /// Not a `/glassbox on` prompt (every other event).
+    No,
+    /// `/glassbox on`, but `GLASSBOX_HOOK_NO_LAUNCH=1`.
+    Disabled,
+    /// `/glassbox on`.
+    Yes,
+}
+
+/// What [`deliver`] did about starting the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchOutcome {
+    /// Nothing to do: not wanted, disabled, or the app was already running.
+    None,
+    /// Started the app and it began listening in time.
+    Started,
+    /// Started the app, but it was not listening within [`glassbox_core::launch::APP_START_TIMEOUT`].
+    StartedNotReady,
+    /// The app could not be started (no `glassbox-app` next to the hook, or spawning failed).
+    StartFailed,
+    /// Launching is turned off (`GLASSBOX_HOOK_NO_LAUNCH=1`) and the app was not running.
+    Disabled,
+}
+
+impl LaunchOutcome {
+    /// Suffix for the debug line.
+    fn note(self) -> &'static str {
+        match self {
+            LaunchOutcome::None => "",
+            LaunchOutcome::Started => " (started the app)",
+            LaunchOutcome::StartedNotReady => " (started the app; it was not ready in time)",
+            LaunchOutcome::StartFailed => " (could not start the app)",
+            LaunchOutcome::Disabled => " (not starting the app: GLASSBOX_HOOK_NO_LAUNCH=1)",
+        }
+    }
+}
+
+/// The launch decision for `env`, given the raw `GLASSBOX_HOOK_NO_LAUNCH` value. Every event but
+/// a `UserPromptSubmit` is decided by one string comparison.
+fn launch_wanted(env: &Envelope, no_launch: Option<&str>) -> LaunchWant {
+    if env.payload.get("hook_event_name").and_then(|v| v.as_str()) != Some("UserPromptSubmit") {
+        return LaunchWant::No;
+    }
+    match glassbox_core::watch::chat_command(env) {
+        Some((ChatCmd::On, _)) if no_launch.is_some_and(|v| v.trim() == "1") => {
+            LaunchWant::Disabled
+        }
+        Some((ChatCmd::On, _)) => LaunchWant::Yes,
+        // `/glassbox off` never starts the app: there is nothing to stop showing.
+        Some((ChatCmd::Off, _)) | None => LaunchWant::No,
+    }
+}
+
+/// The side effects [`deliver`] needs, so the launch logic can be tested without starting
+/// anything.
+trait System {
+    /// Whether the app accepts connections.
+    fn app_running(&mut self) -> bool;
+    /// Starts the app detached; false if it could not be started.
+    fn start_app(&mut self) -> bool;
+    /// Waits until the app accepts connections, at most `timeout`.
+    fn wait_for_app(&mut self, timeout: Duration) -> bool;
+    /// Sends `env`, giving up after `deadline`.
+    fn send(&mut self, env: Envelope, deadline: Duration) -> bool;
+}
+
+/// The real thing: the IPC endpoint and the sibling `glassbox-app`.
+struct RealSystem;
+
+impl System for RealSystem {
+    fn app_running(&mut self) -> bool {
+        ipc::is_app_running()
+    }
+
+    fn start_app(&mut self) -> bool {
+        glassbox_core::launch::sibling_app()
+            .is_some_and(|exe| glassbox_core::launch::spawn_detached(&exe, &[]).is_ok())
+    }
+
+    fn wait_for_app(&mut self, timeout: Duration) -> bool {
+        glassbox_core::launch::wait_until(timeout, ipc::is_app_running)
+    }
+
+    fn send(&mut self, env: Envelope, deadline: Duration) -> bool {
+        ipc::send_with_deadline(vec![env], deadline)
+    }
+}
+
+/// Sends `env`, first starting the app when `want` asks for it and it is not running. Returns
+/// whether the envelope was sent and what was done about the app.
+fn deliver(
+    env: Envelope,
+    deadline: Duration,
+    want: LaunchWant,
+    sys: &mut impl System,
+) -> (bool, LaunchOutcome) {
+    let launch = match want {
+        LaunchWant::No => LaunchOutcome::None,
+        _ if sys.app_running() => LaunchOutcome::None,
+        LaunchWant::Disabled => LaunchOutcome::Disabled,
+        LaunchWant::Yes if !sys.start_app() => LaunchOutcome::StartFailed,
+        LaunchWant::Yes if sys.wait_for_app(glassbox_core::launch::APP_START_TIMEOUT) => {
+            LaunchOutcome::Started
+        }
+        LaunchWant::Yes => LaunchOutcome::StartedNotReady,
+    };
+    (sys.send(env, deadline), launch)
 }
 
 fn usage() {
@@ -96,4 +221,169 @@ fn print_stdout(s: &str) {
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(s.as_bytes());
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glassbox_core::protocol::Source;
+    use serde_json::{Value, json};
+
+    fn hook(payload: Value) -> Envelope {
+        Envelope::new(Source::Hook, payload)
+    }
+
+    fn prompt(text: &str) -> Envelope {
+        hook(json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": text}))
+    }
+
+    #[test]
+    fn only_glassbox_on_wants_the_app() {
+        assert_eq!(
+            launch_wanted(&prompt("/glassbox on"), None),
+            LaunchWant::Yes
+        );
+        assert_eq!(launch_wanted(&prompt(" /glassbox "), None), LaunchWant::Yes);
+        assert_eq!(
+            launch_wanted(&prompt("/glassbox:glassbox on"), Some("0")),
+            LaunchWant::Yes
+        );
+        assert_eq!(
+            launch_wanted(&prompt("/glassbox on"), Some("1")),
+            LaunchWant::Disabled
+        );
+        for p in [
+            "/glassbox off",
+            "/glassbox foo",
+            "fix the glassbox tests",
+            "",
+        ] {
+            assert_eq!(launch_wanted(&prompt(p), None), LaunchWant::No, "{p}");
+        }
+        // Other events, even carrying the text, and replays never start the app.
+        let pre = hook(
+            json!({"hook_event_name": "PreToolUse", "session_id": "s", "prompt": "/glassbox on"}),
+        );
+        assert_eq!(launch_wanted(&pre, None), LaunchWant::No);
+        let replay = hook(
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "s",
+            "prompt": "/glassbox on", "glassbox_replay": true}),
+        );
+        assert_eq!(launch_wanted(&replay, None), LaunchWant::No);
+        assert_eq!(
+            launch_wanted(&hook(json!("not json")), None),
+            LaunchWant::No
+        );
+    }
+
+    /// A scripted stand-in for the IPC endpoint and the app binary.
+    #[derive(Default)]
+    struct Fake {
+        running: bool,
+        can_start: bool,
+        comes_up: bool,
+        started: u32,
+        waited: Option<Duration>,
+        sent: Vec<Envelope>,
+    }
+
+    impl System for Fake {
+        fn app_running(&mut self) -> bool {
+            self.running
+        }
+        fn start_app(&mut self) -> bool {
+            self.started += 1;
+            self.can_start
+        }
+        fn wait_for_app(&mut self, timeout: Duration) -> bool {
+            self.waited = Some(timeout);
+            self.running = self.comes_up;
+            self.comes_up
+        }
+        fn send(&mut self, env: Envelope, _deadline: Duration) -> bool {
+            let ok = self.running;
+            if ok {
+                self.sent.push(env);
+            }
+            ok
+        }
+    }
+
+    const DEADLINE: Duration = Duration::from_millis(150);
+
+    #[test]
+    fn starts_a_missing_app_waits_then_sends() {
+        let mut sys = Fake {
+            can_start: true,
+            comes_up: true,
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox on"), DEADLINE, LaunchWant::Yes, &mut sys);
+        assert!(sent);
+        assert_eq!(launch, LaunchOutcome::Started);
+        assert_eq!(sys.started, 1);
+        assert_eq!(sys.waited, Some(Duration::from_secs(3)));
+        assert_eq!(sys.sent.len(), 1);
+        assert_eq!(sys.sent[0].payload["prompt"], "/glassbox on");
+    }
+
+    #[test]
+    fn a_running_app_is_not_started_again() {
+        let mut sys = Fake {
+            running: true,
+            can_start: true,
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox on"), DEADLINE, LaunchWant::Yes, &mut sys);
+        assert!(sent);
+        assert_eq!(launch, LaunchOutcome::None);
+        assert_eq!(sys.started, 0);
+        assert_eq!(sys.waited, None);
+    }
+
+    #[test]
+    fn other_events_never_start_or_wait() {
+        let mut sys = Fake {
+            can_start: true,
+            comes_up: true,
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("hello"), DEADLINE, LaunchWant::No, &mut sys);
+        assert!(!sent, "no app, nothing sent");
+        assert_eq!(launch, LaunchOutcome::None);
+        assert_eq!((sys.started, sys.waited), (0, None));
+    }
+
+    #[test]
+    fn disabled_or_failed_launches_still_try_to_send() {
+        let mut sys = Fake {
+            can_start: true,
+            comes_up: true,
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(
+            prompt("/glassbox on"),
+            DEADLINE,
+            LaunchWant::Disabled,
+            &mut sys,
+        );
+        assert!(!sent);
+        assert_eq!(launch, LaunchOutcome::Disabled);
+        assert_eq!(sys.started, 0);
+
+        let mut sys = Fake::default();
+        let (sent, launch) = deliver(prompt("/glassbox on"), DEADLINE, LaunchWant::Yes, &mut sys);
+        assert!(!sent);
+        assert_eq!(launch, LaunchOutcome::StartFailed);
+        assert_eq!(sys.waited, None, "nothing to wait for");
+
+        let mut sys = Fake {
+            can_start: true,
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox on"), DEADLINE, LaunchWant::Yes, &mut sys);
+        assert!(!sent);
+        assert_eq!(launch, LaunchOutcome::StartedNotReady);
+        assert!(!launch.note().is_empty());
+    }
 }

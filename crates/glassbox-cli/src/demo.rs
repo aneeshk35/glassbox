@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use glassbox_core::mcp_tools::{TOOL_PREVIEW_WRITE, TOOL_SCENE_APPLY, TOOL_STATUS_NOTE};
 use glassbox_core::protocol::{Envelope, McpToolPayload, Source};
 
+mod chats;
+
 /// Label used as `Envelope.server` for the demo's MCP-style payloads.
 pub const DEMO_CLIENT: &str = "GlassBox demo";
 
@@ -26,7 +28,7 @@ pub const DEMO_PREVIEW_PROJECT: &str = "demo";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Scenario {
     /// Everything: a Claude Code session with an Explore and a research subagent, building a
-    /// landing page while a city rises in the 3D viewport.
+    /// landing page while a city rises in the 3D viewport, then the `chats` scenario.
     All,
     /// The Claude Code coding session only.
     Code,
@@ -36,6 +38,9 @@ pub enum Scenario {
     Agents,
     /// Live research: a research subagent searches the web and reads pages (one fails).
     Research,
+    /// Three Claude Code chats, each turned on with `/glassbox on`, working at once: one edits
+    /// and tests code, one asks for permission, one searches the web.
+    Chats,
 }
 
 /// Inputs of [`build_timeline`].
@@ -77,6 +82,17 @@ pub struct Step {
     pub files: Vec<(PathBuf, String)>,
     /// What to send.
     pub envelope: Envelope,
+}
+
+impl From<glassbox_core::transcript::Step> for Step {
+    /// A replayed transcript step: no files to write.
+    fn from(step: glassbox_core::transcript::Step) -> Self {
+        Self {
+            delay_ms: step.delay_ms,
+            files: Vec::new(),
+            envelope: step.envelope,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -984,6 +1000,7 @@ pub fn build_timeline(opts: &DemoOptions) -> Vec<Step> {
             }
             script.note(300, "City block complete: 32 buildings", "success");
             wrap_up(&mut script, &s);
+            chats::chats(&mut script, opts);
         }
         Scenario::Code => {
             session_start(
@@ -1027,6 +1044,7 @@ pub fn build_timeline(opts: &DemoOptions) -> Vec<Step> {
             research_subagent(&mut script, &mut s, "agent-research-1", 900);
             research_wrap_up(&mut script, &s);
         }
+        Scenario::Chats => chats::chats(&mut script, opts),
     }
     script.steps
 }
@@ -1204,6 +1222,7 @@ mod tests {
             Scenario::City,
             Scenario::Agents,
             Scenario::Research,
+            Scenario::Chats,
         ] {
             let steps = build_timeline(&opts(scenario));
             assert!(!steps.is_empty());
@@ -1213,7 +1232,12 @@ mod tests {
                 let p = &env.payload;
                 if let Some(ev) = p.get("hook_event_name") {
                     assert!(ev.is_string());
-                    assert_eq!(p["session_id"], "demo-test");
+                    // The main session, or one of the `chats` scenario's (`demo-test-chat-N`).
+                    let session = p["session_id"].as_str().unwrap();
+                    assert!(
+                        session == "demo-test" || session.starts_with("demo-test-chat-"),
+                        "{session}"
+                    );
                     assert!(p.get("tool").is_none());
                 } else {
                     let call: McpToolPayload =
@@ -1413,6 +1437,108 @@ mod tests {
             play_stream_to(&mut sink, std::iter::repeat_n(step, n + 1), 1.0, false).unwrap();
         assert!(report.burst);
         assert!(!report.paced);
+    }
+
+    #[test]
+    fn chats_scenario_turns_three_chats_on() {
+        use glassbox_core::chat_cmd::ChatCmd;
+        use glassbox_core::watch::{chat_command, needs_opt_in};
+        let steps = build_timeline(&opts(Scenario::Chats));
+        let mut sessions: Vec<&str> = Vec::new();
+        for step in &steps {
+            let p = &step.envelope.payload;
+            let s = p["session_id"].as_str().unwrap();
+            if !sessions.contains(&s) {
+                // Each chat's first prompt is `/glassbox on`, after its SessionStart.
+                sessions.push(s);
+                assert_eq!(p["hook_event_name"], "SessionStart");
+                let first_prompt = steps
+                    .iter()
+                    .find(|x| {
+                        x.envelope.payload["session_id"] == s
+                            && x.envelope.payload["hook_event_name"] == "UserPromptSubmit"
+                    })
+                    .unwrap();
+                assert_eq!(chat_command(&first_prompt.envelope), Some((ChatCmd::On, s)));
+            }
+            // Demo chats are shown without opting in; their `/glassbox on` still takes the
+            // command path.
+            assert!(!needs_opt_in(&step.envelope));
+        }
+        assert_eq!(sessions.len(), 3);
+        // Tool calls pair up and their ids are unique across chats.
+        let mut open = std::collections::HashMap::new();
+        for step in &steps {
+            let p = &step.envelope.payload;
+            match p["hook_event_name"].as_str() {
+                Some("PreToolUse") => {
+                    assert!(
+                        open.insert(p["tool_use_id"].as_str().unwrap(), ())
+                            .is_none()
+                    );
+                }
+                Some("PostToolUse") => {
+                    assert!(open.remove(p["tool_use_id"].as_str().unwrap()).is_some());
+                }
+                _ => {}
+            }
+        }
+        assert!(open.is_empty());
+        let tools: Vec<&str> = steps
+            .iter()
+            .filter(|s| s.envelope.payload["hook_event_name"] == "PreToolUse")
+            .filter_map(|s| s.envelope.payload["tool_name"].as_str())
+            .collect();
+        assert!(
+            tools.contains(&"WebSearch") && tools.contains(&"WebFetch"),
+            "{tools:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.envelope.payload["hook_event_name"] == "PermissionRequest")
+        );
+        // Every chat ends its turn.
+        for s in &sessions {
+            let last = steps
+                .iter()
+                .rev()
+                .find(|x| x.envelope.payload["session_id"] == *s)
+                .unwrap();
+            assert_eq!(last.envelope.payload["hook_event_name"], "Stop");
+        }
+        // `all` plays them too, after the main session, with ids that do not collide.
+        let all = build_timeline(&opts(Scenario::All));
+        assert!(
+            all.iter()
+                .any(|s| s.envelope.payload["session_id"] == "demo-test-chat-3")
+        );
+    }
+
+    #[test]
+    fn chats_scenario_feeds_three_watched_sessions() {
+        use glassbox_core::model::{Model, RunState};
+        use glassbox_core::normalize::Normalizer;
+        let steps = build_timeline(&opts(Scenario::Chats));
+        let mut n = Normalizer::new();
+        let mut m = Model::default();
+        let mut needs_you = false;
+        for step in &steps {
+            for ev in n.normalize(&step.envelope) {
+                m.push(ev);
+            }
+            needs_you |= m
+                .sessions()
+                .values()
+                .any(|s| matches!(s.state, RunState::NeedsYou { .. }));
+        }
+        assert_eq!(m.sessions().len(), 3);
+        assert!(needs_you, "the docs-site chat waits on a permission prompt");
+        assert!(m.sessions().values().all(|s| {
+            s.transcript_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".jsonl"))
+        }));
     }
 
     #[test]

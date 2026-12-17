@@ -79,6 +79,12 @@ pub struct McpToolPayload {
 }
 
 /// Payload of a [`Source::Control`] envelope.
+///
+/// Compatibility: the kind is the `cmd` tag. A receiver that does not know a kind fails to
+/// decode the payload and ignores the envelope (the app logs it at debug level, the normaliser
+/// produces nothing), so a new kind never breaks an older app. A producer cannot tell that it was
+/// ignored, so one that needs the new behaviour says what to do if nothing happens (`glassbox
+/// chat` says to update the app).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlPayload {
@@ -88,6 +94,17 @@ pub enum ControlPayload {
     Reset,
     /// Liveness probe; the app ignores it.
     Ping,
+    /// Turn showing a Claude Code chat on or off (`glassbox chat on|off`), like typing
+    /// `/glassbox on|off` in it.
+    Watch {
+        /// The chat's Claude Code session id. `None`: for `on`, the most recently active Claude
+        /// Code chat the app has seen, shown or not; for `off`, the most recently active chat it
+        /// shows. [`crate::watch::watch_target`] resolves it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        /// `true` to show the chat, `false` to stop showing it.
+        on: bool,
+    },
 }
 
 /// Errors decoding a frame.
@@ -225,5 +242,50 @@ mod tests {
         assert_eq!(env.payload, json!({"cmd":"focus"}));
         let back: ControlPayload = serde_json::from_value(env.payload).unwrap();
         assert_eq!(back, ControlPayload::Focus);
+    }
+
+    #[test]
+    fn watch_payload_shape() {
+        let cmd = ControlPayload::Watch {
+            session: Some("s-1".into()),
+            on: true,
+        };
+        let env = Envelope::control(&cmd);
+        assert_eq!(
+            env.payload,
+            json!({"cmd":"watch","session":"s-1","on":true})
+        );
+        let line = env.encode_line();
+        let back = Envelope::decode_line(&line).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ControlPayload>(back.payload).unwrap(),
+            cmd
+        );
+        // Without a session: the most recent chat.
+        let latest = ControlPayload::Watch {
+            session: None,
+            on: false,
+        };
+        let v = serde_json::to_value(&latest).unwrap();
+        assert_eq!(v, json!({"cmd":"watch","on":false}));
+        assert_eq!(serde_json::from_value::<ControlPayload>(v).unwrap(), latest);
+        // `on` is required: a payload without it is not a watch command.
+        assert!(serde_json::from_value::<ControlPayload>(json!({"cmd":"watch"})).is_err());
+    }
+
+    /// A control kind this build does not know still decodes as an envelope (so the reader keeps
+    /// going) but not as a [`ControlPayload`]: receivers ignore it. That is how an older app
+    /// treats `watch`.
+    #[test]
+    fn unknown_control_kinds_are_ignorable() {
+        let mut env = Envelope::control(&ControlPayload::Ping);
+        env.payload = json!({"cmd":"from_the_future","x":1});
+        let back = Envelope::decode_line(&env.encode_line()).unwrap();
+        assert_eq!(back.src, Source::Control);
+        assert!(serde_json::from_value::<ControlPayload>(back.payload).is_err());
+        // Old kinds ignore extra fields a newer producer may add.
+        let focus: ControlPayload =
+            serde_json::from_value(json!({"cmd":"focus","extra":true})).unwrap();
+        assert_eq!(focus, ControlPayload::Focus);
     }
 }

@@ -10,7 +10,8 @@
 //! * Unix: the effective uid, compared with the peer credentials of every connection, and the
 //!   private (0700, owner-checked) socket directory.
 //!
-//! It is the only module in the crate that calls OS APIs directly. Every `unsafe` block is small
+//! Apart from `launch` (which keeps the standard handles out of a detached child on Windows),
+//! it is the only module in the crate that calls OS APIs directly. Every `unsafe` block is small
 //! and states why it is sound.
 
 #![allow(unsafe_code)]

@@ -115,6 +115,8 @@ pub const MAX_FILES: usize = 500;
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Bound on tracked sessions (ended sessions evicted first, then the least recently active).
 pub const MAX_SESSIONS: usize = 64;
+/// Longest session title kept ([`Model::set_session_title`]), in characters.
+pub const MAX_SESSION_TITLE_CHARS: usize = 200;
 /// Bound on subagents remembered per session.
 pub const MAX_AGENTS_PER_SESSION: usize = 256;
 /// Bound on `FileState::last_diff` lines.
@@ -375,6 +377,11 @@ pub struct Session {
     pub open_tools: u32,
     /// Shell commands seen, including those [`MAX_TERMINAL_ENTRIES`] no longer keeps.
     pub shell_commands: u32,
+    /// The Claude Code transcript file (`SessionStart.transcript_path`), when known.
+    pub transcript_path: Option<String>,
+    /// The chat's title, when known (set with [`Model::set_session_title`], e.g. from the
+    /// transcript's `custom-title` line).
+    pub title: Option<String>,
 }
 
 /// A tool call, correlated from start to end.
@@ -743,6 +750,21 @@ impl Model {
     }
     pub fn active_session(&self) -> Option<&Session> {
         self.sessions.values().max_by_key(|s| s.last_ms)
+    }
+
+    /// Sets (or clears) the title of a session the model knows, e.g. the chat title read from
+    /// its transcript. Titles are cut to [`MAX_SESSION_TITLE_CHARS`] characters. Returns `false`
+    /// when the session is unknown. This changes no event and does not advance
+    /// [`Self::last_seq`]: callers that cache by sequence repaint themselves.
+    pub fn set_session_title(&mut self, key: &SessionKey, title: Option<&str>) -> bool {
+        let Some(s) = self.sessions.get_mut(key) else {
+            return false;
+        };
+        s.title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.chars().take(MAX_SESSION_TITLE_CHARS).collect());
+        true
     }
     pub fn tool_calls(&self) -> &VecDeque<ToolCall> {
         &self.tool_calls
@@ -1225,11 +1247,18 @@ impl Model {
         let prev_last = self.sessions.get(&ev.session).map(|s| s.last_ms);
         self.touch_session(ev);
         match &ev.kind {
-            EventKind::SessionStart { cwd, label } => {
+            EventKind::SessionStart {
+                cwd,
+                label,
+                transcript_path,
+            } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.label.clone_from(label);
                     if cwd.is_some() {
                         s.cwd.clone_from(cwd);
+                    }
+                    if transcript_path.is_some() {
+                        s.transcript_path.clone_from(transcript_path);
                     }
                     s.origin = ev.origin;
                     s.ended = false;
@@ -1983,6 +2012,8 @@ impl Model {
                 turn_started_ms: None,
                 open_tools: 0,
                 shell_commands: 0,
+                transcript_path: None,
+                title: None,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -2768,7 +2799,11 @@ fn scene_op_weight(op: &SceneOp) -> usize {
 /// Approximate bytes an event holds, for [`MAX_RETAINED_EVENT_BYTES`].
 fn event_weight(ev: &Event) -> usize {
     let kind = match &ev.kind {
-        EventKind::SessionStart { cwd, label } => opt_len(cwd.as_ref()) + label.len(),
+        EventKind::SessionStart {
+            cwd,
+            label,
+            transcript_path,
+        } => opt_len(cwd.as_ref()) + label.len() + opt_len(transcript_path.as_ref()),
         EventKind::SessionEnd { reason } => opt_len(reason.as_ref()),
         EventKind::UserPrompt { text } => text.len(),
         EventKind::AssistantText {
@@ -3264,6 +3299,47 @@ mod tests {
     }
 
     #[test]
+    fn session_transcript_path_and_title() {
+        let mut m = Model::default();
+        m.push(ev(
+            1,
+            "s",
+            EventKind::SessionStart {
+                cwd: Some("/w".into()),
+                label: "Claude Code".into(),
+                transcript_path: Some("/home/u/.claude/projects/w/s.jsonl".into()),
+            },
+        ));
+        // A later SessionStart without a path keeps the known one.
+        m.push(ev(
+            2,
+            "s",
+            EventKind::SessionStart {
+                cwd: None,
+                label: "Claude Code".into(),
+                transcript_path: None,
+            },
+        ));
+        let key = SessionKey::new("s");
+        assert_eq!(
+            m.sessions()[&key].transcript_path.as_deref(),
+            Some("/home/u/.claude/projects/w/s.jsonl")
+        );
+        assert_eq!(m.sessions()[&key].title, None);
+        assert!(m.set_session_title(&key, Some("  Fix the parser  ")));
+        assert_eq!(m.sessions()[&key].title.as_deref(), Some("Fix the parser"));
+        let long = "x".repeat(MAX_SESSION_TITLE_CHARS + 50);
+        assert!(m.set_session_title(&key, Some(&long)));
+        assert_eq!(
+            m.sessions()[&key].title.as_ref().map(|t| t.chars().count()),
+            Some(MAX_SESSION_TITLE_CHARS)
+        );
+        assert!(m.set_session_title(&key, Some("   ")));
+        assert_eq!(m.sessions()[&key].title, None);
+        assert!(!m.set_session_title(&SessionKey::new("nope"), Some("x")));
+    }
+
+    #[test]
     fn sessions_and_agents() {
         let mut m = Model::default();
         m.push(ev(
@@ -3272,6 +3348,7 @@ mod tests {
             EventKind::SessionStart {
                 cwd: Some("/w".into()),
                 label: "Claude Code".into(),
+                transcript_path: None,
             },
         ));
         m.push(ev(
@@ -3665,6 +3742,7 @@ mod tests {
                 EventKind::SessionStart {
                     cwd: Some("/w".into()),
                     label: "Claude Code".into(),
+                    transcript_path: None,
                 },
             ),
             ev(
@@ -4181,6 +4259,7 @@ mod tests {
             EventKind::SessionStart {
                 cwd: None,
                 label: "Claude Code".into(),
+                transcript_path: None,
             },
         ));
         assert_eq!(m.sessions()[&key("s")].state, RunState::Idle);

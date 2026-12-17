@@ -56,7 +56,7 @@ to run two instances side by side or in tests.
 | `proxy` | `glassbox-proxy` | One raw JSON-RPC message exchanged with the wrapped server, or a synthetic lifecycle message (contract 1). |
 | `otel` | the app's OTLP receiver | One OTLP/HTTP JSON `ExportLogsServiceRequest` body. |
 | `demo` | `glassbox demo` | A Claude Code hook payload or a `McpToolPayload` (contract 5). |
-| `control` | CLI / second app instance | `{"cmd": "focus"}`, `{"cmd": "reset"}` or `{"cmd": "ping"}`. |
+| `control` | CLI / second app instance | `{"cmd": "focus"}`, `{"cmd": "reset"}`, `{"cmd": "ping"}` or `{"cmd": "watch", "session": "<id>", "on": true}` (`glassbox chat on\|off`; without `session`, `on` means the most recently active Claude Code chat, shown or not, and `off` the most recently active chat shown: `glassbox_core::watch::watch_target`). A receiver ignores a `cmd` it does not know, so an older app ignores `watch`. |
 
 ## Cross-crate contracts
 
@@ -132,6 +132,7 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 | `GLASSBOX_APP` | `glassbox-mcp` | The `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
 | `GLASSBOX_HOOK_TIMEOUT_MS` | `glassbox-hook` | Hook deadline in ms (default 150, clamped to 10..2000) |
 | `GLASSBOX_HOOK_DEBUG` | `glassbox-hook` | `"1"` prints one diagnostic line to stderr |
+| `GLASSBOX_HOOK_NO_LAUNCH` | `glassbox-hook` | `"1"`: `/glassbox on` does not start the app when it is not running |
 | `GLASSBOX_PROXY_MIRROR` | `glassbox-proxy` | `"0"` disables mirroring (pure pass-through) |
 | `GLASSBOX_CLAUDE_DESKTOP_CONFIG` | `glassbox` CLI | Use this single Claude Desktop config file |
 | `CLAUDE_CONFIG_DIR` | `glassbox` CLI | Claude Code config directory (default `~/.claude`) |

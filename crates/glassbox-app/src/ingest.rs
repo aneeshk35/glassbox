@@ -134,6 +134,9 @@ pub fn process_envelope(normalizer: &mut Normalizer, env: &Envelope) -> Vec<UiMs
             Ok(ControlPayload::Focus) => vec![UiMsg::Focus],
             Ok(ControlPayload::Reset) => vec![UiMsg::Reset],
             Ok(ControlPayload::Ping) => Vec::new(),
+            // TODO(multichat spec 1.5 / 2): watch or unwatch the chat (app side, not built yet); a
+            // missing session resolves with `glassbox_core::watch::watch_target`.
+            Ok(ControlPayload::Watch { .. }) => Vec::new(),
             Err(e) => {
                 log::debug!("ignoring malformed control payload: {e}");
                 Vec::new()

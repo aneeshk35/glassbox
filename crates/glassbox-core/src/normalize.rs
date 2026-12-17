@@ -46,7 +46,7 @@
 //! * [`Source::Otel`]: OTLP/HTTP JSON `ExportLogsServiceRequest`; Claude Code `api_request`
 //!   log records become `Usage` (session = the `session.id` attribute, or `telemetry`).
 //! * [`Source::Control`]: `reset` becomes `Reset` (and clears the normaliser's own state);
-//!   `focus`/`ping` produce nothing.
+//!   `focus`/`ping`/`watch` and unknown kinds produce nothing.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -102,6 +102,8 @@ const MAX_SUMMARY_CHARS: usize = 160;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Longest shell command carried in a `Command` event, in bytes.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
+/// Longest `transcript_path` carried on a `SessionStart`, in bytes (longer ones are dropped).
+const MAX_PATH_BYTES: usize = 4096;
 /// Code-like argument names whose value is streamed into the code panel for proxied tools.
 const CODE_ARG_KEYS: [&str; 4] = ["code", "script", "python", "source"];
 
@@ -196,7 +198,9 @@ impl Normalizer {
                         EventKind::Reset,
                     )]
                 }
-                Ok(ControlPayload::Focus | ControlPayload::Ping) | Err(_) => Vec::new(),
+                // `watch` is handled by the app itself (it changes which chats are shown).
+                Ok(ControlPayload::Focus | ControlPayload::Ping | ControlPayload::Watch { .. })
+                | Err(_) => Vec::new(),
             },
         }
     }
@@ -234,6 +238,9 @@ impl Normalizer {
             out.push(EventKind::SessionStart {
                 cwd: str_field(obj, "cwd").map(str::to_string),
                 label: "Claude Code".to_string(),
+                transcript_path: str_field(obj, "transcript_path")
+                    .filter(|p| !p.is_empty() && p.len() <= MAX_PATH_BYTES)
+                    .map(str::to_string),
             });
         }
 
@@ -600,7 +607,11 @@ impl Normalizer {
             .to_string();
         let mut out = Out::new(env.ts_ms, origin, SessionKey::new(session.clone()));
         if self.sessions.insert(session, ()) {
-            out.push(EventKind::SessionStart { cwd: None, label });
+            out.push(EventKind::SessionStart {
+                cwd: None,
+                label,
+                transcript_path: None,
+            });
         }
         let Ok(payload) = McpToolPayload::deserialize(&env.payload) else {
             return out.events;
@@ -660,7 +671,11 @@ impl Normalizer {
                 "start" => {
                     self.note_proxy_pid(&server, pid);
                     self.sessions.insert(session, ());
-                    out.push(EventKind::SessionStart { cwd: None, label });
+                    out.push(EventKind::SessionStart {
+                        cwd: None,
+                        label,
+                        transcript_path: None,
+                    });
                 }
                 "exit" => {
                     let flushed = self
@@ -701,7 +716,11 @@ impl Normalizer {
 
         self.note_proxy_pid(&server, pid);
         if self.sessions.insert(session, ()) {
-            out.push(EventKind::SessionStart { cwd: None, label });
+            out.push(EventKind::SessionStart {
+                cwd: None,
+                label,
+                transcript_path: None,
+            });
         }
 
         let rpc = Rpc {

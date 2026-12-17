@@ -24,6 +24,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_System_Threading",
 ] }
 
@@ -32,6 +33,9 @@ libc = "0.2.191"
 
 [dev-dependencies]
 tempfile.workspace = true
+# The transcript tests build lines with `json!` and rely on its key order (as the CLI, which
+# enables this feature, always did); without it `cargo test -p glassbox-core` would sort keys.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [lints]
 workspace = true

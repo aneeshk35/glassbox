@@ -4,10 +4,31 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - Unreleased
 
 ### Added
 
+- **`/glassbox on` in a Claude Code chat** shows that chat in GlassBox; `/glassbox off` stops.
+  `glassbox install --code` writes the `glassbox` skill to `~/.claude/skills/glassbox/SKILL.md`
+  (or under `$CLAUDE_CONFIG_DIR`). The file is marked as GlassBox's: a skill of the user's own
+  with the same name is never overwritten or removed, an older GlassBox version is backed up
+  before it is replaced, `--dry-run` shows the file, `glassbox uninstall --code` removes only
+  GlassBox's file and `glassbox doctor` reports it. The Claude Code plugin ships the same skill
+  (`/glassbox:glassbox on`).
+- **`glassbox-hook` starts the app on `/glassbox on`** when it is not running (the sibling
+  `glassbox-app`, detached), waits up to 3 s and then sends the event. No other event starts
+  anything or costs more than a string comparison. `GLASSBOX_HOOK_NO_LAUNCH=1` turns it off.
+- **`glassbox chat on|off [--session ID]`**: the same from a terminal (without `--session`, `on`
+  takes the most recently active Claude Code chat and `off` the most recently active chat shown).
+  It sends the new `watch` control message; an older app ignores it.
+- **`glassbox demo --scenario chats`** (also part of `all`): three Claude Code chats, each turned
+  on with `/glassbox on`, working at once; one waits on a permission prompt, one searches the web.
+- Core pieces for showing several chats (`glassbox-core`): `chat_cmd` (recognises the command
+  typed, in Claude Code's transcript markup, or as the skill's marker line), `watch` (the
+  persisted list of watched chats, at most 50, dropped after 14 days idle; the small "seen
+  chats" map; which sources need opting in), `launch` (shared by the CLI and the hook), and
+  `transcript::backfill` (the last events of a chat's transcript, its title, and dedup of live
+  events that arrived meanwhile). Sessions now carry their `transcript_path` and a title.
 - **Research details**: web searches, page fetches, browser page visits and reads, and docs or
   search MCP tools keep a small, bounded record of what was asked and what came back (query and
   result links, URL, status and answer), and each subagent is linked to the `Agent` call that ran
@@ -15,6 +36,11 @@ All notable changes to GlassBox are documented here. The format follows
 
 ### Changed
 
+- **`glassbox replay` merges subagent transcripts**: `<session>/subagents/agent-<id>.jsonl` files
+  (at most 32) are read along with the session's and merged by time, with each subagent's type
+  from its `agent-<id>.meta.json`. The transcript converter moved from the CLI to
+  `glassbox-core` (`glassbox_core::transcript`) so the app can use it.
+- `glassbox demo --scenario all` ends with the `chats` scenario.
 - A `WebFetch` that returns an HTTP error now counts as a failed call.
 
 ## [0.1.0] - 2026-12-15

@@ -47,7 +47,7 @@ in Claude Code's hook format needs an app update, not a reinstall of the hook.
 
 | Component | Lifetime | Threads |
 |---|---|---|
-| `glassbox-hook` | One process per Claude Code hook event | main + one sender thread bounded by a deadline (`GLASSBOX_HOOK_TIMEOUT_MS`, default 150 ms). Always exits 0. |
+| `glassbox-hook` | One process per Claude Code hook event | main + one sender thread bounded by a deadline (`GLASSBOX_HOOK_TIMEOUT_MS`, default 150 ms). Always exits 0. On a `/glassbox on` prompt with no app running, it first starts the sibling `glassbox-app` detached and waits up to 3 s for it (`GLASSBOX_HOOK_NO_LAUNCH=1` turns that off). |
 | `glassbox-mcp` | Lives as long as the MCP client keeps it | stdio JSON-RPC loop + a `BackgroundSender` worker that owns the IPC connection |
 | `glassbox-proxy` | Lives as long as the wrapped server | stdin pump, stdout pump, stderr pass-through, child waiter, `BackgroundSender` worker |
 | `glassbox-app` | Until the user quits | UI thread, IPC accept thread + one reader per connection, ingest thread, preview server, optional OTLP receiver, hotkey listener |
