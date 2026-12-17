@@ -354,12 +354,13 @@ impl Default for Thresholds {
 #[derive(Clone, Debug, Default)]
 pub struct ProblemIndex {
     /// Inputs of the last computation: model `first_seq` and `last_seq` (a model swapped in
-    /// place, such as an undone clear, can end on the same seq), session filter, thresholds.
-    computed_for: Option<(u64, u64, Option<SessionKey>, Thresholds)>,
+    /// place, such as an undone clear, can end on the same seq), its retired sessions'
+    /// revision, session filter, thresholds.
+    computed_for: Option<(u64, u64, u64, Option<SessionKey>, Thresholds)>,
     revision: u64,
     problems: Vec<Problem>,
-    /// Every loop still unbroken, active or stale.
-    alerts: Vec<LoopAlert>,
+    /// Every loop still unbroken, active or stale, with its session.
+    alerts: Vec<(SessionKey, LoopAlert)>,
     /// Newest event time of the filtered sessions.
     latest_ms: u64,
     window_ms: u64,
@@ -433,9 +434,9 @@ impl ProblemIndex {
         Self::default()
     }
 
-    /// Recomputes from `model` (only the sessions matching `filter`, all when `None`) if the
-    /// model's first or last `seq`, the filter or the thresholds changed since the last call.
-    /// Returns whether it recomputed.
+    /// Recomputes from `model` (only the sessions matching `filter`, all not retired when `None`:
+    /// see [`Model::counts_session`]) if the model's first or last `seq`, its retired sessions,
+    /// the filter or the thresholds changed since the last call. Returns whether it recomputed.
     pub fn update(
         &mut self,
         model: &Model,
@@ -445,6 +446,7 @@ impl ProblemIndex {
         let inputs = (
             model.first_seq(),
             model.last_seq(),
+            model.retired_rev(),
             filter.cloned(),
             *thresholds,
         );
@@ -484,12 +486,21 @@ impl ProblemIndex {
     pub fn active_loop_at(&self, now_ms: u64) -> Option<&LoopAlert> {
         self.alerts
             .iter()
+            .map(|(_, a)| a)
             .filter(|a| now_ms.saturating_sub(a.last_ms) <= self.window_ms)
             .max_by_key(|a| (a.last_ms, a.count))
     }
 
+    /// The session of the loop whose [`LoopAlert::key`] is `key`, while it is unbroken.
+    pub fn loop_session(&self, key: u64) -> Option<&SessionKey> {
+        self.alerts
+            .iter()
+            .find(|(_, a)| a.key == key)
+            .map(|(s, _)| s)
+    }
+
     fn recompute(&mut self, model: &Model, filter: Option<&SessionKey>, th: &Thresholds) {
-        let keep = |s: &SessionKey| filter.is_none_or(|f| f == s);
+        let keep = |s: &SessionKey| model.counts_session(filter, s);
         let terminal: HashMap<(&SessionKey, &str), &TerminalEntry> = model
             .terminal()
             .iter()
@@ -537,8 +548,7 @@ impl ProblemIndex {
         alerts.extend(
             scan.reverts
                 .into_iter()
-                .filter(|(s, a)| last_unresolved.get(s).is_some_and(|&at| at >= a.first_ms))
-                .map(|(_, a)| a),
+                .filter(|(s, a)| last_unresolved.get(s).is_some_and(|&at| at >= a.first_ms)),
         );
 
         let mut pending: Vec<Pending<'_, '_>> = calls
@@ -572,7 +582,7 @@ impl ProblemIndex {
             })
             .collect();
         self.causes = causes;
-        self.alerts = alerts;
+        self.alerts = alerts.into_iter().map(|(s, a)| (s.clone(), a)).collect();
         self.latest_ms = scan.latest_ms;
         self.window_ms = th.window_ms;
     }
@@ -669,7 +679,7 @@ fn call_problem(c: &Classified<'_>, resolved: bool, cause: Option<String>) -> Pr
 }
 
 /// Repeat and Alternate loops still going on at the end of the calls.
-fn loop_alerts(calls: &[Classified<'_>], th: &Thresholds) -> Vec<LoopAlert> {
+fn loop_alerts<'a>(calls: &[Classified<'a>], th: &Thresholds) -> Vec<(&'a SessionKey, LoopAlert)> {
     let mut repeats: HashMap<u64, RepeatRun> = HashMap::new();
     // Per session: the trailing A, B, A, B run of failures, as (index into calls, time).
     let mut alternations: HashMap<&SessionKey, Vec<(usize, u64)>> = HashMap::new();
@@ -722,14 +732,17 @@ fn loop_alerts(calls: &[Classified<'_>], th: &Thresholds) -> Vec<LoopAlert> {
         let count = u32::try_from(r.times.len()).unwrap_or(u32::MAX);
         if count >= th.repeat.max(1) {
             let c = &calls[r.last];
-            alerts.push(LoopAlert {
-                key: c.loop_key,
-                label: c.label.clone(),
-                count,
-                first_ms: r.times.first().copied().unwrap_or_default(),
-                last_ms: r.times.last().copied().unwrap_or_default(),
-                kind: LoopKind::Repeat,
-            });
+            alerts.push((
+                &c.call.session,
+                LoopAlert {
+                    key: c.loop_key,
+                    label: c.label.clone(),
+                    count,
+                    first_ms: r.times.first().copied().unwrap_or_default(),
+                    last_ms: r.times.last().copied().unwrap_or_default(),
+                    kind: LoopKind::Repeat,
+                },
+            ));
         }
     }
     for run in alternations.values() {
@@ -753,14 +766,17 @@ fn loop_alerts(calls: &[Classified<'_>], th: &Thresholds) -> Vec<LoopAlert> {
         let mut labels = [a.label.as_str(), b.label.as_str()];
         labels.sort_unstable();
         let label = labels.join(" / ");
-        alerts.push(LoopAlert {
-            key: h.finish(),
-            label: clip_str(&label, MAX_LABEL_CHARS).to_string(),
-            count: cycles,
-            first_ms,
-            last_ms,
-            kind: LoopKind::Alternate,
-        });
+        alerts.push((
+            &a.call.session,
+            LoopAlert {
+                key: h.finish(),
+                label: clip_str(&label, MAX_LABEL_CHARS).to_string(),
+                count: cycles,
+                first_ms,
+                last_ms,
+                kind: LoopKind::Alternate,
+            },
+        ));
     }
     alerts
 }
@@ -1538,5 +1554,48 @@ mod tests {
         assert_eq!(m.last_seq(), last);
         assert!(idx.update(&m, None, &th), "the restored model recomputes");
         assert_eq!(idx.unresolved().count(), 1);
+    }
+
+    /// A session retired from the model (a chat turned off) drops out of the problems and loop
+    /// alerts at once, and comes back when it is restored; asked for by name, it still answers.
+    #[test]
+    fn a_retired_session_has_no_problems_or_loops() {
+        let th = Thresholds::default();
+        let mut m = Model::default();
+        for i in 0..3u64 {
+            bash(
+                &mut m,
+                &format!("t{i}"),
+                1_000 + i * 1_000,
+                "npm test",
+                1,
+                false,
+            );
+        }
+        m.push(Event::new(
+            9_000,
+            Origin::ClaudeCode,
+            SessionKey::new("other"),
+            EventKind::UserPrompt { text: "hi".into() },
+        ));
+        let mut idx = ProblemIndex::new();
+        assert!(idx.update(&m, None, &th));
+        let key = idx.active_loop().expect("loop").key;
+        assert_eq!(idx.loop_session(key).map(SessionKey::as_str), Some(S));
+        assert_eq!(idx.loop_session(key ^ 1), None);
+
+        m.retire_session(&SessionKey::new(S));
+        assert!(idx.update(&m, None, &th), "retiring recomputes");
+        assert!(idx.active_loop().is_none());
+        assert_eq!(idx.unresolved().count(), 0);
+        assert_eq!(idx.loop_session(key), None);
+        let mut named = ProblemIndex::new();
+        named.update(&m, Some(&SessionKey::new(S)), &th);
+        assert!(named.active_loop().is_some());
+
+        m.restore_session(&SessionKey::new(S));
+        assert!(idx.update(&m, None, &th), "restoring recomputes");
+        assert_eq!(idx.active_loop().map(|a| a.key), Some(key));
+        assert_eq!(idx.unresolved().count(), 3);
     }
 }

@@ -89,10 +89,11 @@ pub struct Glance {
     pub sessions: Vec<(String, RunKind)>,
 }
 
-/// Builds the glance for the sessions passing `filter` (all when `None`) as of `now_ms`.
+/// Builds the glance for the sessions passing `filter` (all not retired when `None`, see
+/// [`Model::counts_session`]) as of `now_ms`.
 pub fn build(view: &Model, filter: Option<&SessionKey>, now_ms: u64) -> Glance {
     let (picked, urgent) = view.global_run_state(filter, now_ms);
-    let keep = |k: &SessionKey| filter.is_none_or(|f| f == k);
+    let keep = |k: &SessionKey| view.counts_session(filter, k);
     build_from(view, picked, urgent, &keep, &|_| true, now_ms)
 }
 
