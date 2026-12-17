@@ -8,6 +8,7 @@ use glassbox_core::watch::{self, SeenChat};
 use crate::actions::UiAction;
 use crate::chats::folder_name;
 use crate::motion::FrameCtx;
+use crate::onboarding::SkillCheck;
 use crate::settings_ui::SettingsSection;
 use crate::theme::{self, icon};
 
@@ -29,6 +30,20 @@ pub const MAX_SEEN_ROWS: usize = 6;
 const CARD_W: f32 = 480.0;
 /// Height of a seen chat's row.
 const ROW_H: f32 = 34.0;
+/// Fewest letters of a seen chat's folder worth showing.
+const MIN_FOLDER_CHARS: usize = 6;
+/// Size of the empty state's icon.
+const ICON_SIZE: f32 = 28.0;
+/// The space above the seen chats when their heading does not fit.
+const LIST_GAP: f32 = 8.0;
+/// Room the icon leaves at least for the rest (else it goes first).
+const SUBLINE_ROOM: f32 = 24.0;
+/// What the empty state says when the `/glassbox` command is not installed.
+pub const SKILL_MISSING: &str =
+    "The /glassbox command is not installed \u{b7} run glassbox\u{a0}install";
+/// What it says when another skill named glassbox is in its way.
+pub const SKILL_FOREIGN: &str =
+    "Another skill named glassbox is in the way of the /glassbox command";
 
 /// The title a seen chat is listed under.
 pub fn seen_title(c: &SeenChat) -> String {
@@ -47,43 +62,33 @@ fn ago(now_ms: u64, at_ms: u64) -> String {
     }
 }
 
+/// What the empty state says about the `/glassbox` command when it would not work: `None` when
+/// it is installed (or unknown).
+pub fn skill_line(skill: Option<SkillCheck>) -> Option<&'static str> {
+    match skill {
+        Some(SkillCheck::Missing) => Some(SKILL_MISSING),
+        Some(SkillCheck::Foreign) => Some(SKILL_FOREIGN),
+        _ => None,
+    }
+}
+
 /// Draws the empty state into `rect`; a click on a seen chat asks for
-/// [`UiAction::WatchChat`].
-pub fn empty_state(ui: &mut egui::Ui, rect: Rect, seen: &[SeenChat], fx: &mut FrameCtx) {
+/// [`UiAction::WatchChat`]. `skill` is whether the `/glassbox` command is installed. What does
+/// not fit goes: the icon, then the subline, then seen chats from the bottom; the link to the
+/// setting always stays.
+pub fn empty_state(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    seen: &[SeenChat],
+    skill: Option<SkillCheck>,
+    fx: &mut FrameCtx,
+) {
     if rect.width() < 60.0 || rect.height() < 40.0 {
         return;
     }
-    let w = (rect.width() - 24.0).clamp(40.0, CARD_W);
-    let rows = seen.len().min(MAX_SEEN_ROWS);
-    let tight = rect.height() < 260.0;
-    let list_h = if rows == 0 {
-        0.0
-    } else {
-        30.0 + rows as f32 * (ROW_H + 4.0)
-    };
-    let est_h = if tight { 0.0 } else { 44.0 } + 62.0 + list_h + 34.0;
-    let top = (rect.center().y - est_h / 2.0).max(rect.min.y + 8.0);
-    let card = Rect::from_min_max(
-        egui::pos2(rect.center().x - w / 2.0, top),
-        egui::pos2(rect.center().x + w / 2.0, rect.max.y),
-    );
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .id_salt("glassbox_chats_empty")
-            .max_rect(card)
-            .layout(Layout::top_down(Align::Center)),
-    );
-    let ui = &mut child;
-    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let opacity = fx.opacity;
-    if !tight {
-        ui.label(
-            RichText::new(icon::CHAT_TEXT)
-                .size(28.0)
-                .color(theme::with_opacity(theme::FAINT_DECOR, opacity)),
-        );
-        ui.add_space(8.0);
-    }
+    let w = (rect.width() - 24.0).clamp(40.0, CARD_W);
+    let painter = ui.painter().clone();
     // "Type /glassbox on in any Claude Code chat to watch it here."
     let mut job = egui::text::LayoutJob::default();
     let text_fmt = |color| egui::TextFormat {
@@ -99,29 +104,141 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, seen: &[SeenChat], fx: &mut Fr
             font_id: egui::FontId::monospace(theme::FONT_HEADING),
             color: theme::with_opacity(theme::ACCENT, opacity),
             background: theme::with_opacity(theme::SURFACE_2, opacity),
+            // Room around the command inside its chip, kept apart from the words around it.
+            background_margin: egui::Margin::symmetric(4, 1),
+            background_corner_radius: CornerRadius::same(3),
             ..Default::default()
         },
     );
     job.append(HEADLINE.2, 0.0, text_fmt(theme::TEXT));
     job.halign = Align::Center;
     job.wrap.max_width = w;
-    ui.add(egui::Label::new(job).wrap());
-    ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(SUBLINE)
-                .font(theme::small())
-                .color(theme::with_opacity(theme::DIM, opacity)),
+    // Measured first, to fit what shows to the room there is (each widget is followed by the
+    // item spacing).
+    let sp = ui.spacing().item_spacing.y;
+    let small_h = |text: &str| {
+        painter
+            .layout(text.to_owned(), theme::small(), theme::TEXT, w)
+            .size()
+            .y
+            + sp
+    };
+    let headline_h = painter.layout_job(job.clone()).size().y + sp;
+    let warning = skill_line(skill);
+    let warning_h = warning.map_or(0.0, |t| 6.0 + small_h(t));
+    // (Nothing follows the link.)
+    let link_h = 10.0 + small_h(EVERY_LINK) - sp;
+    // What always shows: the headline, the warning, the link (and the margin above).
+    let margin = 8.0;
+    let must = margin + headline_h + warning_h + link_h;
+    let mut room = rect.height() - must;
+    let icon_h = painter
+        .layout_no_wrap(
+            icon::CHAT_TEXT.to_owned(),
+            egui::FontId::proportional(ICON_SIZE),
+            theme::TEXT,
         )
-        .wrap(),
+        .size()
+        .y
+        + sp
+        + 8.0;
+    let pitch = ROW_H + sp + 4.0;
+    let head_full = 16.0
+        + painter
+            .layout_job(theme::caption_upper(SEEN_HEADING, theme::FAINT))
+            .size()
+            .y
+        + sp
+        + 4.0;
+    let first_row = if seen.is_empty() {
+        0.0
+    } else {
+        LIST_GAP + pitch
+    };
+    let show_icon = room - icon_h >= SUBLINE_ROOM + first_row;
+    if show_icon {
+        room -= icon_h;
+    }
+    let sub_h = 4.0 + small_h(SUBLINE);
+    let show_sub = room >= sub_h + first_row;
+    if show_sub {
+        room -= sub_h;
+    }
+    let fit = |head: f32| {
+        (((room - head) / pitch).floor().max(0.0) as usize)
+            .min(seen.len())
+            .min(MAX_SEEN_ROWS)
+    };
+    // The heading goes before the last row does.
+    let (rows, head_h) = match fit(head_full) {
+        0 => (fit(LIST_GAP), LIST_GAP),
+        n => (n, head_full),
+    };
+    let heading = head_h == head_full;
+    let list_h = if rows == 0 {
+        0.0
+    } else {
+        head_h + rows as f32 * pitch
+    };
+    let total = must - margin
+        + if show_icon { icon_h } else { 0.0 }
+        + if show_sub { sub_h } else { 0.0 }
+        + list_h;
+    let top = (rect.center().y - total / 2.0).max(rect.min.y + 8.0);
+    let card = Rect::from_min_max(
+        egui::pos2(rect.center().x - w / 2.0, top),
+        egui::pos2(rect.center().x + w / 2.0, rect.max.y),
     );
-    if rows > 0 {
-        ui.add_space(16.0);
-        ui.label(theme::caption_upper(
-            SEEN_HEADING,
-            theme::with_opacity(theme::FAINT, opacity),
-        ));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt("glassbox_chats_empty")
+            .max_rect(card)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    let ui = &mut child;
+    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    if show_icon {
+        ui.label(
+            RichText::new(icon::CHAT_TEXT)
+                .size(ICON_SIZE)
+                .color(theme::with_opacity(theme::FAINT_DECOR, opacity)),
+        );
+        ui.add_space(8.0);
+    }
+    ui.add(egui::Label::new(job).wrap());
+    if show_sub {
         ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(SUBLINE)
+                    .font(theme::small())
+                    .color(theme::with_opacity(theme::DIM, opacity)),
+            )
+            .wrap(),
+        );
+    }
+    if let Some(t) = warning {
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(t)
+                    .font(theme::small())
+                    .color(theme::with_opacity(theme::WARN, opacity)),
+            )
+            .wrap(),
+        );
+    }
+    if rows > 0 {
+        if heading {
+            ui.add_space(16.0);
+            ui.label(theme::caption_upper(
+                SEEN_HEADING,
+                theme::with_opacity(theme::FAINT, opacity),
+            ));
+            ui.add_space(4.0);
+        } else {
+            ui.add_space(LIST_GAP);
+        }
         for c in seen.iter().take(rows) {
             if seen_row(ui, w, c, fx.now_ms, opacity) {
                 fx.actions
@@ -216,6 +333,19 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
             ..Default::default()
         },
     );
+    // The folder only where at least a few of its letters fit (an elided stub is noise).
+    let title_w = painter
+        .layout_no_wrap(title.clone(), theme::label(), theme::TEXT)
+        .size()
+        .x;
+    let folder = folder.filter(|f| {
+        let stub: String = f.chars().take(MIN_FOLDER_CHARS).collect();
+        let stub_w = painter
+            .layout_no_wrap(format!("  {stub}\u{2026}"), theme::small(), theme::FAINT)
+            .size()
+            .x;
+        text_w - title_w >= stub_w
+    });
     if let Some(f) = &folder {
         job.append(
             &format!("  {f}"),

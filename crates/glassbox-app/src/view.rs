@@ -138,6 +138,41 @@ impl ViewState {
         self.code.mark_seen(model.last_seq());
     }
 
+    /// The model of the chat shown took another's place (its history arrived, see
+    /// [`crate::chats::Chats::take_replaced`]; numbered after the old one): the view goes on
+    /// with what the user picked (the selection, drill-in, file and tabs, while the new model
+    /// still has them) and only forgets what hangs on the old model's numbers (the replay, what
+    /// counts as new).
+    pub fn refill(&mut self, model: &Model) {
+        self.replay_cache = None;
+        self.timeline.go_live();
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| model.tool(id).is_none())
+        {
+            self.selected = None;
+        }
+        if self
+            .drilled
+            .as_ref()
+            .is_some_and(|id| model.tool(id).is_none())
+        {
+            self.drilled = None;
+        }
+        if self.files_selected.as_ref().is_some_and(|p| {
+            !model
+                .files()
+                .contains_key(&glassbox_core::model::file_key(p))
+        }) {
+            self.files_selected = None;
+        }
+        self.activity.model_replaced();
+        self.inspector.reset();
+        self.problems = ProblemIndex::new();
+        self.code.mark_seen(model.last_seq());
+    }
+
     /// Scrolls the feed to a tool call and selects it.
     pub fn jump_to_tool(&mut self, id: String) {
         // The row flashes once the feed draws it, so bring the feed on screen.
@@ -484,6 +519,47 @@ mod tests {
             }
         }
         model
+    }
+
+    #[test]
+    fn a_refilled_chat_keeps_what_the_user_picked() {
+        let old = demo_model("refill");
+        let call = old
+            .tool_calls()
+            .front()
+            .map(|t| t.id.clone())
+            .expect("a call");
+        let file = old.files().keys().next().cloned().expect("a file");
+        let mut v = ViewState::new(ViewId::MAIN, true);
+        v.show_chat(Some(SessionKey::new("refill")), &old);
+        v.selected = Some(call.clone());
+        v.drilled = Some(call.clone());
+        v.files_selected = Some(file.clone());
+        v.timeline.replay_seq = Some(old.first_seq());
+        v.sync_replay(&old);
+        assert!(v.replay_cache.is_some());
+        // The history arrives: the same chat, numbered on.
+        let mut new = Model::new(DEFAULT_CAPACITY);
+        new.continue_after(old.last_seq());
+        for e in old.events() {
+            new.push(e.clone());
+        }
+        v.refill(&new);
+        assert_eq!(v.session.as_ref().map(|k| k.as_str()), Some("refill"));
+        assert_eq!(
+            v.selected.as_deref(),
+            Some(call.as_str()),
+            "the selection stays"
+        );
+        assert_eq!(v.drilled.as_deref(), Some(call.as_str()));
+        assert_eq!(v.files_selected.as_deref(), Some(file.as_str()));
+        assert!(
+            v.replay_cache.is_none() && v.timeline.replay_seq.is_none(),
+            "live again"
+        );
+        // What the new history lacks goes.
+        v.refill(&Model::new(10));
+        assert!(v.selected.is_none() && v.drilled.is_none() && v.files_selected.is_none());
     }
 
     /// Two views of two chats, drawn side by side in one frame.

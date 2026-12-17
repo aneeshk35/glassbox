@@ -26,9 +26,11 @@ All notable changes to GlassBox are documented here. The format follows
   only notes the chat as seen. `/glassbox on` makes that chat the main window's chat and brings
   the window forward (a HUD stays a HUD and switches to it); `/glassbox off` takes it away.
   Turned-on chats are kept in `watched-chats.json` and come back after a restart. Each chat has
-  its own model (at most 2,000 events and 16 MiB of event log; at most 8 live at once, rebuilt
-  when shown) that starts with the chat's history read from its transcript on a background
-  thread. The window title, taskbar icon and alerts still follow every chat shown.
+  its own model (at most 2,000 events, 16 MiB of event log and 4 MiB of files; at most 8 live
+  at once and 48 MiB of event log together, rebuilt when shown) that starts with the chat's
+  history read from its transcript on a background thread. The window title, taskbar icon and
+  alerts follow every chat shown (not one turned off). The header's session picker lists the
+  chats by title.
 - **Settings > Chats**: *Only chats turned on with /glassbox on* (the default) or *Every Claude
   Code chat* (the 0.1 behavior: the main window shows every chat at once until you pick one).
 - **An empty state** when no chat is turned on: how to turn one on, and the chats GlassBox has

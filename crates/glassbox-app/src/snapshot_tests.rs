@@ -5027,6 +5027,21 @@ fn empty_state_lists_seen_chats_and_shows_one() {
     );
     assert_eq!(h.state().test_chats().seen().len(), 2);
     save(&mut h, "chats_empty_state_seen_1440x900");
+    assert!(
+        h.query_by_label_contains(crate::chats_ui::SKILL_MISSING)
+            .is_none(),
+        "no word on the command while it is installed (or unknown)"
+    );
+    // The command is not installed: the empty state says so (it would not work).
+    h.state_mut()
+        .test_set_skill(Some(crate::onboarding::SkillCheck::Missing));
+    h.step();
+    h.step();
+    assert!(
+        h.query_by_label_contains(crate::chats_ui::SKILL_MISSING)
+            .is_some()
+    );
+    save(&mut h, "chats_empty_state_skill_missing_1440x900");
     for name in [
         "min_window_360x260",
         "side_strip_360x900",
@@ -5035,7 +5050,24 @@ fn empty_state_lists_seen_chats_and_shows_one() {
         let shape = SHAPES.iter().find(|sh| sh.name == name).expect("shape");
         resize(&mut h, shape);
         save(&mut h, &format!("chats_empty_state_seen_{name}"));
+        // What shows fits above the status bar: the link to the setting always, and every
+        // seen chat listed whole.
+        let bottom = shape.h - crate::theme::STATUS_H;
+        let link = h
+            .get_by_label_contains("Show every Claude Code chat instead")
+            .rect();
+        assert!(link.max.y <= bottom, "{name}: link at {link:?}");
+        for row in h.query_all_by_label_contains("Show ") {
+            let r = row.rect();
+            assert!(r.max.y <= bottom, "{name}: a row at {r:?}");
+        }
+        assert!(
+            h.query_by_label_contains("Show Tidy up the install guide")
+                .is_some(),
+            "{name}: the latest chat is listed"
+        );
     }
+    h.state_mut().test_set_skill(None);
     let desktop = SHAPES
         .iter()
         .find(|sh| sh.name == "desktop_1440x900")
@@ -5068,6 +5100,14 @@ fn empty_state_lists_seen_chats_and_shows_one() {
         h.query_by_label_contains("in any Claude Code chat to watch it here")
             .is_none(),
         "a chat is shown"
+    );
+    let picker: Vec<String> = h
+        .query_all_by_role(egui::Role::ComboBox)
+        .filter_map(|n| n.accesskit_node().value())
+        .collect();
+    assert!(
+        picker.iter().any(|v| v.starts_with("Make the parser")),
+        "the session picker names the chat by its title: {picker:?}"
     );
     // The other chat's events stay out until it is turned on too.
     send_claude_hook(

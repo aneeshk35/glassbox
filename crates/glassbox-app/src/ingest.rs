@@ -71,6 +71,11 @@ pub enum UiMsg {
     Chat(ChatMsg),
     /// A chat's history, read from its transcript (see the module docs).
     Shard(Box<ShardFill>),
+    /// The backfill the UI asked for ([`IngestCmd::Backfill`]) buffers the chat's live events
+    /// from here on: those that came before this message are not in its [`ShardFill`] (the UI
+    /// keeps them, see [`crate::chats::Chats::backfilling`]). `fresh`: it started now; otherwise
+    /// one was already running and its fill has every live event since it started.
+    Backfilling { session: SessionKey, fresh: bool },
 }
 
 /// A chat turned on or off (by `/glassbox on|off`, the `watch` control or the app itself).
@@ -95,6 +100,8 @@ pub struct ShardFill {
     /// Its events: the backfilled history, then the live events that arrived meanwhile and were
     /// not already part of it.
     pub events: Vec<Event>,
+    /// Where those live events start in `events` (the history comes before).
+    pub live_at: usize,
     /// Its title (the transcript's own, else its first prompt, else its folder).
     pub title: Option<String>,
     /// False when the transcript could not be read (`events` is empty: keep what is shown).
@@ -498,7 +505,13 @@ impl Pipeline {
                 let transcript = known
                     .1
                     .or(seen.as_ref().and_then(|c| c.transcript_path.as_deref()));
-                g.watched_mut().set_info(session, cwd, transcript, None);
+                // Until its history names it, the chat goes by the prompt it was listed with
+                // (as the "Show" button that turned it on did).
+                let title = seen
+                    .as_ref()
+                    .and_then(|c| c.last_prompt.as_deref())
+                    .filter(|p| glassbox_core::chat_cmd::parse(p).is_none());
+                g.watched_mut().set_info(session, cwd, transcript, title);
                 g.mark_watch_dirty();
                 path = g
                     .watched()
@@ -604,12 +617,17 @@ impl Pipeline {
                 session,
                 transcript_path,
             } => {
+                let fresh = !self.jobs.contains_key(&session);
                 if self.start_backfill(&session, &transcript_path) {
-                    Vec::new()
+                    vec![UiMsg::Backfilling {
+                        session: SessionKey::new(session),
+                        fresh,
+                    }]
                 } else {
                     vec![UiMsg::Shard(Box::new(ShardFill {
                         session: SessionKey::new(session),
                         events: Vec::new(),
+                        live_at: 0,
                         title: None,
                         ok: false,
                         dropped: 0,
@@ -715,6 +733,7 @@ impl Pipeline {
                         );
                     }
                     let live = job.buffer.into_iter().map(|(e, _)| e);
+                    let live_at = events.len();
                     for env in bf.dedupe(live) {
                         events.extend(normalize_guarded(&mut n, &env));
                     }
@@ -729,6 +748,7 @@ impl Pipeline {
                     out.push(UiMsg::Shard(Box::new(ShardFill {
                         session,
                         events,
+                        live_at,
                         title,
                         ok: true,
                         dropped: bf.dropped,
@@ -737,6 +757,7 @@ impl Pipeline {
                 None => out.push(UiMsg::Shard(Box::new(ShardFill {
                     session,
                     events: Vec::new(),
+                    live_at: 0,
                     title: None,
                     ok: false,
                     dropped: 0,
@@ -830,7 +851,8 @@ mod tests {
                         model.push(*e);
                     }
                     UiMsg::Reset => model.clear(),
-                    UiMsg::Focus | UiMsg::Chat(_) | UiMsg::Shard(_) => {}
+                    UiMsg::Focus | UiMsg::Chat(_) | UiMsg::Shard(_) | UiMsg::Backfilling { .. } => {
+                    }
                 }
             }
         }
@@ -1328,6 +1350,66 @@ mod tests {
             m.push(e);
         }
         assert_eq!(m.tool_calls().len(), 3);
+    }
+
+    #[test]
+    fn chats_not_shown_cost_the_ui_no_wakes() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&prompt("alpha", "Fix the login page"));
+        p.handle(&prompt("beta", "Write the release notes"));
+        let rev = g.revision();
+        // Both work at once: their order among the seen chats flips on every event, which is
+        // no news to the UI.
+        for i in 0..20 {
+            let id = format!("t{i}");
+            for s in ["alpha", "beta"] {
+                p.handle(&tool(s, "PreToolUse", &id));
+                p.handle(&tool(s, "PostToolUse", &id));
+            }
+        }
+        assert_eq!(g.revision(), rev, "activity alone never wakes the UI");
+        assert_eq!(
+            g.lock().seen().latest().map(|c| c.session.as_str()),
+            Some("beta"),
+            "the order still follows activity"
+        );
+        // A new prompt is news (the empty state lists it).
+        p.handle(&prompt("alpha", "Now the signup page"));
+        assert!(g.revision() > rev);
+    }
+
+    #[test]
+    fn a_backfill_the_ui_asks_for_says_when_it_buffers() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let ask = || IngestCmd::Backfill {
+            session: "w".into(),
+            transcript_path: "/no/such/dir/w.jsonl".into(),
+        };
+        let out = p.command(ask());
+        assert_eq!(
+            out,
+            vec![UiMsg::Backfilling {
+                session: SessionKey::new("w"),
+                fresh: true
+            }]
+        );
+        // Asked again while it runs: its fill has every live event since it started.
+        let out = p.command(ask());
+        assert_eq!(
+            out,
+            vec![UiMsg::Backfilling {
+                session: SessionKey::new("w"),
+                fresh: false
+            }]
+        );
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("done");
+        let out = p.finish_backfill(done);
+        assert!(matches!(out.as_slice(), [UiMsg::Shard(f)] if !f.ok && f.live_at == 0));
     }
 
     #[test]

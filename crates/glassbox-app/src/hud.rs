@@ -845,7 +845,10 @@ pub fn state_card(
     rect: Rect,
     g: &Glance,
     fx: &mut FrameCtx,
-    picker: Option<(&Model, &mut Option<glassbox_core::event::SessionKey>)>,
+    picker: Option<(
+        &[crate::header::PickChat],
+        &mut Option<glassbox_core::event::SessionKey>,
+    )>,
 ) -> f32 {
     let line = card_line(g);
     let full_h = if line.is_some() {
@@ -868,7 +871,7 @@ pub fn state_card(
     );
     let show_gear = inner.width() >= 200.0;
     let picker_w = crate::header::MONOGRAM_PICKER_W;
-    let picker = picker.filter(|(m, _)| !m.sessions().is_empty() && inner.width() >= 260.0);
+    let picker = picker.filter(|(chats, _)| !chats.is_empty() && inner.width() >= 260.0);
     let right_edge = match (&picker, show_gear) {
         (Some(_), true) => gear.min.x - theme::GAP - picker_w,
         (Some(_), false) => inner.max.x - picker_w,
@@ -876,9 +879,9 @@ pub fn state_card(
         (None, false) => inner.max.x + theme::GAP,
     };
     let pill_max = (right_edge - theme::GAP - inner.min.x).max(0.0);
-    if let Some((model, filter)) = picker {
+    if let Some((chats, filter)) = picker {
         let at = pos2(right_edge, inner.min.y + theme::CONTROL_H / 2.0);
-        crate::header::session_picker(ui, model, filter, at, picker_w);
+        crate::header::session_picker(ui, chats, filter, at, picker_w);
     }
     let pill_w = glance::pill_width(&painter, g, true)
         .max(glance::MIN_PILL_W)

@@ -66,6 +66,28 @@ pub struct HeaderInfo<'a> {
     pub problems: &'a ProblemIndex,
     /// The usage receiver is listening (the `$ –` chip then waits for reports).
     pub usage_listening: bool,
+    /// The chats the session picker offers, most recently active first.
+    pub chats: &'a [PickChat],
+}
+
+/// A chat the session picker offers (one of [`crate::chats::Chats::list`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickChat {
+    pub key: SessionKey,
+    /// Its title.
+    pub title: String,
+    /// Its project folder's name, when known.
+    pub project: Option<String>,
+}
+
+impl From<&crate::chats::ChatRow> for PickChat {
+    fn from(r: &crate::chats::ChatRow) -> PickChat {
+        PickChat {
+            key: r.key.clone(),
+            title: r.title.clone(),
+            project: r.project.clone(),
+        }
+    }
 }
 
 /// Width below which the toolbar folds into a menu.
@@ -84,6 +106,10 @@ const MAX_LISTED_PROBLEMS: usize = 20;
 const CHIP_PULSE: Duration = Duration::from_millis(600);
 /// Gap between header items.
 const ITEM_GAP: f32 = 10.0;
+/// Most chats the session picker lists.
+const MAX_PICKER_CHATS: usize = 50;
+/// The session picker with no chat to show.
+pub const NO_CHAT: &str = "No chat shown";
 
 /// Draws the header. `filter` is the session picker's selection.
 pub fn header_ui(
@@ -297,7 +323,7 @@ pub fn header_ui(
         x = replay_controls(ui, &painter, x + ITEM_GAP, cy, fx.actions);
     }
     if let Some(pw) = picker_w {
-        session_picker(ui, view, filter, pos2(x + ITEM_GAP, cy), pw);
+        session_picker(ui, info.chats, filter, pos2(x + ITEM_GAP, cy), pw);
     }
     if show_stats {
         let clip = painter.with_clip_rect(Rect::from_min_max(
@@ -1328,38 +1354,38 @@ fn replay_controls(
     br.max.x
 }
 
-/// The session picker at `pos` (left-centre), `width` wide; at [`MONOGRAM_PICKER_W`] it shows
-/// a two-letter monogram.
+/// The session picker at `pos` (left-centre), `width` wide, offering `chats` (by title) and
+/// every chat at once; at [`MONOGRAM_PICKER_W`] it shows a two-letter monogram.
 pub(crate) fn session_picker(
     ui: &mut egui::Ui,
-    view: &Model,
+    chats: &[PickChat],
     filter: &mut Option<SessionKey>,
     pos: egui::Pos2,
     width: f32,
 ) {
+    let title_of = |k: &SessionKey| chats.iter().find(|c| c.key == *k).map(|c| c.title.clone());
     let label = match filter.as_ref() {
-        Some(k) => view
-            .sessions()
-            .get(k)
-            .map_or_else(|| k.as_str().to_string(), |s| s.label.clone()),
-        None => view
-            .active_session()
-            .map_or_else(|| "No session yet".to_string(), |s| s.label.clone()),
+        Some(k) => title_of(k).unwrap_or_else(|| k.as_str().to_string()),
+        None => chats
+            .first()
+            .map_or_else(|| NO_CHAT.to_string(), |c| c.title.clone()),
     };
-    let all_suffix = if filter.is_none() && view.sessions().len() > 1 {
+    let all_suffix = if filter.is_none() && chats.len() > 1 {
         "  \u{b7} all"
     } else {
         ""
     };
     let monogram = width <= MONOGRAM_PICKER_W;
     let shown = if monogram {
-        monogram_of(&label)
+        if chats.is_empty() {
+            "\u{2014}".to_string()
+        } else {
+            monogram_of(&label)
+        }
     } else {
         let chars = ((width - 40.0) / 7.0).max(8.0) as usize;
         truncate_chars(&format!("{label}{all_suffix}"), chars)
     };
-    let mut sessions: Vec<_> = view.sessions().values().collect();
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_ms));
     let r = Rect::from_min_size(pos2(pos.x, pos.y - 13.0), vec2(width, 26.0));
     let mut pui = ui.new_child(
         egui::UiBuilder::new()
@@ -1375,14 +1401,13 @@ pub(crate) fn session_picker(
         .show_ui(&mut pui, |ui| {
             ui.set_min_width(220.0);
             ui.selectable_value(filter, None, "All sessions");
-            for s in sessions.iter().take(50) {
-                let short = truncate_chars(s.key.as_str(), 10);
-                let text = format!(
-                    "{}{}  \u{b7}  {short}",
-                    s.label,
-                    if s.ended { "  (ended)" } else { "" }
-                );
-                ui.selectable_value(filter, Some(s.key.clone()), text);
+            for c in chats.iter().take(MAX_PICKER_CHATS) {
+                let title = truncate_chars(&c.title, 60);
+                let text = match &c.project {
+                    Some(p) => format!("{title}  \u{b7}  {p}"),
+                    None => title,
+                };
+                ui.selectable_value(filter, Some(c.key.clone()), text);
             }
         })
         .response

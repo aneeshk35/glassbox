@@ -267,6 +267,25 @@ fn skill_check() -> Option<SkillCheck> {
     probe().skill
 }
 
+/// Whether the `/glassbox` command is installed, for views other than the checklist (the empty
+/// state of the chats): starts the first read when there is none yet, and reads again when the
+/// window comes back into focus (say from the terminal that ran `glassbox install`). `None`
+/// until an answer arrives (it wakes the UI by itself).
+pub fn skill_status(ctx: &egui::Context) -> Option<SkillCheck> {
+    let id = egui::Id::unique("glassbox_skill_status_focus");
+    let focused = ctx.input(|i| i.focused);
+    let was = ctx.data_mut(|d| {
+        let was = d.get_temp::<bool>(id);
+        d.insert_temp(id, focused);
+        was
+    });
+    if was == Some(false) && focused {
+        recheck_hooks(ctx, Duration::ZERO);
+    }
+    hook_check(ctx);
+    skill_check()
+}
+
 /// Reads the settings again on a background thread after `delay`, then wakes the UI once.
 /// Does nothing while a read is under way. Tests answer at once, without a thread or a delay,
 /// so their frames never wait on one.
@@ -455,7 +474,12 @@ fn checklist(
             Status::Pending,
             "Not found \u{b7} glassbox\u{a0}install adds it".to_owned(),
             "not found",
-            Fix::None,
+            // One copy button for the command: the hooks row's, when it has one.
+            if hooks.fix == Fix::CopyInstall {
+                Fix::None
+            } else {
+                Fix::CopyInstall
+            },
         ),
         None => (
             Status::Pending,

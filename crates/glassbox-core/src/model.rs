@@ -1003,10 +1003,24 @@ impl Model {
         filter: Option<&SessionKey>,
         now_ms: u64,
     ) -> (RunStateView, usize) {
+        self.run_state_among(&|k| filter.is_none_or(|f| f == k), now_ms)
+            .unwrap_or_else(|| {
+                let key = filter.cloned().unwrap_or_else(|| SessionKey::new(""));
+                (self.run_state(&key, now_ms), 0)
+            })
+    }
+
+    /// Like [`Model::global_run_state`], among the sessions `keep` accepts (say, the chats an app
+    /// shows); `None` when none of them counts.
+    pub fn run_state_among(
+        &self,
+        keep: &dyn Fn(&SessionKey) -> bool,
+        now_ms: u64,
+    ) -> Option<(RunStateView, usize)> {
         let mut best: Option<((u8, u64), RunStateView)> = None;
         let mut urgent = 0usize;
         for s in self.sessions.values() {
-            if filter.is_some_and(|f| *f != s.key) {
+            if !keep(&s.key) {
                 continue;
             }
             let v = self.view_of(s, now_ms);
@@ -1024,16 +1038,7 @@ impl Model {
                 best = Some((rank, v));
             }
         }
-        match best {
-            Some((_, v)) => (v, urgent),
-            None => (
-                self.run_state(
-                    &filter.cloned().unwrap_or_else(|| SessionKey::new("")),
-                    now_ms,
-                ),
-                0,
-            ),
-        }
+        best.map(|(_, v)| (v, urgent))
     }
 
     fn view_of(&self, s: &Session, now_ms: u64) -> RunStateView {
@@ -1206,6 +1211,13 @@ impl Model {
                 }
             }
         }
+    }
+
+    /// Makes the sequence numbers given from now on follow `seq`: a model that takes the place of
+    /// another (a chat's history read again) keeps them increasing for the views that drew the
+    /// old one.
+    pub fn continue_after(&mut self, seq: u64) {
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
     }
 
     /// Drops all events and derived state. Sequence numbers keep increasing.
@@ -3996,6 +4008,48 @@ mod tests {
         assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
         let big = Model::with_limits(10, usize::MAX, 0);
         assert_eq!(big.byte_limits(), (MAX_RETAINED_EVENT_BYTES, 1));
+    }
+
+    #[test]
+    fn run_state_among_some_sessions_and_continued_numbers() {
+        let mut m = Model::default();
+        m.push(ev(1_000, "a", tool_start("t1")));
+        m.push(ev(
+            2_000,
+            "b",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash?".into(),
+            },
+        ));
+        let now = 3_000;
+        // Every session: the one waiting on the user wins.
+        let (all, urgent) = m.global_run_state(None, now);
+        assert_eq!(
+            (all.session.as_str(), all.kind, urgent),
+            ("b", RunKind::NeedsYou, 1)
+        );
+        // Without "b", "a" works and nothing is urgent.
+        let (v, urgent) = m
+            .run_state_among(&|k| k.as_str() != "b", now)
+            .expect("a counts");
+        assert_eq!(
+            (v.session.as_str(), v.kind, urgent),
+            ("a", RunKind::Working, 0)
+        );
+        assert!(m.run_state_among(&|_| false, now).is_none());
+        // A model taking another's place numbers its events after the other's.
+        let mut fresh = Model::default();
+        fresh.continue_after(m.last_seq());
+        assert_eq!(
+            fresh.push(ev(4_000, "a", tool_end("t1", true))),
+            m.last_seq() + 1
+        );
+        fresh.continue_after(1);
+        assert_eq!(
+            fresh.push(ev(5_000, "a", tool_start("t2"))),
+            m.last_seq() + 2
+        );
     }
 
     #[test]

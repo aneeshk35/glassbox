@@ -348,10 +348,13 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   With every chat, `/glassbox off` hides a chat until it says `/glassbox on` again.
 - **The main window** shows one chat at a time: the one you last turned on, else the most
   recently active one. `/glassbox on` switches to its chat and brings the window forward (the
-  HUD stays the HUD and shows it). The session picker in the header switches chats. With no
-  chat turned on, the window says how to turn one on and lists the chats GlassBox has seen, each
+  HUD stays the HUD and shows it). The session picker in the header lists the chats shown by
+  title and switches between them. With no chat turned on, the window says how to turn one on
+  (and whether the `/glassbox` command is installed) and lists the chats GlassBox has seen, each
   with a **Show** button. With *Every Claude Code chat*, it shows every chat at once until you
-  pick one. The window title, the taskbar icon and the alerts follow every chat shown.
+  pick one. The window title, the taskbar icon and the alerts follow every chat shown; a chat
+  turned off no longer counts. **Clear** clears the chats' histories too: they do not come back
+  from their transcripts, unless you undo the clear.
 - **Remembered.** Chats you turned on stay on across app restarts: the app keeps up to 50 of
   them in `watched-chats.json` in its data folder and forgets a chat after 14 days without
   activity. When a chat is turned on, its history so far is read from its transcript (subagents

@@ -26,9 +26,9 @@ use glassbox_viewport::Viewport;
 
 use crate::actions::UiAction;
 use crate::attention::{self, Ladder};
-use crate::chats::{Chats, Gate};
+use crate::chats::{Chats, ClearMarks, Gate};
 use crate::glance::{self, Glance, TitleTracker};
-use crate::header::{HeaderInfo, header_ui};
+use crate::header::{HeaderInfo, PickChat, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::hud::{self, HudOut, Tier};
 use crate::ingest::{ChatMsg, Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
@@ -210,6 +210,8 @@ struct ClearUndo {
     session_filter: Option<SessionKey>,
     selected: Option<String>,
     files_selected: Option<String>,
+    /// The chats' clear marks before the clear (an undo brings their histories back).
+    marks: ClearMarks,
     at: Instant,
 }
 
@@ -320,6 +322,10 @@ pub struct GlassBoxApp {
     /// Test hook: how often a chat turned on brought the window forward.
     #[cfg(test)]
     test_chat_focus: usize,
+    /// What the empty state takes the `/glassbox` command's install for (tests never read the
+    /// real one).
+    #[cfg(test)]
+    test_skill: Option<onboarding::SkillCheck>,
     /// Test hook: the monitor work area to report, in points (tests have no monitor).
     #[cfg(test)]
     test_monitor: Option<Rect>,
@@ -480,6 +486,8 @@ impl GlassBoxApp {
             test_commands: Vec::new(),
             #[cfg(test)]
             test_chat_focus: 0,
+            #[cfg(test)]
+            test_skill: None,
             #[cfg(test)]
             test_monitor: None,
             #[cfg(test)]
@@ -893,7 +901,11 @@ impl GlassBoxApp {
         }
     }
 
-    fn reset(&mut self) {
+    /// Clears the models (and cuts the shown chats' histories, so no backfill brings them back);
+    /// returns the chats' clear marks from before, for an undo.
+    fn reset(&mut self) -> ClearMarks {
+        let (_, now_ms) = self.now();
+        let marks = self.chats.clear_history(&self.model, now_ms);
         self.model.clear();
         self.chats.clear();
         for view in self.views_mut() {
@@ -903,6 +915,7 @@ impl GlassBoxApp {
         if let Some(vp) = &mut self.viewport {
             vp.reset_camera();
         }
+        marks
     }
 
     /// Opens the "clear everything?" dialog.
@@ -921,7 +934,8 @@ impl GlassBoxApp {
             return;
         }
         let (now, _) = self.now();
-        let undo = match self.undo.take() {
+        let merged = self.undo.is_some();
+        let mut undo = match self.undo.take() {
             Some(mut u) => {
                 replay_onto(&mut u.model, self.model.events());
                 u.session_filter = self.main.session.take().or(u.session_filter);
@@ -935,12 +949,17 @@ impl GlassBoxApp {
                 session_filter: self.main.session.clone(),
                 selected: self.main.selected.clone(),
                 files_selected: self.main.files_selected.clone(),
+                marks: ClearMarks::default(),
                 at: now,
             },
         };
         let n = undo.model.events().len();
+        let marks = self.reset();
+        if !merged {
+            // An earlier clear still undoable keeps the marks from before it.
+            undo.marks = marks;
+        }
         self.undo = Some(undo);
-        self.reset();
         self.toasts.dismiss_offering(&NoticeAction::UndoClear, now);
         let text = match n {
             1 => "Cleared 1 event".to_string(),
@@ -954,7 +973,7 @@ impl GlassBoxApp {
     fn confirm_clear(&mut self) {
         self.clear_confirm = false;
         self.undo = None;
-        self.reset();
+        let _ = self.reset();
         let (now, _) = self.now();
         self.toasts.dismiss_offering(&NoticeAction::UndoClear, now);
     }
@@ -970,7 +989,9 @@ impl GlassBoxApp {
         let mut model = undo.model;
         replay_onto(&mut model, self.model.events());
         self.model = *model;
-        // The chats' shards are built again from the global model (and their transcripts).
+        // The chats' shards are built again from the global model (and their transcripts, all of
+        // them again).
+        self.chats.restore_history(undo.marks);
         self.chats.clear();
         if let Some(k) = self.chats.active().cloned() {
             self.chats.ensure_shard(&k, &self.model);
@@ -1078,11 +1099,17 @@ impl GlassBoxApp {
         let main = &mut self.main;
         // The main view's chat from its own model (exact, with its backfilled history); the
         // title, icon and alerts from every shown chat.
+        // Only the chats listed count: one turned off keeps its events in the global model (until
+        // a clear) but neither shows nor alerts.
+        let shown = self.chats.shown_keys(&self.model);
         let live = self.chats.main_model(&self.model);
         main.problems
             .update(live, main.session.as_ref(), &Thresholds::default());
-        main.glance = glance::build(live, main.session.as_ref(), now_ms);
-        self.glance_all = glance::build(&self.model, None, now_ms);
+        main.glance = match main.session.as_ref() {
+            Some(k) => glance::build(live, Some(k), now_ms),
+            None => glance::build_among(live, &shown, now_ms),
+        };
+        self.glance_all = glance::build_among(&self.model, &shown, now_ms);
         self.alert_loops();
         // A time already past changes nothing (asking for it would wake every frame).
         if let Some(at) = self.glance_changes_at().filter(|&at| at > now_ms) {
@@ -1406,8 +1433,9 @@ impl GlassBoxApp {
     }
 
     /// Keeps the main view on the chats: the chat picked (or turned on) is the one it shows,
-    /// a chat turned on brings the window forward (the HUD stays the HUD and just shows it), a
-    /// chat whose history arrived starts its view over, and the watch list is saved when due.
+    /// a chat turned on brings the window forward (the HUD stays the HUD and just shows it), the
+    /// view of a chat whose history arrived goes on over it, and the watch list is saved when
+    /// due.
     fn sync_chats(&mut self, ctx: &egui::Context, now: Instant, now_ms: u64) {
         // A Claude Code chat that is not shown still proves the hooks work: onboarding is done.
         if !self.settings.seen_first_event && self.chats.gate().lock().hook_seen() {
@@ -1431,8 +1459,8 @@ impl GlassBoxApp {
         if let Some(k) = &self.main.session
             && replaced.contains(k)
         {
-            let k = Some(k.clone());
-            self.main.show_chat(k, self.chats.main_model(&self.model));
+            // Its history arrived: the view goes on with what the user picked meanwhile.
+            self.main.refill(self.chats.main_model(&self.model));
         }
         let (due, error) = self.chats.persist(now);
         if let Some(due) = due {
@@ -1494,7 +1522,9 @@ impl GlassBoxApp {
                     self.chats.route(*e, &self.model);
                 }
                 UiMsg::Focus => focus = true,
-                UiMsg::Reset => self.reset(),
+                UiMsg::Reset => {
+                    let _ = self.reset();
+                }
                 UiMsg::Chat(ChatMsg::On {
                     session,
                     focus,
@@ -1504,6 +1534,7 @@ impl GlassBoxApp {
                     self.chats.turned_off(&session, &self.model, now_ms);
                 }
                 UiMsg::Shard(fill) => self.chats.apply_fill(*fill, &mut self.model),
+                UiMsg::Backfilling { session, fresh } => self.chats.backfilling(&session, fresh),
             }
         }
         if n > 0 {
@@ -2059,6 +2090,9 @@ impl eframe::App for GlassBoxApp {
             }
             let opacity = self.panel_opacity();
             let see_through = self.see_through_panels();
+            // The chats shown (the session picker's, the empty state's condition).
+            let chat_rows = self.chats.list(&self.model, now_ms);
+            let pick: Vec<PickChat> = chat_rows.iter().map(PickChat::from).collect();
             let info = HeaderInfo {
                 ipc_error: self.ipc.error.is_some(),
                 last_event_at: self.last_event_at,
@@ -2076,6 +2110,7 @@ impl eframe::App for GlassBoxApp {
                 glance: shown,
                 problems: &self.main.problems,
                 usage_listening: self.otel.is_some(),
+                chats: &pick,
             };
             // The window's chrome asks on behalf of its view; the view's panels get the view's
             // own selection (see `view_ui`).
@@ -2136,8 +2171,13 @@ impl eframe::App for GlassBoxApp {
                         header_ui(ui, header_rect, view, &info, &mut picked, &mut fx);
                     }
                     if tier == Tier::Strip {
-                        let used =
-                            hud::state_card(ui, central, shown, &mut fx, Some((view, &mut picked)));
+                        let used = hud::state_card(
+                            ui,
+                            central,
+                            shown,
+                            &mut fx,
+                            Some((&pick, &mut picked)),
+                        );
                         central.min.y = (central.min.y + used + margin).min(central.max.y);
                     }
                     if picked != self.main.session {
@@ -2181,10 +2221,13 @@ impl eframe::App for GlassBoxApp {
                     let no_chats = !onboarding
                         && replay_seq.is_none()
                         && self.chats.mode() == ChatsSetting::TurnedOn
-                        && self.chats.is_empty(&self.model, now_ms);
+                        && chat_rows.is_empty();
                     if no_chats {
                         let seen = self.chats.seen();
-                        crate::chats_ui::empty_state(ui, central, &seen, &mut fx);
+                        let skill = onboarding::skill_status(ui.ctx());
+                        #[cfg(test)]
+                        let skill = self.test_skill.or(skill);
+                        crate::chats_ui::empty_state(ui, central, &seen, skill, &mut fx);
                     } else if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
                         let cx = ViewCx {
                             live,
@@ -2487,6 +2530,10 @@ impl GlassBoxApp {
     }
 
     /// Test hook: how often a chat turned on brought the window forward.
+    pub(crate) fn test_set_skill(&mut self, skill: Option<onboarding::SkillCheck>) {
+        self.test_skill = skill;
+    }
+
     pub(crate) fn test_chat_focus(&self) -> usize {
         self.test_chat_focus
     }
