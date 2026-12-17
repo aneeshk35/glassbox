@@ -1003,6 +1003,7 @@ mod tests {
                 ok: exit == 0 && !interrupted,
                 output_preview: String::new(),
                 duration_ms: Some(10),
+                detail: None,
             },
         );
     }
@@ -1041,6 +1042,7 @@ mod tests {
                 ok: true,
                 output_preview: String::new(),
                 duration_ms: None,
+                detail: None,
             },
         );
     }
@@ -1093,6 +1095,7 @@ mod tests {
                 ok: false,
                 output_preview: "Exit code 1".into(),
                 duration_ms: None,
+                detail: None,
             },
         );
         assert!(index(&m).problems().is_empty());

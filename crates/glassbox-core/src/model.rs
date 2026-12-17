@@ -34,7 +34,8 @@
 //! [`Model::usage_series`], [`Model::usage_between`], [`file_key`], [`MAX_SESSIONS`],
 //! [`MAX_AGENTS_PER_SESSION`], [`MAX_DIFF_LINES`], [`MAX_TERMINAL_OUTPUT_BYTES`],
 //! [`MAX_TRANSCRIPT_TEXT_BYTES`], [`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`],
-//! [`MAX_TOOL_INPUT_BYTES`], [`MAX_FILE_UNDOS`].
+//! [`MAX_TOOL_INPUT_BYTES`], [`MAX_FILE_UNDOS`], [`MAX_TOOL_DETAILS`], [`Model::agent_call`],
+//! [`Model::agent_parent`].
 //!
 //! Semantics:
 //! * Sessions are created by `SessionStart` or by the first event of an unknown session (Reset
@@ -92,13 +93,18 @@ use similar::{DiffTag, TextDiff};
 
 use std::sync::Arc;
 
-use crate::event::{AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit};
+use crate::event::{
+    AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
+};
 use crate::normalize::{truncate_chars, truncate_value};
 use crate::scene::{ApplySummary, SceneOp, SceneState, Shape};
 
 pub const DEFAULT_CAPACITY: usize = 5_000;
 /// Bound on retained tool calls.
 pub const MAX_TOOL_CALLS: usize = 2_000;
+/// Bound on tool calls that keep a research [`ToolCall::detail`] (web search, fetch, browser);
+/// older calls drop theirs. `Agent` / `Task` links are tiny and always kept.
+pub const MAX_TOOL_DETAILS: usize = 400;
 /// Bound on retained terminal entries.
 pub const MAX_TERMINAL_ENTRIES: usize = 200;
 /// Bound on retained transcript entries.
@@ -399,6 +405,9 @@ pub struct ToolCall {
     pub target_key: Option<String>,
     /// The call wrote a file GlassBox had not seen before.
     pub new_file: bool,
+    /// Structured result of a research tool, or the subagent an `Agent` / `Task` call ran (see
+    /// [`ToolDetail`]). Research details are kept on the last [`MAX_TOOL_DETAILS`] calls only.
+    pub detail: Option<Arc<ToolDetail>>,
 }
 
 impl ToolCall {
@@ -409,6 +418,11 @@ impl ToolCall {
         self.ok.is_none()
             && self.ended_ms.is_none()
             && now_ms.saturating_sub(self.started_ms) < SPIN_LIMIT_MS
+    }
+
+    /// The subagent this `Agent` / `Task` call ran, as its result named it.
+    pub fn agent_link(&self) -> Option<&str> {
+        self.detail.as_deref().and_then(ToolDetail::agent_id)
     }
 }
 
@@ -724,6 +738,40 @@ impl Model {
     }
     pub fn tool(&self, id: &str) -> Option<&ToolCall> {
         self.tool_calls.iter().rev().find(|t| t.id == id)
+    }
+    /// The `Agent` / `Task` call of `session` whose result named subagent `agent_id` (an exact
+    /// link; see [`ToolCall::agent_link`]).
+    pub fn agent_call(&self, session: &SessionKey, agent_id: &str) -> Option<&ToolCall> {
+        self.tool_calls
+            .iter()
+            .rev()
+            .find(|t| t.session == *session && t.agent_link() == Some(agent_id))
+    }
+    /// The `Agent` / `Task` call that ran subagent `agent_id` of `session`: the exact link
+    /// ([`Model::agent_call`]) when its result named the subagent, else a guess by time: the
+    /// latest main-thread agent call that started before the subagent and was still running
+    /// when it started, and that names no other subagent.
+    pub fn agent_parent(&self, session: &SessionKey, agent_id: &str) -> Option<&ToolCall> {
+        if let Some(t) = self.agent_call(session, agent_id) {
+            return Some(t);
+        }
+        let node = self
+            .sessions
+            .get(session)?
+            .agents
+            .iter()
+            .find(|a| a.id == agent_id)?;
+        self.tool_calls
+            .iter()
+            .filter(|t| {
+                t.session == *session
+                    && t.agent.is_none()
+                    && matches!(t.tool.as_str(), "Agent" | "Task")
+                    && t.agent_link().is_none()
+                    && t.started_ms <= node.started_ms
+                    && t.ended_ms.is_none_or(|end| end >= node.started_ms)
+            })
+            .max_by_key(|t| (t.started_ms, t.start_seq))
     }
     pub fn files(&self) -> &HashMap<String, FileState> {
         &self.files
@@ -1223,6 +1271,7 @@ impl Model {
                     diffstat: None,
                     target_key: file_tool_target(tool, input),
                     new_file: false,
+                    detail: None,
                 });
                 while self.tool_calls.len() > MAX_TOOL_CALLS {
                     self.tool_calls.pop_front();
@@ -1234,6 +1283,7 @@ impl Model {
                 ok,
                 output_preview,
                 duration_ms,
+                detail,
             } => self.apply_tool_end(
                 ev,
                 prev_last,
@@ -1243,6 +1293,7 @@ impl Model {
                     ok: *ok,
                     output_preview,
                     duration_ms: *duration_ms,
+                    detail: detail.as_deref(),
                 },
             ),
             EventKind::FileWrite {
@@ -1875,6 +1926,23 @@ impl Model {
         }
     }
 
+    /// Drops the research details of the oldest calls beyond [`MAX_TOOL_DETAILS`].
+    fn trim_tool_details(&mut self) {
+        let is_research =
+            |t: &ToolCall| t.detail.as_deref().is_some_and(|d| d.agent_id().is_none());
+        let held = self.tool_calls.iter().filter(|t| is_research(t)).count();
+        let mut excess = held.saturating_sub(MAX_TOOL_DETAILS);
+        for t in &mut self.tool_calls {
+            if excess == 0 {
+                break;
+            }
+            if is_research(t) {
+                t.detail = None;
+                excess -= 1;
+            }
+        }
+    }
+
     fn apply_tool_end(&mut self, ev: &Event, prev_last: Option<u64>, end: ToolEndArgs<'_>) {
         let ToolEndArgs {
             id,
@@ -1882,6 +1950,7 @@ impl Model {
             ok,
             output_preview,
             duration_ms,
+            detail,
         } = end;
         if !ok && let Some(s) = self.sessions.get_mut(&ev.session) {
             s.error_count = s.error_count.saturating_add(1);
@@ -1927,6 +1996,7 @@ impl Model {
                     diffstat: None,
                     target_key: None,
                     new_file: false,
+                    detail: None,
                 });
                 while self.tool_calls.len() > MAX_TOOL_CALLS {
                     self.tool_calls.pop_front();
@@ -1941,12 +2011,18 @@ impl Model {
             t.ok = Some(ok);
             t.output_preview = output_preview.to_string();
             t.duration_ms = duration_ms.or(Some(ev.ts_ms.saturating_sub(t.started_ms)));
+            if let Some(d) = detail {
+                t.detail = Some(Arc::new(d.clone()));
+            }
             if !ok
                 && was_running
                 && let (Some(stat), Some(key)) = (t.diffstat, &t.target_key)
             {
                 undo = Some((key.clone(), stat));
             }
+        }
+        if detail.is_some_and(|d| d.agent_id().is_none()) {
+            self.trim_tool_details();
         }
         // A failed file tool call changed nothing: take back the change it showed.
         let file_undo = self.take_file_undo(&ev.session, id);
@@ -2477,6 +2553,7 @@ struct ToolEndArgs<'a> {
     ok: bool,
     output_preview: &'a str,
     duration_ms: Option<u64>,
+    detail: Option<&'a ToolDetail>,
 }
 
 /// [`file_key`] of the file a file tool call (`Edit`, `MultiEdit`, `Write`) targets, from its
@@ -2632,8 +2709,11 @@ fn event_weight(ev: &Event) -> usize {
             id,
             tool,
             output_preview,
+            detail,
             ..
-        } => id.len() + tool.len() + output_preview.len(),
+        } => {
+            id.len() + tool.len() + output_preview.len() + detail.as_ref().map_or(0, |d| d.weight())
+        }
         EventKind::FileWrite {
             path,
             content,
@@ -3075,6 +3155,7 @@ mod tests {
             ok,
             output_preview: "out".into(),
             duration_ms: Some(5),
+            detail: None,
         }
     }
 
@@ -3912,6 +3993,7 @@ mod tests {
             ok,
             output_preview: String::new(),
             duration_ms: None,
+            detail: None,
         }
     }
 
@@ -4596,6 +4678,7 @@ mod tests {
             ok: true,
             output_preview: out.into(),
             duration_ms: None,
+            detail: None,
         };
         m.push(ev(
             11,
@@ -5025,6 +5108,7 @@ mod tests {
                     ok: true,
                     output_preview: "Task #4 created".into(),
                     duration_ms: None,
+                    detail: None,
                 },
             ),
             Event::new(35, Origin::McpClient, key("mcp:1"), tool_start("m0")),
@@ -5055,5 +5139,81 @@ mod tests {
             assert!(m.replay_advance(&mut base, seq));
         }
         assert_same_state(&m, &base);
+    }
+
+    #[test]
+    fn tool_details_reach_calls_and_are_bounded() {
+        use crate::event::{AgentDetail, FetchDetail};
+        let fetch_end = |id: &str, answer: &str| EventKind::ToolEnd {
+            id: id.into(),
+            tool: "WebFetch".into(),
+            ok: true,
+            output_preview: String::new(),
+            duration_ms: None,
+            detail: Some(Box::new(ToolDetail::Fetch(FetchDetail {
+                url: "https://a.example/".into(),
+                answer: answer.into(),
+                ..FetchDetail::default()
+            }))),
+        };
+        let mut m = Model::new(DEFAULT_CAPACITY);
+        // The end before its start (separate hook processes): the late start keeps the detail.
+        m.push(ev(10, "s", fetch_end("f1", &"x".repeat(5_000))));
+        let before = m.retained_bytes();
+        assert!(
+            before > 5_000,
+            "the detail counts toward the event log's bytes"
+        );
+        m.push(ev(
+            9,
+            "s",
+            EventKind::ToolStart {
+                id: "f1".into(),
+                tool: "WebFetch".into(),
+                summary: String::new(),
+                input: json!({"url": "https://a.example/"}),
+            },
+        ));
+        let call = m.tool("f1").unwrap();
+        assert!(
+            matches!(call.detail.as_deref(), Some(ToolDetail::Fetch(f)) if f.answer.len() == 5_000)
+        );
+        assert_eq!(m.tool_calls().len(), 1);
+
+        // Agent links are not research: kept past the research budget.
+        let agent_end = EventKind::ToolEnd {
+            id: "task".into(),
+            tool: "Agent".into(),
+            ok: true,
+            output_preview: String::new(),
+            duration_ms: None,
+            detail: Some(Box::new(ToolDetail::Agent(AgentDetail {
+                agent_id: "ag".into(),
+                status: None,
+            }))),
+        };
+        m.push(ev(11, "s", agent_end));
+        for i in 0..(MAX_TOOL_DETAILS + 5) {
+            m.push(ev(20 + i as u64, "s", fetch_end(&format!("g{i}"), "a")));
+        }
+        let research = m
+            .tool_calls()
+            .iter()
+            .filter(|t| t.detail.as_deref().is_some_and(|d| d.agent_id().is_none()))
+            .count();
+        assert_eq!(research, MAX_TOOL_DETAILS);
+        assert!(
+            m.tool("f1").unwrap().detail.is_none(),
+            "the oldest dropped theirs"
+        );
+        assert_eq!(m.tool("task").unwrap().agent_link(), Some("ag"));
+        assert_eq!(
+            m.agent_call(&key("s"), "ag").map(|t| t.id.as_str()),
+            Some("task")
+        );
+        assert!(m.agent_call(&key("s"), "other").is_none());
+        // A replay rebuilds the same details from the log.
+        let r = m.replay_until(m.last_seq());
+        assert_eq!(r.tool("task").unwrap().agent_link(), Some("ag"));
     }
 }

@@ -2681,6 +2681,7 @@ mod tests {
             diffstat: None,
             target_key: None,
             new_file: false,
+            detail: None,
         }
     }
 

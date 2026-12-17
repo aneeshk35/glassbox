@@ -414,8 +414,9 @@ pub fn build_feed(
             cards.entry(card).or_default().push((ts, seq, order, item));
         };
 
-    // Subagents: each `Task` call claims the earliest unclaimed subagent of its session that
-    // started while it ran; the others get a group of their own.
+    // Subagents: a `Task` call whose result named its subagent (`agentId`) claims that one;
+    // each other `Task` call claims the earliest unclaimed subagent of its session that started
+    // while it ran; the rest get a group of their own.
     let calls = model.tool_calls();
     let mut children_of: HashMap<(&SessionKey, &str), Vec<usize>> = HashMap::new();
     for (i, t) in calls.iter().enumerate() {
@@ -437,6 +438,20 @@ pub fn build_feed(
     tasks.sort_by_key(|i| (calls[*i].started_ms, *i));
     let mut claimed: HashSet<(&SessionKey, usize)> = HashSet::new();
     let mut group_of_task: HashMap<usize, usize> = HashMap::new();
+    tasks.retain(|i| {
+        let t = &calls[*i];
+        let exact = t.agent_link().and_then(|id| {
+            let s = model.sessions().get(&t.session)?;
+            s.agents.iter().position(|a| a.id == id)
+        });
+        match exact {
+            Some(k) if claimed.insert((&t.session, k)) => {
+                group_of_task.insert(*i, k);
+                false
+            }
+            _ => true,
+        }
+    });
     for i in tasks {
         let t = &calls[i];
         let Some(s) = model.sessions().get(&t.session) else {
@@ -6023,6 +6038,7 @@ mod tests {
             ok,
             output_preview: preview.into(),
             duration_ms: Some(ms),
+            detail: None,
         }
     }
 
@@ -6660,6 +6676,63 @@ mod tests {
         assert_eq!(tool_ids(&m, &items), vec!["main"]);
         // The children's reads are never merged.
         assert!(!items.iter().any(|it| matches!(it, FeedItem::Merged { .. })));
+    }
+
+    #[test]
+    fn exact_agent_links_beat_the_time_window() {
+        use glassbox_core::event::{AgentDetail, ToolDetail};
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "two agents"));
+        // Two Task calls run at once; both subagents start while both run. By time alone the
+        // first call claims the first subagent; the results say it is the other way round.
+        for (id, ts) in [("t1", 1_100), ("t2", 1_110)] {
+            m.push(ev(ts, call(id, "Task", json!({"description": id}))));
+        }
+        for (agent, ts) in [("first", 1_150), ("second", 1_160)] {
+            m.push(ev(
+                ts,
+                EventKind::SubagentStart {
+                    agent_id: agent.into(),
+                    agent_type: None,
+                },
+            ));
+            let mut e = ev(
+                ts + 5,
+                call(&format!("c-{agent}"), "Read", json!({"file_path": agent})),
+            );
+            e.agent = Some(agent.into());
+            m.push(e);
+        }
+        for (id, agent, ts) in [("t1", "second", 1_400), ("t2", "first", 1_500)] {
+            let mut k = end(id, "Task", true, "done", 300);
+            if let EventKind::ToolEnd { detail, .. } = &mut k {
+                *detail = Some(Box::new(ToolDetail::Agent(AgentDetail {
+                    agent_id: agent.into(),
+                    status: Some("completed".into()),
+                })));
+            }
+            m.push(ev(ts, k));
+        }
+        let items = feed(&m, None, true);
+        let groups: Vec<(&str, Vec<&str>)> = items
+            .iter()
+            .filter_map(|it| match it {
+                FeedItem::AgentGroup {
+                    parent_tool: Some(p),
+                    children,
+                    ..
+                } => Some((
+                    m.tool_calls()[*p].id.as_str(),
+                    children
+                        .iter()
+                        .map(|i| m.tool_calls()[*i].id.as_str())
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(groups.contains(&("t1", vec!["c-second"])), "{groups:?}");
+        assert!(groups.contains(&("t2", vec!["c-first"])), "{groups:?}");
     }
 
     #[test]

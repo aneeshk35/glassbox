@@ -120,6 +120,10 @@ pub enum EventKind {
         output_preview: String,
         /// Host-reported duration if available.
         duration_ms: Option<u64>,
+        /// Structured, bounded result of a research tool (web search, page fetch, browser or
+        /// docs MCP tool) or the subagent an `Agent`/`Task` call ran (see [`ToolDetail`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Box<ToolDetail>>,
     },
     /// A file's full new content is known (Claude Code `Write`, GlassBox `code_show`,
     /// `preview_write`).
@@ -197,6 +201,168 @@ pub enum EventKind {
     /// All derived state for this session should be cleared (GlassBox `scene_apply` with a
     /// `clear` op does not use this; `glassbox demo --reset` and the Control `reset` do).
     Reset,
+}
+
+/// Structured result of a tool call, kept beyond [`EventKind::ToolEnd::output_preview`] for the
+/// tools whose results tell how Claude gets its information. Built by
+/// [`crate::tool_detail::extract`]; every string and list is bounded there (see the `MAX_*`
+/// constants in [`crate::tool_detail`]). Images are never stored.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolDetail {
+    /// `WebSearch`: the query, the result links and the summary text.
+    Search(SearchDetail),
+    /// `WebFetch`: one page read with a question.
+    Fetch(FetchDetail),
+    /// A browser, fetch, docs or search MCP tool: the pages visited or read and the searches
+    /// made (several for `browser_batch`).
+    Browse(BrowseDetail),
+    /// `Agent` / `Task`: the subagent that ran the call (from the result's `agentId`).
+    Agent(AgentDetail),
+}
+
+/// One search result.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct WebLink {
+    pub title: String,
+    pub url: String,
+}
+
+/// A web search.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SearchDetail {
+    pub query: String,
+    /// The result links, in order.
+    #[serde(default)]
+    pub links: Vec<WebLink>,
+    /// The summary text the search returned (markdown).
+    #[serde(default)]
+    pub summary: String,
+    /// How long the search took, when the tool reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Why the search failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A page fetched and read with a question.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FetchDetail {
+    pub url: String,
+    /// The question asked about the page.
+    #[serde(default)]
+    pub prompt: String,
+    /// HTTP status code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    /// Size of the fetched page, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// The answer (markdown).
+    #[serde(default)]
+    pub answer: String,
+    /// The answer is a part of a longer one (cut here, or saved to a file by Claude Code).
+    #[serde(default)]
+    pub truncated: bool,
+    /// Where the page redirected to, when the fetch stopped at a cross-host redirect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
+    /// Why the fetch failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What a browser or docs tool did with a page.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseAction {
+    /// Opened a page.
+    Visit,
+    /// Read a page (its text, its structure, a search in it).
+    Read,
+    /// Searched (a search or docs lookup).
+    Search,
+}
+
+/// One step of a browser or docs tool call.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BrowseStep {
+    pub action: BrowseAction,
+    /// The URL for `Visit` / `Read` (empty when a browser read the page it is on), or the query
+    /// for `Search`.
+    #[serde(default)]
+    pub target: String,
+    /// A text excerpt of what came back (no images).
+    #[serde(default)]
+    pub excerpt: String,
+    /// Links found in what came back (search tools).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<WebLink>,
+}
+
+/// A browser, fetch, docs or search MCP tool call.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct BrowseDetail {
+    pub steps: Vec<BrowseStep>,
+    /// Why the call failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The subagent an `Agent` / `Task` call ran.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct AgentDetail {
+    pub agent_id: String,
+    /// The result's `status` (e.g. "completed", or "async_launched" for a background agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl ToolDetail {
+    /// Why the call failed, when the result says so.
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Search(d) => d.error.as_deref(),
+            Self::Fetch(d) => d.error.as_deref(),
+            Self::Browse(d) => d.error.as_deref(),
+            Self::Agent(_) => None,
+        }
+    }
+
+    /// The subagent id, for an `Agent` / `Task` detail.
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            Self::Agent(a) => Some(&a.agent_id),
+            _ => None,
+        }
+    }
+
+    /// Approximate heap bytes held.
+    pub fn weight(&self) -> usize {
+        let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let links = |l: &[WebLink]| {
+            l.iter()
+                .map(|l| 48 + l.title.len() + l.url.len())
+                .sum::<usize>()
+        };
+        64 + match self {
+            Self::Search(d) => d.query.len() + d.summary.len() + links(&d.links) + opt(&d.error),
+            Self::Fetch(d) => {
+                d.url.len() + d.prompt.len() + d.answer.len() + opt(&d.redirect_to) + opt(&d.error)
+            }
+            Self::Browse(d) => {
+                opt(&d.error)
+                    + d.steps
+                        .iter()
+                        .map(|s| 64 + s.target.len() + s.excerpt.len() + links(&s.links))
+                        .sum::<usize>()
+            }
+            Self::Agent(a) => a.agent_id.len() + opt(&a.status),
+        }
+    }
 }
 
 /// One replacement inside a [`EventKind::FileEdit`].
