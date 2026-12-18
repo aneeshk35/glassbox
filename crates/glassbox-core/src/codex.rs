@@ -19,7 +19,10 @@
 //!
 //! * `session_meta`: the chat's id, folder and backend, and a `SessionStart`. A subagent's
 //!   rollout (its `session_id` names another, root thread) is attributed to that root session,
-//!   with `agent_id` set to its own thread id.
+//!   with `agent_id` set to its own thread id; its prompt (the task its parent gave) and its
+//!   messages are not the chat's, as for Claude Code's subagents, and the end of each of its
+//!   turns is a `SubagentStop`. Lines a subagent's rollout inherited from its parent (an
+//!   `ordinal` below its `subagent_history_start_ordinal`) are skipped.
 //! * `turn_context`: the model and folder of the turn (nothing shown).
 //! * prompts (`event_msg` `user_message`, `item_completed` `UserMessage`): `UserPromptSubmit`;
 //!   `$glassbox on|off` commands are left out.
@@ -46,6 +49,24 @@
 //! [`CodexLogs::convert_line`] makes live payloads (marked [`crate::watch::LOG_KEY`], for a tail
 //! of a turned-on chat's log); [`CodexLogs::backfill`] makes history (marked `glassbox_replay`).
 //!
+//! # Subagents
+//!
+//! A thread a chat spawns (`spawn_agent`) writes a rollout of its own, in the day folder of when
+//! it started: its `session_meta` names the chat's thread as `session_id` (the root) and
+//! `parent_thread_id`, and its `source` says `subagent`. [`child_rollouts`] finds a chat's: the
+//! rollouts started (their UUIDv7 id's time) and changed since the chat started, whose first line
+//! says so, at most [`MAX_CHILD_HEADERS`] first lines read and [`MAX_CHILD_ROLLOUTS`] found (the
+//! most recently changed). [`CodexLogs::backfill`] merges them into the chat's history by time,
+//! each read one line ahead (lines capped by [`transcript::subagent_line_cap`]), so a subagent's
+//! calls show where they happened, as subagent activity; [`crate::codex_live::LiveTail`] follows
+//! them live.
+//!
+//! # Recent chats
+//!
+//! [`recent_chats`] lists the chats of the last days found on disk, newest first, from file
+//! metadata, each rollout's first line (its folder and backend; subagents' are left out) and the
+//! names in `session_index.jsonl`: never a prompt or a message.
+//!
 //! # Bounds
 //!
 //! One line at most [`MAX_LINE_BYTES`] (longer ones are skipped whole), at most
@@ -53,7 +74,7 @@
 //! nothing), and fixed-size sets of the ids already shown.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read};
@@ -102,6 +123,15 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// How deep [`CodexLogs::discover`] looks under `sessions/` and `archived_sessions/`.
 const MAX_DEPTH: usize = 4;
+
+/// Most subagent rollouts merged into a chat's history (and followed live per chat).
+pub const MAX_CHILD_ROLLOUTS: usize = 16;
+
+/// Most rollout first lines [`child_rollouts`] reads per look.
+pub const MAX_CHILD_HEADERS: usize = 64;
+
+/// Most rollout first lines [`recent_chats`] reads.
+pub const MAX_RECENT_HEADERS: usize = 64;
 
 /// The session (thread) id a rollout file's name gives: `rollout-<time>-<id>.jsonl[.zst]`, or
 /// `rollout-<time>-<id>_<rollout id>.jsonl[.zst]` for a reverted thread. `None` for any other
@@ -175,28 +205,247 @@ pub fn rollout_backend(path: &Path) -> Option<Option<String>> {
 /// The name the user gave the chat `session_id`: the last `thread_name` for it in
 /// `<home>/session_index.jsonl` (its last [`MAX_INDEX_BYTES`] only).
 pub fn session_title(home: &Path, session_id: &str) -> Option<String> {
-    let mut f = File::open(home.join("session_index.jsonl")).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len > MAX_INDEX_BYTES {
-        io::Seek::seek(&mut f, io::SeekFrom::Start(len - MAX_INDEX_BYTES)).ok()?;
+    session_titles(home, &[session_id]).remove(session_id)
+}
+
+/// The names the user gave the chats `ids`, as [`session_title`] reads them, in one pass.
+pub fn session_titles(home: &Path, ids: &[&str]) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    if ids.is_empty() {
+        return titles;
     }
-    let mut title = None;
+    let Ok(mut f) = File::open(home.join("session_index.jsonl")) else {
+        return titles;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return titles;
+    };
+    if len > MAX_INDEX_BYTES
+        && io::Seek::seek(&mut f, io::SeekFrom::Start(len - MAX_INDEX_BYTES)).is_err()
+    {
+        return titles;
+    }
     for line in BufReader::new(f.take(MAX_INDEX_BYTES)).split(b'\n') {
         let Ok(line) = line else { break };
         let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if v.get("id").and_then(Value::as_str) == Some(session_id)
+        if let Some(id) = v
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| ids.contains(id))
             && let Some(name) = v
                 .get("thread_name")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
         {
-            title = Some(name.chars().take(MAX_TITLE_CHARS).collect());
+            titles.insert(id.to_string(), name.chars().take(MAX_TITLE_CHARS).collect());
         }
     }
-    title
+    titles
+}
+
+/// What a rollout's first line (`session_meta`) says of its chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RolloutHeader {
+    /// The thread's id.
+    pub id: String,
+    /// The root thread it belongs to, when another (`session_id`).
+    pub root: Option<String>,
+    /// The thread that spawned it (`parent_thread_id`).
+    pub parent: Option<String>,
+    /// A subagent's rollout.
+    pub subagent: bool,
+    /// Its working directory.
+    pub cwd: Option<String>,
+    /// Its model backend ([`backend_of`]).
+    pub backend: Option<String>,
+}
+
+/// The header of the rollout at `path` (its first line only); `None` when that line is not a
+/// whole `session_meta` (no rollout, or one still being written).
+pub fn read_header(path: &Path) -> Option<RolloutHeader> {
+    let r = open_rollout(path).ok()?;
+    let mut buf = Vec::new();
+    let total = read_line_capped(&mut BufReader::new(r), MAX_LINE_BYTES, &mut buf).ok()??;
+    if total > buf.len() as u64 {
+        return None;
+    }
+    let line = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf);
+    let v: Value = serde_json::from_slice(line).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let p = v.get("payload")?.as_object()?;
+    let id = str_of(p, "id")?.to_string();
+    Some(RolloutHeader {
+        root: str_of(p, "session_id")
+            .filter(|r| *r != id)
+            .map(str::to_string),
+        parent: str_of(p, "parent_thread_id").map(str::to_string),
+        subagent: is_subagent(p),
+        cwd: str_of(p, "cwd").map(str::to_string),
+        backend: backend_of(str_of(p, "model_provider")),
+        id,
+    })
+}
+
+/// The time (Unix ms) a UUIDv7 was made at: its first 48 bits. `None` for another kind of id.
+pub fn uuid_v7_ms(id: &str) -> Option<u64> {
+    if !is_uuid(id) || id.as_bytes().get(14) != Some(&b'7') {
+        return None;
+    }
+    let hex: String = id[..13].chars().filter(|c| *c != '-').collect();
+    u64::from_str_radix(&hex, 16).ok()
+}
+
+/// The subagent rollouts of the chat whose rollout is `parent` (see the module docs): those not
+/// in `checked`, which gets every rollout whose first line was read. At most
+/// [`MAX_CHILD_ROLLOUTS`], the most recently changed first. `recent_only` looks in the newest
+/// day folders alone (a look while the chat runs).
+pub fn child_rollouts(
+    parent: &Path,
+    checked: &mut HashSet<PathBuf>,
+    recent_only: bool,
+) -> Vec<PathBuf> {
+    let Some(home) = home_of(parent) else {
+        return Vec::new();
+    };
+    let Some(id) = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(session_id_of)
+        .map(str::to_string)
+    else {
+        return Vec::new();
+    };
+    let since = uuid_v7_ms(&id).unwrap_or(0);
+    let mut candidates: Vec<SessionLog> = Vec::new();
+    let mut take = |log: SessionLog| {
+        if log.session_id != id
+            && log.path != parent
+            && log.modified_ms >= since
+            && uuid_v7_ms(&log.session_id).is_none_or(|t| t >= since)
+            && !checked.contains(&log.path)
+        {
+            candidates.push(log);
+        }
+    };
+    if recent_only {
+        walk_recent(&home.join("sessions"), 0, &mut take);
+    } else {
+        walk_home(&home, &mut take);
+    }
+    candidates.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if checked.len() > 16 * MAX_CHILD_HEADERS {
+        checked.clear();
+    }
+    let mut found: Vec<(PathBuf, RolloutHeader)> = Vec::new();
+    let mut others: Vec<(PathBuf, RolloutHeader)> = Vec::new();
+    for c in candidates.into_iter().take(MAX_CHILD_HEADERS) {
+        // A first line not yet whole is looked at again next time.
+        let Some(h) = read_header(&c.path) else {
+            continue;
+        };
+        checked.insert(c.path.clone());
+        if h.subagent && (h.root.as_deref() == Some(&id) || h.parent.as_deref() == Some(&id)) {
+            found.push((c.path, h));
+        } else if h.subagent {
+            others.push((c.path, h));
+        }
+    }
+    // Grandchildren whose rollout names only their parent.
+    loop {
+        let before = found.len();
+        others.retain(|(p, h)| {
+            let child = h
+                .parent
+                .as_deref()
+                .is_some_and(|pa| found.iter().any(|(_, f)| f.id == pa));
+            if child {
+                found.push((p.clone(), h.clone()));
+            }
+            !child
+        });
+        if found.len() == before {
+            break;
+        }
+    }
+    found.truncate(MAX_CHILD_ROLLOUTS);
+    found.into_iter().map(|(p, _)| p).collect()
+}
+
+/// A Codex chat found on disk ([`recent_chats`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskChat {
+    /// Its id (the thread's).
+    pub session_id: String,
+    /// Its rollout.
+    pub path: PathBuf,
+    /// When its rollout last changed (Unix ms).
+    pub modified_ms: u64,
+    /// Its working directory.
+    pub cwd: Option<String>,
+    /// The name the user gave it (`session_index.jsonl`).
+    pub title: Option<String>,
+    /// Its model backend ([`backend_of`]).
+    pub backend: Option<String>,
+}
+
+/// The Codex chats under `home` whose rollout changed in the `max_age_ms` before `now_ms`, most
+/// recent first, at most `max` (see the module docs): subagents' rollouts are left out, and at
+/// most [`MAX_RECENT_HEADERS`] first lines are read.
+pub fn recent_chats(home: &Path, now_ms: u64, max: usize, max_age_ms: u64) -> Vec<DiskChat> {
+    let since = now_ms.saturating_sub(max_age_ms);
+    let mut logs: Vec<SessionLog> = Vec::new();
+    walk_home(home, &mut |log| {
+        if log.modified_ms >= since {
+            logs.push(log);
+        }
+    });
+    logs.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut out: Vec<DiskChat> = Vec::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut read = 0usize;
+    for log in logs {
+        if out.len() >= max || read >= MAX_RECENT_HEADERS {
+            break;
+        }
+        // The most recent rollout of a chat stands for it.
+        if !ids.insert(log.session_id.clone()) {
+            continue;
+        }
+        read += 1;
+        let Some(h) = read_header(&log.path) else {
+            continue;
+        };
+        if h.subagent {
+            continue;
+        }
+        out.push(DiskChat {
+            session_id: log.session_id,
+            path: log.path,
+            modified_ms: log.modified_ms,
+            cwd: h.cwd,
+            title: None,
+            backend: h.backend,
+        });
+    }
+    let wanted: Vec<&str> = out.iter().map(|c| c.session_id.as_str()).collect();
+    let mut titles = session_titles(home, &wanted);
+    for c in &mut out {
+        c.title = titles.remove(&c.session_id);
+    }
+    out
 }
 
 /// The Codex home a rollout at `log` belongs to: the folder holding its `sessions` (or
@@ -329,12 +578,8 @@ impl CodexLogs {
 
     /// Calls `f` for every rollout found (at most [`MAX_DISCOVER_ENTRIES`] entries looked at).
     fn walk(&self, f: &mut dyn FnMut(SessionLog)) {
-        let Some(home) = &self.home else {
-            return;
-        };
-        let mut seen = 0usize;
-        for sub in ["sessions", "archived_sessions"] {
-            walk_dir(&home.join(sub), 0, &mut seen, f);
+        if let Some(home) = &self.home {
+            walk_home(home, f);
         }
     }
 
@@ -469,6 +714,63 @@ fn token_totals(t: &Map<String, Value>) -> Option<(u64, u64, u64)> {
     ))
 }
 
+/// Calls `f` for every rollout under `home`'s `sessions` and `archived_sessions` (at most
+/// [`MAX_DISCOVER_ENTRIES`] entries looked at).
+fn walk_home(home: &Path, f: &mut dyn FnMut(SessionLog)) {
+    let mut seen = 0usize;
+    for sub in ["sessions", "archived_sessions"] {
+        walk_dir(&home.join(sub), 0, &mut seen, f);
+    }
+}
+
+/// Folders [`walk_recent`] goes into at each level (year, month, day): the newest names.
+const RECENT_FOLDERS: usize = 2;
+
+/// Calls `f` for the rollouts of the newest day folders under `sessions` (`YYYY/MM/DD`): at each
+/// level only the [`RECENT_FOLDERS`] newest names are gone into.
+fn walk_recent(dir: &Path, depth: usize, f: &mut dyn FnMut(SessionLog)) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<std::fs::DirEntry> = Vec::new();
+    for e in rd.flatten().take(MAX_DISCOVER_ENTRIES) {
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            if depth < 3 {
+                dirs.push(e);
+            }
+        } else if let Some(log) = rollout_entry(&e) {
+            f(log);
+        }
+    }
+    dirs.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+    for d in dirs.into_iter().take(RECENT_FOLDERS) {
+        walk_recent(&d.path(), depth + 1, f);
+    }
+}
+
+/// The rollout a directory entry is, from its name and metadata.
+fn rollout_entry(e: &std::fs::DirEntry) -> Option<SessionLog> {
+    let name = e.file_name();
+    let id = name.to_str().and_then(session_id_of)?;
+    let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    Some(SessionLog {
+        provider: Provider::Codex,
+        session_id: id.to_string(),
+        path: e.path(),
+        len: meta.len(),
+        modified_ms,
+    })
+}
+
 /// Walks `dir` (newest names first) to [`MAX_DEPTH`], calling `f` for each rollout.
 fn walk_dir(dir: &Path, depth: usize, seen: &mut usize, f: &mut dyn FnMut(SessionLog)) {
     if depth > MAX_DEPTH || *seen > MAX_DISCOVER_ENTRIES {
@@ -492,26 +794,9 @@ fn walk_dir(dir: &Path, depth: usize, seen: &mut usize, f: &mut dyn FnMut(Sessio
             walk_dir(&e.path(), depth + 1, seen, f);
             continue;
         }
-        let name = e.file_name();
-        let Some(id) = name.to_str().and_then(session_id_of) else {
-            continue;
-        };
-        let Ok(meta) = e.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
+        if let Some(log) = rollout_entry(&e) {
+            f(log);
         }
-        let modified_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        f(SessionLog {
-            provider: Provider::Codex,
-            session_id: id.to_string(),
-            path: e.path(),
-            len: meta.len(),
-            modified_ms,
-        });
     }
 }
 
@@ -546,47 +831,57 @@ impl LogAdapter for CodexLogs {
     }
 
     fn backfill(&self, log: &Path, max_events: usize) -> io::Result<Backfill> {
-        let mut reader = BufReader::with_capacity(64 * 1024, open_rollout(log)?);
-        let mut conv = Converter::new(log, Mode::History);
+        let mut main = Stream::open(log, MAX_LINE_BYTES)?;
+        // Its subagents' rollouts, merged in by time (see the module docs).
+        let children = child_rollouts(log, &mut HashSet::new(), false);
+        let cap = transcript::subagent_line_cap(MAX_LINE_BYTES, children.len());
+        let mut kids: Vec<Stream> = children
+            .iter()
+            .filter_map(|p| Stream::open(p, cap).ok())
+            .collect();
         let mut kept: VecDeque<(Envelope, usize)> = VecDeque::new();
         let mut bytes = 0usize;
         let mut dropped = 0usize;
-        let mut buf = Vec::new();
-        let mut out = Vec::new();
-        let mut stats = transcript::ReplayStats::default();
+        let mut stats = transcript::ReplayStats {
+            subagent_files: kids.len() as u64,
+            ..Default::default()
+        };
         loop {
-            match read_line_capped(&mut reader, MAX_LINE_BYTES, &mut buf) {
-                Ok(None) => break,
-                Ok(Some(total)) => {
-                    stats.lines += 1;
-                    if total > buf.len() as u64 {
-                        stats.oversized += 1;
-                        continue;
-                    }
-                    conv.line(&buf, &mut out);
-                }
-                Err(e) => {
-                    stats.read_error = Some(e.to_string());
-                    break;
-                }
+            main.fill(&mut stats);
+            for k in &mut kids {
+                k.fill(&mut transcript::ReplayStats::default());
             }
-            for env in out.drain(..) {
-                let size = env.payload.to_string().len();
-                kept.push_back((env, size));
-                bytes = bytes.saturating_add(size);
-                while kept.len() > max_events
-                    || (bytes > transcript::MAX_BACKFILL_BYTES && kept.len() > 1)
+            // The earliest next payload; the chat's own first at the same time.
+            let mut next: Option<(u64, usize)> = main.pending.front().map(|e| (e.ts_ms, 0));
+            for (i, k) in kids.iter().enumerate() {
+                if let Some(e) = k.pending.front()
+                    && next.is_none_or(|(ts, _)| e.ts_ms < ts)
                 {
-                    if let Some((_, n)) = kept.pop_front() {
-                        bytes = bytes.saturating_sub(n);
-                        dropped += 1;
-                    }
+                    next = Some((e.ts_ms, i + 1));
                 }
             }
-            if buf.capacity() > 1024 * 1024 {
-                buf = Vec::new();
+            let Some((_, from)) = next else { break };
+            let stream = if from == 0 {
+                &mut main
+            } else {
+                &mut kids[from - 1]
+            };
+            let Some(env) = stream.pending.pop_front() else {
+                break;
+            };
+            let size = env.payload.to_string().len();
+            kept.push_back((env, size));
+            bytes = bytes.saturating_add(size);
+            while kept.len() > max_events
+                || (bytes > transcript::MAX_BACKFILL_BYTES && kept.len() > 1)
+            {
+                if let Some((_, n)) = kept.pop_front() {
+                    bytes = bytes.saturating_sub(n);
+                    dropped += 1;
+                }
             }
         }
+        let mut conv = main.conv;
         stats.malformed = conv.malformed;
         stats.first_prompt.clone_from(&conv.first_prompt);
         let mut bf = Backfill::from_envelopes(kept.into_iter().map(|(e, _)| e).collect(), dropped);
@@ -600,6 +895,57 @@ impl LogAdapter for CodexLogs {
         bf.session_id = conv.session.take();
         bf.stats = stats;
         Ok(bf)
+    }
+}
+
+/// One rollout read line by line for [`CodexLogs::backfill`], its payloads of the last line read
+/// waiting to be merged.
+struct Stream {
+    reader: BufReader<Box<dyn Read + Send>>,
+    conv: Converter,
+    /// Longest line read whole.
+    cap: usize,
+    buf: Vec<u8>,
+    pending: VecDeque<Envelope>,
+    done: bool,
+}
+
+impl Stream {
+    fn open(path: &Path, cap: usize) -> io::Result<Stream> {
+        Ok(Stream {
+            reader: BufReader::with_capacity(64 * 1024, open_rollout(path)?),
+            conv: Converter::new(path, Mode::History),
+            cap,
+            buf: Vec::new(),
+            pending: VecDeque::new(),
+            done: false,
+        })
+    }
+
+    /// Reads lines until one makes payloads, or the end.
+    fn fill(&mut self, stats: &mut transcript::ReplayStats) {
+        let mut out = Vec::new();
+        while self.pending.is_empty() && !self.done {
+            match read_line_capped(&mut self.reader, self.cap, &mut self.buf) {
+                Ok(None) => self.done = true,
+                Ok(Some(total)) => {
+                    stats.lines += 1;
+                    if total > self.buf.len() as u64 {
+                        stats.oversized += 1;
+                        continue;
+                    }
+                    self.conv.line(&self.buf, &mut out);
+                    self.pending.extend(out.drain(..));
+                }
+                Err(e) => {
+                    stats.read_error = Some(e.to_string());
+                    self.done = true;
+                }
+            }
+            if self.buf.capacity() > 1024 * 1024 {
+                self.buf = Vec::new();
+            }
+        }
     }
 }
 
@@ -669,6 +1015,8 @@ struct Converter {
     /// This rollout's own thread id, when it is a subagent's.
     agent: Option<String>,
     agent_type: Option<String>,
+    /// A subagent's lines before this ordinal are its parent's (inherited context).
+    skip_before: Option<u64>,
     cwd: Option<String>,
     model: Option<String>,
     backend: Option<String>,
@@ -696,6 +1044,7 @@ impl Converter {
             session: None,
             agent: None,
             agent_type: None,
+            skip_before: None,
             cwd: None,
             model: None,
             backend: None,
@@ -732,7 +1081,15 @@ impl Converter {
         let Some(Value::Object(p)) = v.remove("payload") else {
             return;
         };
-        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "session_meta"
+            && let (Some(start), Some(ordinal)) =
+                (self.skip_before, v.get("ordinal").and_then(Value::as_u64))
+            && ordinal < start
+        {
+            return;
+        }
+        match kind {
             "session_meta" => self.meta(&p, out),
             "turn_context" => {
                 if let Some(m) = str_of(&p, "model") {
@@ -782,6 +1139,9 @@ impl Converter {
             self.agent_type = str_of(p, "agent_role")
                 .or_else(|| str_of(p, "agent_nickname"))
                 .map(str::to_string);
+            self.skip_before = p
+                .get("subagent_history_start_ordinal")
+                .and_then(Value::as_u64);
         } else {
             self.session = Some(id.to_string());
         }
@@ -1080,7 +1440,11 @@ impl Converter {
             self.start_turn();
             self.turn_seen.insert(&format!("u:{t}"));
         }
-        if self.first_prompt.is_none() && self.agent.is_none() {
+        if self.agent.is_some() {
+            // The task its parent gave: not a prompt of the chat.
+            return;
+        }
+        if self.first_prompt.is_none() {
             self.first_prompt = Some(t.chars().take(MAX_TITLE_CHARS).collect());
         }
         let mut extra = Map::new();
@@ -1095,6 +1459,10 @@ impl Converter {
         }
         let text = clip(t, MAX_TEXT_BYTES);
         self.last_text = Some(text.clone());
+        if self.agent.is_some() {
+            // A subagent's text is not the chat's (its last message ends its turn).
+            return;
+        }
         self.next_id += 1;
         let mut extra = Map::new();
         extra.insert("delta".into(), json!(text));
@@ -1117,7 +1485,7 @@ impl Converter {
             extra.insert("last_assistant_message".into(), json!(t));
         }
         if self.agent.is_some() {
-            self.emit("SubagentStop", Map::new(), out);
+            self.emit("SubagentStop", extra, out);
         } else {
             self.emit("Stop", extra, out);
         }

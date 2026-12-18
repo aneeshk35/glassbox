@@ -17,8 +17,17 @@
 //! session starts come from the hooks. A tool call both report is shown once ([`Merger`]): by
 //! its call id (Codex's hooks pass the call id as `tool_use_id`), and for a shell command named
 //! differently by each (`Bash` / `exec_command`) by its command within [`PAIR_MS`].
+//!
+//! The rollouts of the subagents the chat spawns ([`codex::child_rollouts`]) are followed with
+//! it, at most [`codex::MAX_CHILD_ROLLOUTS`] per chat: those there when it is turned on from their
+//! end (their history is the backfill's), those that appear later from their start. They are
+//! looked for when the chat is followed, then while a turn is under way at most every
+//! [`CHILD_SCAN_MS`] (in the newest day folders only), and at once on a hook event of a subagent
+//! not followed yet. Their tool calls, usage and turn ends (`SubagentStop`) go on as the chat's
+//! subagent activity; a hook's `SubagentStop` for a subagent whose rollout is followed is then a
+//! repeat.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -48,14 +57,76 @@ pub const PAIR_MS: u64 = 2000;
 /// Tool events remembered for merging.
 const MAX_MERGE_ENTRIES: usize = 512;
 
-/// One turned-on chat's rollout being followed.
-struct Tail {
-    path: Option<PathBuf>,
+/// A turn under way looks for new subagent rollouts at most this often, in milliseconds.
+pub const CHILD_SCAN_MS: u64 = 5000;
+
+/// Where a rollout is being read from.
+struct Cursor {
+    path: PathBuf,
     offset: u64,
     /// A line not yet ended by `\n`.
     partial: Vec<u8>,
     /// The partial line went over the line cap: drop it up to its end.
     skipping: bool,
+}
+
+impl Cursor {
+    fn new(path: PathBuf, offset: u64) -> Self {
+        Self {
+            path,
+            offset,
+            partial: Vec::new(),
+            skipping: false,
+        }
+    }
+
+    /// The whole lines added since the last read, and where this read began; `None` when
+    /// nothing was added (or the rollout is compressed: an old chat's, not written to).
+    fn take_lines(&mut self) -> Option<(u64, Vec<Vec<u8>>)> {
+        if self.path.extension().is_some_and(|e| e == "zst") {
+            return None;
+        }
+        let from = self.offset;
+        let bytes = read_from(&self.path, &mut self.offset)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut rest = bytes.as_slice();
+        while let Some(i) = rest.iter().position(|b| *b == b'\n') {
+            let (line, tail) = rest.split_at(i);
+            rest = &tail[1..];
+            if self.skipping {
+                self.skipping = false;
+                self.partial.clear();
+                continue;
+            }
+            let mut full = std::mem::take(&mut self.partial);
+            full.extend_from_slice(line);
+            lines.push(full);
+        }
+        if !rest.is_empty() && !self.skipping {
+            self.partial.extend_from_slice(rest);
+            if self.partial.len() > codex::MAX_LINE_BYTES {
+                self.partial = Vec::new();
+                self.skipping = true;
+            }
+        }
+        Some((from, lines))
+    }
+}
+
+/// One turned-on chat's rollout being followed.
+struct Tail {
+    cursor: Option<Cursor>,
+    /// Its subagents' rollouts being followed, least recently active first.
+    children: Vec<Cursor>,
+    /// Rollouts already looked at for being a subagent's.
+    checked: HashSet<PathBuf>,
+    /// When subagent rollouts were last looked for.
+    last_scan_ms: u64,
+    /// Look for subagent rollouts at the next read.
+    scan_due: bool,
     /// Mid-turn: polled.
     busy: bool,
     /// When the last hook event or new line came.
@@ -63,6 +134,19 @@ struct Tail {
     /// This chat's tool events, for showing each once (one per chat: another chat's calls are
     /// never merged into its own).
     merge: Merger,
+}
+
+impl Tail {
+    /// Whether the subagent `agent` has its rollout followed.
+    fn follows_child(&self, agent: &str) -> bool {
+        self.children.iter().any(|c| {
+            c.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(codex::session_id_of)
+                == Some(agent)
+        })
+    }
 }
 
 /// What [`LiveTail::on_hook`] says of a hook event.
@@ -107,11 +191,11 @@ impl LiveTail {
 
     /// Stops following `session` (its chat was turned off).
     pub fn forget(&mut self, session: &str) {
-        if let Some(t) = self.tails.remove(session)
-            && let Some(p) = t.path
-        {
+        if let Some(t) = self.tails.remove(session) {
             let mut sink = Vec::new();
-            self.logs.finish(&p, &mut sink);
+            for c in t.cursor.into_iter().chain(t.children) {
+                self.logs.finish(&c.path, &mut sink);
+            }
         }
     }
 
@@ -134,6 +218,7 @@ impl LiveTail {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
         self.follow(session, hinted.as_deref(), now_ms);
+        let agent = str_of("agent_id").filter(|a| !a.is_empty() && *a != session);
         if let Some(t) = self.tails.get_mut(session) {
             match event {
                 "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
@@ -141,13 +226,18 @@ impl LiveTail {
                 "Stop" | "SessionEnd" => t.busy = false,
                 _ => {}
             }
+            // A subagent not followed yet: its rollout is looked for now.
+            if agent.is_some_and(|a| !t.follows_child(a)) {
+                t.scan_due = true;
+            }
         }
         let mut before = Vec::new();
         self.read(session, now_ms, &mut before);
-        let drop_hook = self
-            .tails
-            .get_mut(session)
-            .is_some_and(|t| !t.merge.admit(payload, now_ms, Side::Hook));
+        let drop_hook = self.tails.get_mut(session).is_some_and(|t| {
+            // The followed rollout's own turn end stands for it.
+            (event == "SubagentStop" && agent.is_some_and(|a| t.follows_child(a)))
+                || !t.merge.admit(payload, now_ms, Side::Hook)
+        });
         HookMerge { before, drop_hook }
     }
 
@@ -170,40 +260,63 @@ impl LiveTail {
             let path = path
                 .map(Path::to_path_buf)
                 .or_else(|| self.logs.find(session));
-            let offset = path.as_deref().map_or(0, file_len);
-            if let Some(p) = &path {
-                self.logs.start_at(p, offset);
-            }
-            self.tails.insert(
-                session.to_string(),
-                Tail {
-                    path,
-                    offset,
-                    partial: Vec::new(),
-                    skipping: false,
-                    busy: false,
-                    last_news_ms: now_ms,
-                    merge: Merger::default(),
-                },
-            );
+            let cursor = path.map(|p| {
+                let offset = file_len(&p);
+                self.logs.start_at(&p, offset);
+                Cursor::new(p, offset)
+            });
+            let mut tail = Tail {
+                cursor,
+                children: Vec::new(),
+                checked: HashSet::new(),
+                last_scan_ms: now_ms,
+                scan_due: false,
+                busy: false,
+                last_news_ms: now_ms,
+                merge: Merger::default(),
+            };
+            // The subagents it has: from their end (their history is the backfill's).
+            self.scan_children(&mut tail, now_ms, false);
+            self.tails.insert(session.to_string(), tail);
             return;
         }
         if let Some(t) = self.tails.get_mut(session) {
             t.last_news_ms = now_ms;
             if let Some(h) = path
-                && t.path.as_deref() != Some(h)
+                && t.cursor.as_ref().map(|c| c.path.as_path()) != Some(h)
             {
                 // A rollout named now (or a new one): follow it from its current end.
-                if let Some(old) = t.path.take() {
+                if let Some(old) = t.cursor.take() {
                     let mut sink = Vec::new();
-                    self.logs.finish(&old, &mut sink);
+                    self.logs.finish(&old.path, &mut sink);
                 }
-                t.offset = file_len(h);
-                self.logs.start_at(h, t.offset);
-                t.path = Some(h.to_path_buf());
-                t.partial.clear();
-                t.skipping = false;
+                let offset = file_len(h);
+                self.logs.start_at(h, offset);
+                t.cursor = Some(Cursor::new(h.to_path_buf(), offset));
             }
+        }
+    }
+
+    /// Looks for subagent rollouts of `tail`'s chat not followed yet, and follows them: from
+    /// their start when `new` (they appeared since the chat was followed), else from their end.
+    fn scan_children(&mut self, tail: &mut Tail, now_ms: u64, new: bool) {
+        tail.last_scan_ms = now_ms;
+        tail.scan_due = false;
+        let Some(parent) = tail.cursor.as_ref().map(|c| c.path.clone()) else {
+            return;
+        };
+        for p in codex::child_rollouts(&parent, &mut tail.checked, new) {
+            if tail.children.iter().any(|c| c.path == p) {
+                continue;
+            }
+            while tail.children.len() >= codex::MAX_CHILD_ROLLOUTS {
+                let old = tail.children.remove(0);
+                let mut sink = Vec::new();
+                self.logs.finish(&old.path, &mut sink);
+            }
+            let offset = if new { 0 } else { file_len(&p) };
+            self.logs.start_at(&p, offset);
+            tail.children.push(Cursor::new(p, offset));
         }
     }
 
@@ -227,58 +340,48 @@ impl LiveTail {
         out
     }
 
-    /// Reads `session`'s rollout from where it stopped, appending the payloads that go on.
+    /// Reads `session`'s rollout (and its subagents') from where it stopped, appending the
+    /// payloads that go on.
     fn read(&mut self, session: &str, now_ms: u64, out: &mut Vec<Envelope>) {
-        let Some(t) = self.tails.get_mut(session) else {
+        let Some(mut t) = self.tails.remove(session) else {
             return;
         };
-        let Some(path) = t.path.clone() else {
-            return;
-        };
-        if path.extension().is_some_and(|e| e == "zst") {
-            // Compressed: an old chat's, not written to any more.
-            return;
-        }
-        let from = t.offset;
-        let Some(bytes) = read_from(&path, &mut t.offset) else {
-            return;
-        };
-        if bytes.is_empty() {
-            return;
-        }
-        t.last_news_ms = now_ms;
-        let mut lines: Vec<Vec<u8>> = Vec::new();
-        let mut rest = bytes.as_slice();
-        while let Some(i) = rest.iter().position(|b| *b == b'\n') {
-            let (line, tail) = rest.split_at(i);
-            rest = &tail[1..];
-            if t.skipping {
-                t.skipping = false;
-                t.partial.clear();
-                continue;
-            }
-            let mut full = std::mem::take(&mut t.partial);
-            full.extend_from_slice(line);
-            lines.push(full);
-        }
-        if !rest.is_empty() && !t.skipping {
-            t.partial.extend_from_slice(rest);
-            if t.partial.len() > codex::MAX_LINE_BYTES {
-                t.partial = Vec::new();
-                t.skipping = true;
-            }
-        }
-        if !self.logs.is_tailing(&path) {
-            // Its converter was forgotten: start again where this read began.
-            self.logs.start_at(&path, from);
+        if t.scan_due || (t.busy && now_ms.saturating_sub(t.last_scan_ms) >= CHILD_SCAN_MS) {
+            self.scan_children(&mut t, now_ms, true);
         }
         let mut converted = Vec::new();
-        for line in lines {
-            self.logs.convert_line(&path, &line, &mut converted);
+        let mut active: Option<usize> = None;
+        let count = t.children.len();
+        for i in 0..=count {
+            let cursor = if i == 0 {
+                t.cursor.as_mut()
+            } else {
+                t.children.get_mut(i - 1)
+            };
+            let Some(cursor) = cursor else { continue };
+            let Some((from, lines)) = cursor.take_lines() else {
+                continue;
+            };
+            t.last_news_ms = now_ms;
+            if i > 0 {
+                active = Some(i - 1);
+            }
+            let path = cursor.path.clone();
+            if !self.logs.is_tailing(&path) {
+                // Its converter was forgotten: start again where this read began.
+                self.logs.start_at(&path, from);
+            }
+            for line in lines {
+                self.logs.convert_line(&path, &line, &mut converted);
+            }
         }
-        let Some(t) = self.tails.get_mut(session) else {
-            return;
-        };
+        // The subagent heard from last is forgotten last.
+        if let Some(i) = active
+            && i + 1 < t.children.len()
+        {
+            let c = t.children.remove(i);
+            t.children.push(c);
+        }
         for env in converted {
             if !forwarded(&env.payload) {
                 continue;
@@ -292,6 +395,7 @@ impl LiveTail {
                 out.push(env);
             }
         }
+        self.tails.insert(session.to_string(), t);
     }
 }
 
@@ -320,12 +424,15 @@ fn read_from(path: &Path, offset: &mut u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Whether a rollout payload goes on live (tool calls, messages, usage; see the module docs).
+/// Whether a rollout payload goes on live (tool calls, messages, usage, a subagent's turn end;
+/// see the module docs).
 fn forwarded(payload: &Value) -> bool {
-    matches!(
-        payload.get("hook_event_name").and_then(Value::as_str),
-        Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "MessageDisplay")
-    ) || payload.get("hook_event_name").and_then(Value::as_str) == Some(USAGE_EVENT)
+    match payload.get("hook_event_name").and_then(Value::as_str) {
+        Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "MessageDisplay") => true,
+        Some("SubagentStop") => payload.get("agent_id").is_some_and(Value::is_string),
+        Some(e) => e == USAGE_EVENT,
+        None => false,
+    }
 }
 
 /// Which side reported a tool event.
@@ -831,6 +938,88 @@ mod tests {
             json!({"tool_name":"Bash","tool_use_id":"call_b","tool_input":{"command":"cargo test"}}),
         );
         assert!(live.on_hook(OTHER, &pre_b, 1300).drop_hook);
+    }
+
+    /// A subagent rollout of the chat [`ID`] (thread `id`), in [`rollout`]'s day folder.
+    fn child(dir: &Path, id: &str) -> PathBuf {
+        let p = dir.join(format!(
+            "sessions/2026/12/17/rollout-2026-12-17T10-00-05-{id}.jsonl"
+        ));
+        let meta = json!({"timestamp":"2026-12-17T10:00:05.000Z","type":"session_meta",
+            "payload":{"id":id,"session_id":ID,"parent_thread_id":ID,"timestamp":"t","cwd":"/w",
+            "originator":"o","cli_version":"1","model_provider":"openai","agent_role":"worker",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":ID,"depth":1}}}}});
+        std::fs::write(&p, format!("{meta}\n")).unwrap();
+        p
+    }
+
+    fn call_line(id: &str, cmd: &str) -> Value {
+        json!({"timestamp":"2026-12-17T10:00:06.000Z","type":"response_item",
+            "payload":{"type":"function_call","name":"exec_command","call_id":id,
+                "arguments":json!({"cmd": cmd}).to_string()}})
+    }
+
+    #[test]
+    fn a_chats_subagents_are_followed_with_it() {
+        const KID: &str = "0199a213-81c0-7800-8aa1-bbab2a035a99";
+        const LATER: &str = "0199a213-81c0-7800-8aa1-bbab2a035aa0";
+        let dir = home();
+        let p = rollout(dir.path());
+        // A subagent there before the chat is turned on: its history is the backfill's.
+        let kid = child(dir.path(), KID);
+        append(&kid, &call_line("old", "ls"));
+        let mut live = LiveTail::new(CodexLogs::new(None));
+        live.follow(ID, Some(&p), 1);
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"go"})),
+            2,
+        );
+        append(&kid, &call_line("k1", "cargo check"));
+        for line in [
+            json!({"timestamp":"2026-12-17T10:00:07.000Z","type":"event_msg",
+                "payload":{"type":"user_message","message":"the task"}}),
+            json!({"timestamp":"2026-12-17T10:00:07.000Z","type":"event_msg",
+                "payload":{"type":"agent_message","message":"checked"}}),
+            json!({"timestamp":"2026-12-17T10:00:08.000Z","type":"event_msg",
+                "payload":{"type":"turn_complete"}}),
+        ] {
+            append(&kid, &line);
+        }
+        let out = live.poll(3);
+        assert_eq!(
+            events(&out),
+            ["PreToolUse:exec_command", "SubagentStop:"],
+            "its calls and its turn end, never its task or text"
+        );
+        for e in &out {
+            assert_eq!(e.payload["session_id"], ID);
+            assert_eq!(e.payload["agent_id"], KID);
+            assert_eq!(e.payload["agent_type"], "worker");
+        }
+        // The hook's own SubagentStop for it is a repeat.
+        let stop = hook("SubagentStop", Some(&p), json!({"agent_id": KID}));
+        assert!(live.on_hook(ID, &stop, 4).drop_hook);
+
+        // A subagent that starts later is found when a hook names it, and read from its start.
+        let later = child(dir.path(), LATER);
+        append(&later, &call_line("l1", "cargo test"));
+        let start = hook("SubagentStart", Some(&p), json!({"agent_id": LATER}));
+        let m = live.on_hook(ID, &start, 5);
+        assert!(!m.drop_hook);
+        assert_eq!(events(&m.before), ["PreToolUse:exec_command"]);
+        assert_eq!(m.before[0].payload["agent_id"], LATER);
+        assert_eq!(m.before[0].payload["tool_use_id"], "l1");
+        // And by the look a turn makes now and then.
+        const THIRD: &str = "0199a213-81c0-7800-8aa1-bbab2a035aa1";
+        let third = child(dir.path(), THIRD);
+        append(&third, &call_line("t1", "ls -la"));
+        assert!(live.poll(6).is_empty(), "not looked for yet");
+        let out = live.poll(6 + CHILD_SCAN_MS);
+        assert_eq!(events(&out), ["PreToolUse:exec_command"]);
+        assert_eq!(out[0].payload["agent_id"], THIRD);
+        live.forget(ID);
+        assert!(!live.follows(ID));
     }
 
     #[test]

@@ -812,3 +812,320 @@ fn a_rollouts_home_is_the_folder_of_its_sessions() {
     assert_eq!(home_of(p), Some(PathBuf::from("/h/.codex")));
     assert_eq!(home_of(Path::new("/tmp/rollout.jsonl")), None);
 }
+
+/// A subagent's `session_meta` (spawned by `parent`, in the chat `root`).
+fn child_meta(sec: u32, id: &str, root: &str, parent: &str) -> String {
+    line(
+        sec,
+        "session_meta",
+        json!({"id": id, "session_id": root, "parent_thread_id": parent,
+            "timestamp": "t", "cwd": "/w/app", "originator": "o", "cli_version": "1",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1,
+                "agent_role": "explorer"}}},
+            "agent_role": "explorer", "model_provider": "openai"}),
+    )
+}
+
+/// Writes `lines` as the rollout of `id` in the day folder of [`write_rollout`], started at
+/// `time` (`hh-mm-ss`).
+fn write_named(dir: &Path, time: &str, id: &str, lines: &[String]) -> PathBuf {
+    let day = dir.join("sessions/2026/12/17");
+    std::fs::create_dir_all(&day).unwrap();
+    let p = day.join(format!("rollout-2026-12-17T{time}-{id}.jsonl"));
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+    p
+}
+
+/// The parent chat of the subagent tests: a turn that spawns a subagent and waits for it.
+fn parent_lines() -> Vec<String> {
+    vec![
+        meta(ID, "openai"),
+        line(1, "event_msg", json!({"type": "task_started"})),
+        line(
+            1,
+            "event_msg",
+            json!({"type": "user_message", "message": "explore the repo"}),
+        ),
+        line(
+            2,
+            "response_item",
+            json!({"type": "function_call", "name": "spawn_agent", "call_id": "spawn",
+                "arguments": "{\"message\":\"list the crates\"}"}),
+        ),
+        line(
+            6,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "spawn", "output": "done"}),
+        ),
+        line(
+            8,
+            "event_msg",
+            json!({"type": "agent_message", "message": "The repo has four crates."}),
+        ),
+        line(9, "event_msg", json!({"type": "turn_complete"})),
+    ]
+}
+
+/// The subagent's own turn: its task, a command, its answer.
+fn child_lines(id: &str, root: &str) -> Vec<String> {
+    vec![
+        child_meta(3, id, root, root),
+        line(3, "event_msg", json!({"type": "task_started"})),
+        line(
+            3,
+            "event_msg",
+            json!({"type": "user_message", "message": "list the crates"}),
+        ),
+        line(
+            4,
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command", "call_id": "ls",
+                "arguments": "{\"cmd\":\"ls crates\"}"}),
+        ),
+        line(
+            5,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "ls",
+                "output": "Process exited with code 0\nOutput:\na b c d\n"}),
+        ),
+        line(
+            5,
+            "event_msg",
+            json!({"type": "agent_message", "message": "Four crates."}),
+        ),
+        line(5, "event_msg", json!({"type": "turn_complete"})),
+    ]
+}
+
+#[test]
+fn uuid_v7_ids_give_their_time() {
+    assert_eq!(uuid_v7_ms(ID), Some(0x0199_a213_81c0));
+    assert_eq!(
+        uuid_v7_ms("0199a213-81c0-4800-8aa1-bbab2a035a53"),
+        None,
+        "v4"
+    );
+    assert_eq!(uuid_v7_ms("not an id"), None);
+}
+
+#[test]
+fn a_rollouts_header_says_whose_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = write_named(dir.path(), "10-00-00", ID, &parent_lines());
+    let c = write_named(dir.path(), "10-00-03", CHILD, &child_lines(CHILD, ID));
+    let h = read_header(&p).unwrap();
+    assert_eq!(h.id, ID);
+    assert!(!h.subagent);
+    assert_eq!(h.root, None);
+    assert_eq!(h.cwd.as_deref(), Some("/w/app"));
+    let h = read_header(&c).unwrap();
+    assert!(h.subagent);
+    assert_eq!(h.root.as_deref(), Some(ID));
+    assert_eq!(h.parent.as_deref(), Some(ID));
+    // A first line not yet whole is no header.
+    let half = write_named(dir.path(), "10-00-04", OTHER, &[]);
+    std::fs::write(&half, &meta(OTHER, "openai")[..40]).unwrap();
+    assert_eq!(read_header(&half), None);
+}
+
+const OTHER: &str = "0199a213-81c0-7800-8aa1-dddddddddddd";
+const GRANDCHILD: &str = "0199a213-81c0-7800-8aa1-eeeeeeeeeeee";
+
+#[test]
+fn a_chats_history_merges_its_subagents_rollouts_by_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = write_named(dir.path(), "10-00-00", ID, &parent_lines());
+    write_named(dir.path(), "10-00-03", CHILD, &child_lines(CHILD, ID));
+    // Another chat, and a subagent of that chat: not this chat's.
+    write_named(dir.path(), "10-00-01", OTHER, &legacy_of(OTHER));
+    write_named(
+        dir.path(),
+        "10-00-05",
+        GRANDCHILD,
+        &child_lines(GRANDCHILD, OTHER),
+    );
+    let logs = CodexLogs::new(None);
+    let bf = logs.backfill(&p, 1000).unwrap();
+    assert_eq!(bf.stats.subagent_files, 1);
+    assert_eq!(
+        names(&bf.envelopes),
+        [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse:spawn_agent",
+            "SubagentStart",
+            "PreToolUse:exec_command",
+            "PostToolUse:exec_command",
+            "SubagentStop",
+            "PostToolUse:spawn_agent",
+            "MessageDisplay",
+            "Stop",
+        ]
+    );
+    for e in &bf.envelopes {
+        assert_eq!(e.payload["session_id"], ID, "{e:?}");
+        assert_eq!(e.payload["glassbox_replay"], true);
+    }
+    let agents: Vec<&Envelope> = bf
+        .envelopes
+        .iter()
+        .filter(|e| e.payload.get("agent_id").is_some())
+        .collect();
+    assert_eq!(agents.len(), 4);
+    assert!(agents.iter().all(|e| e.payload["agent_id"] == CHILD));
+    assert!(agents.iter().all(|e| e.payload["agent_type"] == "explorer"));
+    // The subagent's task and text are not the chat's prompt and messages.
+    assert_eq!(bf.first_prompt.as_deref(), Some("explore the repo"));
+    assert_eq!(
+        agents[3].payload["last_assistant_message"], "Four crates.",
+        "its last message ends its turn"
+    );
+
+    // Normalised: the subagent's calls show as subagent activity of the chat.
+    let mut n = Normalizer::new();
+    let mut kinds = Vec::new();
+    for e in &bf.envelopes {
+        for ev in n.normalize(e) {
+            if let EventKind::ToolStart { tool, .. } = &ev.kind {
+                assert_eq!(ev.agent.is_some(), tool == "exec_command", "{tool}");
+            }
+            kinds.push(ev.kind);
+        }
+    }
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::SubagentStart { agent_id, .. } if agent_id == CHILD))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::SubagentStop { agent_id } if agent_id == CHILD))
+    );
+    let prompts = kinds
+        .iter()
+        .filter(|k| matches!(k, EventKind::UserPrompt { .. }))
+        .count();
+    assert_eq!(prompts, 1, "only the chat's own prompt");
+}
+
+/// A legacy rollout of the chat `id`.
+fn legacy_of(id: &str) -> Vec<String> {
+    let mut lines = legacy();
+    lines[0] = meta(id, "openai");
+    lines
+}
+
+#[test]
+fn subagent_rollouts_are_found_by_their_first_line_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = write_named(dir.path(), "10-00-00", ID, &parent_lines());
+    let c = write_named(dir.path(), "10-00-03", CHILD, &child_lines(CHILD, ID));
+    // A grandchild whose rollout names only its parent.
+    let mut g = child_lines(GRANDCHILD, GRANDCHILD);
+    g[0] = child_meta(4, GRANDCHILD, GRANDCHILD, CHILD);
+    let gp = write_named(dir.path(), "10-00-04", GRANDCHILD, &g);
+    // A v4-named file and a thread started before the chat are never looked at.
+    let older = "0199a213-0000-7800-8aa1-bbab2a035a53";
+    write_named(dir.path(), "09-00-00", older, &child_lines(older, ID));
+    let mut checked = HashSet::new();
+    let mut found = child_rollouts(&p, &mut checked, false);
+    found.sort();
+    let mut want = vec![c.clone(), gp];
+    want.sort();
+    assert_eq!(found, want);
+    assert!(!checked.iter().any(|x| x.to_string_lossy().contains(older)));
+    // Looked at once: a second look finds nothing new.
+    assert!(child_rollouts(&p, &mut checked, false).is_empty());
+    // The newest day folders alone.
+    let mut fresh = HashSet::new();
+    assert_eq!(child_rollouts(&p, &mut fresh, true).len(), 2);
+    // A rollout outside a Codex home has no subagents.
+    assert!(child_rollouts(Path::new("/tmp/x.jsonl"), &mut HashSet::new(), false).is_empty());
+
+    // Many subagents: the most recently changed are merged.
+    for i in 0..MAX_CHILD_ROLLOUTS + 4 {
+        let id = format!("0199a213-81c0-7800-8aa1-{i:012x}");
+        write_named(dir.path(), "10-00-06", &id, &child_lines(&id, ID));
+    }
+    let bf = CodexLogs::new(None).backfill(&p, 10_000).unwrap();
+    assert_eq!(bf.stats.subagent_files, MAX_CHILD_ROLLOUTS as u64);
+}
+
+#[test]
+fn lines_a_subagent_inherited_from_its_parent_are_skipped() {
+    let mut lines = vec![line(
+        0,
+        "session_meta",
+        json!({"id": CHILD, "session_id": ID, "parent_thread_id": ID, "timestamp": "t",
+            "cwd": "/w", "originator": "o", "cli_version": "1",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": ID, "depth": 1}}},
+            "subagent_history_start_ordinal": 2, "model_provider": "openai"}),
+    )];
+    for (ordinal, call) in [
+        (0, "inherited_a"),
+        (1, "inherited_b"),
+        (2, "own"),
+        (3, "own2"),
+    ] {
+        let mut v: Value = serde_json::from_str(&line(
+            1,
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command", "call_id": call,
+                "arguments": "{\"cmd\":\"ls\"}"}),
+        ))
+        .unwrap();
+        v["ordinal"] = json!(ordinal);
+        lines.push(v.to_string());
+    }
+    let ids: Vec<String> = convert(&lines)
+        .iter()
+        .filter_map(|e| e.payload["tool_use_id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ids, ["own", "own2"]);
+}
+
+#[test]
+fn recent_chats_come_from_metadata_headers_and_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now();
+    let at = |p: &Path, ago_s: u64| {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(now - std::time::Duration::from_secs(ago_s))
+            .unwrap();
+    };
+    let a = write_named(dir.path(), "10-00-00", ID, &parent_lines());
+    at(&a, 60);
+    let mut b_lines = legacy_of(OTHER);
+    b_lines[0] = meta(OTHER, "deepseek");
+    let b = write_named(dir.path(), "11-00-00", OTHER, &b_lines);
+    at(&b, 10);
+    // A subagent's rollout is no chat of its own.
+    let c = write_named(dir.path(), "10-00-03", CHILD, &child_lines(CHILD, ID));
+    at(&c, 5);
+    // Too old.
+    let old = "0199a213-81c0-7800-8aa1-0000000000aa";
+    let d = write_named(dir.path(), "09-00-00", old, &legacy_of(old));
+    at(&d, 8 * 86_400);
+    std::fs::write(
+        dir.path().join("session_index.jsonl"),
+        json!({"id": ID, "thread_name": "Repo tour", "updated_at": "t"}).to_string() + "\n",
+    )
+    .unwrap();
+    let now_ms = crate::now_ms();
+    let week = 7 * 86_400_000;
+    let found = recent_chats(dir.path(), now_ms, 20, week);
+    let ids: Vec<&str> = found.iter().map(|c| c.session_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [OTHER, ID],
+        "newest first, no subagent, nothing too old"
+    );
+    assert_eq!(found[0].backend.as_deref(), Some("DeepSeek"));
+    assert_eq!(found[0].title, None);
+    assert_eq!(found[0].cwd.as_deref(), Some("/w/app"));
+    assert_eq!(found[0].path, b);
+    assert_eq!(found[1].title.as_deref(), Some("Repo tour"));
+    assert_eq!(recent_chats(dir.path(), now_ms, 1, week).len(), 1);
+    assert!(recent_chats(&dir.path().join("none"), now_ms, 20, week).is_empty());
+}
