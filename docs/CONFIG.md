@@ -81,7 +81,7 @@ The colours of a chat's state on chips, tiles and the HUD (`#RRGGBB`).
 ### `[providers]`
 
 Which agents GlassBox listens to. The events of an agent turned off here are dropped as they
-arrive.
+arrive. Settings > Providers (agents) has a switch for each, written here and applied at once.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -127,7 +127,9 @@ moves to the card's hover and its details (click the card to keep them open):
 | 3xx, too many redirects, a redirect to another host | Redirected |
 | anything else | Failed |
 
-With it on, a page read's status line ("200 · 34 KB") also moves to the hover and the details.
+With it on, a page read's status line ("200 · 34 KB") also moves to the hover and the details,
+and the Activity feed's chip of a failed search or page read shows the same name ("Not found"
+in place of "404", "Couldn't reach" in place of "failed"), with the raw error on its hover.
 Set it to `false` to see the raw errors and status lines on the cards, as in 0.2.
 
 **`site_icons`.** Off by default, because fetching an icon means GlassBox contacts the site.

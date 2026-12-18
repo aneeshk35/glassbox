@@ -4,6 +4,32 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - Unreleased
+
+### Added
+
+- **Settings > Providers (agents):** a switch for Claude Code, Codex, DeepSeek Harness
+  (experimental) and Codewhale (experimental), each with a one-line hint. It writes
+  `[providers]` in `config.toml` and applies at once, as editing the file does.
+
+### Changed
+
+- **Activity feed: plain-English failures.** With `[research] friendly_errors` on (the
+  default), the feed's chip of a failed web search or page read is named as in the Research
+  panel ("Not found", "Blocked", "Rate limited", "Couldn't reach"…) instead of "404" or
+  "failed"; the raw status and error are on the chip's hover. Unchanged when off.
+
+### Fixed
+
+- **The cost meter no longer wakes an idle window once a minute.** It asked for a frame at every
+  minute boundary for up to 20 minutes after the last usage report; it now ticks only while the
+  newest report is fresh (its live dot), with a last frame when the dot goes out, and the next
+  event or input rolls its sparkline on.
+- **Every animation frame goes through the frame clock.** The window's tier crossfade, the
+  activity cards' fold, the plan's check stroke, the panel tabs' underline slide and the panel
+  icon's glow asked egui for repaints of their own; they now ask the app's frame clock, so they
+  respect its frame caps and look the same.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
