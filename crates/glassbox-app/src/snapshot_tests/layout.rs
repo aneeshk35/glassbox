@@ -287,14 +287,14 @@ fn panels_docked_small_and_collapsed() {
             "activity".into(),
             Panel {
                 size: Size::Small,
-                dock: None,
+                ..Panel::default()
             },
         );
         s.panels.insert(
             "files".into(),
             Panel {
                 size: Size::Large,
-                dock: None,
+                ..Panel::default()
             },
         );
     });
@@ -506,4 +506,176 @@ fn popouts_open_at_exit_reopen_pinned() {
         h.state().test_ui_state().state().windows.popouts,
         [win(chat_id(2), true)]
     );
+}
+
+/// Right-clicks at `pos`.
+fn right_click(h: &mut Harness<'static, GlassBoxApp>, pos: Pos2) {
+    let secondary = egui::PointerButton::Secondary;
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    h.event(button(pos, secondary, true));
+    h.event(button(pos, secondary, false));
+    for _ in 0..2 {
+        h.step();
+    }
+}
+
+/// A panel pops out into a window of its own from its title row's menu (embedded as a window in
+/// tests): the main window lays it out no more, `state.json` keeps it popped out with where it
+/// docks back to, and the app still goes idle. Its window's "Dock back in" puts it back where it
+/// was. Popped out again with its window's geometry (as a restart with `restore_last` would), it
+/// opens where it was; the window always keeps one panel; Reset layout closes the windows.
+#[test]
+fn panels_pop_out_and_dock_back() {
+    use crate::dock_ui::{DOCK_BACK, POP_OUT, PanelChange, apply};
+    use glassbox_core::layout::dock::Spot;
+    let _gpu = gpu_lock();
+    if !gpu_available() {
+        return;
+    }
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = chats_harness(data.path());
+    turn_on_chats(&mut h, 0..1, &[], &[]);
+    h.state_mut().test_skip_time(Duration::from_secs(5));
+    // The code panel docked on the left first: it docks back there.
+    h.state_mut().test_update_ui_state(|s| {
+        apply(s, PanelChange::Spot(PanelId::Code, Some(Spot::Left(0.3))));
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    let slot = |h: &mut Harness<'static, GlassBoxApp>, p| {
+        h.state_mut().test_main_view_mut().docking.motion.slot_of(p)
+    };
+    let saved = |h: &Harness<'static, GlassBoxApp>, key: &str| {
+        h.state()
+            .test_ui_state()
+            .state()
+            .panels
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let code = slot(&mut h, PanelId::Code).expect("code shown");
+    let area = h
+        .state_mut()
+        .test_main_view_mut()
+        .docking
+        .area
+        .expect("laid out");
+    right_click(
+        &mut h,
+        area.min + vec2(code.x + code.w * 0.5, code.y + 12.0),
+    );
+    h.get_by_label_contains(POP_OUT).click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let p = saved(&h, "code");
+    assert_eq!(p.dock, Some(Dock::PoppedOut));
+    assert_eq!(p.from, Some(Dock::Left(0.3)), "where it docks back to");
+    assert!(h.state().test_panel_windows().contains(PanelId::Code));
+    assert_eq!(slot(&mut h, PanelId::Code), None, "not in the main window");
+    assert!(slot(&mut h, PanelId::Activity).is_some());
+    assert!(h.query_by_label(DOCK_BACK).is_some(), "its window's button");
+    settle_idle(&mut h, "with a panel popped out");
+    save(&mut h, "panel_popped_out_code_1440x900");
+
+    // Its window's "Dock back in": back on the left, the window gone.
+    h.get_by_label(DOCK_BACK).click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let p = saved(&h, "code");
+    assert_eq!((p.dock, p.from), (Some(Dock::Left(0.3)), None));
+    assert!(h.state().test_panel_windows().list.is_empty());
+    let code = slot(&mut h, PanelId::Code).expect("code shown again");
+    assert!(code.x.abs() < 2.0, "docked at the left edge: {code:?}");
+    settle_idle(&mut h, "after docking a panel back");
+
+    // Popped out with its window's geometry, as `state.json` restores it: it opens there, on a
+    // monitor that is still there.
+    h.state_mut().test_place_mut().test_monitors = Some(vec![PxRect {
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1040.0,
+    }]);
+    h.state_mut().test_update_ui_state(|s| {
+        let e = s.panels.entry("research".into()).or_default();
+        e.dock = Some(Dock::PoppedOut);
+        e.window = Some(crate::ui_state::PanelWindow {
+            pos_px: [300, 200],
+            size_pt: [500.0, 420.0],
+        });
+    });
+    for _ in 0..3 {
+        h.step();
+    }
+    let w = &h.state().test_panel_windows().list;
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].panel, PanelId::Research);
+    assert_eq!(w[0].builder().position, Some(pos2(300.0, 200.0)));
+    assert_eq!(w[0].builder().inner_size, Some(vec2(500.0, 420.0)));
+    assert_eq!(slot(&mut h, PanelId::Research), None);
+    assert!(h.state_mut().test_main_view_mut().docking.can_pop);
+
+    // The main window keeps one panel at least: with the rest popped out, the last cannot go.
+    h.state_mut().test_update_ui_state(|s| {
+        for p in ["code", "scene", "terminal", "files"] {
+            apply(
+                s,
+                PanelChange::PopOut(crate::dock_ui::panel_of(p).expect("a panel")),
+            );
+        }
+    });
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_panel_windows().list.len(), 5);
+    assert!(slot(&mut h, PanelId::Activity).is_some());
+    assert!(!h.state_mut().test_main_view_mut().docking.can_pop);
+    save(&mut h, "panel_popped_out_all_but_one_1440x900");
+
+    // Reset layout: every panel back in the main window, every window closed.
+    h.state_mut().test_reset_layout();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_panel_windows().list.is_empty());
+    assert!(slot(&mut h, PanelId::Code).is_some());
+}
+
+/// The Scene popped out shows the one 3D scene in its window (the main window's renderer and
+/// texture, no second scene) and the main window lays it out no more; idle once still.
+#[test]
+fn scene_pops_out_sharing_the_renderer() {
+    let _gpu = gpu_lock();
+    if !gpu_available() {
+        return;
+    }
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::All, 2);
+    h.state_mut().test_update_ui_state(|s| {
+        s.panels.entry("scene".into()).or_default().dock = Some(Dock::PoppedOut);
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().test_panel_windows().contains(PanelId::Viewport));
+    assert_eq!(
+        h.state_mut()
+            .test_main_view_mut()
+            .docking
+            .motion
+            .slot_of(PanelId::Viewport),
+        None
+    );
+    assert!(
+        h.state().test_has_viewport(),
+        "one renderer, the main window's"
+    );
+    save(&mut h, "panel_popped_out_scene_1440x900");
+    settle_idle(&mut h, "with the scene popped out");
 }

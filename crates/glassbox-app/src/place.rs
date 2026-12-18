@@ -7,6 +7,8 @@
 //!   had before, to come back to; a minimized or fullscreen one is not noted. Pop-outs note
 //!   where they are (and whether pinned) the same way, kept per chat for when it pops out again
 //!   (`windows.remembered`); the ones open (`windows.popouts`) are reopened on the next start.
+//!   A panel's window notes where it is in its panel's entry (`panels.<name>.window`), and it
+//!   reopens there with the layout ([`crate::panel_popout`]).
 //! - **Restoring.** `main.rs` creates the window at the saved size and position; on the first
 //!   frame, once the monitors are known, [`restore_commands`] moves it onto a monitor that is
 //!   still there ([`glassbox_core::winplace::clamp`], egui-winit's rules) and maximizes it after
@@ -112,14 +114,26 @@ pub fn popout_place(
     ppp: f32,
     monitors: Option<&[PxRect]>,
 ) -> (Option<Pos2>, egui::Vec2) {
+    window_place(saved.pos_px, saved.size_pt, ppp, monitors)
+}
+
+/// Where a window last at `pos_px` (outer, physical pixels) with an inner size of `size_pt`
+/// opens: its outer position in the UI's points at `ppp` pixels per point, and its size, kept on
+/// one of `monitors` (a chat's pop-out, or a panel's window).
+pub fn window_place(
+    pos_px: [i32; 2],
+    size_pt: [f32; 2],
+    ppp: f32,
+    monitors: Option<&[PxRect]>,
+) -> (Option<Pos2>, egui::Vec2) {
     let ppp = if ppp.is_finite() && ppp > 0.0 {
         ppp
     } else {
         1.0
     };
     #[allow(clippy::cast_precision_loss)]
-    let pos = [saved.pos_px[0] as f32, saved.pos_px[1] as f32];
-    let place = winplace::clamp(pos, saved.size_pt, ppp, monitors);
+    let pos = [pos_px[0] as f32, pos_px[1] as f32];
+    let place = winplace::clamp(pos, size_pt, ppp, monitors);
     (
         place.pos_px.map(|[x, y]| pos2(x, y) / ppp),
         vec2(place.size_pt[0], place.size_pt[1]),

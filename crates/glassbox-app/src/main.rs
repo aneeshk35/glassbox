@@ -34,6 +34,7 @@ mod notify;
 mod onboarding;
 mod otel;
 mod overview;
+mod panel_popout;
 mod panels;
 mod place;
 mod plan;

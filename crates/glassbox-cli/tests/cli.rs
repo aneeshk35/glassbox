@@ -191,7 +191,8 @@ fn version_flag() {
 }
 
 /// The release's version is the same everywhere a user sees it: the binaries (the workspace
-/// version), the plugin and `.mcpb` manifests, and the newest CHANGELOG entry.
+/// version), the plugin and `.mcpb` manifests, and the newest released CHANGELOG entry (an
+/// `Unreleased` section above it is the next release, still being written).
 #[test]
 fn versions_agree_with_the_workspace() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -207,7 +208,7 @@ fn versions_agree_with_the_workspace() {
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
     let newest = changelog
         .lines()
-        .find(|l| l.starts_with("## ["))
+        .find(|l| l.starts_with("## [") && !l.ends_with("- Unreleased"))
         .expect("a release heading");
     assert!(
         newest.starts_with(&format!("## [{version}]")),

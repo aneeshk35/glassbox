@@ -70,7 +70,11 @@ not exact positions.)
   resize. Panels get the same sizes (right-click a panel's title row; Small folds it to a
   header bar with its live line) and can be dragged by the title row to dock left, right, at
   the bottom or as a tab next to another panel; Esc cancels a drag. A panel with nothing to show joins a neighbour as a
-  tab until it has content. The layout, the chip order and window positions are kept in
+  tab until it has content. **Pop out** in the same menu gives a panel (Activity, Code, Scene,
+  Research, Terminal, Files) a window of its own that follows the main window's chat; closing
+  that window, or its **Dock back in** button, puts the panel back where it was. The Scene in
+  its own window is the same 3D view (one scene, one renderer), and the main window always
+  keeps one panel. The layout (panels popped out included), the chip order and window positions are kept in
   `state.json` and restored on start (`[layout] restore_last`); Settings > Layout > Reset
   layout goes back to the automatic layout.
 - **Customization.** A light theme and a System setting that follows the OS; accent and state

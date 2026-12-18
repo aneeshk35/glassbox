@@ -317,6 +317,8 @@ pub struct GlassBoxApp {
     main: ViewState,
     /// Chats in windows of their own.
     popouts: PopOuts,
+    /// The main view's panels in windows of their own.
+    panel_windows: crate::panel_popout::PanelWindows,
     /// The chat strip under the header.
     strip: StripState,
     /// The revision of the strip's manual order last handed to `state.json`.
@@ -579,6 +581,7 @@ impl GlassBoxApp {
             ipc,
             main: ViewState::new(ViewId::MAIN, opts.settings.follow_newest_file),
             popouts: PopOuts::default(),
+            panel_windows: crate::panel_popout::PanelWindows::default(),
             strip,
             strip_saved,
             appearance_applied: appearance,
@@ -2137,6 +2140,142 @@ impl GlassBoxApp {
         routed
     }
 
+    /// Draws the main view's panels popped out into windows of their own (opening and closing
+    /// their windows as the panels pop out and dock back), on the app's one clock; returns what
+    /// they asked for (all of it the main view's).
+    fn panel_windows_ui(
+        &mut self,
+        ctx: &egui::Context,
+        keys_to: ViewId,
+        reduce_motion: bool,
+        now_ms: u64,
+    ) -> Vec<(ViewId, UiAction)> {
+        let mut routed = Vec::new();
+        // A window opens where it was last (asking the platform for its monitors only then).
+        let opening = !self.panel_windows.to_open(&self.main.dock).is_empty();
+        if opening || !self.panel_windows.list.is_empty() {
+            let monitors = if opening { self.place.monitors() } else { None };
+            let (state, ppp) = (self.ui_state.state(), ctx.pixels_per_point());
+            self.panel_windows.sync(&self.main.dock, |p| {
+                let w = state.panels.get(crate::dock_ui::panel_key(p))?.window?;
+                Some(crate::place::window_place(
+                    w.pos_px,
+                    w.size_pt,
+                    ppp,
+                    monitors.as_deref(),
+                ))
+            });
+        }
+        if self.panel_windows.list.is_empty() {
+            return routed;
+        }
+        let embedded = ctx.embed_viewports();
+        let live = self.chats.main_model(&self.model);
+        let replay = self.main.replay_cache.take();
+        let shown = self
+            .main
+            .session
+            .is_none()
+            .then(|| self.chats.shown_keys(&self.model));
+        let research = ResearchPrefs::from_settings(&self.settings, &self.favicons);
+        let mut docked = Vec::new();
+        let mut moved = Vec::new();
+        for w in &self.panel_windows.list {
+            let mut actions = Vec::new();
+            let (clock, view, viewport) = (&mut self.clock, &mut self.main, &mut self.viewport);
+            let (last_event_at, density) = (self.last_event_at, self.settings.density);
+            let (inspector_w, quality, model) =
+                (self.settings.inspector_w, self.quality, &self.model);
+            let dialog_open = self.clear_confirm || self.settings_ui.open;
+            // One scene, one renderer: the main window's, drawn into this window instead.
+            let scene_on = w.panel == PanelId::Viewport && !self.settings.zen;
+            let (replay, shown, research) = (&replay, &shown, &research);
+            let (out, geometry) = ctx.show_viewport_immediate(w.id, w.builder(), |ui, class| {
+                let cx = ViewCx {
+                    live,
+                    replay: replay.as_ref().map(|(s, m)| (*s, m)),
+                    hud: false,
+                    inspector_w,
+                    margin: theme::GAP,
+                    dialog_open,
+                    scene: scene_on.then_some(SceneCx {
+                        viewport: &mut *viewport,
+                        quality,
+                        see_through: false,
+                        model,
+                    }),
+                    keys: !embedded || keys_to == ViewId::MAIN,
+                    shown: shown.as_ref(),
+                    research: research.clone(),
+                    only: Some(w.panel),
+                };
+                let mut fx = FrameCtx {
+                    now_ms,
+                    time_s: ui.input(|i| i.time),
+                    clock: &mut *clock,
+                    reduce_motion,
+                    last_event_at,
+                    density,
+                    opacity: 1.0,
+                    selected: None,
+                    actions: &mut actions,
+                };
+                let out =
+                    crate::panel_popout::panel_window_ui(ui, class, w.panel, view, cx, &mut fx);
+                let geometry = if embedded {
+                    None
+                } else {
+                    ui.input(|i| crate::place::popout_geometry(i.viewport(), i.pixels_per_point))
+                };
+                (out, geometry)
+            });
+            if let Some((pos_px, size_pt)) = geometry {
+                moved.push((w.panel, crate::ui_state::PanelWindow { pos_px, size_pt }));
+            }
+            if embedded {
+                let (rect, layer) = out.spot;
+                self.key_focus.note(ViewSpot {
+                    id: ViewId::MAIN,
+                    rect,
+                    layer,
+                });
+            }
+            if let Some(iw) = out.view.inspector_w {
+                self.settings.inspector_w = iw;
+                self.settings_dirty = Some(Instant::now());
+            }
+            if out.close {
+                docked.push(w.panel);
+            }
+            routed.extend(
+                actions
+                    .into_iter()
+                    .chain(out.view.actions)
+                    .map(|a| (ViewId::MAIN, a)),
+            );
+        }
+        self.main.replay_cache = replay;
+        let now = Instant::now();
+        // Where each window is, noted when it moved or was resized (compared first: never a
+        // save per frame).
+        for (p, win) in moved {
+            let key = crate::dock_ui::panel_key(p);
+            if self.ui_state.state().panels.get(key).and_then(|e| e.window) != Some(win) {
+                self.ui_state.update(now, |s| {
+                    s.panels.entry(key.to_owned()).or_default().window = Some(win);
+                });
+            }
+        }
+        // A window closed: its panel docks back where it was.
+        for p in docked {
+            self.ui_state.update(now, |s| {
+                crate::dock_ui::apply(s, crate::dock_ui::PanelChange::DockBack(p));
+            });
+            self.main.dock = crate::dock_ui::prefs_of(self.ui_state.state());
+        }
+        routed
+    }
+
     fn set_quality(&mut self, q: QualitySetting) {
         self.quality = q;
         self.settings.quality = q;
@@ -2640,6 +2779,17 @@ impl GlassBoxApp {
         }
     }
 
+    /// Settings > Layout > Reset layout: tiles, panels (popped-out ones back in the main window)
+    /// and windows to the automatic layout.
+    fn reset_layout(&mut self) {
+        let now = self.now().0;
+        self.ui_state
+            .update(now, crate::ui_state::UiState::reset_layout);
+        self.main.dock = glassbox_core::layout::dock::Prefs::default();
+        self.main.docking.reset();
+        self.reply("Layout reset");
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let cx = SettingsCx {
             follow: self.main.code.follow,
@@ -2683,14 +2833,7 @@ impl GlassBoxApp {
                     }
                 }
                 SettingsAction::Redock => self.hud_free = false,
-                SettingsAction::ResetLayout => {
-                    let now = self.now().0;
-                    self.ui_state
-                        .update(now, crate::ui_state::UiState::reset_layout);
-                    self.main.dock = glassbox_core::layout::dock::Prefs::default();
-                    self.main.docking.reset();
-                    self.reply("Layout reset");
-                }
+                SettingsAction::ResetLayout => self.reset_layout(),
                 SettingsAction::UsageReceiver(on) => {
                     self.settings.usage_receiver_enabled = on;
                     self.set_usage_receiver(on);
@@ -3240,6 +3383,7 @@ impl eframe::App for GlassBoxApp {
                             keys: keys_to == ViewId::MAIN,
                             shown: shown.as_ref(),
                             research: ResearchPrefs::from_settings(&self.settings, &self.favicons),
+                            only: None,
                         };
                         // The chrome's requests so far go first, as they were asked.
                         routed.extend(fx.actions.drain(..).map(|a| (ViewId::MAIN, a)));
@@ -3299,6 +3443,9 @@ impl eframe::App for GlassBoxApp {
         // The chats in windows of their own (drawn whatever this window's tier).
         let popped = self.popouts_ui(&ctx, keys_to, reduce_motion, now_ms);
         routed.extend(popped);
+        // The main view's panels in windows of their own.
+        let panels = self.panel_windows_ui(&ctx, keys_to, reduce_motion, now_ms);
+        routed.extend(panels);
         if hud_out.drag_started {
             self.hud_drag = Some(HudDrag {
                 started: now,
@@ -3629,6 +3776,15 @@ impl GlassBoxApp {
     }
 
     /// Test hook: the chat the main view shows.
+    pub(crate) fn test_panel_windows(&self) -> &crate::panel_popout::PanelWindows {
+        &self.panel_windows
+    }
+
+    /// Test hook: Settings > Layout > Reset layout.
+    pub(crate) fn test_reset_layout(&mut self) {
+        self.reset_layout();
+    }
+
     pub(crate) fn test_popouts(&self) -> &PopOuts {
         &self.popouts
     }

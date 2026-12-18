@@ -4,6 +4,18 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - Unreleased
+
+### Added
+
+- **Panel pop-outs.** A panel's title-row menu has **Pop out**: Activity, Code, Scene,
+  Research, Terminal or Files gets a window of its own, beside the main window, showing the main
+  window's chat. Closing the window (or its **Dock back in** button, or its menu) docks the
+  panel back where it was. Which panels are popped out, where each docks back to and where its
+  window was are kept in `state.json` (`"popped_out"` is no longer reserved) and restored with
+  `[layout] restore_last`; Reset layout brings them all back. The Scene popped out is the same
+  3D view (one scene, one renderer, no extra GPU memory). The main window keeps one panel.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

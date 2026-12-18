@@ -329,7 +329,14 @@ pub struct ViewCx<'a> {
     pub shown: Option<&'a std::collections::HashSet<SessionKey>>,
     /// Plain-English errors and site icons for the Research panel.
     pub research: crate::research_panel::ResearchPrefs,
+    /// Draw only this panel, filling the rect: the main view's panel popped out into a window of
+    /// its own ([`crate::panel_popout`]), drawn from the same view state (no timeline, no
+    /// layout; the inspector of the selection only with the feed).
+    pub only: Option<PanelId>,
 }
+
+/// Width of a popped-out panel's "Dock back in" button in its title row.
+const DOCK_BACK_W: f32 = theme::CONTROL_H + 2.0;
 
 /// What a view asks of the app after drawing.
 #[derive(Debug)]
@@ -358,9 +365,14 @@ pub fn view_ui(
     mut cx: ViewCx<'_>,
     fx: &mut FrameCtx,
 ) -> ViewOut {
+    let only = cx.only;
+    // A popped-out panel's window has ids of its own (in tests it shares the main window).
+    let builder = match only {
+        None => egui::UiBuilder::new().id_salt((VIEW_TAG, view.id.0)),
+        Some(p) => egui::UiBuilder::new().id_salt((VIEW_TAG, view.id.0, dock::index(p))),
+    };
     let mut ui = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt((VIEW_TAG, view.id.0))
+        builder
             .max_rect(rect)
             .ui_stack_info(egui::UiStackInfo::default().with_tag_value(VIEW_TAG, view.id)),
     );
@@ -408,10 +420,15 @@ pub fn view_ui(
     let mut central = rect;
 
     // The selected call's inspector: a column on the right of wide windows, a pane along the
-    // bottom of tall ones, else in place of the feed.
+    // bottom of tall ones, else in place of the feed. It goes with the feed: in the feed's own
+    // window when it is popped out.
+    let feed_here = match only {
+        Some(p) => p == PanelId::Activity,
+        None => !prefs.is_popped(PanelId::Activity),
+    };
     let dock = match fx.selected {
-        Some(_) => crate::inspector::dock_mode(central.width(), central.height()),
-        None => DockMode::None,
+        Some(_) if feed_here => crate::inspector::dock_mode(central.width(), central.height()),
+        _ => DockMode::None,
     };
     let mut docked = None;
     match dock {
@@ -472,13 +489,15 @@ pub fn view_ui(
         Some(_) => shown.ts_span().map_or(now_ms, |(_, last)| last),
         None => now_ms,
     };
-    research.refresh(
-        shown,
-        session.as_ref(),
-        cx.shown,
-        replay_seq,
-        fx.clock.now(),
-    );
+    if only.is_none_or(|p| p == PanelId::Research) {
+        research.refresh(
+            shown,
+            session.as_ref(),
+            cx.shown,
+            replay_seq,
+            fx.clock.now(),
+        );
+    }
     let input = LayoutInput {
         width: central.width(),
         height: central.height(),
@@ -502,19 +521,39 @@ pub fn view_ui(
             panels.iter().for_each(|p| has.insert(*p));
         }
     }
-    let empty = docking.empty(has, &mut fx);
-    let lay = dock::compute(&input, *prev_orientation, prefs, empty);
-    *prev_orientation = Some(lay.orientation);
-    docking.area = Some(central);
-    docking.motion.observe(
-        &lay,
-        central.width(),
-        central.height(),
-        fx.clock.now(),
-        fx.reduce_motion,
-    );
-    tabs.observe_with_scene(shown, scene_model, now_ms);
-    tabs.note_research(research.signature(), !research.trail().is_empty());
+    let lay = match only {
+        // A panel in its own window: it fills it.
+        Some(p) => layout::Layout {
+            orientation: prev_orientation.unwrap_or(Orientation::Horizontal),
+            slots: vec![layout::Slot {
+                rect: layout::Rect::new(0.0, 0.0, central.width(), central.height()),
+                panels: vec![p],
+            }],
+            timeline: None,
+            bars: Vec::new(),
+        },
+        None => {
+            let empty = docking.empty(has, &mut fx);
+            let lay = dock::compute(&input, *prev_orientation, prefs, empty);
+            *prev_orientation = Some(lay.orientation);
+            docking.area = Some(central);
+            docking.motion.observe(
+                &lay,
+                central.width(),
+                central.height(),
+                fx.clock.now(),
+                fx.reduce_motion,
+            );
+            tabs.observe_with_scene(shown, scene_model, now_ms);
+            tabs.note_research(research.signature(), !research.trail().is_empty());
+            lay
+        }
+    };
+    // A panel can pop out while another stays in the main window.
+    if only.is_none() {
+        let panels = lay.slots.iter().map(|s| s.panels.len()).sum::<usize>() + lay.bars.len();
+        docking.can_pop = panels > 1;
+    }
     let to_rect = |r: layout::Rect| {
         Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h)).intersect(central)
     };
@@ -526,7 +565,10 @@ pub fn view_ui(
             *focus_panel = None;
         }
         let first = slot.panels.first().copied().unwrap_or(PanelId::Activity);
-        let (r, sliding) = docking.motion.rect(first, slot.rect, fx.clock.now());
+        let (r, sliding) = match only {
+            Some(_) => (slot.rect, false),
+            None => docking.motion.rect(first, slot.rect, fx.clock.now()),
+        };
         if sliding {
             fx.clock
                 .want_in(std::time::Duration::ZERO, crate::motion::Class::Arrival);
@@ -543,7 +585,24 @@ pub fn view_ui(
         }
         tabs.mark_seen(active);
         let content = chrome.content;
-        let bar = chrome.bar;
+        let mut bar = chrome.bar;
+        if only.is_some() && bar.width() > DOCK_BACK_W + 40.0 {
+            // In its own window: "Dock back in" at the right of its title row.
+            let r = Rect::from_center_size(
+                pos2(bar.max.x - DOCK_BACK_W / 2.0, bar.center().y),
+                vec2(DOCK_BACK_W, theme::CONTROL_H),
+            );
+            bar.max.x = r.min.x - theme::GAP;
+            let tip = crate::dock_ui::DOCK_BACK;
+            let clicked = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                    theme::icon_button(ui, theme::icon::ARROW_SQUARE_IN, false, true, tip).clicked()
+                })
+                .inner;
+            if clicked {
+                docking.request(crate::dock_ui::PanelChange::DockBack(active));
+            }
+        }
         if content.height() < 4.0 {
             continue;
         }
@@ -592,6 +651,16 @@ pub fn view_ui(
             }
             PanelId::Files => {
                 panels::files_ui(ui, content, bar, shown, files_selected.as_deref(), &mut fx);
+            }
+            PanelId::Viewport if cx.scene.is_none() && only.is_some() => {
+                // Its own window while the scene is off (Zen mode).
+                ui.painter().text(
+                    content.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "The scene is off in Zen mode",
+                    theme::small(),
+                    *theme::FAINT,
+                );
             }
             PanelId::Viewport => {
                 if let Some(s) = cx.scene.as_mut() {
@@ -655,8 +724,9 @@ pub fn view_ui(
     let blocked = cx.dialog_open
         || egui::Popup::is_any_open(&ctx)
         || ctx.memory(|m| m.top_modal_layer().is_some());
-    // Only the view the window's keys go to takes them (the others still forget their hover).
-    let blocked = blocked || !cx.keys;
+    // Only the view the window's keys go to takes them (the others still forget their hover),
+    // where the feed is.
+    let blocked = blocked || !cx.keys || !feed_here;
     activity.selection_keys(&ctx, shown, fx.selected, blocked, fx.actions);
     // A panel to focus that is not on screen at this size: forget it.
     *focus_panel = None;
@@ -851,6 +921,7 @@ mod tests {
                 keys: keys_to == st.views[i].id,
                 shown: None,
                 research: crate::research_panel::ResearchPrefs::default(),
+                only: None,
             };
             st.focus.note(ViewSpot {
                 id: st.views[i].id,
