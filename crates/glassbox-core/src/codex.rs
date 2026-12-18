@@ -63,15 +63,17 @@
 //!
 //! # Recent chats
 //!
-//! [`recent_chats`] lists the chats of the last days found on disk, newest first, from file
-//! metadata, each rollout's first line (its folder and backend; subagents' are left out) and the
-//! names in `session_index.jsonl`: never a prompt or a message.
+//! [`recent_chats`] lists the chats of the last days found under `sessions` (archived chats are
+//! left out), newest first, from file metadata, each rollout's first line (its folder and
+//! backend; subagents' are left out, and name their chat, looked at next) and the names in
+//! `session_index.jsonl`: never a prompt or a message.
 //!
 //! # Bounds
 //!
 //! One line at most [`MAX_LINE_BYTES`] (longer ones are skipped whole), at most
 //! [`MAX_OPEN_CALLS`] calls waiting for their output (inputs over [`MAX_KEPT_INPUT_BYTES`] kept as
-//! nothing), and fixed-size sets of the ids already shown.
+//! nothing), fixed-size sets of the ids already shown, and at most [`MAX_TAILED_ROLLOUTS`]
+//! rollouts converted line by line at once.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -127,11 +129,19 @@ const MAX_DEPTH: usize = 4;
 /// Most subagent rollouts merged into a chat's history (and followed live per chat).
 pub const MAX_CHILD_ROLLOUTS: usize = 16;
 
+/// Most subagent rollouts followed live, all followed chats together.
+pub const MAX_LIVE_CHILDREN: usize = 2 * MAX_CHILD_ROLLOUTS;
+
+/// Most rollouts [`CodexLogs`] converts line by line at once: room for every rollout
+/// [`crate::codex_live::LiveTail`] follows (its chats' and their subagents'), so none of those is
+/// forgotten and started again while it is read.
+pub const MAX_TAILED_ROLLOUTS: usize = MAX_TAILED_LOGS + MAX_LIVE_CHILDREN;
+
 /// Most rollout first lines [`child_rollouts`] reads per look.
 pub const MAX_CHILD_HEADERS: usize = 64;
 
-/// Most rollout first lines [`recent_chats`] reads.
-pub const MAX_RECENT_HEADERS: usize = 64;
+/// Most rollout first lines [`recent_chats`] reads (subagents' included).
+pub const MAX_RECENT_HEADERS: usize = 256;
 
 /// The session (thread) id a rollout file's name gives: `rollout-<time>-<id>.jsonl[.zst]`, or
 /// `rollout-<time>-<id>_<rollout id>.jsonl[.zst]` for a reverted thread. `None` for any other
@@ -398,12 +408,14 @@ pub struct DiskChat {
 }
 
 /// The Codex chats under `home` whose rollout changed in the `max_age_ms` before `now_ms`, most
-/// recent first, at most `max` (see the module docs): subagents' rollouts are left out, and at
-/// most [`MAX_RECENT_HEADERS`] first lines are read.
+/// recent first, at most `max` (see the module docs): archived chats and subagents' rollouts are
+/// left out (a subagent's chat is looked at next), and at most [`MAX_RECENT_HEADERS`] first lines
+/// are read.
 pub fn recent_chats(home: &Path, now_ms: u64, max: usize, max_age_ms: u64) -> Vec<DiskChat> {
     let since = now_ms.saturating_sub(max_age_ms);
     let mut logs: Vec<SessionLog> = Vec::new();
-    walk_home(home, &mut |log| {
+    // `sessions` alone: a chat archived in Codex is no recent chat.
+    walk_dir(&home.join("sessions"), 0, &mut 0, &mut |log| {
         if log.modified_ms >= since {
             logs.push(log);
         }
@@ -413,33 +425,61 @@ pub fn recent_chats(home: &Path, now_ms: u64, max: usize, max_age_ms: u64) -> Ve
             .cmp(&a.modified_ms)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut out: Vec<DiskChat> = Vec::new();
+    // The most recent rollout of a thread stands for it.
     let mut ids: HashSet<String> = HashSet::new();
-    let mut read = 0usize;
-    for log in logs {
-        if out.len() >= max || read >= MAX_RECENT_HEADERS {
-            break;
-        }
-        // The most recent rollout of a chat stands for it.
-        if !ids.insert(log.session_id.clone()) {
-            continue;
-        }
+    logs.retain(|l| ids.insert(l.session_id.clone()));
+    let index: HashMap<&str, usize> = logs
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.session_id.as_str(), i))
+        .collect();
+    let mut done = vec![false; logs.len()];
+    let mut out: Vec<DiskChat> = Vec::new();
+    let (mut next, mut cursor, mut read) = (None::<usize>, 0usize, 0usize);
+    while out.len() < max && read < MAX_RECENT_HEADERS {
+        let i = match next.take() {
+            Some(i) => i,
+            None => {
+                while done.get(cursor).copied() == Some(true) {
+                    cursor += 1;
+                }
+                if cursor >= logs.len() {
+                    break;
+                }
+                cursor
+            }
+        };
+        done[i] = true;
         read += 1;
+        let log = &logs[i];
         let Some(h) = read_header(&log.path) else {
             continue;
         };
         if h.subagent {
+            // Its chat, if it changed in the window too, is read next: the subagents of a busy
+            // chat are as recent as it, and would otherwise use up the reads.
+            next = h
+                .root
+                .as_deref()
+                .or(h.parent.as_deref())
+                .and_then(|r| index.get(r).copied())
+                .filter(|j| !done[*j]);
             continue;
         }
         out.push(DiskChat {
-            session_id: log.session_id,
-            path: log.path,
+            session_id: log.session_id.clone(),
+            path: log.path.clone(),
             modified_ms: log.modified_ms,
             cwd: h.cwd,
             title: None,
             backend: h.backend,
         });
     }
+    out.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let wanted: Vec<&str> = out.iter().map(|c| c.session_id.as_str()).collect();
     let mut titles = session_titles(home, &wanted);
     for c in &mut out {
@@ -621,7 +661,7 @@ impl CodexLogs {
                 self.tails.push_back(t);
             }
         } else {
-            while self.tails.len() >= MAX_TAILED_LOGS {
+            while self.tails.len() >= MAX_TAILED_ROLLOUTS {
                 self.tails.pop_front();
             }
             self.tails

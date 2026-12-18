@@ -9,13 +9,14 @@ All notable changes to GlassBox are documented here. The format follows
 ### Added
 
 - **Recent Codex chats in the strip's "+" menu.** Besides the chats a hook has shown, the menu
-  lists the last 20 Codex chats changed in the past week, found on disk when the menu opens (on
-  a background thread, kept for 30 seconds; nothing at idle) from file metadata, each session
-  log's first line and Codex's chat names, never a prompt or a message. Picking one turns it on
+  lists up to 12 more Codex chats changed in the past week (archived ones left out), found on
+  disk when the menu opens (on a background thread, kept for 30 seconds; nothing at idle) from
+  file metadata, each session log's first line and Codex's chat names, never a prompt or a
+  message. Picking one turns it on
   as `$glassbox on` does. None are listed with `codex = false` under `[providers]`.
 - **Codex subagents.** The threads a Codex chat spawns show as its subagent activity, as Claude
   Code's subagents do: their session logs are merged into the chat's history by time and
-  followed live with it (at most 16 per chat). A subagent's task and messages are no longer
+  followed live with it (at most 16 per chat and 32 in all). A subagent's task and messages are no longer
   shown as the chat's prompt and messages.
 
 ### Changed
@@ -24,8 +25,9 @@ All notable changes to GlassBox are documented here. The format follows
   not trusted yet.** Codex stops running a hook that changed until it is trusted again, though
   its old trust stays recorded; doctor counted that as trusted. Install now notes the trust
   Codex had for the hooks it changes (`codex-trust.json` in GlassBox's data folder) and says to
-  trust them again; doctor then says "re-trust them after upgrading". GlassBox still never
-  writes Codex's trust.
+  trust them again; doctor then says "re-trust them after upgrading" (until they are trusted
+  again, or an install puts back the hooks Codex trusted). GlassBox still never writes Codex's
+  trust.
 
 ## [0.3.0] - 2026-12-17
 

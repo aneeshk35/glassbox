@@ -284,30 +284,29 @@ fn install_codex(bin_dir: &BinDir, opts: &InstallOptions, failures: &mut Vec<Str
         .parent()
         .map(|home| std::fs::read_to_string(home.join("config.toml")).unwrap_or_default())
         .unwrap_or_default();
+    let stale_path = codex::StaleTrust::path();
+    let mut kept = codex::StaleTrust::load(&stale_path);
     let edit = |v: &mut serde_json::Value| {
-        let stale = codex::stale_hashes(v, &hook, &config, &file);
-        codex::install_hooks(v, &hook).map(|_| stale)
+        let notes = codex::stale_hashes(v, &hook, &config, &file, &kept);
+        codex::install_hooks(v, &hook).map(|_| notes)
     };
     match edit_json_file(&file, opts.dry_run, edit) {
-        Ok((outcome, stale)) => {
+        Ok((outcome, notes)) => {
             report_edit(&format!("{} hooks", codex::EVENTS.len()), &file, &outcome);
-            if !stale.is_empty() {
+            let untrusted = notes.iter().filter(|n| n.needs_trust()).count();
+            if untrusted > 0 {
                 println!(
-                    "  ! Codex trusted {} of GlassBox's hooks as they were: trust them again in Codex (Settings -> Hooks, or /hooks).",
-                    stale.len()
+                    "  ! Codex trusted {untrusted} of GlassBox's hooks as they were: trust them again in Codex (Settings -> Hooks, or /hooks).",
                 );
-                if !opts.dry_run {
-                    let path = codex::StaleTrust::path();
-                    let mut kept = codex::StaleTrust::load(&path);
-                    if kept.absorb(stale)
-                        && let Err(e) = kept.save(&path)
-                    {
-                        println!(
-                            "  - could not note it for doctor ({}): {e:#}",
-                            path.display()
-                        );
-                    }
-                }
+            }
+            if !opts.dry_run
+                && kept.absorb(notes)
+                && let Err(e) = kept.save(&stale_path)
+            {
+                println!(
+                    "  - could not note Codex's trust for doctor ({}): {e:#}",
+                    stale_path.display()
+                );
             }
         }
         Err(e) => {

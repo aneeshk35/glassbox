@@ -1128,4 +1128,51 @@ fn recent_chats_come_from_metadata_headers_and_the_index() {
     assert_eq!(found[1].title.as_deref(), Some("Repo tour"));
     assert_eq!(recent_chats(dir.path(), now_ms, 1, week).len(), 1);
     assert!(recent_chats(&dir.path().join("none"), now_ms, 20, week).is_empty());
+
+    // A chat archived in Codex is no recent chat, however recently it changed.
+    let gone = "0199a213-81c0-7800-8aa1-0000000000bb";
+    let day = dir.path().join("archived_sessions/2026/12/17");
+    std::fs::create_dir_all(&day).unwrap();
+    let e = day.join(format!("rollout-2026-12-17T12-00-00-{gone}.jsonl"));
+    std::fs::write(&e, legacy_of(gone).join("\n") + "\n").unwrap();
+    at(&e, 1);
+    let ids: Vec<String> = recent_chats(dir.path(), now_ms, 20, week)
+        .into_iter()
+        .map(|c| c.session_id)
+        .collect();
+    assert_eq!(ids, [OTHER, ID]);
+}
+
+/// Busy multi-agent chats: their many subagents, changed more recently than any chat, neither
+/// hide those chats nor use up the reads before the other chats.
+#[test]
+fn recent_chats_are_found_past_many_subagents() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now();
+    let at = |p: &Path, ago_s: u64| {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(now - std::time::Duration::from_secs(ago_s))
+            .unwrap();
+    };
+    let mut want: Vec<String> = Vec::new();
+    for n in 0..3u64 {
+        let chat = format!("0199a213-81c0-7800-8aa1-{n:012x}");
+        let p = write_named(dir.path(), "10-00-00", &chat, &legacy_of(&chat));
+        at(&p, 3600 + n);
+        for k in 0..25u64 {
+            let kid = format!("0199a213-81c0-7800-9{n:03x}-{k:012x}");
+            let c = write_named(dir.path(), "10-00-03", &kid, &child_lines(&kid, &chat));
+            at(&c, 10 + k * 3 + n);
+        }
+        want.push(chat);
+    }
+    for n in 0..2u64 {
+        let chat = format!("0199a213-81c0-7800-8aa2-{n:012x}");
+        let p = write_named(dir.path(), "09-00-00", &chat, &legacy_of(&chat));
+        at(&p, 86_400 + n);
+        want.push(chat);
+    }
+    let found = recent_chats(dir.path(), crate::now_ms(), 20, 7 * 86_400_000);
+    let ids: Vec<String> = found.into_iter().map(|c| c.session_id).collect();
+    assert_eq!(ids, want, "every chat, newest first");
 }

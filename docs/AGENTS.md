@@ -44,7 +44,10 @@ Codex (or type `/hooks`) and trust GlassBox's. GlassBox never writes that trust 
 only reads whether you gave it. Re-installing keeps the same hook command, so the trust holds.
 If an install changes the hooks (GlassBox moved to another folder, or an upgrade changed a
 hook), Codex stops running them until you trust them again: install says so, and `glassbox
-doctor` reports them as trusted for an older GlassBox command line rather than not trusted yet.
+doctor` reports them as trusted for an older GlassBox command line rather than not trusted yet
+(installing back where it was puts back the hooks Codex trusted). Doctor knows this only of
+changes a GlassBox install made: hooks edited by hand still show as trusted while Codex keeps
+their old trust recorded, so trust them again in Codex after such an edit.
 
 **Turn a chat on.** In a Codex chat, type:
 
@@ -58,10 +61,11 @@ blocks the prompt, so no model call is made and nothing is added to the conversa
 the hooks are not trusted yet: trust them and type `$glassbox on` again.
 
 You can also turn a chat on from GlassBox: the strip's **+** menu lists your recent Codex chats
-(the last 20 changed in the past week) under "Recent Codex chats". They are looked for only when
-the menu opens, from file names, dates, each session log's first line (its folder and backend)
-and the names in Codex's `session_index.jsonl`, never a prompt or a message; the list is kept for
-30 seconds. Picking one works like `$glassbox on`. With `codex = false` under `[providers]` the
+under "Recent Codex chats": up to 12 of those changed in the past week that GlassBox is not
+already showing or listing under "Chats seen", newest first (chats archived in Codex are left
+out). They are looked for only when the menu opens, from file names, dates, each session log's
+first line (its folder and backend) and the names in Codex's `session_index.jsonl`, never a
+prompt or a message; the list is kept for 30 seconds. Picking one works like `$glassbox on`. With `codex = false` under `[providers]` the
 menu lists none.
 
 What you see:
@@ -77,7 +81,7 @@ What you see:
 - Subagents the chat spawns (`spawn_agent`) show as its subagent activity, as Claude Code's do:
   their session logs (found by their first line, which names the chat) are merged into its
   history by time and followed live with it. Their task and their messages are not shown as the
-  chat's. At most 16 subagent logs per chat.
+  chat's. At most 16 subagent logs per chat (32 followed live in all).
 
 Limits: the log tail runs only for Codex chats you turned on, and reads the log (once a second)
 only while such a chat is working; at idle nothing is polled. Whether Codex's IDE extension runs

@@ -939,6 +939,7 @@ impl Pipeline {
         if on {
             g.unhide(session);
             let mut path = None;
+            let mut follow_codex = false;
             // Turned on again while shown, its history already read this run: the chat only
             // comes forward (a new backfill would replace what its shard got from hooks alone).
             let again = g.watched().contains(session) && self.filled.contains(session);
@@ -970,31 +971,35 @@ impl Pipeline {
                     .watched()
                     .get(session)
                     .and_then(|e| e.transcript_path.clone());
-                // A Codex chat known by id alone: its rollout, found by name.
-                let codex = g
+                follow_codex = g
                     .watched()
                     .get(session)
                     .is_some_and(|e| e.provider == Provider::Codex);
-                if path.is_none()
-                    && codex
-                    && let Some(found) = self.live.find(session)
-                {
-                    let found = found.to_string_lossy().into_owned();
-                    g.watched_mut().set_info(session, None, Some(&found), None);
-                    path = Some(found);
-                }
-                // Its rollout is followed from now (history is the backfill's).
-                if codex {
-                    self.live.follow(
-                        session,
-                        path.as_deref().map(Path::new),
-                        glassbox_core::now_ms(),
-                    );
-                }
             } else {
                 g.note_auto(session);
             }
             drop(g);
+            // Not under the gate's lock (the UI thread takes it every frame): what follows looks
+            // on disk. A Codex chat known by id alone: its rollout, found by name.
+            if follow_codex
+                && path.is_none()
+                && let Some(found) = self.live.find(session)
+            {
+                let found = found.to_string_lossy().into_owned();
+                let mut g = self.gate.lock();
+                g.watched_mut().set_info(session, None, Some(&found), None);
+                g.mark_watch_dirty();
+                drop(g);
+                path = Some(found);
+            }
+            // Its rollout is followed from now (history is the backfill's), and its subagents'.
+            if follow_codex {
+                self.live.follow(
+                    session,
+                    path.as_deref().map(Path::new),
+                    glassbox_core::now_ms(),
+                );
+            }
             self.gate.bump();
             let loading = !again && path.is_some_and(|p| self.start_backfill(session, &p));
             vec![UiMsg::Chat(ChatMsg::On {

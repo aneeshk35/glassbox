@@ -19,7 +19,9 @@
 //! differently by each (`Bash` / `exec_command`) by its command within [`PAIR_MS`].
 //!
 //! The rollouts of the subagents the chat spawns ([`codex::child_rollouts`]) are followed with
-//! it, at most [`codex::MAX_CHILD_ROLLOUTS`] per chat: those there when it is turned on from their
+//! it, at most [`codex::MAX_CHILD_ROLLOUTS`] per chat and [`codex::MAX_LIVE_CHILDREN`] in all (the
+//! least recently active one of the least recently active chat is let go for a new one; every
+//! rollout followed keeps its converter): those there when it is turned on from their
 //! end (their history is the backfill's), those that appear later from their start. They are
 //! looked for when the chat is followed, then while a turn is under way at most every
 //! [`CHILD_SCAN_MS`] (in the newest day folders only), and at once on a hook event of a subagent
@@ -309,15 +311,41 @@ impl LiveTail {
             if tail.children.iter().any(|c| c.path == p) {
                 continue;
             }
-            while tail.children.len() >= codex::MAX_CHILD_ROLLOUTS {
+            if tail.children.len() >= codex::MAX_CHILD_ROLLOUTS {
                 let old = tail.children.remove(0);
-                let mut sink = Vec::new();
-                self.logs.finish(&old.path, &mut sink);
+                self.let_go(&old);
+            }
+            // Room in all: the least recently active subagent of the chat heard from least
+            // recently goes (this chat's own when no other has one).
+            while self.child_count() + tail.children.len() >= codex::MAX_LIVE_CHILDREN {
+                let other = self
+                    .tails
+                    .values_mut()
+                    .filter(|t| !t.children.is_empty())
+                    .min_by_key(|t| t.last_news_ms)
+                    .map(|t| t.children.remove(0));
+                let old = match other {
+                    Some(c) => c,
+                    None if !tail.children.is_empty() => tail.children.remove(0),
+                    None => break,
+                };
+                self.let_go(&old);
             }
             let offset = if new { 0 } else { file_len(&p) };
             self.logs.start_at(&p, offset);
             tail.children.push(Cursor::new(p, offset));
         }
+    }
+
+    /// How many subagent rollouts the chats in `self.tails` follow.
+    fn child_count(&self) -> usize {
+        self.tails.values().map(|t| t.children.len()).sum()
+    }
+
+    /// Stops converting the rollout `c` was reading.
+    fn let_go(&mut self, c: &Cursor) {
+        let mut sink = Vec::new();
+        self.logs.finish(&c.path, &mut sink);
     }
 
     /// Reads the followed chats that are mid-turn: their rollouts' new payloads.
@@ -942,15 +970,88 @@ mod tests {
 
     /// A subagent rollout of the chat [`ID`] (thread `id`), in [`rollout`]'s day folder.
     fn child(dir: &Path, id: &str) -> PathBuf {
-        let p = dir.join(format!(
-            "sessions/2026/12/17/rollout-2026-12-17T10-00-05-{id}.jsonl"
-        ));
+        child_of(dir, ID, id)
+    }
+
+    /// A subagent rollout of the chat `parent` (thread `id`), in [`rollout`]'s day folder.
+    fn child_of(dir: &Path, parent: &str, id: &str) -> PathBuf {
+        let day = dir.join("sessions/2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let p = day.join(format!("rollout-2026-12-17T10-00-05-{id}.jsonl"));
         let meta = json!({"timestamp":"2026-12-17T10:00:05.000Z","type":"session_meta",
-            "payload":{"id":id,"session_id":ID,"parent_thread_id":ID,"timestamp":"t","cwd":"/w",
-            "originator":"o","cli_version":"1","model_provider":"openai","agent_role":"worker",
-            "source":{"subagent":{"thread_spawn":{"parent_thread_id":ID,"depth":1}}}}});
+            "payload":{"id":id,"session_id":parent,"parent_thread_id":parent,"timestamp":"t",
+            "cwd":"/w","originator":"o","cli_version":"1","model_provider":"openai",
+            "agent_role":"worker",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":parent,"depth":1}}}}});
         std::fs::write(&p, format!("{meta}\n")).unwrap();
         p
+    }
+
+    /// The rollout of a top-level chat `id`, in [`rollout`]'s day folder.
+    fn chat_rollout(dir: &Path, id: &str) -> PathBuf {
+        let day = dir.join("sessions/2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let p = day.join(format!("rollout-2026-12-17T10-00-00-{id}.jsonl"));
+        let meta = json!({"timestamp":"2026-12-17T10:00:00.000Z","type":"session_meta",
+            "payload":{"id":id,"session_id":id,"timestamp":"t","cwd":"/w",
+            "originator":"codex_cli_rs","cli_version":"1","source":"cli","model_provider":"openai"}});
+        std::fs::write(&p, format!("{meta}\n")).unwrap();
+        p
+    }
+
+    /// Chats with more subagents than are followed: each chat follows at most
+    /// [`codex::MAX_CHILD_ROLLOUTS`], all of them [`codex::MAX_LIVE_CHILDREN`] (the newest chat's
+    /// kept), and every rollout followed keeps its converter while all are read, poll after poll.
+    #[test]
+    fn followed_rollouts_keep_their_converters() {
+        let dir = home();
+        let mut live = LiveTail::new(CodexLogs::new(None));
+        let chats: Vec<String> = (0..3)
+            .map(|n| format!("0199a213-81c0-7800-8aa1-{n:012x}"))
+            .collect();
+        for (n, chat) in chats.iter().enumerate() {
+            let p = chat_rollout(dir.path(), chat);
+            for k in 0..codex::MAX_CHILD_ROLLOUTS + 2 {
+                child_of(
+                    dir.path(),
+                    chat,
+                    &format!("0199a213-81c0-7800-9{n:03x}-{k:012x}"),
+                );
+            }
+            live.follow(chat, Some(&p), n as u64 + 1);
+        }
+        let kids = |live: &LiveTail, chat: &str| live.tails[chat].children.len();
+        assert_eq!(kids(&live, &chats[2]), codex::MAX_CHILD_ROLLOUTS);
+        assert_eq!(live.child_count(), codex::MAX_LIVE_CHILDREN);
+        assert!(
+            chats
+                .iter()
+                .all(|c| kids(&live, c) <= codex::MAX_CHILD_ROLLOUTS)
+        );
+        let followed: Vec<PathBuf> = live
+            .tails
+            .values()
+            .flat_map(|t| t.cursor.iter().chain(&t.children))
+            .map(|c| c.path.clone())
+            .collect();
+        assert_eq!(followed.len(), chats.len() + codex::MAX_LIVE_CHILDREN);
+        assert!(followed.len() <= codex::MAX_TAILED_ROLLOUTS);
+        for t in live.tails.values_mut() {
+            t.busy = true;
+        }
+        for round in 0..3u64 {
+            for (i, p) in followed.iter().enumerate() {
+                append(
+                    p,
+                    &call_line(&format!("c{round}-{i}"), &format!("ls {round} {i}")),
+                );
+            }
+            let out = live.poll(10 + round);
+            assert_eq!(out.len(), followed.len(), "round {round}");
+            for p in &followed {
+                assert!(live.logs.is_tailing(p), "{} started again", p.display());
+            }
+        }
     }
 
     fn call_line(id: &str, cmd: &str) -> Value {

@@ -1009,6 +1009,16 @@ fn codex_hooks_and_skill_round_trip() {
         !out.contains("has not trusted GlassBox's hooks yet"),
         "{out}"
     );
+    // Not trusted again, but installed where it was: the hooks Codex trusted are back, and Codex
+    // runs them again.
+    let out = sb.run_ok(&["install", "--codex", "--bin-dir", &bin]);
+    assert!(!out.contains("trust them again"), "{out}");
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("Codex trusts GlassBox's hooks"), "{out}");
+    // Moved once more.
+    let out = sb.run_ok(&["install", "--codex", "--bin-dir", &moved_arg]);
+    assert!(out.contains("trust them again in Codex"), "{out}");
     // The user trusts them again in Codex: a new hash.
     let trusted = trusted.replace("sha256:x", "sha256:y");
     fs::write(sb.codex_home().join("config.toml"), &trusted).unwrap();

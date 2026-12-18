@@ -27,8 +27,10 @@
 //! installed elsewhere, or one whose hooks differ) is not trusted until the user trusts it again,
 //! though its old hash stays recorded. So when install changes a GlassBox hook in place, the hash
 //! Codex had recorded for it is kept in [`StaleTrust`] (`codex-trust.json` in GlassBox's data
-//! folder, at most [`MAX_STALE`]): doctor then tells "trusted for an older GlassBox command line"
-//! ([`Trust::Stale`]) from "not trusted yet", and a hash the user records anew is trusted again.
+//! folder, at most [`MAX_STALE`]), with the hook it was recorded for: doctor then tells "trusted
+//! for an older GlassBox command line" ([`Trust::Stale`]) from "not trusted yet". A hash the user
+//! records anew is trusted again, and so is the kept one when an install puts back the hook it
+//! was recorded for (Codex runs that hook again).
 //!
 //! The skill ([`SKILL_MD`], written to `~/.agents/skills/glassbox/SKILL.md`) makes `$glassbox`
 //! show in Codex's skill list; the hook answers the command itself.
@@ -325,11 +327,39 @@ fn slot_key(hooks_file: &Path, event: &CodexEvent, slot: HookSlot) -> String {
 /// Most stale trust hashes kept.
 pub const MAX_STALE: usize = 64;
 
+/// A trust hash Codex recorded for a GlassBox hook that an install changed since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleHash {
+    /// The hook's slot ([`slot_key`]).
+    key: String,
+    /// The hash.
+    hash: String,
+    /// The hook (its handler, as JSON) the hash was recorded for, when known.
+    trusted_for: Option<String>,
+}
+
 /// The trust hashes Codex recorded for GlassBox hooks that an install changed since (see the
-/// module docs): `{"stale": [{"key", "hash"}]}`.
+/// module docs): `{"stale": [{"key", "hash", "for"}]}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaleTrust {
-    entries: Vec<(String, String)>,
+    entries: Vec<StaleHash>,
+}
+
+/// What an install does to the stale trust of one GlassBox hook ([`stale_hashes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleNote {
+    /// The hook's slot ([`slot_key`]).
+    key: String,
+    /// Its trust that Codex no longer honours after the install; `None`: none (what is kept for
+    /// it goes).
+    stale: Option<StaleHash>,
+}
+
+impl StaleNote {
+    /// The hook is to be trusted again in Codex.
+    pub fn needs_trust(&self) -> bool {
+        self.stale.is_some()
+    }
 }
 
 impl StaleTrust {
@@ -352,9 +382,12 @@ impl StaleTrust {
             .into_iter()
             .flatten()
             .filter_map(|e| {
-                let key = e.get("key")?.as_str()?;
-                let hash = e.get("hash")?.as_str()?;
-                Some((key.to_string(), hash.to_string()))
+                let text = |k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+                Some(StaleHash {
+                    key: text("key")?,
+                    hash: text("hash")?,
+                    trusted_for: text("for"),
+                })
             })
             .take(MAX_STALE)
             .collect();
@@ -369,25 +402,36 @@ impl StaleTrust {
         let stale: Vec<Value> = self
             .entries
             .iter()
-            .map(|(key, hash)| json!({ "key": key, "hash": hash }))
+            .map(|e| {
+                let mut v = json!({ "key": e.key, "hash": e.hash });
+                if let Some(f) = &e.trusted_for {
+                    v["for"] = json!(f);
+                }
+                v
+            })
             .collect();
         let text = serde_json::to_string_pretty(&json!({ "stale": stale }))?;
         std::fs::write(path, text + "\n")?;
         Ok(())
     }
 
+    /// What is kept of `hash` for the hook `key`.
+    fn get(&self, key: &str, hash: &str) -> Option<&StaleHash> {
+        self.entries.iter().find(|e| e.key == key && e.hash == hash)
+    }
+
     /// Whether `hash` is stale for the hook `key`.
     fn contains(&self, key: &str, hash: &str) -> bool {
-        self.entries.iter().any(|(k, h)| k == key && h == hash)
+        self.get(key, hash).is_some()
     }
 
     /// Takes `found` (from [`stale_hashes`]): each replaces what was kept for its hook. Returns
     /// whether anything changed.
-    pub fn absorb(&mut self, found: Vec<(String, String)>) -> bool {
+    pub fn absorb(&mut self, found: Vec<StaleNote>) -> bool {
         let before = self.entries.clone();
-        for (key, hash) in found {
-            self.entries.retain(|(k, _)| *k != key);
-            self.entries.push((key, hash));
+        for note in found {
+            self.entries.retain(|e| e.key != note.key);
+            self.entries.extend(note.stale);
         }
         let excess = self.entries.len().saturating_sub(MAX_STALE);
         self.entries.drain(..excess);
@@ -400,15 +444,17 @@ impl StaleTrust {
     }
 }
 
-/// The trust hashes `config_toml` records for the GlassBox hooks of `doc` (a `hooks.json`
-/// before an install) that installing the hook at `hook_path` changes in place: `(key, hash)`
-/// for [`StaleTrust::absorb`].
+/// What installing the hook at `hook_path` does to the trust `config_toml` records for the
+/// GlassBox hooks of `doc` (a `hooks.json` before the install), `kept` being the stale trust kept
+/// so far: for [`StaleTrust::absorb`]. A hash goes stale when the install changes the hook in
+/// place; a kept one is trusted again when the install puts back the hook it was recorded for.
 pub fn stale_hashes(
     doc: &Value,
     hook_path: &str,
     config_toml: &str,
     hooks_file: &Path,
-) -> Vec<(String, String)> {
+    kept: &StaleTrust,
+) -> Vec<StaleNote> {
     let (slots, _) = hook_slots(doc);
     let mut out = Vec::new();
     for (event, slot) in slots {
@@ -419,13 +465,28 @@ pub fn stale_hashes(
             .and_then(|g| g.get(slot.0))
             .and_then(|g| g.get("hooks"))
             .and_then(|h| h.get(slot.1));
-        if current == Some(&handler(&event, hook_path)) {
-            continue;
-        }
-        for (field, value) in slot_state(config_toml, hooks_file, &event, slot) {
-            if field == "trusted_hash" && !value.is_empty() {
-                out.push((slot_key(hooks_file, &event, slot), value));
+        let installed = handler(&event, hook_path).to_string();
+        let current = current.map(Value::to_string);
+        let key = slot_key(hooks_file, &event, slot);
+        for (field, hash) in slot_state(config_toml, hooks_file, &event, slot) {
+            if field != "trusted_hash" || hash.is_empty() {
+                continue;
             }
+            // The hook the hash was recorded for: as kept, else the one there now.
+            let trusted_for = match kept.get(&key, &hash) {
+                Some(k) => k.trusted_for.clone(),
+                None if current.as_ref() == Some(&installed) => continue,
+                None => current.clone(),
+            };
+            let stale = (trusted_for.as_ref() != Some(&installed)).then(|| StaleHash {
+                key: key.clone(),
+                hash,
+                trusted_for,
+            });
+            out.push(StaleNote {
+                key: key.clone(),
+                stale,
+            });
         }
     }
     out
@@ -755,10 +816,11 @@ mod tests {
         assert_eq!(trust(&toml, &file, &pre, slot, &none), Trust::Trusted);
 
         // The same hooks again: nothing goes stale.
-        assert!(stale_hashes(&doc, "/old/glassbox-hook", &toml, &file).is_empty());
+        assert!(stale_hashes(&doc, "/old/glassbox-hook", &toml, &file, &none).is_empty());
         // Installed elsewhere: every trusted hash is now an older command line's.
-        let found = stale_hashes(&doc, "/new/glassbox-hook", &toml, &file);
+        let found = stale_hashes(&doc, "/new/glassbox-hook", &toml, &file, &none);
         assert_eq!(found.len(), EVENTS.len());
+        assert!(found.iter().all(StaleNote::needs_trust));
         let mut stale = StaleTrust::default();
         assert!(stale.absorb(found.clone()));
         assert!(!stale.absorb(found), "the same again changes nothing");
@@ -768,6 +830,29 @@ mod tests {
         assert_eq!(trust(&again, &file, &pre, slot, &stale), Trust::Trusted);
         // Not trusted at all is still "not yet".
         assert_eq!(trust("", &file, &pre, slot, &stale), Trust::Untrusted);
+
+        // Not trusted again, installed once more where it was: Codex runs those hooks again.
+        let mut moved = doc.clone();
+        install_hooks(&mut moved, "/new/glassbox-hook").unwrap();
+        let elsewhere = stale_hashes(&moved, "/new/glassbox-hook", &toml, &file, &stale);
+        assert_eq!(elsewhere.len(), EVENTS.len(), "still to be trusted again");
+        assert!(elsewhere.iter().all(StaleNote::needs_trust));
+        let mut reverted = stale.clone();
+        assert!(!reverted.absorb(elsewhere));
+        let back = stale_hashes(&moved, "/old/glassbox-hook", &toml, &file, &stale);
+        assert_eq!(back.len(), EVENTS.len());
+        assert!(!back.iter().any(StaleNote::needs_trust));
+        assert!(reverted.absorb(back));
+        assert!(reverted.is_empty());
+        assert_eq!(trust(&toml, &file, &pre, slot, &reverted), Trust::Trusted);
+        // A third place: the old hash stays stale, for the hook it was recorded for.
+        let third = stale_hashes(&moved, "/third/glassbox-hook", &toml, &file, &stale);
+        assert!(third.iter().all(StaleNote::needs_trust));
+        let mut later = stale.clone();
+        assert!(
+            !later.absorb(third),
+            "the same hashes, for the same old hooks"
+        );
 
         // Kept in a file, read back leniently, bounded.
         let dir = tempfile::tempdir().unwrap();
@@ -780,7 +865,14 @@ mod tests {
         let mut many = StaleTrust::default();
         many.absorb(
             (0..MAX_STALE + 5)
-                .map(|i| (format!("k{i}"), format!("h{i}")))
+                .map(|i| StaleNote {
+                    key: format!("k{i}"),
+                    stale: Some(StaleHash {
+                        key: format!("k{i}"),
+                        hash: format!("h{i}"),
+                        trusted_for: None,
+                    }),
+                })
                 .collect(),
         );
         assert_eq!(many.entries.len(), MAX_STALE);
