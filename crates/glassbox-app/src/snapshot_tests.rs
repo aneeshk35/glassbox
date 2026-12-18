@@ -6669,14 +6669,19 @@ fn failed_fetch_id(h: &Harness<'static, GlassBoxApp>) -> String {
         .expect("the research demo has a failed fetch")
 }
 
-/// Clicks the feed chip of the failed fetch ("404: show in Research").
+/// Clicks the feed chip of the failed fetch ("Not found: show in Research", "404: …" with
+/// plain-English errors off).
 fn click_failed_chip(h: &mut Harness<'static, GlassBoxApp>) {
     let chip = h
         .query_all_by_label_contains("show in Research")
         .find(|n| {
-            n.accesskit_node()
-                .label()
-                .is_some_and(|l| l.starts_with("404") || l.starts_with("failed"))
+            n.accesskit_node().label().is_some_and(|l| {
+                l.starts_with("404")
+                    || l.starts_with("failed")
+                    || glassbox_core::friendly::Failure::ALL
+                        .iter()
+                        .any(|f| l.starts_with(&format!("{}:", f.label())))
+            })
         })
         .expect("a failed fetch's chip in the feed");
     chip.click();

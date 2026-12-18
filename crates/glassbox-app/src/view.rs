@@ -568,6 +568,7 @@ pub fn view_ui(
                         &mut fx,
                     );
                 } else {
+                    activity.friendly_errors = cx.research.friendly_errors;
                     activity.ui(
                         ui,
                         content,

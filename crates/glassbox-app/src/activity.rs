@@ -1554,6 +1554,9 @@ pub struct ActivityView {
     view_h: f32,
     /// The live tail.
     tail: LiveTail,
+    /// Failed web searches and page reads name their failure in plain English on their chips
+    /// (`research.friendly_errors`), as the Research panel does. Set by the view each frame.
+    pub friendly_errors: bool,
 }
 
 /// The live tail: whether the feed follows the live edge, what arrived while it did not, and the
@@ -2539,6 +2542,7 @@ impl ActivityView {
                 arrivals: &self.tail.arrivals,
                 completions: &self.tail.completions,
                 hud: fx.opacity < 0.999,
+                friendly_errors: self.friendly_errors,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
@@ -3247,6 +3251,8 @@ struct FeedEnv<'a> {
     completions: &'a HashMap<String, Instant>,
     /// See-through HUD mode: fills are translucent.
     hud: bool,
+    /// Research chips name failures in plain English ([`ActivityView::friendly_errors`]).
+    friendly_errors: bool,
 }
 
 /// What drawing the feed asked for (applied by [`ActivityView::apply`]).
@@ -3581,6 +3587,7 @@ impl FeedDraw<'_> {
             arrive,
             wash,
             pop,
+            friendly_errors: self.env.friendly_errors,
         };
         let out = tool_row(ui, t, &env);
         self.tool_rows.push((t.id.clone(), top));
@@ -5078,6 +5085,8 @@ struct RowEnv<'a> {
     wash: f32,
     /// How far the success check has popped (1 = full size).
     pop: f32,
+    /// The research chip names a failure in plain English, its raw text in the hover.
+    friendly_errors: bool,
 }
 
 /// What drawing a tool row did.
@@ -5300,7 +5309,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     // goes instead (a cut-down "d…tion" says nothing).
     let mut keep_name = false;
     let mut drop_summary = false;
-    if let Some(chip) = crate::research_panel::feed_chip(t) {
+    if let Some(chip) = crate::research_panel::feed_chip(t, env.friendly_errors) {
         let font = FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into()));
         let width_of = |text: &str| {
             p.layout_no_wrap(text.to_owned(), font.clone(), *theme::TEXT)
@@ -5356,11 +5365,16 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                     format!("{}: show in Research", chip.text),
                 )
             });
-            let tip = if text == chip.text {
+            let mut tip = if text == chip.text {
                 "Show in Research".to_owned()
             } else {
                 format!("{}: show in Research", chip.text)
             };
+            // A failure named in plain English keeps its raw details (status code, exact error)
+            // in the hover.
+            if let Some(raw) = &chip.raw {
+                tip = format!("{raw}\n{tip}");
+            }
             let fg = if chip.failed {
                 *theme::ERR
             } else {
@@ -7241,6 +7255,7 @@ mod tests {
                 arrivals: &none,
                 completions: &none,
                 hud: false,
+                friendly_errors: true,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
