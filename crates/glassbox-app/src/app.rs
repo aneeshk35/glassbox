@@ -2675,6 +2675,8 @@ impl GlassBoxApp {
                         .store(self.settings.read_files_from_disk, Ordering::Relaxed);
                     self.settings = self.settings.clone().sanitized();
                     self.chats.set_mode(self.settings.chats);
+                    // As an edit of `[providers]` in config.toml does (`adopt_settings`).
+                    self.settings.apply_providers(self.chats.gate());
                     self.mark_settings_dirty();
                 }
                 SettingsAction::Follow(f) => {

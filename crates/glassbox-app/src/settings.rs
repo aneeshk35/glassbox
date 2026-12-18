@@ -559,6 +559,20 @@ impl Settings {
         }
     }
 
+    /// The switch of `provider` (`[providers]` in `config.toml`), for the settings window.
+    pub fn provider_enabled_mut(
+        &mut self,
+        provider: glassbox_core::provider::Provider,
+    ) -> &mut bool {
+        use glassbox_core::provider::Provider;
+        match provider {
+            Provider::ClaudeCode => &mut self.provider_claude_code,
+            Provider::Codex => &mut self.provider_codex,
+            Provider::DeepSeekHarness => &mut self.provider_deepseek_harness,
+            Provider::Codewhale => &mut self.provider_codewhale,
+        }
+    }
+
     /// Tells `gate` which agents' events to take ([`Settings::provider_enabled`]).
     pub fn apply_providers(&self, gate: &crate::chats::Gate) {
         for p in glassbox_core::provider::Provider::ALL {

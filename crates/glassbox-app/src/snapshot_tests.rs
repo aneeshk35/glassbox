@@ -1284,6 +1284,63 @@ fn quiet_after_chats_and_research_wants_no_frames() {
     assert!(episodes <= 3, "quiet but woken {episodes} times: {waits:?}");
 }
 
+/// Settings has a Providers (agents) section: a switch per agent with a one-line hint. Turning
+/// one on applies at once (the gate takes its events, as an edit of `[providers]` in
+/// `config.toml` would) and marks the settings to be written to `config.toml`.
+#[test]
+fn settings_providers_switch_agents_live() {
+    use glassbox_core::provider::Provider;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(480.0, 1000.0, 1.0, data.path());
+    h.step();
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::OpenSettingsAt(crate::settings_ui::SettingsSection::Providers),
+    );
+    for _ in 0..10 {
+        h.step();
+    }
+    for p in Provider::ALL {
+        assert!(
+            h.query_by_label(crate::settings_ui::provider_label(p))
+                .is_some(),
+            "a switch for {}",
+            p.name()
+        );
+        assert!(
+            h.query_by_label(crate::settings_ui::provider_hint(p))
+                .is_some(),
+            "a hint for {}",
+            p.name()
+        );
+    }
+    save(&mut h, "settings_providers_480x1000");
+    let gate = std::sync::Arc::clone(h.state().test_chats().gate());
+    assert!(
+        !gate.provider_enabled(Provider::DeepSeekHarness),
+        "off by default"
+    );
+    assert!(!h.state().test_settings_dirty());
+
+    h.get_by_label("DeepSeek Harness (experimental)").click();
+    h.get_by_label("Codex").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let st = h.state().test_settings();
+    assert!(st.provider_deepseek_harness && !st.provider_codex);
+    assert!(
+        gate.provider_enabled(Provider::DeepSeekHarness) && !gate.provider_enabled(Provider::Codex),
+        "applied at once"
+    );
+    assert!(h.state().test_settings_dirty(), "written to config.toml");
+    save(&mut h, "settings_providers_switched_480x1000");
+}
+
 /// Quiet after usage telemetry means no frames either: the header's cost meter ticks while its
 /// newest report is fresh (the live dot) and draws once more when the dot goes out, then holds
 /// still while its 20-minute sparkline still shows the spend. It once asked for a frame at every
