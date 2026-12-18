@@ -426,6 +426,9 @@ pub struct GlassBoxApp {
     /// Test hook: how often a chat turned on brought the window forward.
     #[cfg(test)]
     test_chat_focus: usize,
+    /// Test hook: the panel windows brought to the front, in order.
+    #[cfg(test)]
+    test_raised_panels: Vec<PanelId>,
     /// What the empty state takes the `/glassbox` command's install for (tests never read the
     /// real one).
     #[cfg(test)]
@@ -680,6 +683,8 @@ impl GlassBoxApp {
             test_commands: Vec::new(),
             #[cfg(test)]
             test_chat_focus: 0,
+            #[cfg(test)]
+            test_raised_panels: Vec::new(),
             #[cfg(test)]
             test_skill: None,
             #[cfg(test)]
@@ -3450,6 +3455,14 @@ impl eframe::App for GlassBoxApp {
                         self.main_rect = Some(central);
                         self.swipe_block = out.h_scroll;
                         routed.extend(out.actions.into_iter().map(|a| (ViewId::MAIN, a)));
+                        if let Some(p) = out.raise_window {
+                            let id = crate::panel_popout::viewport_id(p);
+                            ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd_to(id, ViewportCommand::Minimized(false));
+                            ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+                            #[cfg(test)]
+                            self.test_raised_panels.push(p);
+                        }
                         if let Some(w) = out.inspector_w {
                             self.settings.inspector_w = w;
                             self.settings_dirty = Some(Instant::now());
@@ -3544,12 +3557,12 @@ impl eframe::App for GlassBoxApp {
 
 #[cfg(test)]
 impl GlassBoxApp {
-    /// Test hook: feeds an envelope through the real ingest thread.
     /// Test hook: the strip's "+" menu looks for Codex chats in `home`.
     pub(crate) fn test_set_codex_home(&mut self, home: Option<std::path::PathBuf>) {
         self.codex_disk.set_home(home);
     }
 
+    /// Test hook: feeds an envelope through the real ingest thread.
     pub(crate) fn test_send(&self, env: glassbox_core::protocol::Envelope) {
         let _ = self.ingest.envelopes.send(env);
     }
@@ -3805,6 +3818,11 @@ impl GlassBoxApp {
         self.test_chat_focus
     }
 
+    /// Test hook: the panel windows brought to the front, in order.
+    pub(crate) fn test_raised_panels(&self) -> &[PanelId] {
+        &self.test_raised_panels
+    }
+
     /// Test hook: the chats.
     pub(crate) fn test_chats(&self) -> &Chats {
         &self.chats
@@ -3815,7 +3833,7 @@ impl GlassBoxApp {
         self.chats.main_model(&self.model)
     }
 
-    /// Test hook: the chat the main view shows.
+    /// Test hook: the main view's panels open in windows of their own.
     pub(crate) fn test_panel_windows(&self) -> &crate::panel_popout::PanelWindows {
         &self.panel_windows
     }
@@ -3825,6 +3843,7 @@ impl GlassBoxApp {
         self.reset_layout();
     }
 
+    /// Test hook: the chats popped out into windows of their own.
     pub(crate) fn test_popouts(&self) -> &PopOuts {
         &self.popouts
     }

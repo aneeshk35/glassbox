@@ -620,6 +620,16 @@ fn panels_pop_out_and_dock_back() {
     assert_eq!(slot(&mut h, PanelId::Research), None);
     assert!(h.state_mut().test_main_view_mut().docking.can_pop);
 
+    // Asked to show a popped-out panel (as "Show in Research" does), its window comes to the
+    // front once; a panel still in the main window only gets its tab picked.
+    h.state_mut().test_main_view_mut().focus_panel = Some(PanelId::Research);
+    h.step();
+    h.state_mut().test_main_view_mut().focus_panel = Some(PanelId::Activity);
+    h.step();
+    h.step();
+    assert_eq!(h.state().test_raised_panels(), &[PanelId::Research]);
+    assert_eq!(h.state_mut().test_main_view_mut().focus_panel, None);
+
     // The main window keeps one panel at least: with the rest popped out, the last cannot go.
     h.state_mut().test_update_ui_state(|s| {
         for p in ["code", "scene", "terminal", "files"] {

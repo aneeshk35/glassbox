@@ -350,6 +350,9 @@ pub struct ViewOut {
     /// Where its panels scroll sideways (code, diffs): a sideways swipe there scrolls them
     /// rather than switching chats.
     pub h_scroll: Vec<Rect>,
+    /// A panel asked to come into view that is popped out into a window of its own: the app
+    /// brings that window to the front (the view selected what it should show).
+    pub raise_window: Option<PanelId>,
     /// Test hook: the view's egui id scope ([`scope`] inside it), its egui memory keyed under it.
     #[cfg(test)]
     pub scope: egui::Id,
@@ -736,9 +739,13 @@ pub fn view_ui(
     // where the feed is.
     let blocked = blocked || !cx.keys || !feed_here;
     activity.selection_keys(&ctx, shown, fx.selected, blocked, fx.actions);
-    // A panel to focus that is not on screen at this size: forget it.
-    *focus_panel = None;
+    // A panel to focus that is popped out: its window comes to the front. One that is not on
+    // screen at this size: forget it.
+    let raise_window = focus_panel
+        .take()
+        .filter(|p| only.is_none() && prefs.is_popped(*p));
     ViewOut {
+        raise_window,
         actions,
         inspector_w: out_w,
         panels: central,
