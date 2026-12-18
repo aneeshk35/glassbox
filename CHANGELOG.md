@@ -14,7 +14,8 @@ All notable changes to GlassBox are documented here. The format follows
   panel back where it was. Which panels are popped out, where each docks back to and where its
   window was are kept in `state.json` (`"popped_out"` is no longer reserved) and restored with
   `[layout] restore_last`; Reset layout brings them all back. The Scene popped out is the same
-  3D view (one scene, one renderer, no extra GPU memory). The main window keeps one panel.
+  3D view (one scene, one renderer, no extra GPU memory). The main window keeps one panel
+  (where Zen mode would leave it none, one docks back).
 
 ## [0.3.0] - 2026-12-17
 

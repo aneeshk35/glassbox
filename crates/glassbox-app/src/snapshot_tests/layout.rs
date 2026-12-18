@@ -679,3 +679,55 @@ fn scene_pops_out_sharing_the_renderer() {
     save(&mut h, "panel_popped_out_scene_1440x900");
     settle_idle(&mut h, "with the scene popped out");
 }
+
+/// Zen mode takes the Scene away from a main window that had only it left (the rest popped
+/// out): the window keeps a panel all the same, the Activity docked back (its window closed),
+/// and `state.json` has it back in; idle once done.
+#[test]
+fn zen_mode_leaves_the_main_window_a_panel() {
+    let _gpu = gpu_lock();
+    if !gpu_available() {
+        return;
+    }
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(1440.0, 900.0, 1.0, data.path());
+    play_demo(&mut h, Scenario::All, 2);
+    h.state_mut().test_update_ui_state(|s| {
+        for p in ["activity", "code", "research", "terminal", "files"] {
+            s.panels.entry(p.into()).or_default().dock = Some(Dock::PoppedOut);
+        }
+    });
+    for _ in 0..3 {
+        h.step();
+    }
+    let slot = |h: &mut Harness<'static, GlassBoxApp>, p| {
+        h.state_mut().test_main_view_mut().docking.motion.slot_of(p)
+    };
+    assert!(slot(&mut h, PanelId::Viewport).is_some(), "the scene stays");
+    assert!(!h.state_mut().test_main_view_mut().docking.can_pop);
+    assert_eq!(h.state().test_panel_windows().list.len(), 5);
+
+    h.key_press_modifiers(crate::app::ZEN_KEY.0, crate::app::ZEN_KEY.1);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().test_settings().zen);
+    assert!(slot(&mut h, PanelId::Viewport).is_none(), "no scene in zen");
+    assert!(
+        slot(&mut h, PanelId::Activity).is_some(),
+        "the activity docked back"
+    );
+    let saved = h
+        .state()
+        .test_ui_state()
+        .state()
+        .panels
+        .get("activity")
+        .cloned();
+    assert!(saved.is_none_or(|p| p.dock != Some(Dock::PoppedOut)));
+    let windows = &h.state().test_panel_windows().list;
+    assert_eq!(windows.len(), 4);
+    assert!(!h.state().test_panel_windows().contains(PanelId::Activity));
+    save(&mut h, "panel_zen_keeps_one_1440x900");
+    settle_idle(&mut h, "zen with the rest popped out");
+}

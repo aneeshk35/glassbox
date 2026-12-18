@@ -549,10 +549,15 @@ pub fn view_ui(
             lay
         }
     };
-    // A panel can pop out while another stays in the main window.
+    // A panel can pop out while another stays in the main window. One left with none (Zen mode
+    // took the Scene, the last one it had) docks one back, laid out next frame.
     if only.is_none() {
         let panels = lay.slots.iter().map(|s| s.panels.len()).sum::<usize>() + lay.bars.len();
         docking.can_pop = panels > 1;
+        if panels == 0 && docking.enabled && docking.keep_one(prefs, input.scene_available) {
+            fx.clock
+                .want_in(std::time::Duration::ZERO, crate::motion::Class::Arrival);
+        }
     }
     let to_rect = |r: layout::Rect| {
         Rect::from_min_size(central.min + vec2(r.x, r.y), vec2(r.w, r.h)).intersect(central)
@@ -710,7 +715,9 @@ pub fn view_ui(
             timeline.ui(ui, rect, live, &mut fx);
         }
     }
-    if docking.dragging() {
+    // A drag is the main window's, read against its input (a panel's own window has its own,
+    // where no button is down: it would end the drag the main window just started).
+    if only.is_none() && docking.dragging() {
         let slots: Vec<Rect> = lay.slots.iter().map(|s| to_rect(s.rect)).collect();
         docking.drag_ui(&ctx, central, &lay, &slots);
     }
@@ -1367,5 +1374,94 @@ mod tests {
             Some(ViewId::MAIN)
         );
         assert_eq!(pick_at(&[main, pop], pos2(900.0, 10.0), None), None);
+    }
+
+    /// A panel's own (native) window draws the main view's panel with its own input, where no
+    /// button is down: it leaves a drag the main window started alone, so the drag lasts until
+    /// the main window's release.
+    #[test]
+    fn a_panel_window_leaves_the_main_windows_drag_alone() {
+        let (_gpu, mut h) = harness([ViewId::MAIN, ViewId(2)]);
+        h.state_mut().views[0].dock.popped.insert(PanelId::Code);
+        for _ in 0..3 {
+            h.step();
+        }
+        let view = &h.state().views[0];
+        let area = view.docking.area.expect("laid out");
+        let act = view
+            .docking
+            .motion
+            .slot_of(PanelId::Activity)
+            .expect("activity shown");
+        assert!(view.docking.motion.slot_of(PanelId::Code).is_none());
+        let from = area.min + vec2(act.x + act.w * 0.5, act.y + 12.0);
+        let primary = egui::PointerButton::Primary;
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(from));
+        h.step();
+        h.event(press(from, true));
+        h.step();
+        for i in 1..=4u8 {
+            h.event(egui::Event::PointerMoved(
+                from + vec2(30.0 * f32::from(i), 0.0),
+            ));
+            h.step();
+        }
+        assert!(h.state().views[0].docking.dragging(), "the drag started");
+
+        // The Code panel's window, a viewport of its own: no button down in its input.
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let st = h.state_mut();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 400.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut fx = FrameCtx {
+                now_ms: st.now_ms,
+                time_s: 0.0,
+                clock: &mut st.clock,
+                reduce_motion: true,
+                last_event_at: None,
+                density: Density::default(),
+                opacity: 1.0,
+                selected: None,
+                actions: &mut actions,
+            };
+            let cx = ViewCx {
+                live: &st.models[0],
+                replay: None,
+                hud: false,
+                inspector_w: Settings::default().inspector_w,
+                margin: theme::GAP,
+                dialog_open: false,
+                scene: None,
+                keys: false,
+                shown: None,
+                research: crate::research_panel::ResearchPrefs::default(),
+                only: Some(PanelId::Code),
+            };
+            let rect = ui.max_rect();
+            view_ui(ui, rect, &mut st.views[0], cx, &mut fx);
+        });
+        out.textures_delta.clear();
+        assert!(
+            h.state().views[0].docking.dragging(),
+            "the panel's window did not end the main window's drag"
+        );
+        assert!(h.state_mut().views[0].docking.take_change().is_none());
+
+        // Released in the main window: the drag ends there.
+        let to = from + vec2(120.0, 0.0);
+        h.event(press(to, false));
+        h.step();
+        assert!(!h.state().views[0].docking.dragging());
     }
 }

@@ -539,6 +539,20 @@ impl Docking {
         self.change = Some(change);
     }
 
+    /// The main window laid out no panel this frame (every one it can show is in a window of
+    /// its own, as when Zen mode takes the Scene away from a window that had only it left): one
+    /// docks back ([`keeper`]), unless a change is asked for already. True when it asked.
+    pub fn keep_one(&mut self, prefs: &Prefs, scene_available: bool) -> bool {
+        if self.change.is_some() {
+            return false;
+        }
+        let Some(p) = keeper(prefs, scene_available) else {
+            return false;
+        };
+        self.change = Some(PanelChange::DockBack(p));
+        true
+    }
+
     /// A collapsed panel's header bar at `rect`: its icon, title and live line (made by
     /// `line.1` again only when its signature `line.0` changes). A click opens it again
     /// (Medium); right-click has the panel's menu.
@@ -753,6 +767,15 @@ impl Docking {
     }
 }
 
+/// The panel to dock back into a main window left with none: the first one popped out, in tab
+/// order (the Activity first), that the window can show (no Scene while it is off).
+pub fn keeper(prefs: &Prefs, scene_available: bool) -> Option<PanelId> {
+    PanelId::ALL
+        .into_iter()
+        .filter(|p| *p != PanelId::Viewport || scene_available)
+        .find(|p| prefs.is_popped(*p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,6 +888,34 @@ mod tests {
             },
         );
         assert!(!prefs_of(&st).is_popped(PanelId::Timeline));
+    }
+
+    /// A main window left with no panel docks one back: the first popped out in tab order that
+    /// it can show (not the Scene while it is off), and never over a change already asked for.
+    #[test]
+    fn a_window_left_empty_docks_one_back() {
+        let mut prefs = Prefs::default();
+        assert_eq!(keeper(&prefs, true), None, "none popped out");
+        for p in [PanelId::Viewport, PanelId::Research, PanelId::Files] {
+            prefs.popped.insert(p);
+        }
+        assert_eq!(keeper(&prefs, true), Some(PanelId::Viewport));
+        assert_eq!(keeper(&prefs, false), Some(PanelId::Research), "Zen mode");
+        prefs.popped = PanelSet::of(&PanelId::ALL);
+        assert_eq!(keeper(&prefs, false), Some(PanelId::Activity));
+        prefs.popped = PanelSet::of(&[PanelId::Viewport]);
+        assert_eq!(keeper(&prefs, false), None, "the Scene alone, while off");
+
+        let mut d = Docking::new(true);
+        prefs.popped = PanelSet::of(&[PanelId::Code, PanelId::Terminal]);
+        assert!(d.keep_one(&prefs, false));
+        assert_eq!(d.take_change(), Some(PanelChange::DockBack(PanelId::Code)));
+        d.request(PanelChange::DockBack(PanelId::Terminal));
+        assert!(!d.keep_one(&prefs, false), "a change asked for already");
+        assert_eq!(
+            d.take_change(),
+            Some(PanelChange::DockBack(PanelId::Terminal))
+        );
     }
 
     #[test]
