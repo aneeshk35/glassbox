@@ -21,6 +21,14 @@ All notable changes to GlassBox are documented here. The format follows
 - **Settings > Providers (agents):** a switch for Claude Code, Codex, DeepSeek Harness
   (experimental) and Codewhale (experimental), each with a one-line hint. It writes
   `[providers]` in `config.toml` and applies at once, as editing the file does.
+- **Panel pop-outs.** A panel's title-row menu has **Pop out**: Activity, Code, Scene,
+  Research, Terminal or Files gets a window of its own, beside the main window, showing the main
+  window's chat. Closing the window (or its **Dock back in** button, or its menu) docks the
+  panel back where it was. Which panels are popped out, where each docks back to and where its
+  window was are kept in `state.json` (`"popped_out"` is no longer reserved) and restored with
+  `[layout] restore_last`; Reset layout brings them all back. The Scene popped out is the same
+  3D view (one scene, one renderer, no extra GPU memory). The main window keeps one panel
+  (where Zen mode would leave it none, one docks back).
 
 ### Changed
 

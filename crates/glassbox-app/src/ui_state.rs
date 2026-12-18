@@ -124,6 +124,15 @@ pub enum Dock {
     PoppedOut,
 }
 
+/// A panel window's geometry.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct PanelWindow {
+    /// Outer position, physical pixels.
+    pub pos_px: [i32; 2],
+    /// Inner size, points.
+    pub size_pt: [f32; 2],
+}
+
 /// A panel's size and dock.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Panel {
@@ -133,6 +142,13 @@ pub struct Panel {
     /// Where it is docked (`None`: the automatic layout places it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dock: Option<Dock>,
+    /// While it is popped out: where it docks back to when its window closes (`None`: where the
+    /// automatic layout puts it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Dock>,
+    /// Where its window was last (kept for the next time it pops out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<PanelWindow>,
 }
 
 /// The chip bar.
@@ -250,6 +266,29 @@ impl Dock {
     }
 }
 
+impl PanelWindow {
+    fn sanitized(mut self) -> Option<PanelWindow> {
+        self.size_pt = size_pt(self.size_pt)?;
+        Some(self)
+    }
+}
+
+impl Panel {
+    /// The panel with what is unusable dropped: a dock back only while popped out (and never to
+    /// a window), a window size in range.
+    fn sanitize(&mut self) {
+        self.dock = self.dock.take().and_then(Dock::sanitized);
+        let popped = self.dock == Some(Dock::PoppedOut);
+        self.from = self
+            .from
+            .take()
+            .filter(|_| popped)
+            .and_then(Dock::sanitized)
+            .filter(|d| *d != Dock::PoppedOut);
+        self.window = self.window.take().and_then(PanelWindow::sanitized);
+    }
+}
+
 impl PopoutWindow {
     fn sanitized(mut self) -> Option<PopoutWindow> {
         self.size_pt = size_pt(self.size_pt)?;
@@ -319,7 +358,7 @@ impl UiState {
 
         self.panels.retain(|k, _| id_ok(k));
         for p in self.panels.values_mut() {
-            p.dock = p.dock.take().and_then(Dock::sanitized);
+            p.sanitize();
         }
         while self.panels.len() > MAX_PANELS {
             self.panels.pop_last();
@@ -681,6 +720,71 @@ mod tests {
         assert_eq!(s, before);
     }
 
+    /// A panel popped out keeps where it docks back to and where its window was; read leniently
+    /// (a dock back to a window, or while not popped out, is dropped; an unusable window
+    /// dropped on its own), and a restart with the layout restored has it popped out again.
+    #[test]
+    fn popped_out_panels_round_trip() {
+        let v = serde_json::json!({
+          "panels": {
+            "code":     { "dock": "popped_out", "from": { "left": 0.3 },
+                          "window": { "pos_px": [300, 200], "size_pt": [500, 420] } },
+            "research": { "dock": "popped_out", "from": "popped_out",
+                          "window": { "pos_px": [1, 2], "size_pt": [1, 99999] } },
+            "files":    { "dock": { "right": 0.2 }, "from": { "left": 0.3 } },
+            "scene":    { "dock": "popped_out", "window": { "pos_px": "x" } }
+          }
+        });
+        let s = UiState::from_json(&v);
+        let code = &s.panels["code"];
+        assert_eq!(code.dock, Some(Dock::PoppedOut));
+        assert_eq!(code.from, Some(Dock::Left(0.3)));
+        assert_eq!(
+            code.window,
+            Some(PanelWindow {
+                pos_px: [300, 200],
+                size_pt: [500.0, 420.0]
+            })
+        );
+        let research = &s.panels["research"];
+        assert_eq!(
+            (research.dock.clone(), research.from.clone()),
+            (Some(Dock::PoppedOut), None)
+        );
+        assert_eq!(
+            research.window.map(|w| w.size_pt),
+            Some([80.0, 16384.0]),
+            "clamped"
+        );
+        assert_eq!(s.panels["files"].from, None, "not popped out: no dock back");
+        assert!(
+            !s.panels.contains_key("scene"),
+            "an unusable entry is dropped on its own"
+        );
+        // As written to the file, and back.
+        let out = serde_json::to_string(&s.panels["code"]).unwrap();
+        assert_eq!(
+            out,
+            r#"{"size":"m","dock":"popped_out","from":{"left":0.3},"window":{"pos_px":[300,200],"size_pt":[500.0,420.0]}}"#
+        );
+        assert_eq!(UiState::from_json(&serde_json::to_value(&s).unwrap()), s);
+
+        // A restart: restored with the layout, forgotten without it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = StateStore::load(Some(path.clone()));
+        store.update(Instant::now(), |st| *st = s.clone());
+        store.flush().unwrap();
+        let again = StateStore::load(Some(path.clone()));
+        let prefs = crate::dock_ui::prefs_of(again.state());
+        use glassbox_core::layout::PanelId;
+        assert!(prefs.is_popped(PanelId::Code) && prefs.is_popped(PanelId::Research));
+        assert!(!prefs.is_popped(PanelId::Files));
+        let mut off = StateStore::load(Some(path));
+        off.forget_layout();
+        assert!(!crate::dock_ui::prefs_of(off.state()).is_popped(PanelId::Code));
+    }
+
     #[test]
     fn caps() {
         let mut s = UiState::default();
@@ -760,6 +864,7 @@ mod tests {
                 Panel {
                     size: Size::Medium,
                     dock: Some(Dock::Left(0.3)),
+                    ..Panel::default()
                 },
             );
             s.panels.insert(
@@ -767,6 +872,7 @@ mod tests {
                 Panel {
                     size: Size::Small,
                     dock: Some(Dock::TabWith("activity".into())),
+                    ..Panel::default()
                 },
             );
             s.strip.order = vec!["b".into(), "a".into()];

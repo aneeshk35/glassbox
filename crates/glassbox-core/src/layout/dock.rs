@@ -16,11 +16,15 @@
 //!    content. User-docked panels stay where the user put them.
 //! 5. Panels put next to another join its slot as a tab.
 //!
+//! Panels the user popped out into windows of their own ([`Prefs::popped`]) are left out of the
+//! window altogether, their room going to the others as a docked panel's does.
+//!
 //! What the window has no room for is set aside (a dock narrower than [`super::MIN_COL_W`], a
 //! shelf that would leave the panels shorter than [`super::MIN_ROW_H`]), so the guarantees of
 //! [`super::compute`] hold at every size: slots and bars lie inside the window without
-//! overlapping, and every panel is in exactly one slot or bar. In HUD mode, and with no
-//! placements and nothing empty, the result is exactly [`super::compute`]'s.
+//! overlapping, and every panel not popped out is in exactly one slot or bar. In HUD mode, and
+//! with no placements and nothing empty, the result is exactly [`super::compute`]'s (less the
+//! panels popped out).
 
 use super::{
     Bar, GUTTER, Layout, LayoutInput, MIN_COL_W, MIN_ROW_H, Orientation, PanelId, Rect, Slot,
@@ -80,6 +84,8 @@ pub enum Spot {
 pub struct Prefs {
     pub spots: [Option<Spot>; N],
     pub sizes: [TileSize; N],
+    /// The panels in windows of their own (not laid out here).
+    pub popped: PanelSet,
 }
 
 impl Prefs {
@@ -93,7 +99,12 @@ impl Prefs {
         self.sizes[index(p)]
     }
 
-    /// Nothing placed, every panel Medium.
+    /// `p` is in a window of its own.
+    pub fn is_popped(&self, p: PanelId) -> bool {
+        self.popped.contains(p)
+    }
+
+    /// Nothing placed, every panel Medium, none popped out.
     pub fn is_default(&self) -> bool {
         *self == Prefs::default()
     }
@@ -210,9 +221,43 @@ pub fn compute(
     empty: PanelSet,
 ) -> Layout {
     if input.hud_mode || (prefs.is_default() && empty.is_empty()) {
-        return super::compute(input, previous);
+        return automatic(input, previous, prefs.popped);
     }
-    placed(input, previous, prefs, empty).unwrap_or_else(|| super::compute(input, previous))
+    placed(input, previous, prefs, empty)
+        .unwrap_or_else(|| automatic(input, previous, prefs.popped))
+}
+
+/// The automatic layout less the panels in `popped`: a slot left with none gives its room to a
+/// neighbour; where one has no neighbour to give it to, the rest share the window in one row or
+/// column ([`stack`]).
+fn automatic(input: &LayoutInput, previous: Option<Orientation>, popped: PanelSet) -> Layout {
+    let mut layout = super::compute(input, previous);
+    if popped.is_empty() {
+        return layout;
+    }
+    layout.bars.retain(|b| !popped.contains(b.panel));
+    for s in &mut layout.slots {
+        s.panels.retain(|p| !popped.contains(*p));
+    }
+    let mut gives_room = true;
+    while gives_room && let Some(k) = layout.slots.iter().position(|s| s.panels.is_empty()) {
+        gives_room = absorb(&mut layout.slots, k, PanelSet::EMPTY);
+    }
+    if gives_room {
+        return layout;
+    }
+    let (mut layout, main) = frame(input, previous);
+    let rest: Vec<PanelId> = PanelId::ALL
+        .into_iter()
+        .filter(|p| *p != PanelId::Viewport || input.scene_available)
+        .filter(|p| !popped.contains(*p))
+        .collect();
+    if let Some(main) = main
+        && !rest.is_empty()
+    {
+        layout.slots = stack(main, &rest, main.h > main.w);
+    }
+    layout
 }
 
 /// [`compute`]'s work; `None` where the placements leave a hole the layout cannot fill.
@@ -229,7 +274,12 @@ fn placed(
     let active: Vec<PanelId> = PanelId::ALL
         .into_iter()
         .filter(|p| *p != PanelId::Viewport || input.scene_available)
+        .filter(|p| !prefs.is_popped(*p))
         .collect();
+    if active.is_empty() {
+        // Every panel is in a window of its own: only the timeline stays.
+        return Some(layout);
+    }
     let mut auto = PanelSet::of(&active);
 
     // 1. Small panels: header bars in a shelf above the timeline.
@@ -656,6 +706,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Panels popped out into windows of their own are not laid out, at every shape, with any
+    /// placements, sizes and empty panels (HUD or not): the rest fit without overlaps, each once,
+    /// and (outside the HUD) leave no area blank; with every panel popped out only the timeline
+    /// stays.
+    #[test]
+    fn popped_panels_leave_the_window() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for w in (20..=4000).step_by(97) {
+            for h in (20..=2600).step_by(89) {
+                #[allow(clippy::cast_precision_loss)]
+                let (w, h) = (w as f32, h as f32);
+                for hud in [false, true] {
+                    for available in [false, true] {
+                        let mut i = input(w, h);
+                        i.hud_mode = hud;
+                        i.scene_available = available;
+                        i.research_active = rng.below(2) == 0;
+                        let mut prefs = if rng.below(2) == 0 {
+                            Prefs::default()
+                        } else {
+                            rng.prefs()
+                        };
+                        prefs.popped = rng.set();
+                        let empty = rng.set();
+                        let what = format!("{i:?} {prefs:?} {empty:?}");
+                        let l = compute(&i, None, &prefs, empty);
+                        let panels: Vec<PanelId> = PanelId::ALL
+                            .into_iter()
+                            .filter(|p| available || *p != Viewport)
+                            .filter(|p| !prefs.popped.contains(*p))
+                            .collect();
+                        check(&l, w, h, &panels, &what);
+                        let plain = super::super::compute(&i, None);
+                        assert_eq!(l.timeline, plain.timeline, "{what}");
+                        if !hud && !panels.is_empty() {
+                            no_blank_area(&l, &plain, &what);
+                        }
+                    }
+                }
+            }
+        }
+
+        // The code panel popped out: in no slot; the others take its room. Docked back (no longer
+        // popped): the automatic layout again.
+        let i = input(1424.0, 800.0);
+        let plain = super::super::compute(&i, None);
+        let mut prefs = Prefs::default();
+        prefs.popped.insert(Code);
+        assert!(!prefs.is_default() && prefs.is_popped(Code));
+        let l = compute(&i, None, &prefs, PanelSet::EMPTY);
+        assert!(l.slot_of(Code).is_none());
+        assert!(l.slot_of(Activity).is_some() && l.slot_of(Files).is_some());
+        no_blank_area(&l, &plain, "code popped");
+        prefs.popped.remove(Code);
+        assert_eq!(compute(&i, None, &prefs, PanelSet::EMPTY), plain);
+        // A panel put next to one popped out stays where GlassBox puts it.
+        prefs.spots[index(Terminal)] = Some(Spot::TabWith(Research));
+        prefs.popped.insert(Research);
+        let l = compute(&i, None, &prefs, PanelSet::EMPTY);
+        check(
+            &l,
+            1424.0,
+            800.0,
+            &[Activity, Code, Viewport, Terminal, Files],
+            "tab",
+        );
+        // Every panel popped out: no slot, the timeline stays.
+        let all = Prefs {
+            popped: PanelSet::of(&PanelId::ALL),
+            ..Prefs::default()
+        };
+        let l = compute(&i, None, &all, PanelSet::EMPTY);
+        assert!(l.slots.is_empty() && l.bars.is_empty());
+        assert_eq!(l.timeline, plain.timeline);
     }
 
     #[test]

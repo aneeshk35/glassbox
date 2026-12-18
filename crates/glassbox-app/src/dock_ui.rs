@@ -8,6 +8,9 @@
 //! - **Sizes.** The title row's right-click menu offers Small (a header bar with the panel's live
 //!   line, see [`glassbox_core::layout::dock`]), Medium and Large, and the docks. A click on a
 //!   header bar opens the panel again.
+//! - **Pop-outs.** The same menu pops the panel out into a window of its own
+//!   ([`crate::panel_popout`]); there its title row's menu and button dock it back where it was
+//!   (as closing the window does) or onto an edge.
 //! - **Empty panels.** A panel with nothing to show joins a neighbour as a tab, latched by
 //!   [`EmptyLatch`]; the view wakes once when the latch may change.
 //! - **Motion.** When the layout's structure changes (a panel collapses, comes back or is docked)
@@ -29,6 +32,11 @@ use crate::motion::{self, Class, FrameCtx};
 use crate::overview::LineMemo;
 use crate::theme::{self, icon};
 use crate::ui_state::{self, UiState};
+
+/// The menu entry that pops a panel out into a window of its own.
+pub const POP_OUT: &str = "Pop out";
+/// The menu entry (and the button's tooltip) that docks a popped-out panel back.
+pub const DOCK_BACK: &str = "Dock back in";
 
 /// Width of the window-edge drop strips, points.
 const EDGE_W: f32 = 22.0;
@@ -64,6 +72,9 @@ pub fn prefs_of(state: &UiState) -> Prefs {
         let Some(p) = panel_of(key) else { continue };
         let i = dock::index(p);
         prefs.sizes[i] = panel.size.into();
+        if panel.dock == Some(ui_state::Dock::PoppedOut) && PanelId::ALL.contains(&p) {
+            prefs.popped.insert(p);
+        }
         prefs.spots[i] = match &panel.dock {
             Some(ui_state::Dock::Left(f)) => Some(Spot::Left(*f)),
             Some(ui_state::Dock::Right(f)) => Some(Spot::Right(*f)),
@@ -80,17 +91,32 @@ pub fn prefs_of(state: &UiState) -> Prefs {
 pub enum PanelChange {
     /// Its size.
     Size(PanelId, TileSize),
-    /// Where it is (`None`: where GlassBox puts it).
+    /// Where it is (`None`: where GlassBox puts it); a panel popped out docks there.
     Spot(PanelId, Option<Spot>),
+    /// Into a window of its own.
+    PopOut(PanelId),
+    /// Its window closed: back where it was docked before.
+    DockBack(PanelId),
 }
 
-/// Applies `change` to `state` (a panel back to Medium and automatic placement is forgotten).
+impl PanelChange {
+    /// The panel it changes.
+    pub fn panel(self) -> PanelId {
+        match self {
+            PanelChange::Size(p, _)
+            | PanelChange::Spot(p, _)
+            | PanelChange::PopOut(p)
+            | PanelChange::DockBack(p) => p,
+        }
+    }
+}
+
+/// Applies `change` to `state` (a panel back to Medium and automatic placement, with no window
+/// remembered, is forgotten).
 pub fn apply(state: &mut UiState, change: PanelChange) {
-    let p = match change {
-        PanelChange::Size(p, _) | PanelChange::Spot(p, _) => p,
-    };
-    let key = panel_key(p);
+    let key = panel_key(change.panel());
     let entry = state.panels.entry(key.to_owned()).or_default();
+    let popped = entry.dock == Some(ui_state::Dock::PoppedOut);
     match change {
         PanelChange::Size(_, s) => entry.size = s.into(),
         PanelChange::Spot(_, spot) => {
@@ -100,7 +126,14 @@ pub fn apply(state: &mut UiState, change: PanelChange) {
                 Spot::Bottom(f) => ui_state::Dock::Bottom(f),
                 Spot::TabWith(t) => ui_state::Dock::TabWith(panel_key(t).to_owned()),
             });
+            entry.from = None;
         }
+        PanelChange::PopOut(_) if !popped => {
+            entry.from = entry.dock.take();
+            entry.dock = Some(ui_state::Dock::PoppedOut);
+        }
+        PanelChange::DockBack(_) if popped => entry.dock = entry.from.take(),
+        PanelChange::PopOut(_) | PanelChange::DockBack(_) => {}
     }
     if *entry == ui_state::Panel::default() {
         state.panels.remove(key);
@@ -365,6 +398,8 @@ pub struct Docking {
     bar_text: [BarText; N],
     /// What the user changed this frame, for the app.
     change: Option<PanelChange>,
+    /// Another panel than the one asked about stays in the window this frame (one can pop out).
+    pub can_pop: bool,
 }
 
 impl Docking {
@@ -413,13 +448,19 @@ impl Docking {
     }
 
     /// The title row of the slot at `rect` showing `active`: a drag handle and a right-click
-    /// menu. Call before the slot's chrome so its tabs stay clickable on top.
+    /// menu (in a panel's own window, only the menu). Call before the slot's chrome so its tabs
+    /// stay clickable on top.
     pub fn header(&mut self, ui: &mut egui::Ui, rect: Rect, active: PanelId, prefs: &Prefs) {
         if !self.enabled || rect.height() < theme::TITLE_H {
             return;
         }
         let title = Rect::from_min_size(rect.min, vec2(rect.width(), theme::TITLE_H));
         let id = ui.make_persistent_id(("gb_dock_header", active));
+        if prefs.is_popped(active) {
+            let resp = ui.interact(title, id, Sense::click());
+            resp.container_context_menu(|ui| self.menu(ui, active, prefs));
+            return;
+        }
         let resp = ui.interact(title, id, Sense::click_and_drag());
         if resp.drag_started() {
             self.drag = Some(Drag {
@@ -435,11 +476,23 @@ impl Docking {
         });
     }
 
-    /// The right-click menu of `p`: its size and where it docks.
+    /// The right-click menu of `p`: its size, where it docks and popping it out (in its own
+    /// window: docking it back).
     fn menu(&mut self, ui: &mut egui::Ui, p: PanelId, prefs: &Prefs) {
         ui.label(egui::RichText::new(p.title()).color(theme::FAINT));
+        let popped = prefs.is_popped(p);
+        if popped {
+            if ui
+                .button(format!("{}  {DOCK_BACK}", icon::ARROW_SQUARE_IN))
+                .clicked()
+            {
+                self.change = Some(PanelChange::DockBack(p));
+                ui.close();
+            }
+            ui.separator();
+        }
         let size = prefs.size(p);
-        for s in TileSize::ALL {
+        for s in TileSize::ALL.into_iter().filter(|_| !popped) {
             let label = match s {
                 TileSize::Small => "Small (header bar)",
                 TileSize::Medium => "Medium",
@@ -457,7 +510,7 @@ impl Docking {
                 ui.close();
             }
         }
-        let placed = prefs.spot(p).is_some();
+        let placed = prefs.spot(p).is_some() || popped;
         if ui
             .add_enabled(placed, egui::Button::new("Let GlassBox place it"))
             .clicked()
@@ -465,6 +518,39 @@ impl Docking {
             self.change = Some(PanelChange::Spot(p, None));
             ui.close();
         }
+        if !popped {
+            ui.separator();
+            let pop = egui::Button::new(format!("{}  {POP_OUT}", icon::ARROW_SQUARE_OUT));
+            let resp = ui.add_enabled(self.can_pop, pop);
+            let resp = if self.can_pop {
+                resp
+            } else {
+                resp.on_disabled_hover_text("The window keeps one panel at least")
+            };
+            if resp.clicked() {
+                self.change = Some(PanelChange::PopOut(p));
+                ui.close();
+            }
+        }
+    }
+
+    /// Asks for `change` (from a panel's own window: its button or its window closing).
+    pub fn request(&mut self, change: PanelChange) {
+        self.change = Some(change);
+    }
+
+    /// The main window laid out no panel this frame (every one it can show is in a window of
+    /// its own, as when Zen mode takes the Scene away from a window that had only it left): one
+    /// docks back ([`keeper`]), unless a change is asked for already. True when it asked.
+    pub fn keep_one(&mut self, prefs: &Prefs, scene_available: bool) -> bool {
+        if self.change.is_some() {
+            return false;
+        }
+        let Some(p) = keeper(prefs, scene_available) else {
+            return false;
+        };
+        self.change = Some(PanelChange::DockBack(p));
+        true
     }
 
     /// A collapsed panel's header bar at `rect`: its icon, title and live line (made by
@@ -681,6 +767,15 @@ impl Docking {
     }
 }
 
+/// The panel to dock back into a main window left with none: the first one popped out, in tab
+/// order (the Activity first), that the window can show (no Scene while it is off).
+pub fn keeper(prefs: &Prefs, scene_available: bool) -> Option<PanelId> {
+    PanelId::ALL
+        .into_iter()
+        .filter(|p| *p != PanelId::Viewport || scene_available)
+        .find(|p| prefs.is_popped(*p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +826,96 @@ mod tests {
         assert_eq!(before.size(PanelId::Terminal), TileSize::Medium);
         st.panels.insert("nope".into(), ui_state::Panel::default());
         assert_eq!(prefs_of(&st), before);
+    }
+
+    /// Popping a panel out remembers where it was docked; docking it back (its window closed)
+    /// puts it there, automatic placement included; an edge or "Let GlassBox place it" docks a
+    /// popped-out panel there instead. Its window's geometry stays for the next time.
+    #[test]
+    fn pop_out_and_dock_back_through_the_state() {
+        let mut st = UiState::default();
+        let code = PanelId::Code;
+        apply(&mut st, PanelChange::Spot(code, Some(Spot::Bottom(0.3))));
+        apply(&mut st, PanelChange::PopOut(code));
+        apply(&mut st, PanelChange::PopOut(code));
+        assert_eq!(st.panels["code"].dock, Some(ui_state::Dock::PoppedOut));
+        assert_eq!(
+            st.panels["code"].from,
+            Some(ui_state::Dock::Bottom(0.3)),
+            "popping out twice keeps where it was"
+        );
+        let p = prefs_of(&st);
+        assert!(p.is_popped(code) && p.spot(code).is_none());
+        apply(&mut st, PanelChange::DockBack(code));
+        apply(&mut st, PanelChange::DockBack(code));
+        assert_eq!(st.panels["code"].dock, Some(ui_state::Dock::Bottom(0.3)));
+        assert!(!prefs_of(&st).is_popped(code));
+        assert_eq!(prefs_of(&st).spot(code), Some(Spot::Bottom(0.3)));
+
+        // Placed by GlassBox before: back to that, and forgotten (nothing left to keep).
+        apply(&mut st, PanelChange::PopOut(PanelId::Files));
+        assert!(prefs_of(&st).is_popped(PanelId::Files));
+        apply(&mut st, PanelChange::DockBack(PanelId::Files));
+        assert!(!st.panels.contains_key("files"));
+
+        // With its window's geometry: kept after it docks back.
+        apply(&mut st, PanelChange::PopOut(PanelId::Research));
+        st.panels.get_mut("research").expect("kept").window = Some(ui_state::PanelWindow {
+            pos_px: [10, 20],
+            size_pt: [400.0, 300.0],
+        });
+        apply(
+            &mut st,
+            PanelChange::Spot(PanelId::Research, Some(Spot::Right(0.25))),
+        );
+        let r = &st.panels["research"];
+        assert_eq!(
+            (r.dock.clone(), r.from.clone()),
+            (Some(ui_state::Dock::Right(0.25)), None)
+        );
+        assert!(r.window.is_some());
+        apply(&mut st, PanelChange::PopOut(PanelId::Research));
+        apply(&mut st, PanelChange::Spot(PanelId::Research, None));
+        assert_eq!(st.panels["research"].dock, None);
+        assert!(st.panels["research"].window.is_some());
+
+        // The timeline is never popped out (it has no slot to pop out of).
+        st.panels.insert(
+            "timeline".into(),
+            ui_state::Panel {
+                dock: Some(ui_state::Dock::PoppedOut),
+                ..ui_state::Panel::default()
+            },
+        );
+        assert!(!prefs_of(&st).is_popped(PanelId::Timeline));
+    }
+
+    /// A main window left with no panel docks one back: the first popped out in tab order that
+    /// it can show (not the Scene while it is off), and never over a change already asked for.
+    #[test]
+    fn a_window_left_empty_docks_one_back() {
+        let mut prefs = Prefs::default();
+        assert_eq!(keeper(&prefs, true), None, "none popped out");
+        for p in [PanelId::Viewport, PanelId::Research, PanelId::Files] {
+            prefs.popped.insert(p);
+        }
+        assert_eq!(keeper(&prefs, true), Some(PanelId::Viewport));
+        assert_eq!(keeper(&prefs, false), Some(PanelId::Research), "Zen mode");
+        prefs.popped = PanelSet::of(&PanelId::ALL);
+        assert_eq!(keeper(&prefs, false), Some(PanelId::Activity));
+        prefs.popped = PanelSet::of(&[PanelId::Viewport]);
+        assert_eq!(keeper(&prefs, false), None, "the Scene alone, while off");
+
+        let mut d = Docking::new(true);
+        prefs.popped = PanelSet::of(&[PanelId::Code, PanelId::Terminal]);
+        assert!(d.keep_one(&prefs, false));
+        assert_eq!(d.take_change(), Some(PanelChange::DockBack(PanelId::Code)));
+        d.request(PanelChange::DockBack(PanelId::Terminal));
+        assert!(!d.keep_one(&prefs, false), "a change asked for already");
+        assert_eq!(
+            d.take_change(),
+            Some(PanelChange::DockBack(PanelId::Terminal))
+        );
     }
 
     #[test]

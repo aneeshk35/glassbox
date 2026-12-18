@@ -210,7 +210,9 @@ panels and windows to the automatic layout.
   },
   "panels": {
     "research": { "size": "l", "dock": { "tab_with": "scene" } },
-    "activity": { "size": "m", "dock": { "left": 0.24 } }
+    "activity": { "size": "m", "dock": { "left": 0.24 } },
+    "code": { "size": "m", "dock": "popped_out", "from": { "right": 0.25 },
+              "window": { "pos_px": [1500, 90], "size_pt": [640, 560] } }
   },
   "strip": { "order": ["<chat id>", "<chat id>"] },
   "windows": {
@@ -226,7 +228,7 @@ panels and windows to the automatic layout.
 | `version` | Schema version (1). |
 | `overview.tiles` | Overview tiles in order: the chat, its size (`s`, `m`, `l` for 1×1, 2×1, 2×2 cells), and `unplaced: true` when only its size was chosen (it then follows the chip order). |
 | `overview.dense` | Dense packing. |
-| `panels.<name>` | A panel's size (`s` collapses it to its header bar, `m` is the default, `l` takes the bigger share) and its dock: `{"tab_with": "<panel>"}`, `{"left": f}`, `{"right": f}`, `{"bottom": f}` (a fraction of the window). No dock: the automatic layout places it. (`"popped_out"` is reserved: 0.3 reads it as no dock.) |
+| `panels.<name>` | A panel's size (`s` collapses it to its header bar, `m` is the default, `l` takes the bigger share) and its dock: `{"tab_with": "<panel>"}`, `{"left": f}`, `{"right": f}`, `{"bottom": f}` (a fraction of the window), or `"popped_out"` (in a window of its own). No dock: the automatic layout places it. A panel popped out also has `from`, the dock it goes back to when its window closes (none: the automatic layout). `window` is where its window was last (`pos_px` outer position in physical pixels, `size_pt` inner size in points), kept for the next time it pops out. 0.3.0 reads `"popped_out"` as no dock. |
 | `strip.order` | Chat ids in chip order. |
 | `windows.main` | The main window: outer position in physical pixels, inner size in points, the scale it was saved at, maximized. Restored on the monitor it was on, or moved onto one that is still there. |
 | `windows.popouts` | The pop-outs open at exit, reopened when their chats show up. |
