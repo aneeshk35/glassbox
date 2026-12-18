@@ -412,7 +412,9 @@ pub struct GlassBoxApp {
     /// Test hook: how far the app's clock runs ahead of the real one.
     #[cfg(test)]
     test_skew: Duration,
-    /// Test hook: the window commands sent for the HUD (there is no real window in tests).
+    /// Test hook: the app's clock stopped at this time ([`GlassBoxApp::test_freeze_time`]).
+    #[cfg(test)]
+    test_frozen: Option<(Instant, u64)>,
     /// Chats still to pop out on their own, for memory measurements only
     /// (`GLASSBOX_MEASURE_POPOUTS=N`, set by `scripts/measure-ram.ps1 -PopOuts N`; 0 otherwise).
     measure_popouts: usize,
@@ -421,6 +423,7 @@ pub struct GlassBoxApp {
     /// Recent Codex chats found on disk, for the strip's "+" menu (none looked for in headless
     /// renders unless a test names a Codex home).
     codex_disk: crate::codex_disk::CodexDisk,
+    /// Test hook: the window commands sent for the HUD (there is no real window in tests).
     #[cfg(test)]
     test_commands: Vec<ViewportCommand>,
     /// Test hook: how often a chat turned on brought the window forward.
@@ -665,6 +668,8 @@ impl GlassBoxApp {
             onboarding_live: false,
             #[cfg(test)]
             test_skew: Duration::ZERO,
+            #[cfg(test)]
+            test_frozen: None,
             favicons,
             codex_disk: crate::codex_disk::CodexDisk::new(
                 (!opts.headless)
@@ -706,6 +711,10 @@ impl GlassBoxApp {
 
     /// The time now: monotonic, and the wall clock in Unix ms (tests can run it ahead).
     fn now(&self) -> (Instant, u64) {
+        #[cfg(test)]
+        if let Some(frozen) = self.test_frozen {
+            return frozen;
+        }
         let (now, now_ms) = (Instant::now(), glassbox_core::now_ms());
         #[cfg(test)]
         let (now, now_ms) = (
@@ -3733,6 +3742,14 @@ impl GlassBoxApp {
     /// Test hook: runs the app's clock `d` further ahead of the real one.
     pub(crate) fn test_skip_time(&mut self, d: Duration) {
         self.test_skew += d;
+    }
+
+    /// Test hook: stop the app's clock where it is now (`true`), or let it run again from the
+    /// real clock (`false`), for checks of layout that must not race a timed fade on a slow
+    /// machine.
+    pub(crate) fn test_freeze_time(&mut self, frozen: bool) {
+        self.test_frozen = None;
+        self.test_frozen = frozen.then(|| self.now());
     }
 
     /// Test hook: the animation frame wanted so far (`None`: the app is idle).

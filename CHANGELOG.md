@@ -4,7 +4,7 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.1] - Unreleased
+## [0.3.1] - 2026-12-18
 
 ### Added
 
@@ -46,6 +46,9 @@ All notable changes to GlassBox are documented here. The format follows
 
 ### Fixed
 
+- **A popped-out panel comes to the front when asked for.** "Show in Research" on a feed chip,
+  a jump to a tool call or a file shown in the Code panel selected it in the panel's own window
+  but left that window behind the main one; the window is now brought forward.
 - **The cost meter no longer wakes an idle window once a minute.** It asked for a frame at every
   minute boundary for up to 20 minutes after the last usage report; it now ticks only while the
   newest report is fresh (its live dot), with a last frame when the dot goes out, and the next

@@ -4467,6 +4467,9 @@ fn scene_stage_captions_the_city_build() {
             .any(|(_, class)| *class == Class::Afterglow),
         "the caption on show wakes the stage when its fade is due"
     );
+    // The caption's fit at each size is checked with the app's clock stopped: rendering these
+    // sizes (4K among them) can take longer than the caption's four seconds on a slow machine.
+    h.state_mut().test_freeze_time(true);
     for name in [
         "side_strip_360x900",
         "tiny_320x240",
@@ -4490,6 +4493,7 @@ fn scene_stage_captions_the_city_build() {
     );
     resize(&mut h, shape("desktop_1440x900"));
     focus_scene(&mut h);
+    h.state_mut().test_freeze_time(false);
 
     // Five seconds after the batch: no caption, and the stage asks for no frames at all
     // (neither the caption's fade nor the viewport's build-out).
