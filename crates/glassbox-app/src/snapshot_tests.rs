@@ -377,7 +377,18 @@ fn gpu_flag_follows_the_guard() {
 
 fn save<S>(h: &mut Harness<'_, S>, name: &str) {
     assert_holds_gpu();
-    let img = h.render().expect("render");
+    let img = match h.render() {
+        Ok(img) => img,
+        // kittest waits 10 s for a frame. A software rasterizer (WARP on a GPU-less CI runner)
+        // under load can take longer for the biggest frames (4K at twice the scale, full of
+        // content); the retry's wait also covers the first frame still in flight. Any other
+        // error, or a second timeout, fails.
+        Err(e) if e.contains("timed out") => {
+            eprintln!("{name}: render timed out ({e}); retrying once");
+            h.render().expect("render (retried after a timeout)")
+        }
+        Err(e) => panic!("render: {e}"),
+    };
     assert!(img.width() > 0 && img.height() > 0);
     if let Some(dir) = out_dir() {
         std::fs::create_dir_all(&dir).expect("snapshot dir");
