@@ -278,9 +278,37 @@ fn install_codex(bin_dir: &BinDir, opts: &InstallOptions, failures: &mut Vec<Str
             .push("Codex hooks: cannot determine the Codex home directory (set CODEX_HOME)".into());
         return;
     };
-    match edit_json_file(&file, opts.dry_run, |v| codex::install_hooks(v, &hook)) {
-        Ok((outcome, _)) => {
+    // Trust Codex recorded for the hooks this changes: kept, so doctor can tell the user to
+    // trust them again rather than "not yet" (GlassBox never writes Codex's trust itself).
+    let config = file
+        .parent()
+        .map(|home| std::fs::read_to_string(home.join("config.toml")).unwrap_or_default())
+        .unwrap_or_default();
+    let edit = |v: &mut serde_json::Value| {
+        let stale = codex::stale_hashes(v, &hook, &config, &file);
+        codex::install_hooks(v, &hook).map(|_| stale)
+    };
+    match edit_json_file(&file, opts.dry_run, edit) {
+        Ok((outcome, stale)) => {
             report_edit(&format!("{} hooks", codex::EVENTS.len()), &file, &outcome);
+            if !stale.is_empty() {
+                println!(
+                    "  ! Codex trusted {} of GlassBox's hooks as they were: trust them again in Codex (Settings -> Hooks, or /hooks).",
+                    stale.len()
+                );
+                if !opts.dry_run {
+                    let path = codex::StaleTrust::path();
+                    let mut kept = codex::StaleTrust::load(&path);
+                    if kept.absorb(stale)
+                        && let Err(e) = kept.save(&path)
+                    {
+                        println!(
+                            "  - could not note it for doctor ({}): {e:#}",
+                            path.display()
+                        );
+                    }
+                }
+            }
         }
         Err(e) => {
             println!("  x {}: {e:#}", file.display());

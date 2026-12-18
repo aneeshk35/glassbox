@@ -981,6 +981,40 @@ fn codex_hooks_and_skill_round_trip() {
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(out.contains("Codex trusts GlassBox's hooks"), "{out}");
 
+    // GlassBox moves (an upgrade elsewhere): its hooks change, so Codex's trust is for an older
+    // command line, and doctor says so rather than "not trusted yet".
+    let moved = sb.root.join("moved");
+    fs::create_dir_all(&moved).unwrap();
+    for entry in fs::read_dir(&sb.bin).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), moved.join(entry.file_name())).unwrap();
+    }
+    let moved_arg = moved.to_string_lossy().into_owned();
+    let out = sb.run_ok(&["install", "--codex", "--bin-dir", &moved_arg]);
+    assert!(out.contains("trust them again in Codex"), "{out}");
+    assert_eq!(
+        fs::read_to_string(sb.codex_home().join("config.toml")).unwrap(),
+        trusted,
+        "Codex's trust is never written"
+    );
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &moved_arg]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        out.contains("Codex trusted 9 GlassBox hook(s) for an older GlassBox command line"),
+        "{out}"
+    );
+    assert!(out.contains("re-trust them after upgrading"), "{out}");
+    assert!(
+        !out.contains("has not trusted GlassBox's hooks yet"),
+        "{out}"
+    );
+    // The user trusts them again in Codex: a new hash.
+    let trusted = trusted.replace("sha256:x", "sha256:y");
+    fs::write(sb.codex_home().join("config.toml"), &trusted).unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &moved_arg]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("Codex trusts GlassBox's hooks"), "{out}");
+
     // Uninstall takes exactly GlassBox's out.
     let out = sb.run_ok(&["uninstall", "--codex"]);
     assert!(out.contains("9 GlassBox hook(s)"), "{out}");

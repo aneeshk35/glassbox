@@ -573,6 +573,67 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
     r
 }
 
+/// How many of GlassBox's Codex hooks are in each trust state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TrustCounts {
+    trusted: usize,
+    stale: usize,
+    disabled: usize,
+    untrusted: usize,
+}
+
+impl TrustCounts {
+    fn add(&mut self, t: codex::Trust) {
+        match t {
+            codex::Trust::Trusted => self.trusted += 1,
+            codex::Trust::Stale => self.stale += 1,
+            codex::Trust::Disabled => self.disabled += 1,
+            codex::Trust::Untrusted => self.untrusted += 1,
+        }
+    }
+}
+
+/// What doctor says of the trust of GlassBox's `present` Codex hooks: lines, each with its
+/// advice. "Not trusted yet" and "trusted for an older GlassBox command line" are told apart.
+fn trust_lines(c: &TrustCounts, present: usize) -> Vec<(Level, String, Option<&'static str>)> {
+    let mut out = Vec::new();
+    if c.disabled > 0 {
+        out.push((
+            Level::Warn,
+            format!("  {} GlassBox hook(s) turned off in Codex", c.disabled),
+            Some("Turn GlassBox's hooks back on in Codex: Settings -> Hooks (or /hooks)."),
+        ));
+        return out;
+    }
+    if c.trusted == present {
+        out.push((Level::Ok, "  Codex trusts GlassBox's hooks".into(), None));
+        return out;
+    }
+    if c.stale > 0 {
+        out.push((
+            Level::Warn,
+            format!(
+                "  Codex trusted {} GlassBox hook(s) for an older GlassBox command line: re-trust them after upgrading",
+                c.stale
+            ),
+            Some(
+                "GlassBox's hooks changed when it was upgraded or moved: open Codex -> Settings -> Hooks (or type /hooks) and trust them again.",
+            ),
+        ));
+    }
+    if c.untrusted > 0 {
+        out.push((
+            Level::Warn,
+            format!(
+                "  Codex has not trusted GlassBox's hooks yet ({}/{present} trusted)",
+                c.trusted
+            ),
+            Some("Open Codex -> Settings -> Hooks (or type /hooks) and trust GlassBox once."),
+        ));
+    }
+    out
+}
+
 /// The Codex section: GlassBox's hooks in `$CODEX_HOME/hooks.json`, whether Codex trusts them
 /// (read only from `config.toml`; GlassBox never writes that trust), and the `$glassbox` skill.
 /// Returns whether GlassBox's Codex hooks are installed.
@@ -637,35 +698,17 @@ fn check_codex(r: &mut Report) -> bool {
             }
         }
         let config = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
-        let (mut trusted, mut disabled) = (0usize, 0usize);
+        let stale = codex::StaleTrust::load(&codex::StaleTrust::path());
+        let mut counts = TrustCounts::default();
         for (event, slot) in &slots {
             let Some(slot) = slot else { continue };
-            match codex::trust(&config, &file, event, *slot) {
-                codex::Trust::Trusted => trusted += 1,
-                codex::Trust::Disabled => disabled += 1,
-                codex::Trust::Untrusted => {}
-            }
+            counts.add(codex::trust(&config, &file, event, *slot, &stale));
         }
-        if disabled > 0 {
-            s.push(check(
-                Level::Warn,
-                format!("  {disabled} GlassBox hook(s) turned off in Codex"),
-            ));
-            advice.push(
-                "Turn GlassBox's hooks back on in Codex: Settings -> Hooks (or /hooks).".into(),
-            );
-        } else if trusted == present {
-            s.push(check(Level::Ok, "  Codex trusts GlassBox's hooks"));
-        } else {
-            s.push(check(
-                Level::Warn,
-                format!(
-                    "  Codex has not trusted GlassBox's hooks yet ({trusted}/{present} trusted)"
-                ),
-            ));
-            advice.push(
-                "Open Codex -> Settings -> Hooks (or type /hooks) and trust GlassBox once.".into(),
-            );
+        for (level, line, tip) in trust_lines(&counts, present) {
+            s.push(check(level, line));
+            if let Some(t) = tip {
+                advice.push(t.into());
+            }
         }
     }
     if let Some(path) = glassbox_core::paths::agents_skill_file() {
@@ -789,4 +832,56 @@ pub fn doctor(bin_dir: Option<PathBuf>, skip_claude: bool) -> Result<i32> {
     let report = diagnose(&bin_dir, !skip_claude);
     report.print();
     Ok(if report.healthy() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(trusted: usize, stale: usize, disabled: usize, untrusted: usize) -> TrustCounts {
+        TrustCounts {
+            trusted,
+            stale,
+            disabled,
+            untrusted,
+        }
+    }
+
+    #[test]
+    fn codex_trust_tells_not_yet_from_an_older_command_line() {
+        let all = trust_lines(&counts(9, 0, 0, 0), 9);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, Level::Ok);
+
+        let not_yet = trust_lines(&counts(0, 0, 0, 9), 9);
+        assert_eq!(not_yet.len(), 1);
+        assert!(
+            not_yet[0]
+                .1
+                .contains("not trusted GlassBox's hooks yet (0/9")
+        );
+        assert!(
+            not_yet[0]
+                .2
+                .is_some_and(|a| a.contains("trust GlassBox once"))
+        );
+
+        let older = trust_lines(&counts(0, 9, 0, 0), 9);
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].0, Level::Warn);
+        assert!(older[0].1.contains("older GlassBox command line"));
+        assert!(older[0].1.contains("re-trust"));
+        assert!(older[0].2.is_some_and(|a| a.contains("trust them again")));
+
+        // Some of each: both are said.
+        let both = trust_lines(&counts(2, 5, 0, 2), 9);
+        assert_eq!(both.len(), 2);
+        assert!(both[0].1.contains("older"));
+        assert!(both[1].1.contains("(2/9 trusted)"));
+
+        // Turned off wins.
+        let off = trust_lines(&counts(0, 3, 1, 5), 9);
+        assert_eq!(off.len(), 1);
+        assert!(off[0].1.contains("turned off"));
+    }
 }

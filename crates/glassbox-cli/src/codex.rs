@@ -23,6 +23,13 @@
 //! changed hooks once (Settings → Hooks, or `/hooks`). GlassBox never writes that trust: doctor
 //! only reads whether it was given, from `[hooks.state]` in `$CODEX_HOME/config.toml`.
 //!
+//! Codex keeps a hook's trust as a hash of the hook, and a hook that changed (a GlassBox
+//! installed elsewhere, or one whose hooks differ) is not trusted until the user trusts it again,
+//! though its old hash stays recorded. So when install changes a GlassBox hook in place, the hash
+//! Codex had recorded for it is kept in [`StaleTrust`] (`codex-trust.json` in GlassBox's data
+//! folder, at most [`MAX_STALE`]): doctor then tells "trusted for an older GlassBox command line"
+//! ([`Trust::Stale`]) from "not trusted yet", and a hash the user records anew is trusted again.
+//!
 //! The skill ([`SKILL_MD`], written to `~/.agents/skills/glassbox/SKILL.md`) makes `$glassbox`
 //! show in Codex's skill list; the hook answers the command itself.
 
@@ -246,6 +253,9 @@ pub fn command_executable(command: &str) -> &str {
 pub enum Trust {
     /// Trusted (a `trusted_hash` is recorded for it).
     Trusted,
+    /// Trusted for the hook GlassBox had there before an install changed it: Codex no longer runs
+    /// it until it is trusted again.
+    Stale,
     /// Turned off in Codex (`enabled = false`).
     Disabled,
     /// Not trusted yet.
@@ -254,27 +264,171 @@ pub enum Trust {
 
 /// The trust state of the hook at `slot` of `event` in `hooks_file`, as `config_toml` (the text
 /// of `$CODEX_HOME/config.toml`) records it under `[hooks.state."<file>:<event>:<group>:<handler>"]`.
-/// Read only and leniently: whether a `trusted_hash` was recorded, not whether it matches the
-/// hook now (Codex itself asks again when it does not).
-pub fn trust(config_toml: &str, hooks_file: &Path, event: &CodexEvent, slot: HookSlot) -> Trust {
-    let suffix = format!(":{}:{}:{}", event.label, slot.0, slot.1);
-    let file = normalize_path(&hooks_file.display().to_string());
-    let ours = |key: &str| {
-        key.strip_suffix(&suffix)
-            .is_some_and(|p| normalize_path(p) == file)
-    };
+/// Read only and leniently: whether a `trusted_hash` was recorded, and whether it is one an
+/// install of GlassBox made `stale` (see the module docs).
+pub fn trust(
+    config_toml: &str,
+    hooks_file: &Path,
+    event: &CodexEvent,
+    slot: HookSlot,
+    stale: &StaleTrust,
+) -> Trust {
     let mut state = Trust::Untrusted;
-    for (key, field, value) in state_entries(config_toml) {
-        if !ours(&key) {
-            continue;
-        }
+    for (field, value) in slot_state(config_toml, hooks_file, event, slot) {
         match field.as_str() {
             "enabled" if value == "false" => return Trust::Disabled,
-            "trusted_hash" if !value.is_empty() => state = Trust::Trusted,
+            "trusted_hash" if !value.is_empty() => {
+                state = if stale.contains(&slot_key(hooks_file, event, slot), &value) {
+                    Trust::Stale
+                } else {
+                    Trust::Trusted
+                };
+            }
             _ => {}
         }
     }
     state
+}
+
+/// The `(field, value)` entries `config_toml` records for the hook at `slot` of `event` in
+/// `hooks_file`.
+fn slot_state(
+    config_toml: &str,
+    hooks_file: &Path,
+    event: &CodexEvent,
+    slot: HookSlot,
+) -> Vec<(String, String)> {
+    let suffix = format!(":{}:{}:{}", event.label, slot.0, slot.1);
+    let file = normalize_path(&hooks_file.display().to_string());
+    state_entries(config_toml)
+        .into_iter()
+        .filter(|(key, _, _)| {
+            key.strip_suffix(&suffix)
+                .is_some_and(|p| normalize_path(p) == file)
+        })
+        .map(|(_, field, value)| (field, value))
+        .collect()
+}
+
+/// The key a GlassBox hook's stale trust is kept under: Codex's own key, its path compared
+/// leniently.
+fn slot_key(hooks_file: &Path, event: &CodexEvent, slot: HookSlot) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        normalize_path(&hooks_file.display().to_string()),
+        event.label,
+        slot.0,
+        slot.1
+    )
+}
+
+/// Most stale trust hashes kept.
+pub const MAX_STALE: usize = 64;
+
+/// The trust hashes Codex recorded for GlassBox hooks that an install changed since (see the
+/// module docs): `{"stale": [{"key", "hash"}]}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaleTrust {
+    entries: Vec<(String, String)>,
+}
+
+impl StaleTrust {
+    /// Where it is kept: `codex-trust.json` in GlassBox's data folder.
+    pub fn path() -> std::path::PathBuf {
+        glassbox_core::paths::data_dir().join("codex-trust.json")
+    }
+
+    /// Reads the file at `path` leniently: nothing when it is missing or not as written.
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return Self::default();
+        };
+        let entries = v
+            .get("stale")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let key = e.get("key")?.as_str()?;
+                let hash = e.get("hash")?.as_str()?;
+                Some((key.to_string(), hash.to_string()))
+            })
+            .take(MAX_STALE)
+            .collect();
+        Self { entries }
+    }
+
+    /// Writes it to `path` (its folder made if needed).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let stale: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|(key, hash)| json!({ "key": key, "hash": hash }))
+            .collect();
+        let text = serde_json::to_string_pretty(&json!({ "stale": stale }))?;
+        std::fs::write(path, text + "\n")?;
+        Ok(())
+    }
+
+    /// Whether `hash` is stale for the hook `key`.
+    fn contains(&self, key: &str, hash: &str) -> bool {
+        self.entries.iter().any(|(k, h)| k == key && h == hash)
+    }
+
+    /// Takes `found` (from [`stale_hashes`]): each replaces what was kept for its hook. Returns
+    /// whether anything changed.
+    pub fn absorb(&mut self, found: Vec<(String, String)>) -> bool {
+        let before = self.entries.clone();
+        for (key, hash) in found {
+            self.entries.retain(|(k, _)| *k != key);
+            self.entries.push((key, hash));
+        }
+        let excess = self.entries.len().saturating_sub(MAX_STALE);
+        self.entries.drain(..excess);
+        self.entries != before
+    }
+
+    /// No hash is kept.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The trust hashes `config_toml` records for the GlassBox hooks of `doc` (a `hooks.json`
+/// before an install) that installing the hook at `hook_path` changes in place: `(key, hash)`
+/// for [`StaleTrust::absorb`].
+pub fn stale_hashes(
+    doc: &Value,
+    hook_path: &str,
+    config_toml: &str,
+    hooks_file: &Path,
+) -> Vec<(String, String)> {
+    let (slots, _) = hook_slots(doc);
+    let mut out = Vec::new();
+    for (event, slot) in slots {
+        let Some(slot) = slot else { continue };
+        let current = doc
+            .get("hooks")
+            .and_then(|h| h.get(event.name))
+            .and_then(|g| g.get(slot.0))
+            .and_then(|g| g.get("hooks"))
+            .and_then(|h| h.get(slot.1));
+        if current == Some(&handler(&event, hook_path)) {
+            continue;
+        }
+        for (field, value) in slot_state(config_toml, hooks_file, &event, slot) {
+            if field == "trusted_hash" && !value.is_empty() {
+                out.push((slot_key(hooks_file, &event, slot), value));
+            }
+        }
+    }
+    out
 }
 
 /// A path compared leniently: one separator, no case on Windows.
@@ -526,6 +680,7 @@ mod tests {
         let escaped = shown.replace('\\', "\\\\");
         let pre = EVENTS[2];
         let stop = EVENTS[4];
+        let none = StaleTrust::default();
         let toml = format!(
             "model = \"gpt-5.5\"\n\
              [hooks.state.\"{escaped}:pre_tool_use:1:0\"]\n\
@@ -541,20 +696,95 @@ mod tests {
              [other]\n\
              trusted_hash = \"nope\"\n"
         );
-        assert_eq!(trust(&toml, &file, &pre, (1, 0)), Trust::Trusted);
+        assert_eq!(trust(&toml, &file, &pre, (1, 0), &none), Trust::Trusted);
         assert_eq!(
-            trust(&toml, &file, &pre, (0, 0)),
+            trust(&toml, &file, &pre, (0, 0), &none),
             Trust::Untrusted,
             "another slot"
         );
-        assert_eq!(trust(&toml, &file, &stop, (0, 0)), Trust::Disabled);
-        assert_eq!(trust(&toml, &file, &EVENTS[0], (0, 0)), Trust::Trusted);
-        assert_eq!(trust(&toml, &file, &EVENTS[6], (0, 0)), Trust::Trusted);
-        assert_eq!(trust(&toml, &file, &EVENTS[1], (0, 0)), Trust::Untrusted);
+        assert_eq!(trust(&toml, &file, &stop, (0, 0), &none), Trust::Disabled);
+        assert_eq!(
+            trust(&toml, &file, &EVENTS[0], (0, 0), &none),
+            Trust::Trusted
+        );
+        assert_eq!(
+            trust(&toml, &file, &EVENTS[6], (0, 0), &none),
+            Trust::Trusted
+        );
+        assert_eq!(
+            trust(&toml, &file, &EVENTS[1], (0, 0), &none),
+            Trust::Untrusted
+        );
         let elsewhere = file.with_file_name("other.json");
-        assert_eq!(trust(&toml, &elsewhere, &pre, (1, 0)), Trust::Untrusted);
-        assert_eq!(trust("", &file, &pre, (1, 0)), Trust::Untrusted);
-        assert_eq!(trust("[[[ broken", &file, &pre, (1, 0)), Trust::Untrusted);
+        assert_eq!(
+            trust(&toml, &elsewhere, &pre, (1, 0), &none),
+            Trust::Untrusted
+        );
+        assert_eq!(trust("", &file, &pre, (1, 0), &none), Trust::Untrusted);
+        assert_eq!(
+            trust("[[[ broken", &file, &pre, (1, 0), &none),
+            Trust::Untrusted
+        );
+    }
+
+    /// A hooks file and a `config.toml` that trusts every GlassBox hook in it.
+    fn trusted_setup(hook: &str) -> (PathBuf, Value, String) {
+        let file = std::env::temp_dir()
+            .join("gb-codex-test")
+            .join("hooks.json");
+        let mut doc = json!({});
+        install_hooks(&mut doc, hook).unwrap();
+        let (slots, _) = hook_slots(&doc);
+        let mut toml = String::new();
+        for (i, (event, slot)) in slots.iter().enumerate() {
+            let (g, h) = slot.unwrap();
+            let key = format!("{}:{}:{g}:{h}", file.display(), event.label);
+            toml.push_str(&format!(
+                "[hooks.state.'{key}']\ntrusted_hash = \"sha256:old{i}\"\n"
+            ));
+        }
+        (file, doc, toml)
+    }
+
+    #[test]
+    fn trust_for_an_older_command_line_is_told_apart() {
+        let (file, doc, toml) = trusted_setup("/old/glassbox-hook");
+        let none = StaleTrust::default();
+        let pre = EVENTS[2];
+        let slot = hook_slots(&doc).0[2].1.unwrap();
+        assert_eq!(trust(&toml, &file, &pre, slot, &none), Trust::Trusted);
+
+        // The same hooks again: nothing goes stale.
+        assert!(stale_hashes(&doc, "/old/glassbox-hook", &toml, &file).is_empty());
+        // Installed elsewhere: every trusted hash is now an older command line's.
+        let found = stale_hashes(&doc, "/new/glassbox-hook", &toml, &file);
+        assert_eq!(found.len(), EVENTS.len());
+        let mut stale = StaleTrust::default();
+        assert!(stale.absorb(found.clone()));
+        assert!(!stale.absorb(found), "the same again changes nothing");
+        assert_eq!(trust(&toml, &file, &pre, slot, &stale), Trust::Stale);
+        // Trusted again in Codex: a new hash.
+        let again = toml.replace("sha256:old2", "sha256:new2");
+        assert_eq!(trust(&again, &file, &pre, slot, &stale), Trust::Trusted);
+        // Not trusted at all is still "not yet".
+        assert_eq!(trust("", &file, &pre, slot, &stale), Trust::Untrusted);
+
+        // Kept in a file, read back leniently, bounded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("codex-trust.json");
+        stale.save(&path).unwrap();
+        assert_eq!(StaleTrust::load(&path), stale);
+        assert!(StaleTrust::load(&dir.path().join("missing.json")).is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(StaleTrust::load(&path).is_empty());
+        let mut many = StaleTrust::default();
+        many.absorb(
+            (0..MAX_STALE + 5)
+                .map(|i| (format!("k{i}"), format!("h{i}")))
+                .collect(),
+        );
+        assert_eq!(many.entries.len(), MAX_STALE);
+        assert!(many.contains("k68", "h68") && !many.contains("k0", "h0"));
     }
 
     #[test]
