@@ -162,6 +162,14 @@ pub enum IngestCmd {
         session: String,
         transcript_path: String,
     },
+    /// Turn on a Codex chat found on disk (its rollout at `transcript_path`), as `$glassbox on`
+    /// does; refused while Codex is off under `[providers]`.
+    WatchCodex {
+        session: String,
+        transcript_path: String,
+        cwd: Option<String>,
+        backend: Option<String>,
+    },
 }
 
 /// Wakes the UI thread (implemented with `egui::Context::request_repaint` in the app).
@@ -1091,6 +1099,25 @@ impl Pipeline {
                     Known::default(),
                     glassbox_core::now_ms(),
                 )
+            }
+            IngestCmd::WatchCodex {
+                session,
+                transcript_path,
+                cwd,
+                backend,
+            } => {
+                if session.is_empty()
+                    || session.len() > watch::MAX_SESSION_BYTES
+                    || !self.gate.provider_enabled(Provider::Codex)
+                {
+                    return Vec::new();
+                }
+                let known = Known {
+                    cwd: cwd.as_deref(),
+                    transcript_path: Some(transcript_path.as_str()),
+                    agent: Some((Provider::Codex, backend.as_deref())),
+                };
+                self.turn(&session, true, false, true, known, glassbox_core::now_ms())
             }
             IngestCmd::Backfill {
                 session,
@@ -2429,6 +2456,49 @@ mod tests {
             json!({"tool_name": "Bash", "tool_use_id": "c9"}),
         ));
         assert_eq!(p.live_wait(), None);
+    }
+
+    /// A Codex chat found on disk turns on as `$glassbox on` does (its agent, folder and backend
+    /// known, its history read), unless Codex is off under `[providers]`.
+    #[test]
+    fn a_codex_chat_picked_from_disk_turns_on_like_its_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rollout = codex_home(dir.path());
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let cmd = || IngestCmd::WatchCodex {
+            session: CODEX_ID.into(),
+            transcript_path: rollout.to_string_lossy().into_owned(),
+            cwd: Some("/w/app".into()),
+            backend: Some("DeepSeek".into()),
+        };
+        g.set_provider_enabled(Provider::Codex, false);
+        assert!(p.command(cmd()).is_empty(), "Codex is off");
+        assert!(!g.lock().watched().contains(CODEX_ID));
+        g.set_provider_enabled(Provider::Codex, true);
+        let out = p.command(cmd());
+        assert_eq!(chat_msgs(&out), vec![&on(CODEX_ID, false, true)]);
+        {
+            let gate = g.lock();
+            let e = gate.watched().get(CODEX_ID).expect("on the watch list");
+            assert_eq!(e.provider, Provider::Codex);
+            assert_eq!(e.backend.as_deref(), Some("DeepSeek"));
+            assert_eq!(e.cwd.as_deref(), Some("/w/app"));
+        }
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backfill finishes");
+        let fill = match p.finish_backfill(done).as_slice() {
+            [UiMsg::Shard(f)] => f.clone(),
+            other => panic!("one shard fill, got {other:?}"),
+        };
+        assert_eq!(fill.title.as_deref(), Some("Parser port"));
+        assert!(fill.events.iter().any(|e| matches!(&e.kind,
+            EventKind::UserPrompt { text } if text == "Earlier work")));
+        // Its rollout is followed: its next turn is polled.
+        p.handle(&codex("UserPromptSubmit", json!({"prompt": "More"})));
+        assert!(p.live_wait().is_some());
     }
 
     #[test]

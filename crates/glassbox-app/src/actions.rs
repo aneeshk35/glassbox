@@ -70,6 +70,12 @@ pub enum UiAction {
     SetZoom(f32),
     /// Turn a chat on (it goes on the watch list and becomes the main view's chat).
     WatchChat(SessionKey),
+    /// The strip's "+" menu is open: look for the Codex chats on disk, unless the list is fresh
+    /// ([`crate::codex_disk`]).
+    ListCodexChats,
+    /// Turn on a Codex chat found on disk, as `$glassbox on` does (its history is read, it gets
+    /// a chip).
+    WatchCodexChat(Box<glassbox_core::codex::DiskChat>),
     /// Turn a chat off (it leaves the list; its pop-out closes).
     UnwatchChat(SessionKey),
     /// Show a chat in the main view (`None`: every chat at once); it leaves the overview.

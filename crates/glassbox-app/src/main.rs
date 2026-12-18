@@ -17,6 +17,7 @@ mod chats;
 mod chats_ui;
 mod chrome;
 mod code_panel;
+mod codex_disk;
 mod config;
 mod desktop;
 mod dock_ui;

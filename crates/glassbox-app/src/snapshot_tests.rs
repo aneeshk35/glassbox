@@ -5630,6 +5630,141 @@ fn chat_strip_with_one_three_and_twelve_chats() {
     }
 }
 
+/// A Codex home in `dir` with two chats of the last minutes (one named in Codex's index, one on
+/// DeepSeek) and a subagent's rollout of the first, synthetic. Returns the first chat's id.
+fn codex_fixture(dir: &std::path::Path) -> &'static str {
+    use serde_json::json;
+    const A: &str = "0199a213-81c0-7800-8aa1-0000000000a1";
+    const B: &str = "0199a213-81c0-7800-8aa1-0000000000b2";
+    const SUB: &str = "0199a213-81c0-7800-8aa1-0000000000c3";
+    let day = dir.join("sessions/2026/12/17");
+    std::fs::create_dir_all(&day).expect("day folder");
+    let meta = |id: &str, cwd: &str, provider: &str, source: serde_json::Value| {
+        json!({"timestamp": "2026-12-17T10:00:00.000Z", "type": "session_meta",
+            "payload": {"id": id, "session_id": id, "cwd": cwd, "originator": "codex_cli_rs",
+                "cli_version": "1", "source": source, "model_provider": provider}})
+    };
+    let line = |sec: u32, kind: &str, payload: serde_json::Value| {
+        json!({"timestamp": format!("2026-12-17T10:00:{sec:02}.000Z"), "type": kind,
+            "payload": payload})
+    };
+    let write = |time: &str, id: &str, lines: &[serde_json::Value]| {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(
+            day.join(format!("rollout-2026-12-17T{time}-{id}.jsonl")),
+            text,
+        )
+        .expect("rollout");
+    };
+    write(
+        "10-00-00",
+        A,
+        &[
+            meta(A, "/work/shop-api", "openai", json!("cli")),
+            line(
+                1,
+                "event_msg",
+                json!({"type": "user_message",
+                "message": "Add paging to the orders endpoint"}),
+            ),
+            line(
+                2,
+                "response_item",
+                json!({"type": "function_call", "name": "exec_command",
+                "call_id": "c1", "arguments": "{\"cmd\":\"cargo test\"}"}),
+            ),
+            line(
+                3,
+                "response_item",
+                json!({"type": "function_call_output", "call_id": "c1",
+                "output": "Process exited with code 0\nOutput:\nok\n"}),
+            ),
+            line(
+                4,
+                "event_msg",
+                json!({"type": "agent_message", "message": "Paging is in."}),
+            ),
+            line(5, "event_msg", json!({"type": "turn_complete"})),
+        ],
+    );
+    write(
+        "11-00-00",
+        B,
+        &[meta(B, "/work/notes", "deepseek", json!("cli"))],
+    );
+    let mut sub = meta(
+        SUB,
+        "/work/shop-api",
+        "openai",
+        json!({"subagent": {"thread_spawn": {"parent_thread_id": A, "depth": 1}}}),
+    );
+    sub["payload"]["session_id"] = json!(A);
+    sub["payload"]["parent_thread_id"] = json!(A);
+    write("10-00-02", SUB, &[sub]);
+    std::fs::write(
+        dir.join("session_index.jsonl"),
+        format!(
+            "{}\n",
+            json!({"id": A, "thread_name": "Orders paging", "updated_at": "t"})
+        ),
+    )
+    .expect("index");
+    A
+}
+
+/// The "+" menu also lists the recent Codex chats found on disk (looked for once it opens, off
+/// the UI thread; never a subagent's), with their agent; one picked turns on as `$glassbox on`
+/// does: its history is read and it gets a chip. Then the app is idle again.
+#[test]
+fn plus_menu_lists_codex_chats_found_on_disk() {
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let codex = tempfile::tempdir().expect("codex home");
+    let id = codex_fixture(codex.path());
+    let mut h = chats_harness(data.path());
+    h.state_mut()
+        .test_set_codex_home(Some(codex.path().to_path_buf()));
+    turn_on_chats(&mut h, 0..1, &[], &[]);
+    h.get_by_label("Add a chat").click();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.query_by_label("Show Orders paging (Codex)").is_none() {
+        assert!(Instant::now() < deadline, "the Codex chats are listed");
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        h.query_by_label("Show notes (Codex \u{b7} DeepSeek)")
+            .is_some()
+    );
+    let codex_rows = h.query_all_by_label_contains("(Codex").count();
+    assert_eq!(codex_rows, 2, "a subagent's rollout is no chat of its own");
+    assert!(
+        h.query_by_label_contains(&crate::strip::CODEX_HEADING.to_uppercase())
+            .is_some()
+    );
+    save(&mut h, "strip_plus_menu_codex_1440x900");
+
+    h.get_by_label("Show Orders paging (Codex)").click();
+    wait_ingest(&mut h);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !chips(&h).iter().any(|c| c.contains("Orders paging")) {
+        assert!(
+            Instant::now() < deadline,
+            "its chip, named from its history: {:?}",
+            chips(&h)
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(main_chat(&h).as_deref(), Some(id));
+    for _ in 0..4 {
+        h.step();
+    }
+    save(&mut h, "strip_codex_chat_on_1440x900");
+    settle_idle(&mut h, "the menu closed, the Codex chat on");
+}
+
 /// The chip of a chat that starts to need the user pulses once, then holds still: the strip asks
 /// for no frames when nothing moves.
 #[test]

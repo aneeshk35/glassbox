@@ -1033,6 +1033,16 @@ impl Chats {
         })
     }
 
+    /// Turns on a Codex chat found on disk, from inside the app (as `$glassbox on` does).
+    pub fn watch_codex(&self, chat: &glassbox_core::codex::DiskChat) -> bool {
+        self.send(IngestCmd::WatchCodex {
+            session: chat.session_id.clone(),
+            transcript_path: chat.path.to_string_lossy().into_owned(),
+            cwd: chat.cwd.clone(),
+            backend: chat.backend.clone(),
+        })
+    }
+
     /// Turns `key` off from inside the app.
     pub fn unwatch(&self, key: &SessionKey) -> bool {
         self.send(IngestCmd::Watch {

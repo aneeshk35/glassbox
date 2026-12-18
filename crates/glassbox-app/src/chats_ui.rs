@@ -64,7 +64,7 @@ pub fn seen_tag(c: &SeenChat) -> Option<std::borrow::Cow<'static, str>> {
 }
 
 /// "just now", "4m ago", "2h ago", "3d ago".
-fn ago(now_ms: u64, at_ms: u64) -> String {
+pub fn ago(now_ms: u64, at_ms: u64) -> String {
     let s = now_ms.saturating_sub(at_ms) / 1000;
     match s {
         0..60 => "just now".to_string(),

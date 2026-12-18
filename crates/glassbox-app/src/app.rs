@@ -22,6 +22,7 @@ use glassbox_core::model::{
     DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind,
 };
 use glassbox_core::normalize::truncate_chars;
+use glassbox_core::provider::Provider;
 use glassbox_viewport::Viewport;
 
 use crate::actions::UiAction;
@@ -415,6 +416,9 @@ pub struct GlassBoxApp {
     measure_popouts: usize,
     /// Site icons for the research views (fetched only with `research.site_icons` on).
     favicons: Favicons,
+    /// Recent Codex chats found on disk, for the strip's "+" menu (none looked for in headless
+    /// renders unless a test names a Codex home).
+    codex_disk: crate::codex_disk::CodexDisk,
     #[cfg(test)]
     test_commands: Vec<ViewportCommand>,
     /// Test hook: how often a chat turned on brought the window forward.
@@ -656,6 +660,11 @@ impl GlassBoxApp {
             #[cfg(test)]
             test_skew: Duration::ZERO,
             favicons,
+            codex_disk: crate::codex_disk::CodexDisk::new(
+                (!opts.headless)
+                    .then(glassbox_core::paths::codex_home)
+                    .flatten(),
+            ),
             measure_popouts: if cfg!(test) {
                 0
             } else {
@@ -1789,6 +1798,16 @@ impl GlassBoxApp {
                     self.notice("cannot turn the chat on right now", Level::Warning, None);
                 }
             }
+            UiAction::ListCodexChats => {
+                let enabled = self.chats.gate().provider_enabled(Provider::Codex);
+                let now = self.now().0;
+                self.codex_disk.want(now, enabled);
+            }
+            UiAction::WatchCodexChat(chat) => {
+                if !self.chats.watch_codex(&chat) {
+                    self.notice("cannot turn the chat on right now", Level::Warning, None);
+                }
+            }
             UiAction::UnwatchChat(key) => {
                 if !self.chats.unwatch(&key) {
                     self.notice("cannot turn the chat off right now", Level::Warning, None);
@@ -2158,6 +2177,8 @@ impl GlassBoxApp {
         self.wake_pending.store(false, Ordering::Release);
         let (now, now_ms) = self.now();
         self.clock.begin_frame(now, now_ms);
+        // A look for Codex chats on disk may have answered (only while one is under way).
+        self.codex_disk.poll(now);
         let mut n = 0usize;
         let mut focus = false;
         self.chats.begin_frame();
@@ -2997,6 +3018,15 @@ impl eframe::App for GlassBoxApp {
             let mut chat_rows = self.chats.list(&self.model, now_ms);
             let popped = self.popouts.keys();
             let seen_chats = self.chats.seen();
+            // Recent Codex chats on disk for the "+" menu, unless Codex is off under `[providers]`.
+            let codex_on = self.chats.gate().provider_enabled(Provider::Codex);
+            let codex_chats = if codex_on {
+                self.codex_disk.list()
+            } else {
+                &[]
+            };
+            let codex_pending = codex_on && self.codex_disk.pending();
+            let codex_due = codex_on && self.codex_disk.due(now);
             // The strip under the header (its compact form under the strip's state card).
             let strip_full = tier == Tier::Full && header_h > 0.0 && !chat_rows.is_empty();
             let strip_compact = tier == Tier::Strip && !chat_rows.is_empty();
@@ -3010,6 +3040,9 @@ impl eframe::App for GlassBoxApp {
                 active: self.main.session.as_ref(),
                 overview: self.overview,
                 seen: &seen_chats,
+                codex: codex_chats,
+                codex_pending,
+                codex_due,
                 popped: &popped,
                 compact,
                 order: chat_order,
@@ -3363,6 +3396,11 @@ impl eframe::App for GlassBoxApp {
 #[cfg(test)]
 impl GlassBoxApp {
     /// Test hook: feeds an envelope through the real ingest thread.
+    /// Test hook: the strip's "+" menu looks for Codex chats in `home`.
+    pub(crate) fn test_set_codex_home(&mut self, home: Option<std::path::PathBuf>) {
+        self.codex_disk.set_home(home);
+    }
+
     pub(crate) fn test_send(&self, env: glassbox_core::protocol::Envelope) {
         let _ = self.ingest.envelopes.send(env);
     }

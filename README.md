@@ -57,8 +57,9 @@ not exact positions.)
 
 - **Codex.** `glassbox install --codex` adds hooks to Codex (CLI and desktop app) and a
   `$glassbox` skill. Trust the hooks once in Codex (Settings > Hooks, or `/hooks`), then type
-  `$glassbox on` in a chat. History and web research come from Codex's session log, read only
-  for chats you turned on. See [docs/AGENTS.md](docs/AGENTS.md#codex).
+  `$glassbox on` in a chat, or pick it from the recent Codex chats in the strip's **+** menu.
+  History and web research come from Codex's session log, read only for chats you turned on;
+  the subagents a chat spawns show under it. See [docs/AGENTS.md](docs/AGENTS.md#codex).
 - **DeepSeek.** Claude Code on DeepSeek's API needs no setup: its chats are badged
   "Claude · DeepSeek" and their cost figures are hidden (GlassBox's prices are Anthropic's).
   DeepSeek Harness (`install --dsh`) is experimental and Codewhale (`install --codewhale`) is

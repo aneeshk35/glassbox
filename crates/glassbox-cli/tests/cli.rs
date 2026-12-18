@@ -205,9 +205,10 @@ fn versions_agree_with_the_workspace() {
         assert_eq!(doc["version"], version, "{manifest}");
     }
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    // The next release's notes may sit above, as "## [x.y.z] - Unreleased", before its bump.
     let newest = changelog
         .lines()
-        .find(|l| l.starts_with("## ["))
+        .find(|l| l.starts_with("## [") && !l.ends_with("- Unreleased"))
         .expect("a release heading");
     assert!(
         newest.starts_with(&format!("## [{version}]")),

@@ -2,7 +2,9 @@
 //! doing and switch the main view between them.
 //!
 //! * A leading "Overview" chip shows every chat at once ([`crate::overview`]); a trailing "+"
-//!   lists the Claude Code chats seen but not shown ("Show this chat") and says how to add one.
+//!   lists the chats seen but not shown ("Show this chat"), then the recent Codex chats found on
+//!   disk that are neither ([`crate::codex_disk`], looked for while the menu is open: "Looking
+//!   for Codex chats" until they are found), and says how to add one.
 //! * A chip shows the chat's state (the glance glyph and colour), a pin when pinned, its title
 //!   (or the nickname the user gave it) and, when it fits, its project folder. The active chip
 //!   (the main view's chat) is raised. A click shows the chat; while hovered, two buttons pop it
@@ -30,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{CornerRadius, Galley, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use glassbox_core::codex::DiskChat;
 use glassbox_core::event::SessionKey;
 use glassbox_core::model::RunKind;
 use glassbox_core::watch::{MAX_NICKNAME_CHARS, SeenChat};
@@ -69,6 +72,12 @@ const EDGE_SCROLL_W: f32 = 24.0;
 const EDGE_SCROLL_STEP: f32 = 12.0;
 /// The "+" menu's hint.
 pub const ADD_HINT: &str = "Type /glassbox on in a Claude Code chat to add it";
+/// The heading of the Codex chats found on disk in the "+" menu.
+pub const CODEX_HEADING: &str = "Recent Codex chats";
+/// What the "+" menu says while it looks for them.
+pub const CODEX_LOOKING: &str = "Looking for Codex chats\u{2026}";
+/// The tip of a Codex chat found on disk.
+const CODEX_TIP: &str = "Turn this chat on, as $glassbox on does";
 /// The hint for users of the GlassBox plugin, whose command has the plugin's name.
 pub const ADD_HINT_PLUGIN: &str = "Type /glassbox:glassbox on in a Claude Code chat to add it";
 /// The rename box's label (and its text field's accessible name).
@@ -175,6 +184,12 @@ pub struct StripCx<'a> {
     pub overview: bool,
     /// Claude Code chats seen but not shown (the "+" menu).
     pub seen: &'a [SeenChat],
+    /// Recent Codex chats found on disk (the "+" menu; those shown or seen are left out there).
+    pub codex: &'a [DiskChat],
+    /// Codex chats are being looked for.
+    pub codex_pending: bool,
+    /// The Codex chats found are stale (or were never looked for): the open menu asks for a look.
+    pub codex_due: bool,
     /// Chats that have a window of their own.
     pub popped: &'a [SessionKey],
     /// The compact form (the Strip tier).
@@ -1461,6 +1476,13 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) ->
             }
             ui.separator();
         }
+        // Codex chats on disk: looked for now that the menu is open (kept briefly).
+        if cx.codex_due {
+            fx.actions.push(UiAction::ListCodexChats);
+        }
+        if codex_rows(ui, cx, fx) {
+            ui.separator();
+        }
         ui.label(
             egui::RichText::new(add_hint())
                 .font(theme::small())
@@ -1468,6 +1490,76 @@ fn plus_menu(ui: &mut egui::Ui, r: Rect, cx: &StripCx<'_>, fx: &mut FrameCtx) ->
         );
     });
     menu.is_some()
+}
+
+/// The "+" menu's recent Codex chats found on disk that are neither shown nor seen; a click turns
+/// one on. While they are looked for, says so (asking for frames until they are found). True
+/// when it drew anything.
+fn codex_rows(ui: &mut egui::Ui, cx: &StripCx<'_>, fx: &mut FrameCtx) -> bool {
+    let known = |id: &str| {
+        cx.rows.iter().any(|r| r.key.as_str() == id) || cx.seen.iter().any(|s| s.session == id)
+    };
+    let chats: Vec<&DiskChat> = cx
+        .codex
+        .iter()
+        .filter(|c| !known(&c.session_id))
+        .take(MAX_MENU_ROWS)
+        .collect();
+    if chats.is_empty() && !cx.codex_pending && !cx.codex_due {
+        return false;
+    }
+    ui.label(theme::caption_upper(CODEX_HEADING, *theme::FAINT));
+    if chats.is_empty() {
+        ui.label(
+            egui::RichText::new(CODEX_LOOKING)
+                .font(theme::small())
+                .color(theme::DIM),
+        );
+    }
+    if cx.codex_pending {
+        // The answer comes from another thread: look again shortly, only while the menu is open.
+        fx.clock
+            .want_in(Class::Indicator.period(), Class::Indicator);
+    }
+    for c in chats {
+        let folder = c.cwd.as_deref().and_then(folder_name);
+        let title = c
+            .title
+            .clone()
+            .or_else(|| folder.clone())
+            .unwrap_or_else(|| "Codex chat".to_string());
+        let folder = folder.filter(|f| *f != title);
+        let tag = glassbox_core::provider::badge_text(
+            glassbox_core::provider::Provider::Codex,
+            c.backend.as_deref(),
+        );
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &title,
+            0.0,
+            egui::TextFormat::simple(theme::label(), *theme::TEXT),
+        );
+        for part in folder.as_deref().into_iter().chain([tag.as_ref()]) {
+            job.append(
+                part,
+                8.0,
+                egui::TextFormat::simple(theme::caption(), *theme::FAINT),
+            );
+        }
+        job.append(
+            &crate::chats_ui::ago(fx.now_ms, c.modified_ms),
+            8.0,
+            egui::TextFormat::simple(theme::caption(), *theme::FAINT),
+        );
+        let name = format!("Show {title} ({tag})");
+        let resp = ui.add(egui::Button::new(job).frame(false).truncate());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
+        if resp.on_hover_text(CODEX_TIP).clicked() {
+            fx.actions
+                .push(UiAction::WatchCodexChat(Box::new(c.clone())));
+        }
+    }
+    true
 }
 
 /// The "+N" count of chips out of view, and its menu listing them. True while the menu is
@@ -1936,6 +2028,9 @@ mod tests {
                 active: None,
                 overview: false,
                 seen: &[],
+                codex: &[],
+                codex_pending: false,
+                codex_due: false,
                 popped: &[],
                 compact: false,
                 order: ChatOrder::Manual,

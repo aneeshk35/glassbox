@@ -86,7 +86,7 @@ arrive.
 | Key | Default | Meaning |
 |---|---|---|
 | `claude_code` | `true` | Claude Code (on Anthropic's API or another backend such as DeepSeek). |
-| `codex` | `true` | Codex CLI and desktop app. |
+| `codex` | `true` | Codex CLI and desktop app. Off, the strip's **+** menu also lists no recent Codex chats from disk. |
 | `deepseek_harness` | `false` | DeepSeek Harness (`dsh`). Experimental. |
 | `codewhale` | `false` | Codewhale (formerly DeepSeek-TUI). Behind this flag in 0.3. |
 
