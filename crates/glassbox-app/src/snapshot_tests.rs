@@ -1284,6 +1284,54 @@ fn quiet_after_chats_and_research_wants_no_frames() {
     assert!(episodes <= 3, "quiet but woken {episodes} times: {waits:?}");
 }
 
+/// Quiet after usage telemetry means no frames either: the header's cost meter ticks while its
+/// newest report is fresh (the live dot) and draws once more when the dot goes out, then holds
+/// still while its 20-minute sparkline still shows the spend. It once asked for a frame at every
+/// minute boundary for up to 20 minutes after the last report. Runs without a graphics device.
+#[test]
+fn quiet_after_usage_wants_no_frames() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let now = glassbox_core::now_ms();
+    for (ago, cost) in [(40_000u64, 0.12), (20_000, 0.05), (0, 0.3)] {
+        h.state().test_send(usage_report(
+            "quiet-usage",
+            now.saturating_sub(ago),
+            cost,
+            "claude-opus-4-5",
+        ));
+    }
+    wait_ingest(&mut h);
+    h.step();
+    let labels: Vec<String> = h
+        .query_all_by_label_contains("Cost")
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    assert!(
+        h.query_by_label_contains("20-minute trend").is_some(),
+        "the meter shows its sparkline: {labels:?}"
+    );
+    // The live dot goes out within a minute of the newest report...
+    assert!(
+        wakes_over(&mut h, Duration::from_secs(70), 2_000).is_some(),
+        "still animating a minute after the last report: {:?}",
+        h.state().test_next_frame_in()
+    );
+    // ...and then nothing wakes the app again and again while the sparkline still holds the
+    // spend (an episode is a wake after a pause of half a second or more).
+    let waits =
+        wakes_over(&mut h, Duration::from_secs(18 * 60), 200).expect("animates without end");
+    let episodes = waits
+        .iter()
+        .filter(|w| **w >= Duration::from_millis(500))
+        .count();
+    assert!(episodes <= 2, "quiet but woken {episodes} times: {waits:?}");
+    assert!(
+        h.query_by_label_contains("20-minute trend").is_some(),
+        "the meter still shows its sparkline"
+    );
+}
+
 /// An expanded plan whose step started an hour ago (Claude exited mid-step) neither spins nor
 /// ticks: once ingestion's own animations end, the app asks for no frames. Runs without a
 /// graphics device.
