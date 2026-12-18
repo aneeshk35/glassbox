@@ -63,7 +63,7 @@ not exact positions.)
 - **DeepSeek.** Claude Code on DeepSeek's API needs no setup: its chats are badged
   "Claude · DeepSeek" and their cost figures are hidden (GlassBox's prices are Anthropic's).
   DeepSeek Harness (`install --dsh`) is experimental and Codewhale (`install --codewhale`) is
-  behind a flag; both are off in `[providers]` until you turn them on.
+  behind a flag; both are off in `[providers]` (Settings > Providers) until you turn them on.
 - **Agent badges.** Every chip, tile and pop-out names its agent ("Claude", "Codex", "DeepSeek
   Harness", "Codewhale").
 - **Widgets and layout.** Overview tiles come in three sizes (Small 1×1, Medium 2×1, Large
@@ -84,7 +84,8 @@ not exact positions.)
   and alerts.
 - **Research panel.** Failed searches and page reads say what happened in plain English
   ("Not found", "Blocked", "Timed out", "Rate limited", "Site error", "Couldn't reach",
-  "Redirected"); the exact error is in the card's hover and its details (click the card).
+  "Redirected"); the exact error is in the card's hover and its details (click the card). The
+  Activity feed's chips for those calls use the same names, with the raw error on hover.
   Sites show as the same pill (letter badge and domain) on cards, in the sources list and on
   the HUD's research line, and sources are grouped by site (`github.com/owner` on code hosts).
   Site icons are opt-in (`[research] site_icons`, Windows only): see [Privacy](#privacy).
@@ -535,7 +536,8 @@ combination, that hotkey is skipped and the status bar says so.
 
 The app's settings are: 3D quality (Low, Medium, High), always-on-top, start in HUD mode, HUD
 opacity, reading edited files from disk to show them in full (up to 2 MiB), following the newest
-file in the code panel, the optional usage receiver, and **Graphics (next start)**. They are
+file in the code panel, the optional usage receiver, which agents GlassBox listens to
+(**Providers**), and **Graphics (next start)**. They are
 saved to `config.toml` in the data directory (see [Privacy](#privacy)): a commented file you can
 also edit by hand. [docs/CONFIG.md](docs/CONFIG.md) lists every key with its default, and the
 `state.json` layout file. Edits apply while GlassBox runs (it looks when its window gains focus), and the

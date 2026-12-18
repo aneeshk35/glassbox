@@ -18,6 +18,9 @@ All notable changes to GlassBox are documented here. The format follows
   Code's subagents do: their session logs are merged into the chat's history by time and
   followed live with it (at most 16 per chat and 32 in all). A subagent's task and messages are no longer
   shown as the chat's prompt and messages.
+- **Settings > Providers (agents):** a switch for Claude Code, Codex, DeepSeek Harness
+  (experimental) and Codewhale (experimental), each with a one-line hint. It writes
+  `[providers]` in `config.toml` and applies at once, as editing the file does.
 
 ### Changed
 
@@ -28,6 +31,22 @@ All notable changes to GlassBox are documented here. The format follows
   trust them again; doctor then says "re-trust them after upgrading" (until they are trusted
   again, or an install puts back the hooks Codex trusted). GlassBox still never writes Codex's
   trust.
+- **Activity feed: plain-English failures.** With `[research] friendly_errors` on (the
+  default), the feed's chip of a failed web search or page read is named as in the Research
+  panel ("Not found", "Blocked", "Rate limited", "Couldn't reach"…) instead of "404" or
+  "failed"; the raw status and error are on the chip's hover. Unchanged when off.
+
+### Fixed
+
+- **The cost meter no longer wakes an idle window once a minute.** It asked for a frame at every
+  minute boundary for up to 20 minutes after the last usage report; it now ticks only while the
+  newest report is fresh (its live dot), with a last frame when the dot goes out, and the next
+  event or input rolls its sparkline on.
+- **Every animation frame goes through the frame clock.** The window's tier crossfade, the
+  activity cards' fold, the plan's check stroke, the panel tabs' underline slide and the panel
+  icon's glow asked egui for repaints of their own; they now ask the app's frame clock, so they
+  respect its frame caps and look the same. A plan step that is no longer done (its check was
+  never drawn) stops asking for frames to stroke that unseen check out.
 
 ## [0.3.0] - 2026-12-17
 

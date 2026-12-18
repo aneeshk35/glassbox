@@ -16,6 +16,7 @@ use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 use glassbox_core::layout::{PanelId, Slot};
 use glassbox_core::model::Model;
 
+use crate::motion::{AnimClock, Class};
 use crate::theme;
 
 /// Shortest time an automatically chosen tab stays before following newer activity.
@@ -225,6 +226,7 @@ pub fn slot_frame(
     active: PanelId,
     tabs: &Tabs,
     opacity: f32,
+    clock: &mut AnimClock,
 ) -> SlotChrome {
     let painter = ui.painter_at(rect);
     if ui.rect_contains_pointer(rect) || focus_inside(ui.ctx(), rect) {
@@ -251,8 +253,8 @@ pub fn slot_frame(
     if slot.panels.len() <= 1 {
         let (icon_c, glow_left) = title_icon_color(tabs, active);
         if let Some(ms) = glow_left {
-            // Repaint once when the glow ends so the icon settles without further input.
-            ui.ctx().request_repaint_after(Duration::from_millis(ms));
+            // One frame when the glow ends so the icon settles without further input.
+            clock.want_in(Duration::from_millis(ms), Class::Afterglow);
         }
         let g = clip.text(
             pos2(x + 2.0, title.center().y),
@@ -346,7 +348,7 @@ pub fn slot_frame(
         // relative to the slot so moving or resizing the window never starts a slide.
         let id = ui.scope_id().with(("slot_tab_underline", &slot.panels));
         let target = underline.map(|(x0, x1)| [x0 - title.min.x, x1 - title.min.x]);
-        if let Some([x0, x1]) = underline_at(ui, id, active, target) {
+        if let Some([x0, x1]) = underline_at(ui, id, active, target, clock) {
             let (x0, x1) = (title.min.x + x0, title.min.x + x1);
             clip.line_segment(
                 [
@@ -417,6 +419,7 @@ fn underline_at(
     id: egui::Id,
     active: PanelId,
     target: Option<[f32; 2]>,
+    clock: &mut AnimClock,
 ) -> Option<[f32; 2]> {
     let ctx = ui.ctx();
     let Some(target) = target else {
@@ -447,8 +450,9 @@ fn underline_at(
         },
     };
     ctx.data_mut(|d| d.insert_temp(id, state));
-    if now - state.start < dur {
-        ctx.request_repaint();
+    // Frames only while it slides (a first sight is already in place).
+    if now - state.start < dur && state.from != state.to {
+        clock.want_in(Duration::ZERO, Class::Arrival);
     }
     Some(state.at(now, dur))
 }
@@ -544,5 +548,62 @@ mod tests {
         // Ease-out: past the halfway point in the first half of the time.
         assert!(u.at(1.0 + TAB_SLIDE_S / 2.0, TAB_SLIDE_S)[0] > 80.0);
         assert_eq!(u.at(1.0, 0.0), [100.0, 110.0]);
+    }
+
+    /// The underline's slide asks the frame clock for its frames, never egui: egui is left with
+    /// no repaint request of its own, and the clock wants nothing once it has landed.
+    #[test]
+    fn underline_slides_on_the_frame_clock() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("underline_test");
+        // One frame at `time` with `active` at `target`: the clock's want and egui's repaint delay.
+        let frame = |time: f64, active: PanelId, target: [f32; 2]| {
+            let mut clock = AnimClock::new(std::time::Instant::now(), 1_000);
+            let mut at = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| at = underline_at(ui, id, active, Some(target), &mut clock),
+            );
+            out.textures_delta.clear();
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |v| v.repaint_delay);
+            (at, clock.pending().map(|(_, c)| c), delay)
+        };
+        // egui's own first frames (fonts, sizing) ask for repaints; let them settle.
+        for t in [0.0, 0.1, 0.2] {
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .textures_delta
+            .clear();
+        }
+        let (at, want, delay) = frame(1.0, PanelId::Code, [0.0, 10.0]);
+        assert_eq!(delay, Duration::MAX, "egui settled");
+        assert_eq!(
+            (at, want),
+            (Some([0.0, 10.0]), None),
+            "first sight: in place"
+        );
+        // Another tab: it slides, on the clock.
+        let (at, want, delay) = frame(1.05, PanelId::Files, [100.0, 110.0]);
+        assert_eq!(at, Some([0.0, 10.0]));
+        assert_eq!(want, Some(Class::Arrival));
+        assert_eq!(delay, Duration::MAX, "no repaint asked of egui");
+        let (at, want, _) = frame(1.05 + TAB_SLIDE_S / 2.0, PanelId::Files, [100.0, 110.0]);
+        assert!(at.is_some_and(|[x, _]| x > 50.0 && x < 100.0), "{at:?}");
+        assert_eq!(want, Some(Class::Arrival));
+        // Landed: nothing more.
+        let (at, want, delay) = frame(1.1 + TAB_SLIDE_S, PanelId::Files, [100.0, 110.0]);
+        assert_eq!((at, want), (Some([100.0, 110.0]), None));
+        assert_eq!(delay, Duration::MAX);
     }
 }

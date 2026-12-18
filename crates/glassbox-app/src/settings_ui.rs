@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use egui::{CornerRadius, Sense, Stroke, vec2};
+use glassbox_core::provider::Provider;
 
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{AnimClock, Class};
@@ -24,6 +25,8 @@ pub enum SettingsSection {
     Appearance,
     /// Which Claude Code chats are shown.
     Chats,
+    /// Which agents GlassBox listens to (`[providers]`).
+    Providers,
     /// Keyboard shortcuts.
     Hotkeys,
     /// Token and cost usage.
@@ -267,6 +270,49 @@ pub fn chats_hint(c: ChatsSetting) -> &'static str {
     }
 }
 
+/// The switch label of `p` in the Providers section.
+pub(crate) fn provider_label(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => "Claude Code",
+        Provider::Codex => "Codex",
+        Provider::DeepSeekHarness => "DeepSeek Harness (experimental)",
+        Provider::Codewhale => "Codewhale (experimental)",
+    }
+}
+
+/// One line about `p`, under its switch.
+pub(crate) fn provider_hint(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => {
+            "Terminal, VS Code or Claude Desktop; Anthropic's API or DeepSeek's."
+        }
+        Provider::Codex => "The Codex CLI and desktop app (glassbox install --codex).",
+        Provider::DeepSeekHarness => {
+            "Through its Claude Code hook bridge (glassbox install --dsh)."
+        }
+        Provider::Codewhale => "Formerly DeepSeek-TUI (glassbox install --codewhale).",
+    }
+}
+
+/// The Providers section: a switch per agent (`[providers]` in `config.toml`). Returns whether
+/// one changed.
+fn providers(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    for p in Provider::ALL {
+        changed |= ui
+            .checkbox(settings.provider_enabled_mut(p), provider_label(p))
+            .changed();
+        hint(ui, provider_hint(p));
+    }
+    ui.add_space(4.0);
+    hint(
+        ui,
+        "An agent switched off: its chats leave the list and its events are dropped as they \
+         arrive. Applies at once, like [providers] in config.toml.",
+    );
+    changed
+}
+
 /// Shows the settings window when `state.open`. Edits `settings` in place and returns what the
 /// app must act on.
 pub fn settings_window(
@@ -400,6 +446,14 @@ pub fn settings_window(
                              agents switched off under [providers] never turn on.",
                         );
                     });
+
+                    heading(
+                        ui,
+                        theme::icon::ROBOT,
+                        "Providers (agents)",
+                        at(SettingsSection::Providers),
+                    );
+                    group(ui, |ui| changed |= providers(ui, settings));
 
                     heading(ui, theme::icon::SQUARES_FOUR, "Layout", false);
                     group(ui, |ui| {

@@ -190,63 +190,98 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-/// The chip a web search or page fetch shows in the feed: "8 results", "200 · 34 KB", or
-/// "404" / "failed" (`failed` set). `None` for other calls and for calls still running.
+/// The chip a web search or page fetch shows in the feed: "8 results", "200 · 34 KB", or for a
+/// failure "404" / "failed" (`failed` set), named in plain English ("Not found", "Blocked") with
+/// plain-English errors on. `None` for other calls and for calls still running.
 pub struct FeedChip {
     pub text: String,
     /// A shorter form for tight rows ("200" for "200 · 34 KB"), when there is one.
     pub short: Option<String>,
     pub failed: bool,
+    /// For a failure named in plain English: what it means and the raw details (status code,
+    /// exact error), one per line, for the chip's hover.
+    pub raw: Option<String>,
 }
 
-/// [`FeedChip`] of call `t`.
-pub fn feed_chip(t: &ToolCall) -> Option<FeedChip> {
+/// [`FeedChip`] of call `t`. With `friendly` (`research.friendly_errors`) a failure is named by
+/// [`glassbox_core::friendly::classify`] as the Research panel names it, its raw text moving to
+/// the hover.
+pub fn feed_chip(t: &ToolCall, friendly: bool) -> Option<FeedChip> {
     let ok = t.ok?;
-    match t.detail.as_deref()? {
+    let detail = t.detail.as_deref()?;
+    let (failed, code, text, short) = match detail {
         ToolDetail::Search(s) => {
             let failed = !ok || s.error.is_some();
-            let text = if failed {
-                "failed".to_owned()
-            } else {
-                let n = u32::try_from(s.links.len()).unwrap_or(u32::MAX);
-                count(n, "result", "results")
-            };
-            Some(FeedChip {
-                text,
-                short: None,
-                failed,
-            })
+            let n = u32::try_from(s.links.len()).unwrap_or(u32::MAX);
+            (failed, None, count(n, "result", "results"), None)
         }
         ToolDetail::Fetch(f) => {
             let failed = !ok || f.error.is_some() || f.code.is_some_and(|c| c >= 400);
-            let text = if failed {
-                f.code
-                    .filter(|c| *c >= 400)
-                    .map_or_else(|| "failed".to_owned(), |c| c.to_string())
+            let parts: Vec<String> = f
+                .code
+                .map(|c| c.to_string())
+                .into_iter()
+                .chain(f.bytes.map(size_text))
+                .collect();
+            let text = if parts.is_empty() {
+                "read".to_owned()
             } else {
-                let parts: Vec<String> = f
-                    .code
-                    .map(|c| c.to_string())
-                    .into_iter()
-                    .chain(f.bytes.map(size_text))
-                    .collect();
-                if parts.is_empty() {
-                    "read".to_owned()
-                } else {
-                    parts.join(" \u{b7} ")
-                }
+                parts.join(" \u{b7} ")
             };
-            let short = (!failed && f.code.is_some() && f.bytes.is_some())
+            let short = (f.code.is_some() && f.bytes.is_some())
                 .then(|| f.code.map(|c| c.to_string()))
                 .flatten();
-            Some(FeedChip {
-                text,
-                short,
-                failed,
-            })
+            (failed, f.code, text, short)
         }
-        ToolDetail::Browse(_) | ToolDetail::Agent(_) => None,
+        ToolDetail::Browse(_) | ToolDetail::Agent(_) => return None,
+    };
+    if !failed {
+        return Some(FeedChip {
+            text,
+            short,
+            failed,
+            raw: None,
+        });
     }
+    if !friendly {
+        let text = code
+            .filter(|c| *c >= 400)
+            .map_or_else(|| "failed".to_owned(), |c| c.to_string());
+        return Some(FeedChip {
+            text,
+            short: None,
+            failed,
+            raw: None,
+        });
+    }
+    // As the Research panel reads a failed step: the result's error, else a failed call's
+    // output (a result that only carries an error status has no other text).
+    let error = detail
+        .error()
+        .or_else(|| (!ok).then_some(t.output_preview.as_str()))
+        .unwrap_or("")
+        .trim();
+    let failure = glassbox_core::friendly::classify(code, error);
+    // The status code, unless the error already names it ("HTTP 404 Not Found").
+    let raw: Vec<String> =
+        code.filter(|c| !error.contains(&c.to_string()))
+            .map(|c| format!("HTTP {c}"))
+            .into_iter()
+            .chain((!error.is_empty()).then(|| {
+                glassbox_core::normalize::truncate_chars(error, tool_detail::MAX_ERROR_CHARS)
+            }))
+            .collect();
+    let mut hover = failure.hint().to_owned();
+    if !raw.is_empty() {
+        hover.push('\n');
+        hover.push_str(&raw.join("\n"));
+    }
+    Some(FeedChip {
+        text: failure.label().to_owned(),
+        short: None,
+        failed,
+        raw: Some(hover),
+    })
 }
 
 /// Longest chat name on the live line, in characters.
@@ -2418,6 +2453,21 @@ mod tests {
                            "bytes": 34_816, "durationMs": 900, "result": "It says **yes**."}}),
             );
         }
+        /// A page fetch that failed with `error` (`PostToolUseFailure`).
+        fn fail_fetch(&mut self, id: &str, url: &str, error: &str) {
+            let input = json!({"url": url, "prompt": "What does it say?"});
+            self.hook(
+                S,
+                "PreToolUse",
+                json!({"tool_name": "WebFetch", "tool_input": input, "tool_use_id": id}),
+            );
+            self.hook(
+                S,
+                "PostToolUseFailure",
+                json!({"tool_name": "WebFetch", "tool_input": input, "tool_use_id": id,
+                       "error": error}),
+            );
+        }
     }
 
     #[test]
@@ -2468,23 +2518,60 @@ mod tests {
         );
         f.fetch("f1", "https://a.example.com/1", 200);
         f.fetch("f2", "https://b.example.com/gone", 404);
-        let chip =
-            |m: &Model, id: &str| feed_chip(m.tool(id).expect("call")).map(|c| (c.text, c.failed));
-        let short =
-            |m: &Model, id: &str| feed_chip(m.tool(id).expect("call")).and_then(|c| c.short);
-        assert_eq!(chip(&f.m, "s1"), Some(("2 results".to_owned(), false)));
-        assert_eq!(
-            chip(&f.m, "f1"),
-            Some(("200 \u{b7} 34 KB".to_owned(), false))
+        f.fail_fetch(
+            "f3",
+            "https://nosuch.example/",
+            "getaddrinfo ENOTFOUND nosuch.example",
         );
-        assert_eq!(chip(&f.m, "f2"), Some(("404".to_owned(), true)));
+        let chip = |m: &Model, id: &str, friendly: bool| {
+            feed_chip(m.tool(id).expect("call"), friendly).map(|c| (c.text, c.failed))
+        };
+        let short =
+            |m: &Model, id: &str| feed_chip(m.tool(id).expect("call"), false).and_then(|c| c.short);
+        let raw = |m: &Model, id: &str, friendly: bool| {
+            feed_chip(m.tool(id).expect("call"), friendly).and_then(|c| c.raw)
+        };
+        for friendly in [false, true] {
+            assert_eq!(
+                chip(&f.m, "s1", friendly),
+                Some(("2 results".to_owned(), false))
+            );
+            assert_eq!(
+                chip(&f.m, "f1", friendly),
+                Some(("200 \u{b7} 34 KB".to_owned(), false))
+            );
+            assert_eq!(
+                raw(&f.m, "f1", friendly),
+                None,
+                "a success has no raw details"
+            );
+        }
+        // Raw: the status code, or "failed".
+        assert_eq!(chip(&f.m, "f2", false), Some(("404".to_owned(), true)));
+        assert_eq!(chip(&f.m, "f3", false), Some(("failed".to_owned(), true)));
+        assert_eq!(raw(&f.m, "f2", false), None);
+        // Plain English, as the Research panel names them, with the raw text in the hover.
+        assert_eq!(chip(&f.m, "f2", true), Some(("Not found".to_owned(), true)));
+        assert_eq!(
+            raw(&f.m, "f2", true).as_deref(),
+            Some("The page is not there.\nHTTP 404 OK")
+        );
+        assert_eq!(
+            chip(&f.m, "f3", true),
+            Some(("Couldn't reach".to_owned(), true))
+        );
+        let hover = raw(&f.m, "f3", true).expect("hover");
+        assert!(
+            hover.ends_with("getaddrinfo ENOTFOUND nosuch.example"),
+            "{hover}"
+        );
         // Tight rows: a read keeps its status code; a count and a failure have no shorter form.
         assert_eq!(short(&f.m, "f1").as_deref(), Some("200"));
         assert_eq!(short(&f.m, "s1"), None);
         assert_eq!(short(&f.m, "f2"), None);
         // Still running: no chip yet.
         f.search(S, "s2", "more", &[], false);
-        assert!(chip(&f.m, "s2").is_none());
+        assert!(chip(&f.m, "s2", true).is_none());
     }
 
     #[test]

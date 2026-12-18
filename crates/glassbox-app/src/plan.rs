@@ -328,11 +328,15 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, env: &PlanEnv, fx: &mut FrameCtx
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ITEM_H), sense);
     let done = item.status == PlanStatus::Completed;
-    // Stroked in when a step completes while on screen (already-done steps show at once).
-    let stroke = ui.ctx().animate_value_with_time(
+    // Stroked in when a step completes while on screen (already-done steps show at once). Only
+    // a completed step paints its check (below), so a step that is no longer done snaps to 0:
+    // stroking out would ask for frames that draw nothing.
+    let stroke = crate::motion::animate_unit(
+        ui.ctx(),
+        fx.clock,
         ui.scope_id().with(("plan_check", &item.id)),
         if done { 1.0 } else { 0.0 },
-        if fx.reduce_motion {
+        if fx.reduce_motion || !done {
             0.0
         } else {
             CHECK_STROKE_S
@@ -585,20 +589,34 @@ mod tests {
         )
     }
 
+    /// Two steps sharing an id (one done, one not) keep separate check strokes: were they to
+    /// share one, the done row would restart its stroke and the other snap it back every frame,
+    /// asking the clock for frames forever.
     #[test]
     fn repeated_step_ids_do_not_animate_forever() {
         let mut p = plan(&[C, P]);
         p.items[1].id = p.items[0].id.clone();
         let ctx = egui::Context::default();
-        let mut last = std::time::Duration::ZERO;
-        for _ in 0..4 {
-            last = draw_strip(&ctx, &p, 2_000).1;
+        for frame in 0..4 {
+            let (want, delay) = draw_strip(&ctx, &p, 2_000);
+            assert_eq!(
+                want, None,
+                "frame {frame}: the two checks must not fight over one animation"
+            );
+            if frame == 3 {
+                assert_eq!(delay, std::time::Duration::MAX, "no repaint asked of egui");
+            }
         }
-        assert_eq!(
-            last,
-            std::time::Duration::MAX,
-            "the two checks must not fight over one animation"
-        );
+    }
+
+    /// A step that is no longer done paints no check, so its stroke snaps to nothing instead
+    /// of asking the clock for frames nobody would see.
+    #[test]
+    fn a_step_undone_wants_no_frames() {
+        let ctx = egui::Context::default();
+        assert_eq!(draw_strip(&ctx, &plan(&[C, P]), 2_000).0, None);
+        assert_eq!(draw_strip(&ctx, &plan(&[P, P]), 2_000).0, None);
+        assert_eq!(draw_strip(&ctx, &plan(&[P, P]), 2_000).0, None);
     }
 
     #[test]

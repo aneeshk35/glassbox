@@ -1284,6 +1284,111 @@ fn quiet_after_chats_and_research_wants_no_frames() {
     assert!(episodes <= 3, "quiet but woken {episodes} times: {waits:?}");
 }
 
+/// Settings has a Providers (agents) section: a switch per agent with a one-line hint. Turning
+/// one on applies at once (the gate takes its events, as an edit of `[providers]` in
+/// `config.toml` would) and marks the settings to be written to `config.toml`.
+#[test]
+fn settings_providers_switch_agents_live() {
+    use glassbox_core::provider::Provider;
+
+    let _gpu = gpu_lock();
+    require_gpu!();
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness(480.0, 1000.0, 1.0, data.path());
+    h.step();
+    let ctx = h.ctx.clone();
+    h.state_mut().test_apply(
+        &ctx,
+        crate::actions::UiAction::OpenSettingsAt(crate::settings_ui::SettingsSection::Providers),
+    );
+    for _ in 0..10 {
+        h.step();
+    }
+    for p in Provider::ALL {
+        assert!(
+            h.query_by_label(crate::settings_ui::provider_label(p))
+                .is_some(),
+            "a switch for {}",
+            p.name()
+        );
+        assert!(
+            h.query_by_label(crate::settings_ui::provider_hint(p))
+                .is_some(),
+            "a hint for {}",
+            p.name()
+        );
+    }
+    save(&mut h, "settings_providers_480x1000");
+    let gate = std::sync::Arc::clone(h.state().test_chats().gate());
+    assert!(
+        !gate.provider_enabled(Provider::DeepSeekHarness),
+        "off by default"
+    );
+    assert!(!h.state().test_settings_dirty());
+
+    h.get_by_label("DeepSeek Harness (experimental)").click();
+    h.get_by_label("Codex").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let st = h.state().test_settings();
+    assert!(st.provider_deepseek_harness && !st.provider_codex);
+    assert!(
+        gate.provider_enabled(Provider::DeepSeekHarness) && !gate.provider_enabled(Provider::Codex),
+        "applied at once"
+    );
+    assert!(h.state().test_settings_dirty(), "written to config.toml");
+    save(&mut h, "settings_providers_switched_480x1000");
+}
+
+/// Quiet after usage telemetry means no frames either: the header's cost meter ticks while its
+/// newest report is fresh (the live dot) and draws once more when the dot goes out, then holds
+/// still while its 20-minute sparkline still shows the spend. It once asked for a frame at every
+/// minute boundary for up to 20 minutes after the last report. Runs without a graphics device.
+#[test]
+fn quiet_after_usage_wants_no_frames() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let now = glassbox_core::now_ms();
+    for (ago, cost) in [(40_000u64, 0.12), (20_000, 0.05), (0, 0.3)] {
+        h.state().test_send(usage_report(
+            "quiet-usage",
+            now.saturating_sub(ago),
+            cost,
+            "claude-opus-4-5",
+        ));
+    }
+    wait_ingest(&mut h);
+    h.step();
+    let labels: Vec<String> = h
+        .query_all_by_label_contains("Cost")
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    assert!(
+        h.query_by_label_contains("20-minute trend").is_some(),
+        "the meter shows its sparkline: {labels:?}"
+    );
+    // The live dot goes out within a minute of the newest report...
+    assert!(
+        wakes_over(&mut h, Duration::from_secs(70), 2_000).is_some(),
+        "still animating a minute after the last report: {:?}",
+        h.state().test_next_frame_in()
+    );
+    // ...and then nothing wakes the app again and again while the sparkline still holds the
+    // spend (an episode is a wake after a pause of half a second or more).
+    let waits =
+        wakes_over(&mut h, Duration::from_secs(18 * 60), 200).expect("animates without end");
+    let episodes = waits
+        .iter()
+        .filter(|w| **w >= Duration::from_millis(500))
+        .count();
+    assert!(episodes <= 2, "quiet but woken {episodes} times: {waits:?}");
+    assert!(
+        h.query_by_label_contains("20-minute trend").is_some(),
+        "the meter still shows its sparkline"
+    );
+}
+
 /// An expanded plan whose step started an hour ago (Claude exited mid-step) neither spins nor
 /// ticks: once ingestion's own animations end, the app asks for no frames. Runs without a
 /// graphics device.
@@ -6756,14 +6861,19 @@ fn failed_fetch_id(h: &Harness<'static, GlassBoxApp>) -> String {
         .expect("the research demo has a failed fetch")
 }
 
-/// Clicks the feed chip of the failed fetch ("404: show in Research").
+/// Clicks the feed chip of the failed fetch ("Not found: show in Research", "404: …" with
+/// plain-English errors off).
 fn click_failed_chip(h: &mut Harness<'static, GlassBoxApp>) {
     let chip = h
         .query_all_by_label_contains("show in Research")
         .find(|n| {
-            n.accesskit_node()
-                .label()
-                .is_some_and(|l| l.starts_with("404") || l.starts_with("failed"))
+            n.accesskit_node().label().is_some_and(|l| {
+                l.starts_with("404")
+                    || l.starts_with("failed")
+                    || glassbox_core::friendly::Failure::ALL
+                        .iter()
+                        .any(|f| l.starts_with(&format!("{}:", f.label())))
+            })
         })
         .expect("a failed fetch's chip in the feed");
     chip.click();

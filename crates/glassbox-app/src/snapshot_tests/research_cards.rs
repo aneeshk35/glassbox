@@ -279,3 +279,94 @@ fn research_cards_render() {
     hover_expand(&mut h);
     save(&mut h, "research_cards_hud_pill");
 }
+
+/// The activity feed's research chips name failures as the Research panel does ("Not found",
+/// "Blocked", "Rate limited" for the failed search), with the raw error in the chip's hover; with
+/// plain-English errors off they read "failed" as in 0.2.
+#[test]
+fn feed_chips_name_failures_plainly() {
+    let _gpu = gpu_lock();
+    if !gpu_available() {
+        return;
+    }
+    let data = tempfile::tempdir().expect("tempdir");
+    let settings = Settings {
+        seen_first_event: true,
+        ..Settings::default()
+    };
+    let mut h = make_harness_with(1440.0, 1300.0, 1.0, data.path(), settings);
+    send_trail(&h);
+    wait_ingest(&mut h);
+    for _ in 0..60 {
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .test_apply(&ctx, UiAction::FocusPanel(PanelId::Activity));
+    for _ in 0..6 {
+        h.step();
+    }
+    for want in [
+        "Blocked: show in Research",
+        "Not found: show in Research",
+        "Timed out: show in Research",
+        "Site error: show in Research",
+        "Couldn't reach: show in Research",
+        "Rate limited: show in Research",
+        "200 \u{b7} 34 KB: show in Research",
+    ] {
+        assert!(
+            h.query_all_by_label(want).next().is_some(),
+            "a feed chip reads {want:?}"
+        );
+    }
+    assert!(
+        h.query_all_by_label("failed: show in Research")
+            .next()
+            .is_none(),
+        "no raw failure chips"
+    );
+    save(&mut h, "feed_chips_friendly");
+
+    // The hover keeps what it means and the raw error.
+    let chip = h.get_by_label("Not found: show in Research").rect();
+    h.event(egui::Event::PointerMoved(chip.center()));
+    for _ in 0..30 {
+        h.step();
+    }
+    assert!(
+        h.query_all_by_label_contains(
+            "The page is not there.\nRequest failed with status code 404"
+        )
+        .next()
+        .is_some(),
+        "the chip's hover has the raw error: {:?}",
+        h.query_all_by_label_contains("not there")
+            .filter_map(|n| n.accesskit_node().label())
+            .collect::<Vec<_>>()
+    );
+    save(&mut h, "feed_chips_friendly_hover");
+    h.event(egui::Event::PointerGone);
+    for _ in 0..4 {
+        h.step();
+    }
+
+    // Off: the raw chips, unchanged.
+    h.state_mut().test_settings_mut().research_friendly_errors = false;
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_all_by_label("Not found: show in Research")
+            .next()
+            .is_none(),
+        "no plain-English names"
+    );
+    assert!(
+        h.query_all_by_label("failed: show in Research")
+            .next()
+            .is_some(),
+        "the raw chips are back"
+    );
+    save(&mut h, "feed_chips_raw");
+}

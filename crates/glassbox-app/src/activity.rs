@@ -1554,6 +1554,9 @@ pub struct ActivityView {
     view_h: f32,
     /// The live tail.
     tail: LiveTail,
+    /// Failed web searches and page reads name their failure in plain English on their chips
+    /// (`research.friendly_errors`), as the Research panel does. Set by the view each frame.
+    pub friendly_errors: bool,
 }
 
 /// The live tail: whether the feed follows the live edge, what arrived while it did not, and the
@@ -2539,6 +2542,7 @@ impl ActivityView {
                 arrivals: &self.tail.arrivals,
                 completions: &self.tail.completions,
                 hud: fx.opacity < 0.999,
+                friendly_errors: self.friendly_errors,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
@@ -3247,6 +3251,8 @@ struct FeedEnv<'a> {
     completions: &'a HashMap<String, Instant>,
     /// See-through HUD mode: fills are translucent.
     hud: bool,
+    /// Research chips name failures in plain English ([`ActivityView::friendly_errors`]).
+    friendly_errors: bool,
 }
 
 /// What drawing the feed asked for (applied by [`ActivityView::apply`]).
@@ -3373,11 +3379,17 @@ impl FeedDraw<'_> {
         } else {
             motion::SLOW.as_secs_f32()
         };
-        let t = ui.ctx().animate_bool_with_time(
+        let to = if open { 1.0 } else { 0.0 };
+        let t = motion::tween_unit(
+            ui.ctx(),
             ui.scope_id().with(("activity_card", card.key)),
-            open,
+            to,
             secs,
         );
+        // Frames through the clock until it has folded (see `apply`), from the frame it starts.
+        if t != to {
+            self.out.animating = true;
+        }
         let h = self.body_h.get(&card.key).copied().unwrap_or_default();
         let top = ui.cursor().min;
         let mode = if open { Mode::Full } else { Mode::Pinned };
@@ -3581,6 +3593,7 @@ impl FeedDraw<'_> {
             arrive,
             wash,
             pop,
+            friendly_errors: self.env.friendly_errors,
         };
         let out = tool_row(ui, t, &env);
         self.tool_rows.push((t.id.clone(), top));
@@ -5078,6 +5091,8 @@ struct RowEnv<'a> {
     wash: f32,
     /// How far the success check has popped (1 = full size).
     pop: f32,
+    /// The research chip names a failure in plain English, its raw text in the hover.
+    friendly_errors: bool,
 }
 
 /// What drawing a tool row did.
@@ -5300,7 +5315,7 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
     // goes instead (a cut-down "d…tion" says nothing).
     let mut keep_name = false;
     let mut drop_summary = false;
-    if let Some(chip) = crate::research_panel::feed_chip(t) {
+    if let Some(chip) = crate::research_panel::feed_chip(t, env.friendly_errors) {
         let font = FontId::new(theme::FONT_CAPTION, egui::FontFamily::Name("medium".into()));
         let width_of = |text: &str| {
             p.layout_no_wrap(text.to_owned(), font.clone(), *theme::TEXT)
@@ -5356,11 +5371,16 @@ fn tool_row(ui: &mut egui::Ui, t: &ToolCall, env: &RowEnv<'_>) -> RowOut {
                     format!("{}: show in Research", chip.text),
                 )
             });
-            let tip = if text == chip.text {
+            let mut tip = if text == chip.text {
                 "Show in Research".to_owned()
             } else {
                 format!("{}: show in Research", chip.text)
             };
+            // A failure named in plain English keeps its raw details (status code, exact error)
+            // in the hover.
+            if let Some(raw) = &chip.raw {
+                tip = format!("{raw}\n{tip}");
+            }
             let fg = if chip.failed {
                 *theme::ERR
             } else {
@@ -7241,6 +7261,7 @@ mod tests {
                 arrivals: &none,
                 completions: &none,
                 hud: false,
+                friendly_errors: true,
             },
             out: FeedOut::default(),
             row_y: Vec::new(),
@@ -7543,6 +7564,70 @@ mod tests {
             wants = clock.pending().map(|(_, c)| c);
         }
         wants
+    }
+
+    /// Folding a card animates on the frame clock from its very first frame (egui is never asked
+    /// for a repaint of its own), and stops asking once it has folded.
+    #[test]
+    fn a_card_folds_on_the_frame_clock() {
+        let mut m = Model::new(1000);
+        m.push(prompt(1_000, "one"));
+        done(&mut m, 1_010, "a1", "Bash", true);
+        m.push(turn_end(1_100));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut v = ActivityView::default();
+        let start = Instant::now();
+        // One frame at `t` seconds: the class the clock wants, and egui's own repaint delay.
+        let frame = |v: &mut ActivityView, t: f64| {
+            let mut clock = motion::AnimClock::new(start + Duration::from_secs_f64(t), 1_200);
+            let mut actions = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut fx = FrameCtx {
+                    now_ms: 1_200,
+                    time_s: t,
+                    clock: &mut clock,
+                    reduce_motion: false,
+                    last_event_at: None,
+                    density: Density::Comfortable,
+                    opacity: 1.0,
+                    selected: None,
+                    actions: &mut actions,
+                };
+                let rect = ui.max_rect();
+                v.ui(ui, rect, Rect::NOTHING, &m, None, None, &mut fx);
+            });
+            out.textures_delta.clear();
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |o| o.repaint_delay);
+            (clock.pending().map(|(_, c)| c), delay)
+        };
+        // Settle: rows landed, heights measured.
+        for t in [0.0, 5.0, 10.0] {
+            frame(&mut v, t);
+        }
+        assert_eq!(frame(&mut v, 11.0), (None, Duration::MAX), "at rest");
+        let key = v.cards.first().expect("a card").key;
+        v.card_open.insert(key, false);
+        assert_eq!(
+            frame(&mut v, 12.0),
+            (Some(Class::Arrival), Duration::MAX),
+            "the fold's first frame asks the clock for the next"
+        );
+        let secs = motion::SLOW.as_secs_f64();
+        assert_eq!(frame(&mut v, 12.0 + secs / 2.0).0, Some(Class::Arrival));
+        assert_eq!(
+            frame(&mut v, 12.0 + secs + 0.01),
+            (None, Duration::MAX),
+            "folded"
+        );
     }
 
     #[test]

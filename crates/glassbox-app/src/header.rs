@@ -640,20 +640,20 @@ impl CostSummary {
             .filter(|age| *age < FRESH_MS)
     }
 
-    /// When the live meter must be drawn again at `now_ms` with nothing else happening: when its
-    /// dot goes out, or at the next minute while the sparkline shows any spend (its buckets move
-    /// on). `None` once the last 20 minutes are empty.
+    /// When the live meter must be drawn again at `now_ms` with nothing else happening, only
+    /// while the newest report is fresh: at the next minute if the sparkline shows spend (its
+    /// buckets move on), and a last frame when the dot goes out. `None` after that: a quiet
+    /// meter holds still until the next event or input brings a frame, which rolls its minutes
+    /// up to the current one (a frame a minute for 20 minutes is what an idle window must not
+    /// cost).
     fn next_wake(&self, now_ms: u64) -> Option<Duration> {
-        let dot = self.fresh_age(now_ms).map(|age| FRESH_MS - age);
+        let dot = FRESH_MS - self.fresh_age(now_ms)?;
         let minute = self
             .per_minute
             .iter()
             .any(|v| *v > 0.0)
             .then(|| MINUTE_MS - now_ms % MINUTE_MS);
-        dot.into_iter()
-            .chain(minute)
-            .min()
-            .map(Duration::from_millis)
+        Some(Duration::from_millis(minute.map_or(dot, |m| m.min(dot))))
     }
 }
 
@@ -2529,7 +2529,7 @@ mod tests {
     }
 
     #[test]
-    fn meter_wakes_only_while_its_minutes_hold_spend() {
+    fn meter_wakes_only_while_its_spend_is_fresh() {
         // A report 30 s old, 10 s into a minute: the dot goes out in 30 s, before the minute
         // rolls (50 s).
         let mut m = Model::new(1_000);
@@ -2538,11 +2538,22 @@ mod tests {
         let cost = CostSummary::build(&m, None, now);
         assert_eq!(cost.fresh_age(now), Some(30_000));
         assert_eq!(cost.next_wake(now), Some(Duration::from_secs(30)));
-        // Two minutes later: no dot, but the buckets still roll each minute.
-        let later = now + 120_000;
+        // A report 20 s old, 50 s into a minute: the minute rolls first (10 s), then the dot
+        // goes out (40 s, the last frame).
+        let now = at(102, 50);
+        m.push(usage_ev(now - 20_000, "a", 0.1, "opus"));
+        let cost = CostSummary::build(&m, None, now);
+        assert_eq!(cost.next_wake(now), Some(Duration::from_secs(10)));
+        let rolled = at(103, 0);
+        let cost = CostSummary::build(&m, None, rolled);
+        assert_eq!(cost.next_wake(rolled), Some(Duration::from_secs(30)));
+        // Once the dot is out the meter holds still, though its minutes still hold spend: the
+        // next event or input rolls them on.
+        let later = rolled + 30_000;
         let cost = CostSummary::build(&m, None, later);
         assert_eq!(cost.fresh_age(later), None);
-        assert_eq!(cost.next_wake(later), Some(Duration::from_secs(50)));
+        assert!(cost.per_minute.iter().any(|v| *v > 0.0));
+        assert_eq!(cost.next_wake(later), None);
         // Once the report is out of the 20 minutes: no frames at all.
         let gone = now + 21 * MINUTE_MS;
         let cost = CostSummary::build(&m, None, gone);
