@@ -28,7 +28,8 @@ All notable changes to GlassBox are documented here. The format follows
 - **Every animation frame goes through the frame clock.** The window's tier crossfade, the
   activity cards' fold, the plan's check stroke, the panel tabs' underline slide and the panel
   icon's glow asked egui for repaints of their own; they now ask the app's frame clock, so they
-  respect its frame caps and look the same.
+  respect its frame caps and look the same. A plan step that is no longer done (its check was
+  never drawn) stops asking for frames to stroke that unseen check out.
 
 ## [0.3.0] - 2026-12-17
 
