@@ -328,11 +328,14 @@ fn item_row(ui: &mut egui::Ui, item: &PlanItem, env: &PlanEnv, fx: &mut FrameCtx
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ITEM_H), sense);
     let done = item.status == PlanStatus::Completed;
-    // Stroked in when a step completes while on screen (already-done steps show at once).
-    let stroke = ui.ctx().animate_value_with_time(
+    // Stroked in when a step completes while on screen (already-done steps show at once); a
+    // step that is no longer done has no check to stroke out.
+    let stroke = crate::motion::animate_unit(
+        ui.ctx(),
+        fx.clock,
         ui.scope_id().with(("plan_check", &item.id)),
         if done { 1.0 } else { 0.0 },
-        if fx.reduce_motion {
+        if fx.reduce_motion || !done {
             0.0
         } else {
             CHECK_STROKE_S

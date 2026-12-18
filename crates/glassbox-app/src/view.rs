@@ -537,7 +537,7 @@ pub fn view_ui(
         }
         let active = tabs.active(slot, now_ms);
         docking.header(ui, rect, active, prefs);
-        let chrome = crate::chrome::slot_frame(ui, rect, slot, active, tabs, opacity);
+        let chrome = crate::chrome::slot_frame(ui, rect, slot, active, tabs, opacity, fx.clock);
         if let Some(p) = chrome.clicked {
             tabs.pick(slot, p);
         }

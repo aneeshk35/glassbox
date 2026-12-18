@@ -3379,11 +3379,17 @@ impl FeedDraw<'_> {
         } else {
             motion::SLOW.as_secs_f32()
         };
-        let t = ui.ctx().animate_bool_with_time(
+        let to = if open { 1.0 } else { 0.0 };
+        let t = motion::tween_unit(
+            ui.ctx(),
             ui.scope_id().with(("activity_card", card.key)),
-            open,
+            to,
             secs,
         );
+        // Frames through the clock until it has folded (see `apply`), from the frame it starts.
+        if t != to {
+            self.out.animating = true;
+        }
         let h = self.body_h.get(&card.key).copied().unwrap_or_default();
         let top = ui.cursor().min;
         let mode = if open { Mode::Full } else { Mode::Pinned };
@@ -7558,6 +7564,70 @@ mod tests {
             wants = clock.pending().map(|(_, c)| c);
         }
         wants
+    }
+
+    /// Folding a card animates on the frame clock from its very first frame (egui is never asked
+    /// for a repaint of its own), and stops asking once it has folded.
+    #[test]
+    fn a_card_folds_on_the_frame_clock() {
+        let mut m = Model::new(1000);
+        m.push(prompt(1_000, "one"));
+        done(&mut m, 1_010, "a1", "Bash", true);
+        m.push(turn_end(1_100));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut v = ActivityView::default();
+        let start = Instant::now();
+        // One frame at `t` seconds: the class the clock wants, and egui's own repaint delay.
+        let frame = |v: &mut ActivityView, t: f64| {
+            let mut clock = motion::AnimClock::new(start + Duration::from_secs_f64(t), 1_200);
+            let mut actions = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut fx = FrameCtx {
+                    now_ms: 1_200,
+                    time_s: t,
+                    clock: &mut clock,
+                    reduce_motion: false,
+                    last_event_at: None,
+                    density: Density::Comfortable,
+                    opacity: 1.0,
+                    selected: None,
+                    actions: &mut actions,
+                };
+                let rect = ui.max_rect();
+                v.ui(ui, rect, Rect::NOTHING, &m, None, None, &mut fx);
+            });
+            out.textures_delta.clear();
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |o| o.repaint_delay);
+            (clock.pending().map(|(_, c)| c), delay)
+        };
+        // Settle: rows landed, heights measured.
+        for t in [0.0, 5.0, 10.0] {
+            frame(&mut v, t);
+        }
+        assert_eq!(frame(&mut v, 11.0), (None, Duration::MAX), "at rest");
+        let key = v.cards.first().expect("a card").key;
+        v.card_open.insert(key, false);
+        assert_eq!(
+            frame(&mut v, 12.0),
+            (Some(Class::Arrival), Duration::MAX),
+            "the fold's first frame asks the clock for the next"
+        );
+        let secs = motion::SLOW.as_secs_f64();
+        assert_eq!(frame(&mut v, 12.0 + secs / 2.0).0, Some(Class::Arrival));
+        assert_eq!(
+            frame(&mut v, 12.0 + secs + 0.01),
+            (None, Duration::MAX),
+            "folded"
+        );
     }
 
     #[test]

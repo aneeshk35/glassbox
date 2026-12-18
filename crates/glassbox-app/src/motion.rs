@@ -3,7 +3,9 @@
 //! Nothing in the UI calls `request_repaint` for an animation. Each animation states when it next
 //! needs a frame with [`AnimClock::want`]; the clock keeps only the earliest deadline, rounds it
 //! up to the frame cap of its [`Class`] and makes one `request_repaint_after` per frame
-//! ([`AnimClock::flush`]). A model with nothing moving therefore costs no frames at all.
+//! ([`AnimClock::flush`]). A model with nothing moving therefore costs no frames at all. Eased
+//! toggles use [`animate_bool`] / [`animate_unit`] in place of egui's `animate_*`, which would
+//! ask egui for repaints behind the clock's back.
 
 use std::time::{Duration, Instant};
 
@@ -210,6 +212,103 @@ impl AnimClock {
     }
 }
 
+/// A 0..=1 value moving to its target at a steady speed, kept in egui's memory by
+/// [`animate_bool`] and [`animate_unit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tween {
+    /// The value when it last set off.
+    from: f32,
+    /// Where it is going.
+    to: f32,
+    /// When it set off (egui input time, seconds).
+    start: f64,
+}
+
+impl Tween {
+    /// The value at `now`, covering the whole 0..=1 range in `secs`.
+    fn at(&self, now: f64, secs: f32) -> f32 {
+        if secs <= 0.0 {
+            return self.to;
+        }
+        // Display precision: f32 is plenty for a 0..=1 fraction.
+        #[allow(clippy::cast_possible_truncation)]
+        let moved = ((now - self.start).max(0.0) / f64::from(secs)) as f32;
+        if self.to >= self.from {
+            (self.from + moved).min(self.to)
+        } else {
+            (self.from - moved).max(self.to)
+        }
+    }
+
+    /// The tween after a frame at `now` that wants `target`, and its value then. A first sight
+    /// starts at the target; a new target sets off from where the value is.
+    fn step(prev: Option<Tween>, target: f32, now: f64, secs: f32) -> (Tween, f32) {
+        match prev {
+            None => {
+                let t = Tween {
+                    from: target,
+                    to: target,
+                    start: now,
+                };
+                (t, target)
+            }
+            Some(p) if p.to == target => (p, p.at(now, secs)),
+            Some(p) => {
+                let t = Tween {
+                    from: p.at(now, secs),
+                    to: target,
+                    start: now,
+                };
+                (t, t.at(now, secs))
+            }
+        }
+    }
+}
+
+/// Moves the value kept under `id` towards `target` (in 0..=1), crossing the whole range in
+/// `secs` (0 jumps: Reduce Motion), and returns it; the caller asks for the next frame while it
+/// is not there yet (see [`animate_unit`]). The first call for an `id` returns `target`.
+pub fn tween_unit(ctx: &egui::Context, id: egui::Id, target: f32, secs: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        let prev = d.get_temp::<Tween>(id);
+        let (t, v) = Tween::step(prev, target, now, secs);
+        if prev != Some(t) {
+            d.insert_temp(id, t);
+        }
+        v
+    })
+}
+
+/// [`tween_unit`], asking `clock` for the next frame ([`Class::Arrival`]) while the value moves:
+/// the AnimClock's stand-in for egui's `animate_value_with_time`, which asks egui for repaints
+/// itself.
+pub fn animate_unit(
+    ctx: &egui::Context,
+    clock: &mut AnimClock,
+    id: egui::Id,
+    target: f32,
+    secs: f32,
+) -> f32 {
+    let v = tween_unit(ctx, id, target, secs);
+    if v != target {
+        clock.want_in(Duration::ZERO, Class::Arrival);
+    }
+    v
+}
+
+/// [`animate_unit`] towards 1 when `on`, else 0: the AnimClock's stand-in for egui's
+/// `animate_bool_with_time`.
+pub fn animate_bool(
+    ctx: &egui::Context,
+    clock: &mut AnimClock,
+    id: egui::Id,
+    on: bool,
+    secs: f32,
+) -> f32 {
+    animate_unit(ctx, clock, id, if on { 1.0 } else { 0.0 }, secs)
+}
+
 /// Per-frame context handed to every panel: time, the animation clock, motion and display
 /// preferences, the selection, and the deferred action queue.
 pub struct FrameCtx<'a> {
@@ -299,6 +398,50 @@ mod tests {
         let now = Instant::now();
         // 250 ms past a wall-clock second.
         (AnimClock::new(now, 1_700_000_000_250), now)
+    }
+
+    #[test]
+    fn tweens_move_at_a_steady_speed_and_turn_back_from_where_they_are() {
+        // First sight: at the target, nothing moves.
+        let (t, v) = Tween::step(None, 1.0, 10.0, 0.2);
+        assert!((v - 1.0).abs() < f32::EPSILON);
+        let (t, v) = Tween::step(Some(t), 1.0, 10.5, 0.2);
+        assert!((v - 1.0).abs() < f32::EPSILON);
+        // Off: sets off from 1 and takes the whole 0.2 s.
+        let (t, v) = Tween::step(Some(t), 0.0, 11.0, 0.2);
+        assert!((v - 1.0).abs() < 1e-6);
+        let (t, v) = Tween::step(Some(t), 0.0, 11.05, 0.2);
+        assert!((v - 0.75).abs() < 1e-3, "{v}");
+        // Back on halfway: from 0.5 up again, at the same speed (0.1 s left to go).
+        let (t, v) = Tween::step(Some(t), 1.0, 11.1, 0.2);
+        assert!((v - 0.5).abs() < 1e-3, "{v}");
+        let (t, v) = Tween::step(Some(t), 1.0, 11.15, 0.2);
+        assert!((v - 0.75).abs() < 1e-3, "{v}");
+        let (_, v) = Tween::step(Some(t), 1.0, 11.2, 0.2);
+        assert!((v - 1.0).abs() < f32::EPSILON);
+        // No time (Reduce Motion): it jumps.
+        let (t, _) = Tween::step(None, 0.0, 1.0, 0.0);
+        let (_, v) = Tween::step(Some(t), 1.0, 1.0, 0.0);
+        assert!((v - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn animate_bool_asks_the_clock_for_frames_only_while_it_moves() {
+        let ctx = egui::Context::default();
+        let (mut c, _) = clock();
+        let id = egui::Id::unique("tween");
+        assert!((animate_bool(&ctx, &mut c, id, false, 0.2) - 0.0).abs() < f32::EPSILON);
+        assert_eq!(c.pending(), None, "at rest: no frames");
+        let v = animate_bool(&ctx, &mut c, id, true, 0.2);
+        assert!(v < 1.0);
+        assert_eq!(c.pending().map(|(_, k)| k), Some(Class::Arrival));
+        // Reduce Motion: there at once, no frame.
+        let (mut c, _) = clock();
+        let id = egui::Id::unique("tween_reduced");
+        animate_bool(&ctx, &mut c, id, false, 0.0);
+        let v = animate_bool(&ctx, &mut c, id, true, 0.0);
+        assert!((v - 1.0).abs() < f32::EPSILON);
+        assert_eq!(c.pending(), None);
     }
 
     #[test]

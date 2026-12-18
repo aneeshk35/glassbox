@@ -2893,7 +2893,7 @@ impl eframe::App for GlassBoxApp {
         };
         let flip = self.main.tier_flip;
         let tier_id = ui.make_persistent_id(("glassbox_tier", self.main.id.0));
-        let v = ctx.animate_bool_with_time(tier_id, flip, fade_s);
+        let v = motion::animate_bool(&ctx, &mut self.clock, tier_id, flip, fade_s);
         let fade = if flip { v } else { 1.0 - v };
         if fade < 1.0 {
             ui.multiply_opacity(fade);
