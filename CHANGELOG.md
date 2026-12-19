@@ -4,6 +4,15 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - Unreleased
+
+### Fixed
+
+- **`glassbox install` finds Claude Code's native install.** When `claude` is not on `PATH`,
+  `install`, `uninstall` and `doctor` also look in `~/.local/bin`, where Claude's native installer
+  puts it without always adding it to `PATH`, so the GlassBox tools get registered with Claude
+  Code instead of only printing the command to run.
+
 ## [0.3.1] - 2026-12-18
 
 ### Added

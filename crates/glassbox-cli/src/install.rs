@@ -457,9 +457,10 @@ fn warn_if_plugin_enabled(settings: &Path) {
 fn register_claude_code_mcp(mcp: &str, dry_run: bool) -> Result<()> {
     let add = claude_cli::mcp_add_args(mcp);
     let remove = claude_cli::mcp_remove_args();
-    let Some(claude) = claude_cli::find_on_path("claude") else {
+    let Some(claude) = claude_cli::find_claude() else {
         println!(
-            "  - `claude` is not on PATH, so the GlassBox MCP server was not registered with Claude Code."
+            "  - {}, so the GlassBox MCP server was not registered with Claude Code.",
+            claude_cli::CLAUDE_NOT_FOUND
         );
         println!("    To give Claude Code the GlassBox tools, run:");
         println!("      {}", claude_cli::display_command("claude", &add));
@@ -571,9 +572,12 @@ pub fn uninstall(opts: &UninstallOptions) -> Result<()> {
             },
         }
         let remove = claude_cli::mcp_remove_args();
-        match claude_cli::find_on_path("claude") {
+        match claude_cli::find_claude() {
             None => {
-                println!("  - `claude` is not on PATH. If you registered the MCP server, run:");
+                println!(
+                    "  - {}. If you registered the MCP server, run:",
+                    claude_cli::CLAUDE_NOT_FOUND
+                );
                 println!("      {}", claude_cli::display_command("claude", &remove));
             }
             Some(claude) if opts.dry_run => println!(

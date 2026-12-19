@@ -444,9 +444,9 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
     let mut code_mcp = false;
     {
         let s = r.section("Claude Code CLI");
-        match claude_cli::find_on_path("claude") {
+        match claude_cli::find_claude() {
             None => {
-                s.push(check(Level::Info, "`claude` is not on PATH"));
+                s.push(check(Level::Info, claude_cli::CLAUDE_NOT_FOUND));
                 if !plugin {
                     code_advice.push(format!(
                         "If you use Claude Code, register the GlassBox tools with: {}",

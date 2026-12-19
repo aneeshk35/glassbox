@@ -113,6 +113,8 @@ impl Sandbox {
             // Nor the real `~/.dsh` or `~/.codewhale`.
             .env("DSH_HOME", self.dsh_home())
             .env("GLASSBOX_CODEWHALE_CONFIG", self.codewhale_config())
+            // Nor the machine's real `claude` in `~/.local/bin`.
+            .env("GLASSBOX_CLAUDE_BIN_DIR", self.root.join("claude-bin"))
             .env("GLASSBOX_AUTOLAUNCH", "0");
         c
     }

@@ -176,6 +176,25 @@ background threads that use the same few cycles at idle. A kittest regression te
 (`quiet_after_chats_and_research_wants_no_frames`) plays the chats and research demos with two
 pop-outs and fails if the app keeps waking afterwards.
 
+### 0.3.1: Codex history, panel pop-outs
+
+Same machine and method, GlassBox 0.3.1 (release build, hidden desktop, own endpoint and data
+folder), measured 2026-12-18 with `-Demos chats,research -PopOuts 2` and `-Demos all -PopOuts 0`.
+
+| Scenario | Private working set | Working set | Private bytes | CPU |
+|---|---|---|---|---|
+| Idle, 60 s after start | **47.8 MB** | 104.7 MB | 99.2 MB | 0.00% |
+| While the three chats play, two popped out | **51.0 MB** (peak 51.8) | 108.0 MB | 114.6 MB | 8.4% |
+| After the chats | **50.9 MB** | 107.9 MB | 114.4 MB | 0.00% |
+| While the research demo plays | **51.0 MB** (peak 51.2) | 108.0 MB | 114.7 MB | 3.4% |
+| After the research demo | **51.0 MB** | 108.0 MB | 114.7 MB | 0.00% |
+| While every demo plays (`all`) | **59.0 MB** (peak 59.2) | 109.1 MB | 133.3 MB | 6.4% |
+| After every demo | **57.7 MB** | 108.1 MB | 132.7 MB | 0.00% |
+
+Both budgets hold, and nothing grew from 0.3.0: the Codex history readers, the provider settings
+and the panel pop-out machinery cost no idle memory. Every quiet phase read 0.00% CPU (0.3.0: up
+to 0.16%, within the tick noise described above).
+
 ### Graphics backend and memory
 
 | Backend (Windows) | Private working set, idle | Working set, idle |

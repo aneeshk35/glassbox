@@ -27,6 +27,37 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     find_in(&path, name)
 }
 
+/// Overrides the folder [`find_claude`] searches when `claude` is not on `PATH` (tests: on
+/// Windows the home folder does not follow `USERPROFILE`, so without it a test would find the
+/// machine's real `claude`).
+pub const ENV_CLAUDE_BIN_DIR: &str = "GLASSBOX_CLAUDE_BIN_DIR";
+
+/// Finds the Claude Code CLI: on `PATH`, else where Claude's native installer puts it
+/// (`~/.local/bin`), a folder that installer does not always add to `PATH`.
+pub fn find_claude() -> Option<PathBuf> {
+    find_on_path("claude").or_else(|| {
+        let dir = match std::env::var_os(ENV_CLAUDE_BIN_DIR).filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => glassbox_core::paths::home_dir()?.join(".local").join("bin"),
+        };
+        native_claude(&dir)
+    })
+}
+
+/// The native installer's `claude` in `dir` (its `~/.local/bin`), when it is there.
+pub fn native_claude(dir: &Path) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let p = dir.join(exe);
+    is_executable(&p).then_some(p)
+}
+
+/// Where [`find_claude`] looks, for messages when it finds nothing.
+pub const CLAUDE_NOT_FOUND: &str = "`claude` is not on PATH or in ~/.local/bin";
+
 /// [`find_on_path`] with an explicit `PATH` value.
 pub fn find_in(path_var: &OsStr, name: &str) -> Option<PathBuf> {
     let exts: Vec<String> = if cfg!(windows) {
@@ -228,6 +259,24 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert_eq!(find_in(&path, "claude"), Some(f));
+    }
+
+    #[test]
+    fn the_native_installers_claude_is_found_in_its_folder() {
+        let bin = tempfile::tempdir().unwrap();
+        assert!(native_claude(bin.path()).is_none());
+        let f = bin.path().join(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        });
+        std::fs::write(&f, "echo").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(native_claude(bin.path()), Some(f));
     }
 
     #[test]
