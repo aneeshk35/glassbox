@@ -16,6 +16,8 @@
 //! Elsewhere a no-op: Windows has no Spaces, and on Linux "on all desktops" is the window
 //! manager's choice.
 
+use std::time::{Duration, Instant};
+
 /// Whether the window should be on every Space and beside full-screen apps: while it is kept
 /// on top (pinned, or the HUD), except while it is full-screen itself or about to be, which an
 /// auxiliary window cannot be.
@@ -29,6 +31,51 @@ pub fn joins_all_spaces(on_top: bool, fullscreen: bool) -> bool {
 /// put the level back, so the app sends it again (macOS only, where the app calls this).
 pub fn relevel_after_fullscreen(was_fullscreen: bool, fullscreen: bool, on_top: bool) -> bool {
     on_top && was_fullscreen && !fullscreen
+}
+
+/// How long after a window kept on top reads as out of full-screen its level is sent once more.
+/// An exit the app starts (F11, Esc, the toolbar, entering the HUD) reads as done the frame after
+/// the command, while AppKit still animates it (about half a second), and a level set then may
+/// not outlast the transition: it is set again once the transition is surely over.
+pub const RELEVEL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Raises a window kept on top again after it leaves full-screen
+/// ([`relevel_after_fullscreen`]): at once, and once more [`RELEVEL_SETTLE`] later.
+#[derive(Debug, Default)]
+pub struct Relevel {
+    /// The window read as full-screen last pass.
+    was_fullscreen: bool,
+    /// When the level is sent again, if it is to be.
+    again_at: Option<Instant>,
+}
+
+impl Relevel {
+    /// One logic pass at `now`, the window `fullscreen` and kept `on_top` or not: whether to
+    /// send the top level now. A window back in full-screen, or no longer kept on top, is not
+    /// raised again later.
+    pub fn step(&mut self, fullscreen: bool, on_top: bool, now: Instant) -> bool {
+        let was = std::mem::replace(&mut self.was_fullscreen, fullscreen);
+        if relevel_after_fullscreen(was, fullscreen, on_top) {
+            self.again_at = Some(now + RELEVEL_SETTLE);
+            return true;
+        }
+        match self.again_at {
+            Some(_) if fullscreen || !on_top => {
+                self.again_at = None;
+                false
+            }
+            Some(at) if now >= at => {
+                self.again_at = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// When a frame is needed to send the level again (none at idle).
+    pub fn again_at(&self) -> Option<Instant> {
+        self.again_at
+    }
 }
 
 /// Tracks what was last applied, so AppKit is asked only on changes.
@@ -172,6 +219,44 @@ mod tests {
         assert!(!relevel_after_fullscreen(false, true, true));
         assert!(!relevel_after_fullscreen(true, true, true));
         assert!(!relevel_after_fullscreen(false, false, true));
+    }
+
+    #[test]
+    fn leaving_full_screen_raises_again_once_the_transition_is_over() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut r = Relevel::default();
+        // In full-screen: nothing to do, no frame wanted.
+        assert!(!r.step(true, true, at(0)));
+        assert_eq!(r.again_at(), None);
+        // The frame after the exit command: raised at once, and once more after the settle.
+        assert!(r.step(false, true, at(16)));
+        assert_eq!(r.again_at(), Some(at(16) + RELEVEL_SETTLE));
+        // Mid-animation: nothing more.
+        assert!(!r.step(false, true, at(500)));
+        // Past the settle: raised again, then idle.
+        assert!(r.step(false, true, at(16) + RELEVEL_SETTLE));
+        assert_eq!(r.again_at(), None);
+        assert!(!r.step(false, true, at(5_000)));
+
+        // Unpinned (or back in full-screen) before the settle: not raised again.
+        let mut r = Relevel::default();
+        r.step(true, true, at(0));
+        assert!(r.step(false, true, at(16)));
+        assert!(!r.step(false, false, at(100)));
+        assert_eq!(r.again_at(), None);
+        assert!(!r.step(false, true, at(16) + RELEVEL_SETTLE));
+        let mut r = Relevel::default();
+        r.step(true, true, at(0));
+        assert!(r.step(false, true, at(16)));
+        assert!(!r.step(true, true, at(100)));
+        assert_eq!(r.again_at(), None);
+
+        // Never on top: never raised, never a frame.
+        let mut r = Relevel::default();
+        r.step(true, false, at(0));
+        assert!(!r.step(false, false, at(16)));
+        assert_eq!(r.again_at(), None);
     }
 }
 

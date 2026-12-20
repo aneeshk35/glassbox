@@ -319,9 +319,9 @@ pub struct GlassBoxApp {
     /// A `Fullscreen(true)` held back until the window left every Space (macOS, see
     /// [`Self::send`]).
     fullscreen_pending: bool,
-    /// The window read as full-screen last logic pass (macOS: leaving full-screen drops the
-    /// window level, see [`crate::spaces::relevel_after_fullscreen`]).
-    was_fullscreen: bool,
+    /// macOS: leaving full-screen drops the window level, raised again here (see
+    /// [`crate::spaces::Relevel`]).
+    relevel: crate::spaces::Relevel,
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
@@ -664,7 +664,7 @@ impl GlassBoxApp {
             window_alpha: crate::window_alpha::WindowAlpha::default(),
             spaces: crate::spaces::Spaces::default(),
             fullscreen_pending: false,
-            was_fullscreen: false,
+            relevel: crate::spaces::Relevel::default(),
             viewport,
             gpu_name,
             hotkeys,
@@ -2736,14 +2736,20 @@ impl GlassBoxApp {
 
     /// macOS: winit puts the window at the normal level whenever it enters or leaves native
     /// full-screen, and nothing puts the level back. A window kept on top (pinned, or the HUD)
-    /// that just left full-screen is raised again here.
+    /// that just left full-screen is raised again here, and once more when the exit animation
+    /// is surely over ([`crate::spaces::Relevel`]).
     fn relevel_after_fullscreen(&mut self, ctx: &egui::Context) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let was = std::mem::replace(&mut self.was_fullscreen, fullscreen);
-        if cfg!(target_os = "macos")
-            && crate::spaces::relevel_after_fullscreen(was, fullscreen, self.pinned || self.hud)
-        {
+        let now = self.now().0;
+        if self.relevel.step(fullscreen, self.pinned || self.hud, now) {
             self.send(ctx, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
+        // Wants are forgotten each frame: re-stated until the second send.
+        if let Some(at) = self.relevel.again_at() {
+            self.clock.want(at, Class::Indicator);
         }
     }
 
