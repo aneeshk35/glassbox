@@ -238,6 +238,10 @@ remove, run `~/.local/bin/glassbox-uninstall` (the installed copy of `uninstall.
 `--remove-data` also deletes the data directory, and `--keep-config` leaves the agents' configs
 untouched. If the config cleanup fails, it deletes nothing and stops (`--force` overrides).
 
+A pinned window or the HUD shows on every Space (desktop) and may sit beside full-screen apps,
+so it follows you when you switch; this has not yet been checked on a real Mac (see
+[Platform status](#platform-status)).
+
 ### Linux
 
 ```bash
@@ -247,7 +251,7 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 
 The x64 build needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later); on older
 systems install from source.
-Binaries go to `~/.local/bin` and a desktop entry is added to
+Binaries go to `~/.local/bin` and a desktop entry with the GlassBox icon is added to
 `~/.local/share/applications` (same options as on macOS; `--autostart` adds
 `~/.config/autostart/glassbox.desktop`). Uninstall with `~/.local/bin/glassbox-uninstall`.
 Global hotkeys need an X11 session
@@ -910,7 +914,7 @@ crates/
   glassbox-proxy/      byte-exact MCP stdio proxy with mirroring
   glassbox-cli/        the `glassbox` command
 scripts/               installers and packaging scripts
-packaging/             macOS Info.plist, MCPB manifest, Claude Code plugin
+packaging/             macOS Info.plist, app icons, MCPB manifest, Claude Code plugin
 docs/                  ARCHITECTURE, PROTOCOL, SCENE_API, PERFORMANCE, SECURITY
 .claude-plugin/        Claude Code plugin marketplace
 ```

@@ -15,7 +15,7 @@ SKIP_BUILD=0
 [[ "${1:-}" == "--skip-build" ]] && SKIP_BUILD=1
 
 [[ "$(uname -s)" == Darwin ]] || { echo "error: package-macos.sh must run on macOS" >&2; exit 1; }
-for tool in lipo codesign hdiutil zip; do
+for tool in lipo codesign hdiutil zip iconutil; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: '$tool' not found" >&2; exit 1; }
 done
 
@@ -64,10 +64,18 @@ for n in "${NAMES[@]}"; do
   cp "$UNIVERSAL/$n" "$APP/Contents/MacOS/$n"
 done
 sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
-if [[ -f packaging/macos/GlassBox.icns ]]; then
-  cp packaging/macos/GlassBox.icns "$APP/Contents/Resources/GlassBox.icns"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist"
-fi
+# The app icon: the PNGs in packaging/icons (drawn by the app's own icon code, see
+# crates/glassbox-app/src/attention/app_icons.rs) as an iconset, then GlassBox.icns.
+ICONSET="$DIST/GlassBox.iconset"
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+for s in 16 32 128 256 512; do
+  cp "packaging/icons/glassbox-$s.png" "$ICONSET/icon_${s}x${s}.png"
+  cp "packaging/icons/glassbox-$((s * 2)).png" "$ICONSET/icon_${s}x${s}@2x.png"
+done
+iconutil --convert icns --output "$APP/Contents/Resources/GlassBox.icns" "$ICONSET"
+rm -rf "$ICONSET"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 

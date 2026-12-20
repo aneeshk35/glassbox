@@ -479,12 +479,18 @@ fn blend(dst: [f32; 4], top: Color32, a: f32) -> [f32; 4] {
 /// Renders one `size`×`size` RGBA badge in software (designed at 32 px; smaller sizes keep
 /// their lines at least a pixel wide).
 fn render_badge(kind: RunKind, size: usize) -> IconData {
+    // The cube left of centre, so the mark fits.
+    draw_badge(kind, size, (14.0, 14.5))
+}
+
+/// [`render_badge`] with the cube centred on `cube` (in 32 px units).
+fn draw_badge(kind: RunKind, size: usize, cube: (f32, f32)) -> IconData {
     #[allow(clippy::cast_precision_loss)]
     let px = size as f32 / BADGE as f32;
     let half = size as f32 / 2.0;
     let center = (half, half);
-    // The cube: a hexagon with a "Y" from its front corner, left of centre so the mark fits.
-    let (cx, cy, s) = (14.0 * px, 14.5 * px, 9.5 * px);
+    // The cube: a hexagon with a "Y" from its front corner.
+    let (cx, cy, s) = (cube.0 * px, cube.1 * px, 9.5 * px);
     // Half the line width: 2 px lines at 32 px, 1.2 px at 16 px.
     let line_half = (1.0 * px).max(0.6);
     let k = s * 0.866;
@@ -546,6 +552,9 @@ fn render_badge(kind: RunKind, size: usize) -> IconData {
         height: size as u32,
     }
 }
+
+#[cfg(test)]
+mod app_icons;
 
 #[cfg(test)]
 mod tests {

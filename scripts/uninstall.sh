@@ -157,6 +157,9 @@ if [[ "$OS" == Linux ]]; then
     step "Removing the login item ($AUTOSTART)"
     rm -f "$AUTOSTART"
   fi
+  for s in 16 32 48 64 128 256 512; do
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/${s}x${s}/apps/glassbox.png"
+  done
 fi
 
 # --- 4. Data -------------------------------------------------------------------------------------
