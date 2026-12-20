@@ -390,8 +390,10 @@ still waiting for their result), and it is only read; nothing in it leaves your 
    text arrives with `Stop` at the end of each turn. To stream it as it displays, add
    `--stream-text`, which also registers `MessageDisplay`. That is opt-in because Claude Code holds
    each displayed batch until that hook returns. A later install (an upgrade) keeps it on;
-   `--no-stream-text` takes it out. Each hook is `async` (Claude never waits for it), has a 5 s timeout, and
-   `glassbox-hook` itself gives up after 150 ms (`GLASSBOX_HOOK_TIMEOUT_MS`). Existing hooks from
+   `--no-stream-text` takes it out. Each hook is `async` (Claude never waits for it), has a 5 s
+   timeout, and `glassbox-hook` itself gives up after 150 ms (`GLASSBOX_HOOK_TIMEOUT_MS`). The one
+   exception is `UserPromptSubmit`: Claude Code waits for it (10 s timeout) so `/glassbox on` can
+   start the app and report back; any other prompt costs a few milliseconds. Existing hooks from
    other tools are left untouched. The hooks use Claude Code's *exec form* (`"args": []`), so
    the absolute path to `glassbox-hook` is run directly, with no shell and no quoting issues,
    even when it contains spaces.
@@ -423,9 +425,11 @@ Code chat (the terminal or the desktop app's Code tab), type:
 /glassbox on
 ```
 
-GlassBox opens (if it is not running yet) and shows that chat. Claude answers with one line
-("GlassBox is now showing this chat.") and does nothing else: the command is handled outside the
-conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the chat; a bare
+GlassBox opens (if it is not running yet) and shows that chat. The command is handled outside
+the conversation, by `glassbox-hook` and the app; Claude only answers with the one line the hook
+reports ("GlassBox: showing this chat", or what went wrong, such as the app not starting in
+time). Claude Code waits for GlassBox's `UserPromptSubmit` hook so that line can reach Claude;
+every other GlassBox hook runs in the background. `/glassbox off` stops showing the chat; a bare
 `/glassbox` means on. With the Claude Code plugin the command is `/glassbox:glassbox on`.
 
 - **Starting the app.** When `glassbox-hook` sees `/glassbox on` and the app is not running, it
@@ -440,7 +444,8 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   it in place of the old one (same folder, within a few seconds), with no new `/glassbox on`.
 - **From a terminal.** `glassbox chat on` shows the most recently active Claude Code chat, and
   `glassbox chat on --session <id>` a specific one. `glassbox chat off` stops showing the most
-  recently active chat GlassBox shows (or the one given with `--session <id>`). `chat on` starts
+  recently active chat GlassBox shows (or the one given with `--session <id>`; with the app
+  closed, that chat is taken off its saved list so it stays off at the next start). `chat on` starts
   the app if needed (`--no-launch` to fail instead); an app it had to start has not seen any
   chat yet, so without `--session` it only starts it and says so. An app older than this CLI
   ignores the request; if nothing changes, update the app.

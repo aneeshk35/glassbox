@@ -4,7 +4,8 @@
 //! `<Claude Code dir>/skills/glassbox/SKILL.md` (`$CLAUDE_CONFIG_DIR` or `~/.claude`, like the
 //! hooks). The skill only makes Claude answer with one line; the work happens outside the
 //! conversation, where `glassbox-hook` sees the `UserPromptSubmit` (see
-//! [`glassbox_core::chat_cmd`]). The GlassBox Claude Code plugin ships the same file
+//! [`glassbox_core::chat_cmd`]) and adds what happened to the prompt as a `GlassBox: ...` note,
+//! which the skill has Claude relay (see [`crate::hooks::PROMPT_EVENT`]). The GlassBox Claude Code plugin ships the same file
 //! (`packaging/claude-code-plugin/skills/glassbox/SKILL.md`), where Claude Code names the command
 //! `/glassbox:glassbox`.
 //!
@@ -193,8 +194,11 @@ mod tests {
         );
         // No `!` pre-execution: it aborts the skill when permissions do not allow it.
         assert!(!text.contains("!`"));
-        assert!(text.contains("GlassBox is now showing this chat."));
-        assert!(text.contains("GlassBox stopped showing this chat."));
+        // Claude relays what the hook reported; it never claims success on its own.
+        assert!(!text.contains("GlassBox is now showing this chat."));
+        assert!(text.contains("a line that starts with `GlassBox:`"));
+        assert!(text.contains("GlassBox did not report back."));
+        assert!(text.contains("Use /glassbox on or /glassbox off."));
     }
 
     #[test]

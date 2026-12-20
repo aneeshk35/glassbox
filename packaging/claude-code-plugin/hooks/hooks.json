@@ -1,5 +1,5 @@
 {
-  "description": "Forward Claude Code events to the GlassBox app (glassbox-hook must be on PATH). The hook never blocks Claude and always exits 0. MessageDisplay (live assistant text) is not registered: Claude Code waits for that hook on every batch of displayed lines; use `glassbox install --code --stream-text` instead of the plugin if you want it.",
+  "description": "Forward Claude Code events to the GlassBox app (glassbox-hook must be on PATH). The hook never blocks Claude and always exits 0. Every hook runs in the background except UserPromptSubmit, which Claude Code waits for so the /glassbox command can report what happened (a few milliseconds for any other prompt). MessageDisplay (live assistant text) is not registered: Claude Code waits for that hook on every batch of displayed lines; use `glassbox install --code --stream-text` instead of the plugin if you want it.",
   "hooks": {
     "SessionStart": [
       {
@@ -36,8 +36,7 @@
             "type": "command",
             "command": "glassbox-hook",
             "args": [],
-            "async": true,
-            "timeout": 5
+            "timeout": 10
           }
         ]
       }

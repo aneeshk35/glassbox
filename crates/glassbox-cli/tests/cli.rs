@@ -252,7 +252,13 @@ fn install_fresh_creates_configs_and_is_idempotent() {
         assert_eq!(groups.len(), 1, "{event}");
         let h = &groups[0]["hooks"][0];
         assert_eq!(h["command"], sb.hook_path());
-        assert_eq!(h["async"], true);
+        // Claude Code waits for the prompt hook only: it reports what `/glassbox on` did.
+        if event == "UserPromptSubmit" {
+            assert_eq!(h.get("async"), None);
+            assert_eq!(h["timeout"], 10);
+        } else {
+            assert_eq!(h["async"], true);
+        }
         assert_eq!(h["type"], "command");
     }
     // MessageDisplay sits on Claude Code's text-render path: opt-in only.
@@ -1015,6 +1021,31 @@ fn chat_on_off_without_app() {
     assert!(out.contains("nothing to stop showing"), "{out}");
     let o = sb.run(&["chat", "on", "--session", "a b", "--no-launch"]);
     assert!(!o.status.success());
+}
+
+/// `chat off --session` with the app closed takes the chat off the list the app saved (in the
+/// sandbox's data dir), as `/glassbox off` does, so it does not come back at the next start.
+#[test]
+fn chat_off_with_the_app_closed_updates_the_saved_list() {
+    use glassbox_core::watch::WatchList;
+    let sb = Sandbox::new();
+    let file = sb.root.join("data").join("watched-chats.json");
+    let now = glassbox_core::now_ms();
+    let mut list = WatchList::new();
+    list.watch("chat-gone", now);
+    list.watch("chat-kept", now);
+    list.save(&file).unwrap();
+    let out = sb.run_ok(&["chat", "off", "--session", "chat-gone"]);
+    assert!(
+        out.contains("chat chat-gone stays off when it next starts"),
+        "{out}"
+    );
+    let left = WatchList::load(&file, glassbox_core::now_ms());
+    assert!(!left.contains("chat-gone"));
+    assert!(left.is_off("chat-gone"));
+    assert!(left.contains("chat-kept"));
+    // Never started the app for it, and a second time is not an error.
+    sb.run_ok(&["chat", "off", "--session", "chat-gone"]);
 }
 
 #[test]

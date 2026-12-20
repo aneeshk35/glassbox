@@ -166,10 +166,11 @@ arguments and results) is shown in GlassBox, and therefore visible on your scree
 
 ## Hook behaviour
 
-The Claude Code hook is registered with `async: true` and a 5 s timeout, runs in exec form (no
-shell, no quoting of the path), reads its input with a size cap, gives up after
-`GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms), and always exits 0 without printing anything, so it
-can never block, alter or deny a Claude Code action.
+The Claude Code hook is registered with `async: true` and a 5 s timeout (`UserPromptSubmit`:
+synchronous, 10 s), runs in exec form (no shell, no quoting of the path), reads its input with a
+size cap, gives up after `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms), and always exits 0. It
+prints nothing except, for the `/glassbox on|off` prompt, one `additionalContext` line saying
+what happened, so it can never block, alter or deny a Claude Code action.
 
 The other agents run the same binary with `--client <name>`, and there it **does block one
 kind of prompt by design**: the chat command (`$glassbox on|off`, `/glassbox on|off`), which is

@@ -1,5 +1,6 @@
 //! The main view with no chat to show (the default `chats` setting, nothing turned on yet): how
-//! to turn a chat on, and the Claude Code chats seen so far as buttons that show them.
+//! to turn a chat on (`/glassbox on` in Claude Code, `$glassbox on` in Codex), and the chats seen
+//! so far as buttons that show them.
 
 use egui::{Align, CornerRadius, Layout, Rect, RichText, Sense, Stroke, UiBuilder, vec2};
 use glassbox_core::event::SessionKey;
@@ -19,8 +20,10 @@ pub const HEADLINE: (&str, &str, &str) = (
     "/glassbox on",
     " in any Claude Code chat to watch it here.",
 );
-/// What follows the command.
-const SUBLINE: &str = "Claude answers with one line, and this window shows what the chat does.";
+/// What follows the command: Codex's own command (its chats are turned on with the `glassbox`
+/// skill, `$glassbox on`), then what happens.
+pub const SUBLINE: &str = "In Codex, type $glassbox on. The chat answers with one line, and this \
+     window shows what it does.";
 /// The heading above the seen chats.
 const SEEN_HEADING: &str = "Chats GlassBox has seen";
 /// The link to the setting.
@@ -394,6 +397,25 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hint_names_codexs_command_too() {
+        for hint in [
+            SUBLINE,
+            crate::strip::ADD_HINT,
+            crate::strip::ADD_HINT_PLUGIN,
+            crate::settings_ui::chats_hint(crate::settings::ChatsSetting::TurnedOn),
+        ] {
+            assert!(hint.contains("$glassbox on"), "{hint}");
+        }
+        for hint in [
+            HEADLINE.2,
+            crate::strip::ADD_HINT,
+            crate::strip::ADD_HINT_PLUGIN,
+        ] {
+            assert!(hint.contains("Claude Code chat"), "{hint}");
+        }
+    }
 
     #[test]
     fn ages_read_naturally() {
