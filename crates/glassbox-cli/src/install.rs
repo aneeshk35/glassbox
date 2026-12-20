@@ -697,6 +697,16 @@ fn parse_mcp_get(stdout: &str, mcp: &str) -> McpRegistration {
 /// command. A registration that already runs `mcp` is left alone; one that differs is replaced,
 /// and put back if the new one cannot be added. A failure is a warning: the rest of the install
 /// stands, and the command to run by hand is printed.
+/// An empty folder of GlassBox's own (in its data directory) that `claude mcp get` runs in, so it
+/// shows the user-scope entry. The same folder every time: a fresh temp folder was left behind
+/// whenever a process `claude` started outlived it (on Windows a process's working folder cannot
+/// be deleted), and Claude Code remembers each folder it ran in. `None` if it cannot be made.
+fn neutral_claude_dir() -> Option<PathBuf> {
+    let dir = glassbox_core::paths::data_dir().join("claude-cwd");
+    glassbox_core::paths::create_private_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 fn register_claude_code_mcp(mcp: &str, dry_run: bool) {
     let add = claude_cli::mcp_add_args(mcp);
     let remove = claude_cli::mcp_remove_args();
@@ -726,17 +736,16 @@ fn register_claude_code_mcp(mcp: &str, dry_run: bool) {
     // or project-scope `glassbox` there hides the user-scope one, which this install manages (and
     // which an older install may have left pointing at a binary that is gone). Asked from an empty
     // folder, it shows the user-scope entry.
-    let neutral = tempfile::tempdir().ok();
-    let state = match claude_cli::run_claude_in(
-        &claude,
-        &claude_cli::mcp_get_args(),
-        neutral.as_ref().map(tempfile::TempDir::path),
-    ) {
-        Ok(out) if out.timed_out => McpRegistration::Unknown("`claude mcp get` timed out".into()),
-        Ok(out) if !out.success() => McpRegistration::Missing,
-        Ok(out) => parse_mcp_get(&out.stdout, mcp),
-        Err(e) => McpRegistration::Unknown(format!("{e:#}")),
-    };
+    let neutral = neutral_claude_dir();
+    let state =
+        match claude_cli::run_claude_in(&claude, &claude_cli::mcp_get_args(), neutral.as_deref()) {
+            Ok(out) if out.timed_out => {
+                McpRegistration::Unknown("`claude mcp get` timed out".into())
+            }
+            Ok(out) if !out.success() => McpRegistration::Missing,
+            Ok(out) => parse_mcp_get(&out.stdout, mcp),
+            Err(e) => McpRegistration::Unknown(format!("{e:#}")),
+        };
     let mut old = None;
     match &state {
         McpRegistration::Current => {

@@ -853,7 +853,7 @@ fn demo_sends_over_ipc() {
 }
 
 /// Puts a fake `claude` on the sandbox PATH. It logs its arguments to `claude-args.txt`; `mcp get`
-/// prints `local-get.txt` of the folder it runs in when there is one (a project's own entry, which
+/// writes the folder it runs in to `get-cwd.txt` and prints `local-get.txt` of the folder it runs in when there is one (a project's own entry, which
 /// Claude Code shows first), else `get.txt` (exit 0) when that file exists, else fails; `mcp add`
 /// fails while the file `add-fails` exists; everything else succeeds.
 fn fake_claude(sb: &Sandbox) {
@@ -866,6 +866,7 @@ fn fake_claude(sb: &Sandbox) {
              if \"%2\"==\"add\" if exist \"%~dp0add-fails\" exit /b 1\r\n\
              exit /b 0\r\n\
              :get\r\n\
+             echo %CD%>\"%~dp0get-cwd.txt\"\r\n\
              if exist \"%CD%\\local-get.txt\" (type \"%CD%\\local-get.txt\" & exit /b 0)\r\n\
              if not exist \"%~dp0get.txt\" exit /b 1\r\n\
              type \"%~dp0get.txt\"\r\n\
@@ -880,7 +881,8 @@ fn fake_claude(sb: &Sandbox) {
              d=\"$(dirname \"$0\")\"\n\
              echo \"$@\" >> \"$d/claude-args.txt\"\n\
              case \"$2\" in\n\
-             get) [ -f local-get.txt ] && { cat local-get.txt; exit 0; }\n\
+             get) pwd > \"$d/get-cwd.txt\"\n\
+                  [ -f local-get.txt ] && { cat local-get.txt; exit 0; }\n\
                   [ -f \"$d/get.txt\" ] || exit 1; cat \"$d/get.txt\"; exit 0 ;;\n\
              add) [ -f \"$d/add-fails\" ] && exit 1; exit 0 ;;\n\
              esac\n\
@@ -1052,6 +1054,13 @@ fn claude_code_user_registration_is_checked_behind_a_project_entry() {
     let (ok, out, lines) = run_with_fake_claude_in(&sb, Some(&project), &install);
     assert!(ok, "{out}");
     assert!(out.contains("registered (user scope)"), "{out}");
+    // `mcp get` ran in GlassBox's own empty folder (the same one each time), not the project.
+    let neutral = fs::canonicalize(sb.root.join("data").join("claude-cwd")).unwrap();
+    let get_cwd = || {
+        let text = fs::read_to_string(sb.path_dir.join("get-cwd.txt")).unwrap();
+        fs::canonicalize(text.trim()).unwrap()
+    };
+    assert_eq!(get_cwd(), neutral, "{out}");
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(lines[0], "mcp get glassbox");
     assert_eq!(lines[1], "mcp remove --scope user glassbox");
@@ -1075,6 +1084,8 @@ fn claude_code_user_registration_is_checked_behind_a_project_entry() {
     assert!(ok, "{out}");
     assert!(out.contains("already registered"), "{out}");
     assert_eq!(lines, ["mcp get glassbox"]);
+    assert_eq!(get_cwd(), neutral, "{out}");
+    assert_eq!(fs::read_dir(&neutral).unwrap().count(), 0, "kept empty");
 }
 
 #[test]
