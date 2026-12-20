@@ -459,7 +459,7 @@ impl Normalizer {
                 ) {
                     out.push(EventKind::FileWrite {
                         path: path.to_string(),
-                        content: content.to_string(),
+                        content: content.into(),
                         language: language_for_path(path).to_string(),
                         preview_root: None,
                     });
@@ -596,7 +596,7 @@ impl Normalizer {
                 out.push(EventKind::FileWrite {
                     language: language_for_path(&path).to_string(),
                     path,
-                    content,
+                    content: content.into(),
                     preview_root: None,
                 });
             }
@@ -613,7 +613,7 @@ impl Normalizer {
         {
             out.push(EventKind::FileWrite {
                 path: path.to_string(),
-                content,
+                content: content.into(),
                 language: language_for_path(path).to_string(),
                 preview_root: None,
             });
@@ -646,7 +646,7 @@ impl Normalizer {
                 out.push(EventKind::FileWrite {
                     language: language_for_path(&path).to_string(),
                     path,
-                    content,
+                    content: content.into(),
                     preview_root: None,
                 });
             }
@@ -950,7 +950,7 @@ impl Normalizer {
                         let language = guess_code_language(server, name, key, args);
                         out.push(EventKind::FileWrite {
                             path: format!("{server}/{name}.{}", extension_for(language)),
-                            content: code.to_string(),
+                            content: code.into(),
                             language: language.to_string(),
                             preview_root: None,
                         });
@@ -1177,7 +1177,7 @@ fn glassbox_tool_events(tool: &str, args: &Value, out: &mut Out) -> Result<Strin
             let preview = format!("showing {}", a.path);
             out.push(EventKind::FileWrite {
                 path: a.path,
-                content: a.content,
+                content: a.content.into(),
                 language,
                 preview_root: None,
             });
@@ -1201,7 +1201,7 @@ fn glassbox_tool_events(tool: &str, args: &Value, out: &mut Out) -> Result<Strin
                 let language = language_for_path(&f.path).to_string();
                 out.push(EventKind::FileWrite {
                     path: f.path,
-                    content: f.content,
+                    content: f.content.into(),
                     language,
                     preview_root: root.clone(),
                 });
@@ -1296,7 +1296,7 @@ fn patch_events(input: &Value, cwd: Option<&str>, out: &mut Out) {
             apply_patch::FileChange::Add { content, .. } => out.push(EventKind::FileWrite {
                 language: language_for_path(&path).to_string(),
                 path,
-                content,
+                content: content.into(),
                 preview_root: None,
             }),
             apply_patch::FileChange::Update { hunks, .. } => {
@@ -2548,7 +2548,7 @@ mod tests {
             ev.iter()
                 .filter_map(|k| match k {
                     EventKind::FileWrite { path, content, .. } => {
-                        Some((path.clone(), content.clone()))
+                        Some((path.clone(), content.to_string()))
                     }
                     _ => None,
                 })

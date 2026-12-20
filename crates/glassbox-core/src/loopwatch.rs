@@ -1501,12 +1501,15 @@ mod tests {
             }
         }
         assert_eq!(m.tool_calls().len(), 2_000);
+        // As many full-size outputs as the terminal's text budget keeps.
+        let full =
+            crate::model::MAX_TERMINAL_TOTAL_BYTES / (3 * crate::model::MAX_TERMINAL_OUTPUT_BYTES);
         assert!(
             m.terminal()
                 .iter()
                 .filter(|t| t.stdout.len() >= 60 * 1024)
                 .count()
-                >= 40
+                >= full
         );
         let th = Thresholds::default();
         let mut idx = ProblemIndex::new();

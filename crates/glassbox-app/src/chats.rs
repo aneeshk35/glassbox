@@ -85,18 +85,26 @@ use crate::settings::ChatsSetting;
 
 /// Most events a chat's shard keeps.
 pub const SHARD_CAPACITY: usize = 2_000;
-/// Most approximate bytes of event log a chat's shard keeps.
-pub const SHARD_EVENT_BYTES: usize = 16 * 1024 * 1024;
-/// Most bytes of file contents a chat's shard keeps.
-pub const SHARD_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Most approximate bytes of event log a chat's shard keeps (its transcript and terminal text
+/// are bounded in proportion, see [`Model::with_limits`]). The shard caps times
+/// [`MAX_LIVE_SHARDS`] count in the app's memory ceiling ([`crate::app::PAYLOAD_CEILING_BYTES`]).
+pub const SHARD_EVENT_BYTES: usize = 3 * 1024 * 1024;
+/// Most bytes of file contents a chat's shard keeps (the file just changed is always kept).
+pub const SHARD_FILE_BYTES: usize = 1024 * 1024;
+/// Most payload bytes one shard holds under its byte caps (see
+/// [`glassbox_core::model::payload_limit`]).
+pub const SHARD_PAYLOAD_BYTES: usize =
+    glassbox_core::model::payload_limit(SHARD_EVENT_BYTES, SHARD_FILE_BYTES);
 /// Most chat shards live at once.
 pub const MAX_LIVE_SHARDS: usize = 8;
 /// Most shards kept whatever the frame ([`Chats::keep_shards`]): one less than
 /// [`MAX_LIVE_SHARDS`], so the main view's chat always has room.
 pub const MAX_KEPT_SHARDS: usize = MAX_LIVE_SHARDS - 1;
-/// Most approximate bytes of event log all live shards keep together: beyond it the least
-/// recently used shard no view draws goes (it is rebuilt when shown).
-pub const SHARDS_EVENT_BUDGET: usize = 48 * 1024 * 1024;
+/// Most approximate bytes of event log (and the text derived from it) all live shards keep
+/// together: beyond it the least recently used shard no view draws goes (it is rebuilt when
+/// shown). Shards that views draw are never evicted, so the memory ceiling counts every live
+/// shard at its own caps ([`SHARD_PAYLOAD_BYTES`]).
+pub const SHARDS_EVENT_BUDGET: usize = 12 * 1024 * 1024;
 /// Most live events kept for a shard while the backfill the UI asked for has not started.
 const MAX_EARLY_EVENTS: usize = 1_000;
 /// Most chats whose history a clear cut ([`Chats::clear_history`]).
@@ -1873,7 +1881,7 @@ mod tests {
         }
         assert!(chats.live_shards() >= 2, "recent chats keep their shards");
         assert!(chats.shard_bytes() >= SHARDS_EVENT_BUDGET / 2);
-        const { assert!(SHARD_FILE_BYTES * MAX_LIVE_SHARDS <= 32 * 1024 * 1024) };
+        const { assert!(SHARD_FILE_BYTES * MAX_LIVE_SHARDS <= 8 * 1024 * 1024) };
     }
 
     /// The pop-outs' shards are kept whatever the frame: events drained before a pop-out says
@@ -2516,7 +2524,9 @@ mod tests {
     #[test]
     fn the_budget_does_not_rebuild_shards_round_and_round() {
         let gate = Arc::new(Gate::new(ChatsSetting::TurnedOn, WatchList::default()));
-        let names = ["a", "b", "c", "d"];
+        // Enough chats with full shards to go over the shards' shared budget.
+        let names = ["a", "b", "c", "d", "e", "f"];
+        const { assert!(6 * SHARD_EVENT_BYTES * 3 / 4 > SHARDS_EVENT_BUDGET) };
         {
             let mut g = gate.lock();
             for n in names {
@@ -2541,7 +2551,7 @@ mod tests {
         };
         push(&mut chats, &mut global, "a", "start");
         chats.set_active(Some(SessionKey::new("a")), &global);
-        // About 14 MiB each.
+        // 14 MiB each offered, a full shard kept.
         for _ in 0..28 {
             for n in names {
                 push(&mut chats, &mut global, n, &big);

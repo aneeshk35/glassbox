@@ -36,7 +36,8 @@
 //! [`MAX_AGENTS_PER_SESSION`], [`MAX_DIFF_LINES`], [`MAX_TERMINAL_OUTPUT_BYTES`],
 //! [`MAX_TRANSCRIPT_TEXT_BYTES`], [`MAX_RETAINED_EVENT_BYTES`], [`MAX_RETAINED_FILE_BYTES`],
 //! [`MAX_TOOL_INPUT_BYTES`], [`MAX_FILE_UNDOS`], [`MAX_TOOL_DETAILS`], [`Model::agent_call`],
-//! [`Model::agent_parent`].
+//! [`Model::agent_parent`], [`MAX_TRANSCRIPT_TOTAL_BYTES`], [`MAX_TERMINAL_TOTAL_BYTES`],
+//! [`text_limits_for`], [`payload_limit`].
 //!
 //! Semantics:
 //! * Sessions are created by `SessionStart` or by the first event of an unknown session (Reset
@@ -54,7 +55,9 @@
 //!   [`MAX_RETAINED_EVENT_BYTES`] (approximate) and a `FileWrite` event stores at most
 //!   [`MAX_FILE_BYTES`] of content (plus one char, so the file is still known to be truncated);
 //!   file contents are bounded by [`MAX_RETAINED_FILE_BYTES`], tool inputs by
-//!   [`MAX_TOOL_INPUT_BYTES`] each, and transcript / terminal text by a total budget.
+//!   [`MAX_TOOL_INPUT_BYTES`] each, and transcript / terminal text by a total budget. A
+//!   `FileWrite`'s content is a [`crate::event::SharedText`]: every model that keeps the event
+//!   (the app's global model, a chat's shard, a replay, a clear's undo copy) shares its bytes.
 //! * A `ToolEnd` (or `CommandOutput`) that arrives before its start creates a placeholder; the late
 //!   start completes that entry instead of adding a second one.
 //! * An edit that does not apply to a file whose full content is known (the old text is missing)
@@ -133,17 +136,18 @@ pub const MAX_TERMINAL_OUTPUT_BYTES: usize = 64 * 1024;
 /// Bound on one transcript entry's text (later batches are dropped once reached).
 pub const MAX_TRANSCRIPT_TEXT_BYTES: usize = 128 * 1024;
 /// Bound on the approximate bytes held by the event log; the oldest events are evicted beyond it
-/// (the newest event is always kept).
-pub const MAX_RETAINED_EVENT_BYTES: usize = 64 * 1024 * 1024;
+/// (the newest event is always kept). With the other byte caps it adds up within the app's memory
+/// budget: see "Memory caps" in `docs/PERFORMANCE.md`.
+pub const MAX_RETAINED_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// Bound on file contents plus edit snippets kept in derived state; the least recently changed
-/// files are evicted beyond it.
-pub const MAX_RETAINED_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// files are evicted beyond it (the file just changed is always kept).
+pub const MAX_RETAINED_FILE_BYTES: usize = 10 * 1024 * 1024;
 /// Bound on the JSON size of one [`ToolCall::input`] (the full input stays in the event).
 pub const MAX_TOOL_INPUT_BYTES: usize = 4 * 1024;
 /// Bound on the total text of all transcript entries (oldest entries evicted).
-const MAX_TRANSCRIPT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TRANSCRIPT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 /// Bound on the total command text and output of all terminal entries (oldest evicted).
-const MAX_TERMINAL_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TERMINAL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 /// Approximate fixed cost of one stored event, for the byte budget.
 const EVENT_OVERHEAD_BYTES: usize = 160;
 /// Bound on a terminal entry's command text.
@@ -751,22 +755,11 @@ impl Model {
     /// whole entry's worth).
     pub fn with_limits(capacity: usize, max_event_bytes: usize, max_file_bytes: usize) -> Self {
         let max_event_bytes = max_event_bytes.clamp(1, MAX_RETAINED_EVENT_BYTES);
-        let scaled = |total: usize, floor: usize| {
-            let v = (total as u128 * max_event_bytes as u128 / MAX_RETAINED_EVENT_BYTES as u128)
-                as usize;
-            v.clamp(floor.min(total), total)
-        };
         Self {
             capacity: capacity.max(1),
             max_event_bytes,
             max_file_bytes: max_file_bytes.clamp(1, MAX_RETAINED_FILE_BYTES),
-            max_text_bytes: (
-                scaled(MAX_TRANSCRIPT_TOTAL_BYTES, MAX_TRANSCRIPT_TEXT_BYTES),
-                scaled(
-                    MAX_TERMINAL_TOTAL_BYTES,
-                    2 * MAX_TERMINAL_OUTPUT_BYTES + MAX_COMMAND_BYTES,
-                ),
-            ),
+            max_text_bytes: text_limits_for(max_event_bytes),
             text_bytes: (0, 0),
             events: VecDeque::new(),
             retained_bytes: 0,
@@ -3218,18 +3211,73 @@ fn describe_change(
 /// Bounds what a stored event keeps: `FileWrite` content is normalised to `\n` line endings
 /// and cut to [`MAX_FILE_BYTES`] plus one character, which still marks the file as truncated when
 /// the event is replayed.
+/// The most transcript text and terminal text a model keeping `max_event_bytes` of event log
+/// keeps (see [`Model::with_limits`]): [`MAX_TRANSCRIPT_TOTAL_BYTES`] and
+/// [`MAX_TERMINAL_TOTAL_BYTES`] scaled down in proportion, never below one whole entry's worth.
+pub const fn text_limits_for(max_event_bytes: usize) -> (usize, usize) {
+    const fn scaled(total: usize, floor: usize, event_bytes: usize) -> usize {
+        let event_bytes = if event_bytes > MAX_RETAINED_EVENT_BYTES {
+            MAX_RETAINED_EVENT_BYTES
+        } else {
+            event_bytes
+        };
+        let v = (total as u128 * event_bytes as u128 / MAX_RETAINED_EVENT_BYTES as u128) as usize;
+        let floor = if floor < total { floor } else { total };
+        if v < floor { floor } else { v }
+    }
+    (
+        scaled(
+            MAX_TRANSCRIPT_TOTAL_BYTES,
+            MAX_TRANSCRIPT_TEXT_BYTES,
+            max_event_bytes,
+        ),
+        scaled(
+            MAX_TERMINAL_TOTAL_BYTES,
+            2 * MAX_TERMINAL_OUTPUT_BYTES + MAX_COMMAND_BYTES,
+            max_event_bytes,
+        ),
+    )
+}
+
+/// The most payload bytes a model made by [`Model::with_limits`] with these byte limits holds
+/// under its byte caps: event log, file contents and edit snippets, transcript and terminal text.
+/// Smaller derived state (tool calls, diffs, turns, plans) is bounded by counts on top of it.
+/// The app adds these up against its memory budget (see "Memory caps" in `docs/PERFORMANCE.md`).
+pub const fn payload_limit(max_event_bytes: usize, max_file_bytes: usize) -> usize {
+    let event_bytes = if max_event_bytes > MAX_RETAINED_EVENT_BYTES {
+        MAX_RETAINED_EVENT_BYTES
+    } else {
+        max_event_bytes
+    };
+    let file_bytes = if max_file_bytes > MAX_RETAINED_FILE_BYTES {
+        MAX_RETAINED_FILE_BYTES
+    } else {
+        max_file_bytes
+    };
+    let (transcript, terminal) = text_limits_for(event_bytes);
+    event_bytes + file_bytes + transcript + terminal
+}
+
 fn clip_event_payload(ev: &mut Event) {
     if let EventKind::FileWrite { content, .. } = &mut ev.kind {
-        if content.contains('\r') {
-            *content = content.replace("\r\n", "\n");
+        let crlf = content.contains("\r\n");
+        if !crlf && content.len() <= MAX_FILE_BYTES + 1 {
+            // Already in shape: keep sharing it with the other models that hold this event.
+            return;
         }
+        let mut text = if crlf {
+            content.replace("\r\n", "\n")
+        } else {
+            content.to_string()
+        };
         let mut end = MAX_FILE_BYTES + 1;
-        while end < content.len() && !content.is_char_boundary(end) {
+        while end < text.len() && !text.is_char_boundary(end) {
             end += 1;
         }
-        if end < content.len() {
-            content.truncate(end);
+        if end < text.len() {
+            text.truncate(end);
         }
+        *content = text.into();
     }
 }
 
@@ -4615,20 +4663,21 @@ mod tests {
     #[test]
     fn smaller_limits_bound_a_model_and_its_replays() {
         const MIB: usize = 1024 * 1024;
-        let mut m = Model::with_limits(2_000, 16 * MIB, 8 * MIB);
-        assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
+        const { assert!(8 * MIB < MAX_RETAINED_EVENT_BYTES && 4 * MIB < MAX_RETAINED_FILE_BYTES) };
+        let mut m = Model::with_limits(2_000, 8 * MIB, 4 * MIB);
+        assert_eq!(m.byte_limits(), (8 * MIB, 4 * MIB));
         let chunk = "y".repeat(MIB);
         for k in 0..64 {
             m.push(ev(k, "s", write(&format!("g{k}.txt"), &chunk)));
-            assert!(m.retained_bytes() <= 16 * MIB);
+            assert!(m.retained_bytes() <= 8 * MIB);
             let file_bytes: usize = m.files().values().map(|f| f.content.len()).sum();
-            assert!(file_bytes <= 8 * MIB + 1, "{file_bytes}");
+            assert!(file_bytes <= 4 * MIB + 1, "{file_bytes}");
         }
         assert!(m.files().contains_key("g63.txt"));
         // Replays and a clear keep the limits; limits above the defaults are cut to them.
         assert_eq!(m.replay_until(m.last_seq()).byte_limits(), m.byte_limits());
         m.clear();
-        assert_eq!(m.byte_limits(), (16 * MIB, 8 * MIB));
+        assert_eq!(m.byte_limits(), (8 * MIB, 4 * MIB));
         let big = Model::with_limits(10, usize::MAX, 0);
         assert_eq!(big.byte_limits(), (MAX_RETAINED_EVENT_BYTES, 1));
     }
@@ -4641,8 +4690,10 @@ mod tests {
             (MAX_TRANSCRIPT_TOTAL_BYTES, MAX_TERMINAL_TOTAL_BYTES)
         );
         // A quarter of the event log: a quarter of the text.
-        let mut m = Model::with_limits(2_000, 16 * MIB, 4 * MIB);
-        assert_eq!(m.text_limits(), (2 * MIB, 2 * MIB));
+        let quarter = (MAX_TRANSCRIPT_TOTAL_BYTES / 4, MAX_TERMINAL_TOTAL_BYTES / 4);
+        let mut m = Model::with_limits(2_000, MAX_RETAINED_EVENT_BYTES / 4, 4 * MIB);
+        assert_eq!(m.text_limits(), quarter);
+        assert_eq!(text_limits_for(MAX_RETAINED_EVENT_BYTES / 4), quarter);
         let text = "p".repeat(MAX_TRANSCRIPT_TEXT_BYTES);
         for k in 0..100u64 {
             m.push(ev(k, "s", EventKind::UserPrompt { text: text.clone() }));
@@ -4663,17 +4714,68 @@ mod tests {
                 .iter()
                 .map(|t| t.command.len() + t.stdout.len() + t.stderr.len())
                 .sum();
-            assert!(transcript <= 2 * MIB && terminal <= 2 * MIB);
+            assert!(transcript <= quarter.0 && terminal <= quarter.1);
             assert_eq!(m.derived_text_bytes(), transcript + terminal, "counted");
         }
-        assert!(m.derived_text_bytes() > 3 * MIB, "filled up to the limits");
+        assert!(
+            m.derived_text_bytes() > (quarter.0 + quarter.1) * 3 / 4,
+            "filled up to the limits"
+        );
         // Replays and a clear keep them; a tiny model still keeps one whole entry.
         assert_eq!(m.replay_until(m.last_seq()).text_limits(), m.text_limits());
         m.clear();
         assert_eq!(m.derived_text_bytes(), 0);
-        assert_eq!(m.text_limits(), (2 * MIB, 2 * MIB));
+        assert_eq!(m.text_limits(), quarter);
         let tiny = Model::with_limits(10, 1, 1).text_limits();
         assert!(tiny.0 >= MAX_TRANSCRIPT_TEXT_BYTES && tiny.1 >= 2 * MAX_TERMINAL_OUTPUT_BYTES);
+        assert_eq!(text_limits_for(1), tiny);
+    }
+
+    #[test]
+    fn payload_limit_adds_up_the_byte_caps() {
+        assert_eq!(
+            payload_limit(MAX_RETAINED_EVENT_BYTES, MAX_RETAINED_FILE_BYTES),
+            MAX_RETAINED_EVENT_BYTES
+                + MAX_RETAINED_FILE_BYTES
+                + MAX_TRANSCRIPT_TOTAL_BYTES
+                + MAX_TERMINAL_TOTAL_BYTES
+        );
+        // Limits above the defaults are cut to them, as `with_limits` does.
+        assert_eq!(
+            payload_limit(usize::MAX, usize::MAX),
+            payload_limit(MAX_RETAINED_EVENT_BYTES, MAX_RETAINED_FILE_BYTES)
+        );
+        let (t, c) = Model::with_limits(10, 1024 * 1024, 1).text_limits();
+        assert_eq!(payload_limit(1024 * 1024, 1), 1024 * 1024 + 1 + t + c);
+    }
+
+    #[test]
+    fn a_write_is_shared_not_copied_by_every_model_that_keeps_it() {
+        let content = "z".repeat(64 * 1024);
+        let e = ev(1, "s", write("big.txt", &content));
+        let mut global = Model::default();
+        let mut shard = Model::with_limits(100, 1024 * 1024, 1024 * 1024);
+        global.push(e.clone());
+        shard.push(e.clone());
+        let held = |m: &Model| match &m.events().back().expect("event").kind {
+            EventKind::FileWrite { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        let (g, s) = (held(&global), held(&shard));
+        assert!(g.shares_with(&s), "one copy of the content for both logs");
+        // Replays and copies (a clear's undo) share it too.
+        let r = global.replay_until(global.last_seq());
+        assert!(held(&r).shares_with(&g));
+        assert!(held(&global.clone()).shares_with(&g));
+        // Content the model has to change (CRLF, too long) gets a copy of its own.
+        let crlf = ev(2, "s", write("crlf.txt", "a\r\nb\r\n"));
+        let mut m = Model::default();
+        m.push(crlf.clone());
+        let EventKind::FileWrite { content: sent, .. } = &crlf.kind else {
+            unreachable!()
+        };
+        assert!(!held(&m).shares_with(sent));
+        assert_eq!(held(&m), "a\nb\n");
     }
 
     #[test]
