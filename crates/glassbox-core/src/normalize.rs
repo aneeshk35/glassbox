@@ -202,12 +202,23 @@ impl Normalizer {
     /// ([`redact::redact_event`]): this is where agent text enters GlassBox, so every panel, the
     /// HUD and the model only ever hold the masked text.
     pub fn normalize(&mut self, env: &Envelope) -> Vec<Event> {
-        let mut events = self.normalize_raw(env);
-        if redact::enabled() && !events.is_empty() {
-            let env_file = redact::payload_touches_env_file(&env.payload);
-            for e in &mut events {
-                redact::redact_event(&mut e.kind, env_file);
+        if !redact::enabled() {
+            return self.normalize_raw(env);
+        }
+        let env_file = redact::payload_touches_env_file(&env.payload);
+        let mut events = if env_file && env.payload.get("tool_response").is_some() {
+            // A `.env` file read or printed: its lines are masked in the response itself, before
+            // a preview flattens them (a file read's result object becomes one line of JSON).
+            let mut masked = env.clone();
+            if let Some(r) = masked.payload.get_mut("tool_response") {
+                redact::redact_value(r, true);
             }
+            self.normalize_raw(&masked)
+        } else {
+            self.normalize_raw(env)
+        };
+        for e in &mut events {
+            redact::redact_event(&mut e.kind, env_file);
         }
         events
     }
@@ -3728,6 +3739,14 @@ mod tests {
             json!({"hook_event_name": "PostToolUse", "session_id": "s",
             "tool_name": "Read", "tool_use_id": "r1", "tool_input": {"file_path": "/w/.env"},
             "tool_response": format!("     1\tNAME={env_value}")}),
+        );
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "tool_name": "Read", "tool_use_id": "r2", "tool_input": {"file_path": "/w/.env"},
+            "tool_response": {"type": "text", "file": {"filePath": "/w/.env",
+                "content": format!("# local\nNAME={env_value}\n"), "numLines": 2}}}),
         );
         hook(
             &mut m,
