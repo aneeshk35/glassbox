@@ -13,24 +13,30 @@
 //! * The value of a `KEY=VALUE` / `key: value` pair whose key looks secret (`TOKEN`, `SECRET`,
 //!   `PASSWORD`, `PASSWD`, `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`, ...), in env
 //!   files, shell commands, JSON, YAML and code alike, when the value looks like one: a value
-//!   that reads as code (a call, a type, a variable reference, `true`, a number) is left alone.
+//!   that reads as code (a call, an index, a member or item path, a variable reference, `true`, a
+//!   number) is left alone, and an unquoted value is taken whatever it is only for an upper-case
+//!   key set with `=` in an env file or a shell command (`API_KEY=abc`, not
+//!   `const API_KEY = process.env.API_KEY`).
 //! * Every value of a `.env` file ([`is_env_file`]), when that file is written, edited or shown.
 //!
 //! [`crate::normalize::Normalizer::normalize`] applies it to every event it makes
 //! ([`redact_event`]), on the ingest thread: the model, and so every panel, the HUD and replays,
-//! only ever hold the masked text. It is on by default; [`set_enabled`] (the app's
-//! `[privacy] redact_secrets`) turns it off for the events that arrive afterwards.
+//! only ever hold the masked text. Chat titles and first prompts read from transcripts, Codex
+//! chat names and the prompts the chat list shows are masked where they are read
+//! ([`redact_title`]), so the watch list saves them masked. It is on by default; [`set_enabled`]
+//! (the app's `[privacy] redact_secrets`) turns it off for the events that arrive afterwards.
 //!
 //! The scan is linear in the text and allocates nothing when nothing matches. It is a heuristic:
 //! a secret with no recognisable shape and no telling key (a bare password in a prompt) is not
 //! found, and a token split across two streamed assistant-text batches is not either.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
-use crate::event::EventKind;
+use crate::event::{EventKind, ToolDetail, WebLink};
 
 /// What a secret is replaced with.
 pub const MASK: &str = "•••";
@@ -58,6 +64,18 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// A chat's title or prompt as GlassBox lists it and saves it with the watch list (a transcript's
+/// title or first prompt, a Codex chat's name, the last prompt of a chat seen): masked as
+/// [`redact`] does unless [`set_enabled`] turned redaction off. Masked before it is clipped, so
+/// a token the clip would cut short is still found.
+pub fn redact_title(title: &str) -> Cow<'_, str> {
+    if enabled() {
+        redact(title)
+    } else {
+        Cow::Borrowed(title)
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // Events
 // -------------------------------------------------------------------------------------------------
@@ -75,25 +93,38 @@ pub fn redact_event(kind: &mut EventKind, env_context: bool) {
             let env = env_context || value_names_env_file(input);
             redact_value(input, env);
         }
-        EventKind::ToolEnd { output_preview, .. } => redact_output(output_preview, env_context),
-        EventKind::FileWrite { path, content, .. } => {
-            // The content is shared (one copy for every model that keeps it): mask a copy and
-            // swap it in only when something was masked.
-            let mut text = content.to_string();
-            if is_env_file(path) {
-                redact_env_string(&mut text);
-            } else {
-                redact_string(&mut text);
+        EventKind::ToolEnd {
+            output_preview,
+            detail,
+            ..
+        } => {
+            redact_output(output_preview, env_context);
+            if let Some(d) = detail {
+                // Shared with the model like a write's content: mask a copy and swap it in only
+                // when something was masked.
+                let mut copy = ToolDetail::clone(d);
+                if redact_detail(&mut copy) {
+                    *d = Arc::new(copy);
+                }
             }
-            if text != content.as_str() {
+        }
+        EventKind::FileWrite { path, content, .. } => {
+            // The content is shared (one copy for every model that keeps it): a masked copy is
+            // swapped in only when something was masked.
+            let masked = if is_env_file(path) {
+                redact_env_snippet(content)
+            } else {
+                redact(content)
+            };
+            if let Cow::Owned(text) = masked {
                 *content = text.into();
             }
         }
         EventKind::FileEdit { path, edits, .. } => {
             let env = is_env_file(path);
             for e in edits {
-                redact_output(&mut e.old, env);
-                redact_output(&mut e.new, env);
+                redact_snippet(&mut e.old, env);
+                redact_snippet(&mut e.new, env);
             }
         }
         EventKind::Command {
@@ -120,6 +151,65 @@ pub fn redact_event(kind: &mut EventKind, env_context: bool) {
         | EventKind::PreviewUpdate { .. }
         | EventKind::TurnEnd { .. }
         | EventKind::Reset => {}
+    }
+}
+
+/// Masks the secrets in every string of a research tool's result (URLs with their passwords and
+/// `?access_token=` parameters, queries, prompts, answers, link titles, browser steps, errors).
+/// Returns whether anything was masked.
+fn redact_detail(d: &mut ToolDetail) -> bool {
+    let mut changed = false;
+    let mut m = |s: &mut String| changed |= redact_in_place(s);
+    let links = |l: &mut [WebLink], m: &mut dyn FnMut(&mut String)| {
+        for link in l {
+            m(&mut link.title);
+            m(&mut link.url);
+        }
+    };
+    match d {
+        ToolDetail::Search(s) => {
+            m(&mut s.query);
+            m(&mut s.summary);
+            links(&mut s.links, &mut m);
+            if let Some(e) = &mut s.error {
+                m(e);
+            }
+        }
+        ToolDetail::Fetch(f) => {
+            m(&mut f.url);
+            m(&mut f.prompt);
+            m(&mut f.answer);
+            if let Some(r) = &mut f.redirect_to {
+                m(r);
+            }
+            if let Some(e) = &mut f.error {
+                m(e);
+            }
+        }
+        ToolDetail::Browse(b) => {
+            for step in &mut b.steps {
+                m(&mut step.target);
+                m(&mut step.excerpt);
+                links(&mut step.links, &mut m);
+            }
+            if let Some(e) = &mut b.error {
+                m(e);
+            }
+        }
+        // An agent id and a status word.
+        ToolDetail::Agent(_) => {}
+    }
+    changed
+}
+
+/// [`redact`] in place; whether anything was masked.
+fn redact_in_place(s: &mut String) -> bool {
+    match redact(s) {
+        Cow::Borrowed(_) => false,
+        Cow::Owned(r) => {
+            *s = r;
+            true
+        }
     }
 }
 
@@ -154,12 +244,50 @@ fn value_names_env_file(input: &Value) -> bool {
         })
 }
 
+/// The keys of a tool input or result that hold a piece of the file's content (`Write`'s
+/// `content`, `Edit`'s `old_string` / `new_string`, a file read's `content`, an edit result's
+/// `originalFile` and its patch's `lines`).
+const CONTENT_KEYS: [&str; 12] = [
+    "content",
+    "old_string",
+    "new_string",
+    "old_str",
+    "new_str",
+    "file_text",
+    "new_source",
+    "oldString",
+    "newString",
+    "originalFile",
+    "lines",
+    "structuredPatch",
+];
+
+/// How [`redact_value`] masks a string.
+#[derive(Clone, Copy)]
+enum Mode {
+    Text,
+    /// Output that shows a `.env` file ([`redact_env_file`]).
+    Env,
+    /// A piece of a `.env` file's content ([`redact_env_snippet`]).
+    EnvContent,
+}
+
 /// Masks the strings of a JSON value in place. In an object, the string value of a key that
-/// looks secret (`"password": "..."`) is masked whole. `env`: masked as `.env` file content.
+/// looks secret (`"password": "..."`) is masked whole. `env`: masked as `.env` file content, and
+/// the file's content itself (`content`, `old_string`, `new_string`...) as
+/// [`redact_env_snippet`] does.
 pub fn redact_value(v: &mut Value, env: bool) {
+    redact_value_as(v, if env { Mode::Env } else { Mode::Text });
+}
+
+fn redact_value_as(v: &mut Value, mode: Mode) {
     match v {
-        Value::String(s) => redact_output(s, env),
-        Value::Array(a) => a.iter_mut().for_each(|x| redact_value(x, env)),
+        Value::String(s) => match mode {
+            Mode::Text => redact_string(s),
+            Mode::Env => redact_env_string(s),
+            Mode::EnvContent => redact_snippet(s, true),
+        },
+        Value::Array(a) => a.iter_mut().for_each(|x| redact_value_as(x, mode)),
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
                 if let Value::String(s) = x
@@ -167,8 +295,10 @@ pub fn redact_value(v: &mut Value, env: bool) {
                     && value_is_secret(s, true, true)
                 {
                     *s = MASK.to_string();
+                } else if matches!(mode, Mode::Env) && CONTENT_KEYS.contains(&k.as_str()) {
+                    redact_value_as(x, Mode::EnvContent);
                 } else {
-                    redact_value(x, env);
+                    redact_value_as(x, mode);
                 }
             }
         }
@@ -178,9 +308,7 @@ pub fn redact_value(v: &mut Value, env: bool) {
 
 /// [`redact`] in place.
 pub fn redact_string(s: &mut String) {
-    if let Cow::Owned(r) = redact(s) {
-        *s = r;
-    }
+    redact_in_place(s);
 }
 
 /// [`redact_env_file`] in place.
@@ -195,6 +323,16 @@ fn redact_output(s: &mut String, env: bool) {
         redact_env_string(s);
     } else {
         redact_string(s);
+    }
+}
+
+/// A piece of a file's content in place: a `.env` file's (`env`) as [`redact_env_snippet`]
+/// does, another's as [`redact`] does.
+fn redact_snippet(s: &mut String, env: bool) {
+    if !env {
+        redact_string(s);
+    } else if let Cow::Owned(r) = redact_env_snippet(s) {
+        *s = r;
     }
 }
 
@@ -214,13 +352,27 @@ pub fn redact(text: &str) -> Cow<'_, str> {
 /// and blank lines stay), then the rest as [`redact`] does. Line-number gutters (`cat -n`, an
 /// agent's file read) and diff markers before the key are allowed.
 pub fn redact_env_file(text: &str) -> Cow<'_, str> {
+    mask_env_lines(text, false)
+}
+
+/// `text` as a piece of a `.env` file's content (what a write puts in it, an edit's old and new
+/// text): as [`redact_env_file`], and a line that is no `KEY=VALUE` entry (a bare value, the
+/// rest of a multi-line value) is masked whole too. Comments and blank lines stay.
+pub fn redact_env_snippet(text: &str) -> Cow<'_, str> {
+    mask_env_lines(text, true)
+}
+
+/// [`redact_env_file`] (`bare`: [`redact_env_snippet`]).
+fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
     let b = text.as_bytes();
     let mut p = Patch::new(text);
     let mut start = 0;
     for line in text.split_inclusive('\n') {
         let end = start + line.len();
-        if let Some((vs, ve)) = env_value(b, start, end) {
-            p.mask(vs, ve, 0);
+        match env_line(b, start, end) {
+            EnvLine::Pair(Some((vs, ve))) => p.mask(vs, ve, 0),
+            EnvLine::Other(s, e) if bare && !text[s..e].contains(MASK_CHAR) => p.mask(s, e, 0),
+            EnvLine::Pair(None) | EnvLine::Other(..) | EnvLine::Blank => {}
         }
         start = end;
     }
@@ -551,6 +703,18 @@ fn jwt_at(b: &[u8], i: usize) -> Result<(usize, usize), usize> {
 /// A `key = value` pair whose key starts at word start `i` and looks secret: `Ok((value start,
 /// value end, bytes kept))`, or `Err(end of the key)`.
 fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
+    // A key after an escaped line break or tab in flattened JSON (`...\nSECRET=x`) starts after
+    // the escape's letter.
+    let i = if i > 0
+        && b[i - 1] == b'\\'
+        && matches!(b[i], b'n' | b'r' | b't')
+        && b.get(i + 1)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    {
+        i + 1
+    } else {
+        i
+    };
     let first = b[i];
     let mut k = i;
     while k < b.len() && (is_word(b[k]) || b[k] == b'-' || b[k] == b'.') {
@@ -574,6 +738,8 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     while j < b.len() && matches!(b[j], b' ' | b'\t') {
         j += 1;
     }
+    // Whitespace around the separator (`KEY = value`): code style, not a shell assignment.
+    let mut spaced = j > after_key;
     let mut eq = false;
     match b.get(j) {
         Some(b'=') => match b.get(j + 1) {
@@ -593,9 +759,11 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
         Some(_) if j > after_key && quotes == 0 && b[..i].ends_with(b"--") => {}
         _ => return Err(k),
     }
+    let after_sep = j;
     while j < b.len() && matches!(b[j], b' ' | b'\t') {
         j += 1;
     }
+    spaced |= j > after_sep;
     // A quoted value, its quote possibly escaped (`\"`).
     let escaped = b.get(j) == Some(&b'\\');
     let q = b.get(j + usize::from(escaped)).copied();
@@ -621,7 +789,8 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
                 return Err(k);
             }
         }
-        if b.get(e) == Some(&b'(') {
+        // A call or an index (`next_token()`, `os.environ["API_KEY"]`).
+        if matches!(b.get(e), Some(b'(' | b'[')) {
             return Err(k);
         }
         (vs, e, false)
@@ -632,7 +801,16 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     let Ok(value) = std::str::from_utf8(&b[vs..ve]) else {
         return Err(k);
     };
-    let env_like = eq && !key.iter().any(u8::is_ascii_lowercase);
+    // `API_KEY = settings.API_KEY`, `token: TokenKind::Ident`: a path in code. (A tight
+    // `KEY=a.b` is a shell or env-file value, looked at below.)
+    if !quoted && spaced && is_code_path(value) {
+        return Err(k);
+    }
+    // An upper-case key set with `=` in an env file or a shell command (at a line's start, after
+    // `export`): any value is taken for a secret. In code (`const API_KEY = ...`) only a quoted
+    // one is.
+    let env_like =
+        eq && !key.iter().any(u8::is_ascii_lowercase) && (quoted || assignment_start(b, i));
     if !value_is_secret(value, quoted, env_like) {
         return Err(k);
     }
@@ -643,6 +821,54 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
         0
     };
     Ok((vs, ve, keep))
+}
+
+/// Whether the key at `i` starts a shell or env-file assignment: it begins its line (after
+/// indentation, a line-number gutter, a YAML list's `- `, or an escaped `\n` in flattened JSON),
+/// follows `export`, `set`, `env`, `-e`, Docker's `ENV` / `ARG` or `--build-arg`, or follows a
+/// shell separator (`;`, `&&`, `|`).
+fn assignment_start(b: &[u8], i: usize) -> bool {
+    let blank = |mut s: usize| {
+        while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
+            s -= 1;
+        }
+        s
+    };
+    let mut s = blank(i);
+    if s < i {
+        for kw in [
+            &b"export"[..],
+            b"set",
+            b"env",
+            b"-e",
+            b"ENV",
+            b"ARG",
+            b"--build-arg",
+        ] {
+            if b[..s].ends_with(kw) && (s == kw.len() || !is_word(b[s - kw.len() - 1])) {
+                return true;
+            }
+        }
+    }
+    // A YAML list item (`- API_KEY=...`).
+    if s < i && s > 0 && b[s - 1] == b'-' {
+        s = blank(s - 1);
+    }
+    // A line-number gutter (`  12\t`, `12→`, `12:`, `12|`).
+    let mut g = s;
+    if b[..g].ends_with("→".as_bytes()) {
+        g -= "→".len();
+    } else if g > 0 && matches!(b[g - 1], b':' | b'|') {
+        g -= 1;
+    }
+    let digits_end = g;
+    while g > 0 && b[g - 1].is_ascii_digit() {
+        g -= 1;
+    }
+    if g < digits_end {
+        s = blank(g);
+    }
+    s == 0 || matches!(b[s - 1], b'\n' | b'\r' | b';' | b'&' | b'|') || b[..s].ends_with(b"\\n")
 }
 
 /// Bytes that end an unquoted value.
@@ -739,9 +965,10 @@ const NOT_SECRETS: [&str; 34] = [
 ];
 
 /// Whether `v`, the value of a secret-looking key, looks like a secret rather than code: not a
-/// literal, a number, a variable reference or a placeholder. `env_like` (an upper-case key and
-/// `=`, as in an env file): any such value is. Otherwise it must look random: a digit and a
-/// letter, or three kinds of character, or (quoted) at least 16 characters.
+/// literal, a number, a variable reference or a placeholder. `env_like` (an upper-case key set
+/// with `=` in an env file or a shell command, or to a quoted value): any such value is.
+/// Otherwise it must look random: a digit and a letter, or three kinds of character, or (quoted)
+/// at least 16 characters.
 fn value_is_secret(v: &str, quoted: bool, env_like: bool) -> bool {
     let Some(first) = v.chars().next() else {
         return false;
@@ -773,10 +1000,11 @@ fn value_is_secret(v: &str, quoted: bool, env_like: bool) -> bool {
     (digit && (lower || upper)) || kinds >= 3 || (quoted && v.len() >= 16)
 }
 
-/// Whether an unquoted value reads as a member path (`self.token`, `process.env.API_KEY`).
+/// Whether an unquoted value reads as a member or item path (`self.token`,
+/// `process.env.API_KEY`, `TokenKind::Ident`, `std::env::var`).
 fn is_code_path(v: &str) -> bool {
-    v.contains('.')
-        && v.split('.').all(|seg| {
+    (v.contains('.') || v.contains("::"))
+        && v.split("::").flat_map(|s| s.split('.')).all(|seg| {
             seg.bytes()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -846,10 +1074,19 @@ fn url_password(b: &[u8], s: usize) -> Option<(usize, usize)> {
     Some((colon + 1, k))
 }
 
-/// The value of an env-file line (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after an
-/// optional line-number gutter or diff marker; `None` for comments, blank lines and anything
-/// else.
-fn env_value(b: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
+/// What one line of an env file holds.
+enum EnvLine {
+    /// A blank line or a comment (after an optional gutter or diff marker).
+    Blank,
+    /// A `KEY=VALUE` / `KEY: VALUE` entry: its value's range, `None` when empty or masked.
+    Pair(Option<(usize, usize)>),
+    /// Anything else (a bare value, a quoted value's continuation): its range.
+    Other(usize, usize),
+}
+
+/// Reads the env-file line `start..end` (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after
+/// an optional line-number gutter or diff marker (see [`EnvLine`]).
+fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
     let mut e = end;
     while e > start && b[e - 1].is_ascii_whitespace() {
         e -= 1;
@@ -880,27 +1117,33 @@ fn env_value(b: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
         j += 1;
         skip_ws(&mut j);
     }
+    if j >= e || b[j] == b'#' {
+        return EnvLine::Blank;
+    }
+    let body = j;
     if b[j..e].starts_with(b"export ") {
         j += "export ".len();
         skip_ws(&mut j);
     }
     if j >= e || !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
-        return None;
+        return EnvLine::Other(body, e);
     }
     while j < e && (is_word(b[j]) || matches!(b[j], b'.' | b'-')) {
         j += 1;
     }
     skip_ws(&mut j);
     if j >= e || !matches!(b[j], b'=' | b':') {
-        return None;
+        return EnvLine::Other(body, e);
     }
     j += 1;
     skip_ws(&mut j);
-    let value = std::str::from_utf8(&b[j..e]).ok()?;
+    let Ok(value) = std::str::from_utf8(&b[j..e]) else {
+        return EnvLine::Pair(None);
+    };
     if value.is_empty() || value.contains(MASK_CHAR) || value == "\"\"" || value == "''" {
-        return None;
+        return EnvLine::Pair(None);
     }
-    Some((j, e))
+    EnvLine::Pair(Some((j, e)))
 }
 
 #[cfg(test)]
@@ -1025,6 +1268,29 @@ mod tests {
             ),
             ("passwd := \"correct horse\"", "passwd := \"correct horse\""),
             ("PRIVATE_KEY=\"correct horse\"", "PRIVATE_KEY=\"•••\""),
+            // Shell and env-file assignments take any value, a dotted one too.
+            (
+                "cd app && API_KEY=abc npm start",
+                "cd app && API_KEY=••• npm start",
+            ),
+            ("  set DB_PASSWORD=pa.ss", "  set DB_PASSWORD=•••"),
+            (r#""A=1\nSECRET=xyz""#, r#""A=1\nSECRET=•••""#),
+            ("x\nexport TOKEN=a.b", "x\nexport TOKEN=•••"),
+            (
+                "docker run -e API_KEY=abc img",
+                "docker run -e API_KEY=••• img",
+            ),
+            ("ENV API_TOKEN=abc", "ENV API_TOKEN=•••"),
+            (
+                "environment:\n  - DB_PASSWORD=abc",
+                "environment:\n  - DB_PASSWORD=•••",
+            ),
+            (
+                "     3\tSECRET=abc\n4→TOKEN=xyz",
+                "     3\tSECRET=•••\n4→TOKEN=•••",
+            ),
+            // In code, a quoted value is still taken.
+            ("const API_KEY = \"abc\";", "const API_KEY = \"•••\";"),
         ];
         for (text, want) in cases {
             assert_eq!(r(text), want, "{text}");
@@ -1063,6 +1329,17 @@ mod tests {
             "token: ${{ secrets.GITHUB_TOKEN }}",
             "token = self.token",
             "PASSWORD=$DB_PASSWORD",
+            // Upper-case constants assigned from code.
+            "const API_KEY = process.env.API_KEY;",
+            "API_KEY = os.environ[\"API_KEY\"]",
+            "SECRET_KEY = settings.SECRET_KEY",
+            "TOKEN_TYPE = TokenType.BEARER",
+            "static AUTH_TOKEN: &str = env!(\"AUTH_TOKEN\");",
+            "DB_PASSWORD = config[\"db\"][\"password\"]",
+            // Rust and C++ item paths.
+            "token: TokenKind::Ident",
+            "std::string token = TokenType::Identifier;",
+            "let password = std::env::var(\"PASSWORD\")?;",
             "is_secret: true",
             "label: \"Enter your password\"",
             // Counters and settings that only sound like secrets.
@@ -1181,6 +1458,72 @@ mod tests {
             matches!(&edit, EventKind::FileEdit { edits, .. } if edits[0].old == "MODE=•••" && edits[0].new == "MODE=•••")
         );
 
+        // Value-only snippets of a `.env` file: no `KEY=` to go by, so every line but comments
+        // and blank ones is masked.
+        let mut bare = EventKind::FileEdit {
+            path: "/w/.env".into(),
+            edits: vec![TextEdit {
+                old: "abc123old".into(),
+                new: "# rotated\n\nZx9-newProdSecret\n  more\"\nKEY=v".into(),
+                replace_all: false,
+            }],
+            language: String::new(),
+        };
+        redact_event(&mut bare, false);
+        assert!(
+            matches!(&bare, EventKind::FileEdit { edits, .. } if edits[0].old == "•••" && edits[0].new == "# rotated\n\n•••\n  •••\nKEY=•••"),
+            "{bare:?}"
+        );
+        let mut bare_write = EventKind::FileWrite {
+            path: "/w/prod.env".into(),
+            content: "A=\"line one\nline two\"\n".into(),
+            language: "dotenv".into(),
+            preview_root: None,
+        };
+        redact_event(&mut bare_write, false);
+        assert!(
+            matches!(&bare_write, EventKind::FileWrite { content, .. } if content == "A=•••\n•••\n")
+        );
+        let mut bare_start = EventKind::ToolStart {
+            id: "e".into(),
+            tool: "MultiEdit".into(),
+            summary: ".env".into(),
+            input: serde_json::json!({
+                "file_path": "/w/.env",
+                "edits": [{"old_string": "abc123old", "new_string": "Zx9-newProdSecret"}],
+            }),
+        };
+        redact_event(&mut bare_start, false);
+        assert!(
+            matches!(&bare_start, EventKind::ToolStart { input, .. } if input["edits"][0]["old_string"] == "•••" && input["edits"][0]["new_string"] == "•••" && input["file_path"] == "/w/.env"),
+            "{bare_start:?}"
+        );
+        // An edit's result, as the hook reports it for a `.env` file.
+        let mut response = serde_json::json!({
+            "filePath": "/w/.env",
+            "oldString": "abc123old",
+            "structuredPatch": [{"oldStart": 1, "lines": ["-abc123old", "+Zx9-newProdSecret"]}],
+        });
+        redact_value(&mut response, true);
+        assert_eq!(response["filePath"], "/w/.env");
+        assert_eq!(response["oldString"], "•••");
+        assert_eq!(
+            response["structuredPatch"][0]["lines"],
+            serde_json::json!(["-•••", "+•••"])
+        );
+        // Not a `.env` file: a bare word is left alone.
+        let mut plain = EventKind::FileEdit {
+            path: "/w/notes.md".into(),
+            edits: vec![TextEdit {
+                old: "abc123old".into(),
+                new: "hello".into(),
+                replace_all: false,
+            }],
+            language: String::new(),
+        };
+        redact_event(&mut plain, false);
+        assert!(matches!(&plain, EventKind::FileEdit { edits, .. } if edits[0].old == "abc123old"));
+
         let mut out = EventKind::CommandOutput {
             id: "c".into(),
             stdout: "NAME=demo\n".into(),
@@ -1215,6 +1558,117 @@ mod tests {
     }
 
     #[test]
+    fn research_details_are_redacted() {
+        use crate::event::{
+            AgentDetail, BrowseAction, BrowseDetail, BrowseStep, FetchDetail, SearchDetail,
+        };
+        let ghp = fake("ghp_", "A1b2", 9);
+        let end = |detail: ToolDetail| EventKind::ToolEnd {
+            id: "t".into(),
+            tool: "WebFetch".into(),
+            ok: true,
+            output_preview: String::new(),
+            duration_ms: None,
+            detail: Some(Arc::new(detail)),
+        };
+        let detail_of = |k: &EventKind| match k {
+            EventKind::ToolEnd {
+                detail: Some(d), ..
+            } => ToolDetail::clone(d),
+            _ => panic!("no detail"),
+        };
+
+        let mut fetch = end(ToolDetail::Fetch(FetchDetail {
+            url: "https://api.example.com/v1/items?access_token=ab12cd34ef".into(),
+            prompt: format!("use {ghp}"),
+            answer: "password: hunter2".into(),
+            redirect_to: Some("https://u:s3cr3t@other.example.com/".into()),
+            error: Some("Authorization: Bearer abc123def456ghi failed".into()),
+            ..FetchDetail::default()
+        }));
+        redact_event(&mut fetch, false);
+        let ToolDetail::Fetch(f) = detail_of(&fetch) else {
+            panic!("fetch")
+        };
+        assert_eq!(f.url, "https://api.example.com/v1/items?access_token=•••");
+        assert_eq!(f.prompt, "use ghp_•••");
+        assert_eq!(f.answer, "password: •••");
+        assert_eq!(
+            f.redirect_to.as_deref(),
+            Some("https://u:•••@other.example.com/")
+        );
+        assert_eq!(f.error.as_deref(), Some("Authorization: Bearer ••• failed"));
+
+        let mut search = end(ToolDetail::Search(SearchDetail {
+            query: format!("why is {ghp} rejected"),
+            links: vec![WebLink {
+                title: "token=ab12cd34 leak".into(),
+                url: "https://x.test/?api_key=k3y9v4lue".into(),
+            }],
+            summary: "API_KEY=abc".into(),
+            error: Some("no".into()),
+            ..SearchDetail::default()
+        }));
+        redact_event(&mut search, false);
+        let ToolDetail::Search(s) = detail_of(&search) else {
+            panic!("search")
+        };
+        assert_eq!(s.query, "why is ghp_••• rejected");
+        assert_eq!(s.links[0].title, "token=••• leak");
+        assert_eq!(s.links[0].url, "https://x.test/?api_key=•••");
+        assert_eq!(s.summary, "API_KEY=•••");
+        assert_eq!(s.error.as_deref(), Some("no"));
+
+        let mut browse = end(ToolDetail::Browse(BrowseDetail {
+            steps: vec![BrowseStep {
+                action: BrowseAction::Visit,
+                target: "https://x.test/cb?code=1&client_secret=z9y8x7w6".into(),
+                excerpt: format!("key {ghp}"),
+                links: vec![WebLink {
+                    title: "ok".into(),
+                    url: "postgres://app:pw12@db/x".into(),
+                }],
+            }],
+            error: None,
+        }));
+        redact_event(&mut browse, false);
+        let ToolDetail::Browse(b) = detail_of(&browse) else {
+            panic!("browse")
+        };
+        assert_eq!(
+            b.steps[0].target,
+            "https://x.test/cb?code=1&client_secret=•••"
+        );
+        assert_eq!(b.steps[0].excerpt, "key ghp_•••");
+        assert_eq!(b.steps[0].links[0].url, "postgres://app:•••@db/x");
+
+        // Nothing to mask: the shared detail is kept, not copied.
+        let clean = Arc::new(ToolDetail::Agent(AgentDetail {
+            agent_id: "a1".into(),
+            status: None,
+        }));
+        let plain = Arc::new(ToolDetail::Fetch(FetchDetail {
+            url: "https://docs.rs/serde".into(),
+            answer: "Serde is a framework".into(),
+            ..FetchDetail::default()
+        }));
+        for d in [clean, plain] {
+            let mut ev = EventKind::ToolEnd {
+                id: "t".into(),
+                tool: "WebFetch".into(),
+                ok: true,
+                output_preview: String::new(),
+                duration_ms: None,
+                detail: Some(Arc::clone(&d)),
+            };
+            redact_event(&mut ev, false);
+            assert!(
+                matches!(&ev, EventKind::ToolEnd { detail: Some(x), .. } if Arc::ptr_eq(x, &d))
+            );
+        }
+    }
+
+    #[test]
     fn payload_env_context() {
         let read = serde_json::json!({"tool_input": {"file_path": "/w/.env"}});
         let cat = serde_json::json!({"tool_input": {"command": "cat .env | head"}});
@@ -1237,11 +1691,14 @@ mod tests {
             "password='x ".repeat(50_000),
             "eyJ".repeat(200_000),
             "x://".repeat(150_000),
+            "  12\t- export TOKEN=a.b ".repeat(50_000),
+            "abc123old\n".repeat(100_000),
         ];
         let t = std::time::Instant::now();
         for w in &worst {
             let _ = redact(w);
             let _ = redact_env_file(w);
+            let _ = redact_env_snippet(w);
         }
         assert!(
             t.elapsed() < std::time::Duration::from_secs(5),

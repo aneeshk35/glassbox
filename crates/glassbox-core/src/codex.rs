@@ -259,6 +259,7 @@ pub fn session_titles(home: &Path, ids: &[&str]) -> HashMap<String, String> {
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
         {
+            let name = crate::redact::redact_title(name);
             titles.insert(id.to_string(), name.chars().take(MAX_TITLE_CHARS).collect());
         }
     }
@@ -1694,7 +1695,12 @@ impl Converter {
             return;
         }
         if self.first_prompt.is_none() {
-            self.first_prompt = Some(t.chars().take(MAX_TITLE_CHARS).collect());
+            self.first_prompt = Some(
+                crate::redact::redact_title(t)
+                    .chars()
+                    .take(MAX_TITLE_CHARS)
+                    .collect(),
+            );
         }
         let mut extra = Map::new();
         extra.insert("prompt".into(), json!(clip(t, MAX_TEXT_BYTES)));
