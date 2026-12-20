@@ -4,16 +4,23 @@
 # Runs `glassbox uninstall` (removes everything GlassBox added to the agents' configuration:
 # Claude Desktop and Claude Code, unwrapping wrapped MCP servers, Codex, and DeepSeek Harness and
 # Codewhale when it connected them; backups of edited files are kept), then deletes the
-# binaries, symlinks, GlassBox.app (macOS) and the desktop entry (Linux).
+# binaries, symlinks, GlassBox.app (macOS), the desktop entry (Linux), the login item
+# (--autostart) and this uninstaller's installed copy, glassbox-uninstall.
 #
-# Usage: uninstall.sh [--keep-config] [--remove-data] [--bin-dir DIR] [--app-dir DIR]
+# If the configuration cleanup fails, nothing is deleted (so no agent is left pointing at a
+# missing file); fix the reported problem and run it again, or pass --force.
+#
+# Usage: uninstall.sh [--keep-config] [--remove-data] [--force] [--bin-dir DIR] [--app-dir DIR]
 set -euo pipefail
 
 NAMES=(glassbox glassbox-app glassbox-mcp glassbox-proxy glassbox-hook)
 KEEP_CONFIG=0
 REMOVE_DATA=0
+FORCE=0
 BIN_DIR="${HOME}/.local/bin"
+BIN_DIR_SET=0
 APP_DIR="${HOME}/Applications"
+APP_DIR_SET=0
 
 step() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -22,53 +29,134 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --keep-config) KEEP_CONFIG=1 ;;
     --remove-data) REMOVE_DATA=1 ;;
-    --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir needs a value"; BIN_DIR="$2"; shift ;;
-    --app-dir) [[ $# -ge 2 ]] || die "--app-dir needs a value"; APP_DIR="$2"; shift ;;
-    -h|--help) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --force) FORCE=1 ;;
+    --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir needs a value"; BIN_DIR="$2"; BIN_DIR_SET=1; shift ;;
+    --app-dir) [[ $# -ge 2 ]] || die "--app-dir needs a value"; APP_DIR="$2"; APP_DIR_SET=1; shift ;;
+    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
 done
 
-OS="$(uname -s)"
-APP="$APP_DIR/GlassBox.app"
+# The installed copy (glassbox-uninstall, next to the binaries) knows where it was installed.
+SELF="${BASH_SOURCE[0]}"
+if [[ "$BIN_DIR_SET" == 0 && "$(basename "$SELF")" == glassbox-uninstall ]]; then
+  BIN_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+fi
 
-# Find a glassbox binary to run the config cleanup with.
+OS="$(uname -s)"
+
+has_all_bins() {
+  local dir="$1" n
+  [[ -d "$dir" ]] || return 1
+  for n in "${NAMES[@]}"; do
+    [[ -f "$dir/$n" ]] || return 1
+  done
+}
+
+# macOS: every GlassBox.app to remove. The one the CLI symlinks point at (wherever install.sh put
+# it), the one in --app-dir / ~/Applications, and (unless --app-dir was given) /Applications.
+APPS=()
+add_app() {
+  local a="$1" x
+  has_all_bins "$a/Contents/MacOS" || return 0
+  for x in ${APPS[@]+"${APPS[@]}"}; do [[ "$x" == "$a" ]] && return 0; done
+  APPS+=("$a")
+}
+if [[ "$OS" == Darwin ]]; then
+  if [[ -L "$BIN_DIR/glassbox" ]]; then
+    TARGET="$(readlink "$BIN_DIR/glassbox")"
+    case "$TARGET" in
+      */GlassBox.app/Contents/MacOS/glassbox) add_app "${TARGET%/Contents/MacOS/glassbox}" ;;
+    esac
+  fi
+  add_app "$APP_DIR/GlassBox.app"
+  if [[ "$APP_DIR_SET" == 0 ]]; then add_app "/Applications/GlassBox.app"; fi
+fi
+
+# A glassbox binary to run the config cleanup with.
 GLASSBOX=""
-for cand in "$BIN_DIR/glassbox" "$APP/Contents/MacOS/glassbox" "/Applications/GlassBox.app/Contents/MacOS/glassbox"; do
+CANDIDATES=("$BIN_DIR/glassbox")
+for a in ${APPS[@]+"${APPS[@]}"}; do CANDIDATES+=("$a/Contents/MacOS/glassbox"); done
+for cand in "${CANDIDATES[@]}"; do
   if [[ -x "$cand" ]]; then GLASSBOX="$cand"; break; fi
 done
 
+# Anything that would be deleted below (and that an agent's config may still point at).
+HAVE_FILES=0
+for n in "${NAMES[@]}"; do
+  if [[ -f "$BIN_DIR/$n" ]]; then HAVE_FILES=1; fi
+done
+if [[ ${#APPS[@]} -gt 0 ]]; then HAVE_FILES=1; fi
+
 # --- 1. Claude configuration ---------------------------------------------------------------------
 if [[ "$KEEP_CONFIG" == 0 ]]; then
+  PROBLEM=""
   if [[ -n "$GLASSBOX" ]]; then
     step "Removing GlassBox from the agents (glassbox uninstall)"
-    "$GLASSBOX" uninstall || echo "warning: glassbox uninstall reported a problem; continuing" >&2
+    if ! "$GLASSBOX" uninstall; then
+      PROBLEM="glassbox uninstall reported a problem (details above)."
+    fi
+  elif [[ "$HAVE_FILES" == 1 ]]; then
+    PROBLEM="no runnable glassbox binary was found, so the agents' configuration could not be cleaned up."
   else
-    echo "warning: glassbox binary not found; skipping the agents' configuration cleanup" >&2
+    echo "warning: no GlassBox binaries in $BIN_DIR; skipping the agents' configuration cleanup (pass --bin-dir/--app-dir if you installed elsewhere)" >&2
   fi
+  if [[ -n "$PROBLEM" ]]; then
+    if [[ "$FORCE" == 0 ]]; then
+      {
+        echo
+        echo "$PROBLEM"
+        echo "No files were deleted, so Claude Code, Codex and Claude Desktop are not left pointing at"
+        echo "missing GlassBox binaries. Fix the problem above (every edited config has"
+        echo ".glassbox-backup-<unix-ms> copies next to it; 'glassbox doctor' shows what is still"
+        echo "connected), then run this again. --force removes the files anyway."
+      } >&2
+      exit 1
+    fi
+    echo "warning: $PROBLEM Continuing because of --force: the agents may still point at the deleted binaries." >&2
+  fi
+else
+  echo "warning: --keep-config: the agents' configs were left as they are and may still point at the GlassBox binaries deleted below." >&2
 fi
 
 # --- 2. Stop the app -----------------------------------------------------------------------------
+# Only the app. glassbox-proxy processes run other MCP servers for Claude Desktop and are left
+# alone; on macOS and Linux they keep running from the deleted file until Claude Desktop restarts.
 if command -v pkill >/dev/null 2>&1; then
   pkill -x glassbox-app 2>/dev/null || true
 fi
 
 # --- 3. Files ------------------------------------------------------------------------------------
 step "Removing binaries from $BIN_DIR"
-for n in "${NAMES[@]}"; do
+for n in "${NAMES[@]}" glassbox-uninstall; do
   if [[ -L "$BIN_DIR/$n" || -f "$BIN_DIR/$n" ]]; then
     rm -f "$BIN_DIR/$n"
     echo "    $n"
   fi
 done
 
-if [[ "$OS" == Darwin && -d "$APP" ]]; then
-  step "Removing $APP"
-  rm -rf "$APP"
+LEFT=()
+for a in ${APPS[@]+"${APPS[@]}"}; do
+  step "Removing $a"
+  rm -rf "$a" 2>/dev/null || LEFT+=("$a")
+done
+
+if [[ "$OS" == Darwin ]]; then
+  AGENT="$HOME/Library/LaunchAgents/dev.glassbox.app.plist"
+  if [[ -f "$AGENT" ]]; then
+    step "Removing the login item ($AGENT)"
+    launchctl bootout "gui/$(id -u)/dev.glassbox.app" 2>/dev/null || true
+    rm -f "$AGENT"
+  fi
 fi
 if [[ "$OS" == Linux ]]; then
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/glassbox.desktop"
+  AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/glassbox.desktop"
+  if [[ -f "$AUTOSTART" ]]; then
+    step "Removing the login item ($AUTOSTART)"
+    rm -f "$AUTOSTART"
+  fi
 fi
 
 # --- 4. Data -------------------------------------------------------------------------------------
@@ -87,4 +175,9 @@ elif [[ -d "$DATA_DIR" ]]; then
 fi
 
 echo
+if [[ ${#LEFT[@]} -gt 0 ]]; then
+  echo "Could not remove (move it to the Trash yourself):"
+  for a in "${LEFT[@]}"; do echo "    $a"; done
+  echo
+fi
 printf '\033[32mGlassBox was removed.\033[0m Restart Claude Desktop to finish.\n'

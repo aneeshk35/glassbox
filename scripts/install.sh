@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Installs GlassBox for the current user on macOS or Linux (no sudo needed).
 #
-#   macOS: GlassBox.app goes to ~/Applications (all five binaries live in
-#          GlassBox.app/Contents/MacOS) and symlinks to them are created in ~/.local/bin.
+#   macOS: GlassBox.app is installed in one place and updated in place on every run: the existing
+#          /Applications/GlassBox.app if there is one, else ~/Applications (or --app-dir). All
+#          five binaries live in GlassBox.app/Contents/MacOS; symlinks go to ~/.local/bin.
 #   Linux: the binaries are copied to ~/.local/bin and a desktop entry is added.
+#   Both:  the uninstaller is kept as glassbox-uninstall next to the binaries; --autostart
+#          starts the app at login (macOS LaunchAgent, Linux ~/.config/autostart entry).
 #
 # Then `glassbox install` connects Claude Desktop and Claude Code. Every config file it edits is
 # backed up next to itself first (<file>.glassbox-backup-<unix-ms>).
 #
 # Usage: install.sh [--from-source] [--no-hooks | --stream-text] [--desktop-only | --code-only]
-#                   [--bin-dir DIR] [--app-dir DIR] [--skip-configure]
+#                   [--bin-dir DIR] [--app-dir DIR] [--skip-configure] [--autostart]
 set -euo pipefail
 
 NAMES=(glassbox glassbox-app glassbox-mcp glassbox-proxy glassbox-hook)
@@ -24,8 +27,11 @@ INSTALL_FLAGS=()
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/Applications"
 
+APP_DIR_SET=0
+AUTOSTART=0
+
 usage() {
-  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 step() { printf '\033[36m==>\033[0m %s\n' "$*"; }
@@ -40,8 +46,15 @@ while [[ $# -gt 0 ]]; do
     --code-only) CODE_ONLY=1 ;;
     --skip-configure) SKIP_CONFIGURE=1 ;;
     --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir needs a value"; BIN_DIR="$2"; shift ;;
-    --app-dir) [[ $# -ge 2 ]] || die "--app-dir needs a value"; APP_DIR="$2"; shift ;;
+    --app-dir) [[ $# -ge 2 ]] || die "--app-dir needs a value"; APP_DIR="$2"; APP_DIR_SET=1; shift ;;
+    --autostart) AUTOSTART=1 ;;
     -h|--help) usage; exit 0 ;;
+    */install.sh)
+      # `/Volumes/GlassBox*/install.sh` with two GlassBox disk images mounted runs the first one
+      # with the second one's path as its argument.
+      die "unexpected argument: $1
+Two GlassBox installers matched (is an older GlassBox disk image still mounted?). Eject the old
+one, or run the new installer by its full path, e.g. \"/Volumes/GlassBox <version>/install.sh\"" ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
@@ -75,6 +88,19 @@ workspace_version() {
   printf '%s' "${v:-0.0.0}"
 }
 
+is_glassbox_app() { has_all_bins "$1/Contents/MacOS"; }
+
+# macOS: the one place GlassBox.app lives. An explicit --app-dir wins; otherwise a copy already in
+# /Applications (dragged there from the disk image) is the install and is updated in place, so
+# replacing it later in Finder also updates what the hooks, MCP server and CLI symlinks run.
+APP=""
+if [[ "$OS" == Darwin ]]; then
+  if [[ "$APP_DIR_SET" == 0 ]] && is_glassbox_app "/Applications/GlassBox.app"; then
+    APP_DIR="/Applications"
+  fi
+  APP="$APP_DIR/GlassBox.app"
+fi
+
 # --- 1. Find or build the binaries ---------------------------------------------------------------
 SRC_BIN=""
 SRC_APP=""
@@ -87,8 +113,9 @@ if [[ "$FROM_SOURCE" == 1 ]]; then
   has_all_bins "$SRC_BIN" || die "build finished but binaries are missing in $SRC_BIN"
 else
   if [[ "$OS" == Darwin ]]; then
-    for cand in "$SCRIPT_DIR/GlassBox.app" "$APP_DIR/GlassBox.app" "/Applications/GlassBox.app"; do
-      if has_all_bins "$cand/Contents/MacOS"; then SRC_APP="$cand"; break; fi
+    # The disk image's app (a new version) first, then the installed one (a re-run).
+    for cand in "$SCRIPT_DIR/GlassBox.app" "$APP"; do
+      if is_glassbox_app "$cand"; then SRC_APP="$cand"; break; fi
     done
   fi
   if [[ -z "$SRC_APP" ]]; then
@@ -105,17 +132,18 @@ mkdir -p "$BIN_DIR"
 CONFIG_BIN_DIR=""   # the directory `glassbox install` writes into Claude's configs
 
 if [[ "$OS" == Darwin ]]; then
-  APP="$APP_DIR/GlassBox.app"
   if [[ -n "$SRC_APP" && "$SRC_APP" != "$APP" ]]; then
-    case "$SRC_APP" in
-      /Applications/GlassBox.app) APP="$SRC_APP" ;;  # already installed system-wide: use in place
-      *)
-        step "Installing GlassBox.app to $APP_DIR"
-        mkdir -p "$APP_DIR"
-        rm -rf "$APP"
-        cp -R "$SRC_APP" "$APP"
-        ;;
-    esac
+    if [[ -e "$APP" ]]; then step "Updating $APP"; else step "Installing GlassBox.app to $APP_DIR"; fi
+    mkdir -p "$APP_DIR"
+    # Copy next to the target first, then swap, so a failed copy leaves the old app working.
+    NEW_APP="$APP_DIR/.GlassBox.app.installing.$$"
+    rm -rf "$NEW_APP"
+    if ! cp -R "$SRC_APP" "$NEW_APP"; then
+      rm -rf "$NEW_APP"
+      die "cannot write to $APP_DIR. Drag GlassBox.app from the disk image onto $APP in Finder, then run this installer again"
+    fi
+    rm -rf "$APP" || die "cannot replace $APP; move it to the Trash and run this installer again"
+    mv "$NEW_APP" "$APP"
   elif [[ -z "$SRC_APP" ]]; then
     step "Assembling GlassBox.app in $APP_DIR"
     mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -131,8 +159,20 @@ if [[ "$OS" == Darwin ]]; then
       codesign --force --deep -s - "$APP" >/dev/null 2>&1 || echo "    (ad-hoc codesign failed; the app still runs locally)"
     fi
   fi
-  # The user explicitly chose to install this copy: clear the download quarantine flag.
+  # The user explicitly chose to install this copy: clear the download quarantine flag, so
+  # Gatekeeper does not block the app or the hook and MCP binaries the agents start from it.
   xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+  # One copy only: an older install in the other default location would keep showing up in
+  # Launchpad and Spotlight (an explicit --app-dir leaves other copies alone).
+  for other in "$HOME/Applications/GlassBox.app" "/Applications/GlassBox.app"; do
+    if [[ "$other" == "$APP" ]] || ! is_glassbox_app "$other"; then continue; fi
+    if [[ "$APP_DIR_SET" == 0 ]]; then
+      step "Removing the older copy at $other (GlassBox now lives in $APP)"
+      rm -rf "$other" || echo "    could not remove $other; move it to the Trash yourself" >&2
+    else
+      echo "    note: another GlassBox.app is at $other; the agents now use $APP" >&2
+    fi
+  done
   CONFIG_BIN_DIR="$APP/Contents/MacOS"
   step "Linking the command line tools into $BIN_DIR"
   for n in "${NAMES[@]}"; do
@@ -167,6 +207,48 @@ Categories=Development;
 EOF
 fi
 
+# --- 2b. Uninstaller and autostart ---------------------------------------------------------------
+# The uninstaller stays next to the binaries as `glassbox-uninstall` (it removes itself).
+if [[ -f "$SCRIPT_DIR/uninstall.sh" ]]; then
+  install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$BIN_DIR/.glassbox-uninstall.new"
+  mv -f "$BIN_DIR/.glassbox-uninstall.new" "$BIN_DIR/glassbox-uninstall"
+fi
+
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+AUTOSTART_FILE=""
+if [[ "$AUTOSTART" == 1 ]]; then
+  if [[ "$OS" == Darwin ]]; then
+    # A LaunchAgent that opens the app once at login (no KeepAlive: quitting it stays quit).
+    AUTOSTART_FILE="$HOME/Library/LaunchAgents/dev.glassbox.app.plist"
+    mkdir -p "$(dirname "$AUTOSTART_FILE")"
+    cat > "$AUTOSTART_FILE" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.glassbox.app</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-a</string>
+    <string>$(xml_escape "$APP")</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  else
+    AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+    AUTOSTART_FILE="$AUTOSTART_DIR/glassbox.desktop"
+    mkdir -p "$AUTOSTART_DIR"
+    { cat "$DESKTOP_DIR/glassbox.desktop"; echo "X-GNOME-Autostart-enabled=true"; } > "$AUTOSTART_FILE"
+  fi
+  step "GlassBox will start when you log in ($AUTOSTART_FILE)"
+fi
+
 # --- 3. Connect Claude ---------------------------------------------------------------------------
 if [[ "$SKIP_CONFIGURE" == 0 ]]; then
   step "Connecting Claude (glassbox install)"
@@ -197,3 +279,16 @@ case ":$PATH:" in
     ;;
 esac
 echo "  Optional: glassbox wrap --all   (watch your other Claude Desktop MCP servers too)"
+echo
+if [[ "$OS" == Darwin ]]; then
+  echo "Start the app from Launchpad or Spotlight (GlassBox, in $APP_DIR) or with: glassbox launch"
+  echo "To upgrade later, run the new version's install.sh; it updates $APP in place."
+else
+  echo "Start the app from your applications menu (GlassBox) or with: glassbox launch"
+fi
+if [[ -z "$AUTOSTART_FILE" ]]; then
+  echo "Tip: re-run with --autostart to start GlassBox at login, so alerts keep working after a reboot."
+fi
+if [[ -x "$BIN_DIR/glassbox-uninstall" ]]; then
+  echo "To uninstall: $BIN_DIR/glassbox-uninstall"
+fi
