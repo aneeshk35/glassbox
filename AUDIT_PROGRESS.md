@@ -43,9 +43,9 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 37 | [x] | 6fdede5 | Watch list fsync on UI thread every 60 s | watch list saved off the UI thread, only when changed |
 | 38 | [ ] | | RAM never measured on default mac/Linux backends | |
 | 39 | [ ] | | Wayland hotkeys/pin/placement silently fail; click-through trap | |
-| 40 | [ ] | | macOS pinned/HUD not over full-screen apps | |
-| 41 | [ ] | | Timestamps in UTC | |
-| 42 | [ ] | | No app icon | |
+| 40 | [x] | ce80859 | macOS pinned/HUD not over full-screen apps | pinned/HUD join all Spaces + full-screen auxiliary (safe objc2; untested on a real Mac) |
+| 41 | [x] | ce80859 | Timestamps in UTC | unix local time via jiff (TZ or /etc/localtime) |
+| 42 | [x] | ce80859 | No app icon | icons generated from the in-code badge; wired into macOS bundle, Linux .desktop, Windows exe |
 | 43 | [x] | 2508ef5 | Linux build needs newest glibc | Linux release built in ubuntu:22.04 container + GLIBC<=2.34 check (unverified until Actions runs) |
 | 44 | [x] | 65913c0 | macOS DMG install leaves two copies | one canonical macOS app location, in-place upgrade, exact DMG volume path |
 | 45 | [x] | 2508ef5 | Never-run builds publish as normal releases; macOS Intel not in CI | macOS x86_64 CI job; mac/Linux labelled experimental; suffixed tags prerelease |
