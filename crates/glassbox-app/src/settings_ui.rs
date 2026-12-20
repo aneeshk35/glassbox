@@ -545,7 +545,8 @@ pub fn settings_window(
                             });
                         hint(
                             ui,
-                            "Auto uses OpenGL on Windows and Linux (lowest memory) and Metal on macOS.",
+                            "Auto uses OpenGL on Windows (lowest memory), Metal on macOS and Vulkan on Linux \
+                             (OpenGL if Vulkan is missing).",
                         );
                     });
 

@@ -884,6 +884,19 @@ mod tests {
         assert!(load_or_migrate(&config, &legacy).alert_done);
     }
 
+    /// `--graphics gl` and the README's word for OpenGL work in the file too.
+    #[test]
+    fn graphics_accepts_the_flag_words() {
+        for word in ["open_gl", "gl", "opengl"] {
+            let s = parse(&format!("[advanced]\ngraphics = \"{word}\"\n"));
+            assert_eq!(s.graphics, GraphicsSetting::OpenGl, "{word}");
+        }
+        assert_eq!(
+            parse("[advanced]\ngraphics = \"native\"\n").graphics,
+            GraphicsSetting::Native
+        );
+    }
+
     #[test]
     fn first_run_writes_the_template() {
         let dir = tempfile::tempdir().unwrap();

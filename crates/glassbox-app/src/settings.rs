@@ -77,7 +77,8 @@ pub enum GraphicsSetting {
     /// OpenGL on Windows (low memory), the platform default elsewhere (Metal on macOS).
     #[default]
     Auto,
-    /// Force OpenGL.
+    /// Force OpenGL. Written `open_gl`; `gl` and `opengl` (the `--graphics` words) are read too.
+    #[serde(alias = "gl", alias = "opengl")]
     OpenGl,
     /// Force the platform's native API (Direct3D 12 on Windows, Metal on macOS, Vulkan on Linux).
     Native,
