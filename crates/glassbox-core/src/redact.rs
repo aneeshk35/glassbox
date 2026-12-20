@@ -297,10 +297,19 @@ fn redact_value_as(v: &mut Value, mode: Mode) {
                     && value_is_secret(s, true, true)
                 {
                     *s = MASK.to_string();
-                } else if matches!(mode, Mode::Env) && CONTENT_KEYS.contains(&k.as_str()) {
-                    redact_value_as(x, Mode::EnvContent);
                 } else {
-                    redact_value_as(x, mode);
+                    // Under a content key, an object is a content block or a patch hunk
+                    // (`{"type": "text", "text": ...}`, `{"oldStart": 1, "lines": [...]}`): its
+                    // own content (and a block's `text`) is file content, its other fields are
+                    // not.
+                    let content = CONTENT_KEYS.contains(&k.as_str())
+                        || (matches!(mode, Mode::EnvContent) && k == "text");
+                    let inner = match mode {
+                        Mode::Text => Mode::Text,
+                        Mode::Env | Mode::EnvContent if content => Mode::EnvContent,
+                        Mode::Env | Mode::EnvContent => Mode::Env,
+                    };
+                    redact_value_as(x, inner);
                 }
             }
         }
@@ -1661,6 +1670,19 @@ mod tests {
             response["structuredPatch"][0]["lines"],
             serde_json::json!(["-•••", "+•••"])
         );
+        assert_eq!(response["structuredPatch"][0]["oldStart"], 1);
+        // An MCP-style result: the blocks' structure stays, their text is masked.
+        let mut blocks = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "A=1\nbare-value"},
+                {"type": "resource", "resource": {"uri": "file:///w/.env", "text": "B=2"}},
+            ],
+        });
+        redact_value(&mut blocks, true);
+        assert_eq!(blocks["content"][0]["type"], "text");
+        assert_eq!(blocks["content"][0]["text"], "A=•••\n•••");
+        assert_eq!(blocks["content"][1]["type"], "resource");
+        assert_eq!(blocks["content"][1]["resource"]["text"], "B=•••");
         // Not a `.env` file: a bare word is left alone.
         let mut plain = EventKind::FileEdit {
             path: "/w/notes.md".into(),
