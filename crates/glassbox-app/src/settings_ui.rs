@@ -1277,11 +1277,29 @@ fn click_through_hint(settings: &Settings, hotkeys: &Hotkeys) -> String {
 }
 
 /// What a shortcut's row says about it, after its description (`None`: works system-wide).
-fn status_text(status: &Status) -> Option<&'static str> {
+fn status_text(status: &Status) -> Option<String> {
     match status {
         Status::Global => None,
-        Status::Off => Some("off"),
-        Status::InWindow(_) => Some("in GlassBox only"),
+        Status::Off => Some("off".into()),
+        Status::InWindow(_) => Some("in GlassBox only".into()),
+        Status::SystemWideOnly(_) => Some(format!(
+            "does nothing: {} works only system-wide",
+            if Os::CURRENT == Os::Linux {
+                "Super"
+            } else {
+                "Win"
+            }
+        )),
+        Status::Taken(_) => Some("taken by another app".into()),
+        Status::Duplicate(a) => Some(format!("duplicate of {}: does nothing", a.config_key())),
+    }
+}
+
+/// Why a shortcut stands as it does, for the tooltip of its status (`None`: nothing to add).
+fn status_why(status: &Status) -> Option<&str> {
+    match status {
+        Status::InWindow(why) | Status::SystemWideOnly(why) | Status::Taken(why) => Some(why),
+        Status::Global | Status::Off | Status::Duplicate(_) => None,
     }
 }
 
@@ -1335,23 +1353,21 @@ fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path
                     }
                 }
                 let status = hotkeys.status(a);
-                match (status_text(status), status) {
-                    (Some(t), Status::InWindow(why)) => {
-                        ui.label(
-                            egui::RichText::new(t)
-                                .size(theme::FONT_SMALL)
-                                .color(theme::FAINT),
-                        )
-                        .on_hover_text(why.as_str());
+                match status_text(status) {
+                    Some(t) => {
+                        // A shortcut that does nothing is a warning, not a fact.
+                        let color = if matches!(status, Status::Off) || status.works() {
+                            theme::FAINT
+                        } else {
+                            theme::WARN
+                        };
+                        let label =
+                            ui.label(egui::RichText::new(t).size(theme::FONT_SMALL).color(color));
+                        if let Some(why) = status_why(status) {
+                            label.on_hover_text(why);
+                        }
                     }
-                    (Some(t), _) => {
-                        ui.label(
-                            egui::RichText::new(t)
-                                .size(theme::FONT_SMALL)
-                                .color(theme::FAINT),
-                        );
-                    }
-                    (None, _) => {
+                    None => {
                         ui.label("");
                     }
                 }
@@ -1475,7 +1491,22 @@ mod tests {
         let k = HotkeyAction::ToggleHud.default_chord().label(Os::CURRENT);
         assert!(click_through_hint(&s, &hotkeys).contains(&format!("leave it with {k}")));
         assert_eq!(status_text(&Status::Global), None);
-        assert_eq!(status_text(&Status::Off), Some("off"));
+        assert_eq!(status_text(&Status::Off).as_deref(), Some("off"));
+        // A shortcut that never reaches GlassBox is not called "in GlassBox only".
+        assert_eq!(
+            status_text(&Status::Taken("x".into())).as_deref(),
+            Some("taken by another app")
+        );
+        assert_eq!(
+            status_text(&Status::Duplicate(HotkeyAction::ToggleHud)).as_deref(),
+            Some("duplicate of toggle_hud: does nothing")
+        );
+        let logo = status_text(&Status::SystemWideOnly("x".into())).unwrap();
+        assert!(logo.contains("works only system-wide"), "{logo}");
+        assert_eq!(
+            status_text(&Status::InWindow("x".into())).as_deref(),
+            Some("in GlassBox only")
+        );
     }
 
     #[test]

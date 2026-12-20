@@ -208,9 +208,13 @@ has the switches; edits to the file apply while GlassBox runs.
 
 The defaults include Shift because Windows sends AltGr as Ctrl+Alt: a system-wide
 `Ctrl+Alt+G` would also catch AltGr+G, which types `]` on Czech, Slovak, Croatian and Hungarian
-layouts. On macOS, Alt is the Option key. A shortcut another app already owns, and every
-shortcut on a Wayland session (which has no global hotkeys), works only while GlassBox has
-focus; the status bar says so.
+layouts. On macOS, Alt is the Option key. With `enabled = false`, and on a Wayland session
+(which has no global hotkeys), the shortcuts work only while GlassBox has focus, except those with
+`Win`/`Super` on Windows and Linux: GlassBox's window cannot see that key there, so they work
+system-wide or not at all. A shortcut another app already owns never reaches GlassBox, focused or
+not, and the same keys set for two actions work only for the first. Settings > Shortcuts marks
+each of these ("taken by another app", "duplicate of toggle_hud: does nothing", "does nothing:
+Win works only system-wide"), and the status bar says so when it happens.
 
 ### `[advanced]`
 
