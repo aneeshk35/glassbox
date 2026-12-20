@@ -269,10 +269,21 @@ fn install_fresh_creates_configs_and_is_idempotent() {
 
     let out = sb.run_ok(&["install", "--bin-dir", &bin]);
     assert!(out.contains("already up to date"), "{out}");
+    assert!(!out.contains("restart Claude Desktop"), "{out}");
     assert_eq!(fs::read_to_string(&sb.desktop).unwrap(), desk_text);
     assert_eq!(fs::read_to_string(sb.settings()).unwrap(), settings_text);
     assert_eq!(sb.backups(&sb.desktop), 0);
     assert_eq!(sb.backups(&sb.settings()), 0);
+
+    // An upgrade: the installer replaced the binaries but the config is unchanged. A running
+    // Claude Desktop keeps the old glassbox-mcp until it restarts, so that step is listed.
+    let out = sb.run_ok(&["install", "--bin-dir", &bin, "--binaries-replaced"]);
+    assert!(out.contains("already up to date"), "{out}");
+    assert!(
+        out.contains("restart Claude Desktop") && out.contains("runs the new GlassBox version"),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&sb.desktop).unwrap(), desk_text);
 }
 
 #[test]
@@ -548,6 +559,35 @@ fn doctor_accepts_desktop_extension() {
     assert!(out.contains("glassbox uninstall --desktop"), "{out}");
     assert!(!out.contains("Run `glassbox install --desktop`"), "{out}");
 
+    // Claude Desktop has written no settings for the extension and its server binary is not
+    // there (a folder left behind, say): that entry may be the only GlassBox server, so install
+    // keeps it and says why.
+    let before = fs::read(&sb.desktop).unwrap();
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("kept mcpServers.glassbox"), "{out}");
+    assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
+    assert_eq!(fs::read(&sb.desktop).unwrap(), before, "{out}");
+    let settings_dir = config_dir.join("Claude Extensions Settings");
+    let ext_settings = settings_dir.join("local.mcpb.glassbox-contributors.glassbox.json");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(&ext_settings, "{\"isEnabled\": true}").unwrap();
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("kept mcpServers.glassbox"), "{out}");
+    assert_eq!(fs::read(&sb.desktop).unwrap(), before, "{out}");
+    // With the server binary the manifest names, the extension is known to run.
+    fs::write(
+        ext.join("manifest.json"),
+        pretty(&json!({
+            "manifest_version": "0.3",
+            "name": "glassbox",
+            "version": "0.1.0",
+            "server": {"type": "binary", "entry_point": "server/glassbox-mcp"}
+        })),
+    )
+    .unwrap();
+    fs::create_dir_all(ext.join("server")).unwrap();
+    fs::write(ext.join("server").join(exe("glassbox-mcp")), "").unwrap();
+
     // Install removes that second server (the file is backed up first), and says so.
     let out = sb.run_ok(&["install", "--desktop", "--dry-run", "--bin-dir", &bin]);
     assert!(out.contains("would remove mcpServers.glassbox"), "{out}");
@@ -569,16 +609,20 @@ fn doctor_accepts_desktop_extension() {
     assert!(!out.contains("lists two GlassBox servers"), "{out}");
     let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
     assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
+    // The extension runs its own copy of glassbox-mcp: replacing this install's binaries does
+    // not call for a restart.
+    let out = sb.run_ok(&[
+        "install",
+        "--desktop",
+        "--bin-dir",
+        &bin,
+        "--binaries-replaced",
+    ]);
+    assert!(!out.contains("restart Claude Desktop"), "{out}");
 
     // A disabled extension does not count.
     sb.run_ok(&["uninstall", "--desktop"]);
-    let settings_dir = config_dir.join("Claude Extensions Settings");
-    fs::create_dir_all(&settings_dir).unwrap();
-    fs::write(
-        settings_dir.join("local.mcpb.glassbox-contributors.glassbox.json"),
-        "{\"isEnabled\": false}",
-    )
-    .unwrap();
+    fs::write(&ext_settings, "{\"isEnabled\": false}").unwrap();
     let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(1), "{out}");
@@ -809,7 +853,7 @@ fn demo_sends_over_ipc() {
 }
 
 /// Puts a fake `claude` on the sandbox PATH. It logs its arguments to `claude-args.txt`; `mcp get`
-/// prints `local-get.txt` of the folder it runs in when there is one (a project's own entry, which
+/// writes the folder it runs in to `get-cwd.txt` and prints `local-get.txt` of the folder it runs in when there is one (a project's own entry, which
 /// Claude Code shows first), else `get.txt` (exit 0) when that file exists, else fails; `mcp add`
 /// fails while the file `add-fails` exists; everything else succeeds.
 fn fake_claude(sb: &Sandbox) {
@@ -822,6 +866,7 @@ fn fake_claude(sb: &Sandbox) {
              if \"%2\"==\"add\" if exist \"%~dp0add-fails\" exit /b 1\r\n\
              exit /b 0\r\n\
              :get\r\n\
+             echo %CD%>\"%~dp0get-cwd.txt\"\r\n\
              if exist \"%CD%\\local-get.txt\" (type \"%CD%\\local-get.txt\" & exit /b 0)\r\n\
              if not exist \"%~dp0get.txt\" exit /b 1\r\n\
              type \"%~dp0get.txt\"\r\n\
@@ -836,7 +881,8 @@ fn fake_claude(sb: &Sandbox) {
              d=\"$(dirname \"$0\")\"\n\
              echo \"$@\" >> \"$d/claude-args.txt\"\n\
              case \"$2\" in\n\
-             get) [ -f local-get.txt ] && { cat local-get.txt; exit 0; }\n\
+             get) pwd > \"$d/get-cwd.txt\"\n\
+                  [ -f local-get.txt ] && { cat local-get.txt; exit 0; }\n\
                   [ -f \"$d/get.txt\" ] || exit 1; cat \"$d/get.txt\"; exit 0 ;;\n\
              add) [ -f \"$d/add-fails\" ] && exit 1; exit 0 ;;\n\
              esac\n\
@@ -1008,6 +1054,13 @@ fn claude_code_user_registration_is_checked_behind_a_project_entry() {
     let (ok, out, lines) = run_with_fake_claude_in(&sb, Some(&project), &install);
     assert!(ok, "{out}");
     assert!(out.contains("registered (user scope)"), "{out}");
+    // `mcp get` ran in GlassBox's own empty folder (the same one each time), not the project.
+    let neutral = fs::canonicalize(sb.root.join("data").join("claude-cwd")).unwrap();
+    let get_cwd = || {
+        let text = fs::read_to_string(sb.path_dir.join("get-cwd.txt")).unwrap();
+        fs::canonicalize(text.trim()).unwrap()
+    };
+    assert_eq!(get_cwd(), neutral, "{out}");
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(lines[0], "mcp get glassbox");
     assert_eq!(lines[1], "mcp remove --scope user glassbox");
@@ -1031,6 +1084,8 @@ fn claude_code_user_registration_is_checked_behind_a_project_entry() {
     assert!(ok, "{out}");
     assert!(out.contains("already registered"), "{out}");
     assert_eq!(lines, ["mcp get glassbox"]);
+    assert_eq!(get_cwd(), neutral, "{out}");
+    assert_eq!(fs::read_dir(&neutral).unwrap().count(), 0, "kept empty");
 }
 
 #[test]

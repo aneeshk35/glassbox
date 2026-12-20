@@ -82,6 +82,9 @@ pub struct InstallOptions {
     pub stream_text: Option<bool>,
     /// Codex is installed but not a target: say how to add it.
     pub codex_hint: bool,
+    /// The installer replaced the binaries of an earlier install: a running Claude Desktop
+    /// still runs the old ones, so the restart step is listed even when its config is unchanged.
+    pub binaries_replaced: bool,
 }
 
 /// Options of `glassbox uninstall`.
@@ -139,6 +142,8 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
     println!("GlassBox binaries: {}", bin_dir.dir().display());
     let mut failures: Vec<String> = Vec::new();
     let mut desktop_changed = false;
+    // A Claude Desktop config runs this install's binaries (its GlassBox server or a wrapped one).
+    let mut desktop_runs_ours = false;
     // Claude Code: the hooks (and so `/glassbox on`) were set up; skipped for the plugin.
     let mut code_hooks = false;
     let mut code_plugin = false;
@@ -186,21 +191,29 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                     let edit = |v: &mut serde_json::Value| {
                         // With the extension, an `mcpServers.glassbox` left from before it (or
                         // added by hand) is a second server, perhaps running a binary that is
-                        // gone: it is removed (the edit keeps a backup of the file).
-                        let removed = if extension.is_some() {
-                            desktop::remove_glassbox_server(v)
-                        } else {
-                            desktop::set_glassbox_server(v, &mcp)?;
-                            false
+                        // gone: it is removed (the edit keeps a backup of the file), but only
+                        // when the extension is known to run. A folder Claude Desktop left
+                        // behind may be all there is, and then that entry is the only server.
+                        let (removed, kept) = match &extension {
+                            Some(e) if e.confirmed => (desktop::remove_glassbox_server(v), false),
+                            Some(_) => (false, desktop::glassbox_command(v).is_some()),
+                            None => {
+                                desktop::set_glassbox_server(v, &mcp)?;
+                                (false, false)
+                            }
                         };
                         let repointed = proxy
                             .as_deref()
                             .map(|p| desktop::repoint_wrapped(v, p))
                             .unwrap_or_default();
-                        Ok((removed, repointed))
+                        // Claude Desktop runs GlassBox binaries from this config.
+                        let runs_ours = desktop::glassbox_command(v).is_some()
+                            || !desktop::proxy_commands(v).is_empty();
+                        Ok((removed, kept, repointed, runs_ours))
                     };
                     match edit_json_file(t, opts.dry_run, edit) {
-                        Ok((outcome, (removed, repointed))) => {
+                        Ok((outcome, (removed, kept, repointed, runs_ours))) => {
+                            desktop_runs_ours |= runs_ours;
                             let what = if removed {
                                 "second MCP server \"glassbox\""
                             } else if extension.is_some() {
@@ -217,6 +230,14 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                                     } else {
                                         "removed"
                                     }
+                                );
+                            }
+                            if kept {
+                                println!(
+                                    "  ! kept mcpServers.glassbox: Claude Desktop's settings do not confirm the extension is enabled and complete, so this entry may be the only GlassBox server"
+                                );
+                                println!(
+                                    "    If Claude Desktop shows every GlassBox tool call twice, delete \"glassbox\" under mcpServers in this file (`glassbox uninstall --desktop` does that, and also unwraps wrapped servers)."
                                 );
                             }
                             for name in &repointed {
@@ -299,6 +320,10 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
             if desktop_changed {
                 println!(
                     "  * Fully quit and restart Claude Desktop (tray / menu bar -> Quit) so it loads the GlassBox tools."
+                );
+            } else if opts.binaries_replaced && desktop_runs_ours {
+                println!(
+                    "  * Fully quit and restart Claude Desktop (tray / menu bar -> Quit) so it runs the new GlassBox version (until then it keeps the one it started)."
                 );
             }
             println!("  * Optional: `glassbox wrap --all` to watch your other MCP servers too.");
@@ -672,6 +697,16 @@ fn parse_mcp_get(stdout: &str, mcp: &str) -> McpRegistration {
 /// command. A registration that already runs `mcp` is left alone; one that differs is replaced,
 /// and put back if the new one cannot be added. A failure is a warning: the rest of the install
 /// stands, and the command to run by hand is printed.
+/// An empty folder of GlassBox's own (in its data directory) that `claude mcp get` runs in, so it
+/// shows the user-scope entry. The same folder every time: a fresh temp folder was left behind
+/// whenever a process `claude` started outlived it (on Windows a process's working folder cannot
+/// be deleted), and Claude Code remembers each folder it ran in. `None` if it cannot be made.
+fn neutral_claude_dir() -> Option<PathBuf> {
+    let dir = glassbox_core::paths::data_dir().join("claude-cwd");
+    glassbox_core::paths::create_private_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 fn register_claude_code_mcp(mcp: &str, dry_run: bool) {
     let add = claude_cli::mcp_add_args(mcp);
     let remove = claude_cli::mcp_remove_args();
@@ -701,17 +736,16 @@ fn register_claude_code_mcp(mcp: &str, dry_run: bool) {
     // or project-scope `glassbox` there hides the user-scope one, which this install manages (and
     // which an older install may have left pointing at a binary that is gone). Asked from an empty
     // folder, it shows the user-scope entry.
-    let neutral = tempfile::tempdir().ok();
-    let state = match claude_cli::run_claude_in(
-        &claude,
-        &claude_cli::mcp_get_args(),
-        neutral.as_ref().map(tempfile::TempDir::path),
-    ) {
-        Ok(out) if out.timed_out => McpRegistration::Unknown("`claude mcp get` timed out".into()),
-        Ok(out) if !out.success() => McpRegistration::Missing,
-        Ok(out) => parse_mcp_get(&out.stdout, mcp),
-        Err(e) => McpRegistration::Unknown(format!("{e:#}")),
-    };
+    let neutral = neutral_claude_dir();
+    let state =
+        match claude_cli::run_claude_in(&claude, &claude_cli::mcp_get_args(), neutral.as_deref()) {
+            Ok(out) if out.timed_out => {
+                McpRegistration::Unknown("`claude mcp get` timed out".into())
+            }
+            Ok(out) if !out.success() => McpRegistration::Missing,
+            Ok(out) => parse_mcp_get(&out.stdout, mcp),
+            Err(e) => McpRegistration::Unknown(format!("{e:#}")),
+        };
     let mut old = None;
     match &state {
         McpRegistration::Current => {

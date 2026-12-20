@@ -479,6 +479,11 @@ pub struct InstalledExtension {
     pub id: String,
     /// False only when Claude Desktop's settings for it say `"isEnabled": false`.
     pub enabled: bool,
+    /// True only when the extension is positively known to run: Claude Desktop's settings
+    /// file for it exists and says `"isEnabled": true`, and the server binary its manifest
+    /// names (`server.entry_point`) is in the extension directory. A folder left behind by a
+    /// removed extension, or one Claude Desktop never wrote settings for, is not confirmed.
+    pub confirmed: bool,
 }
 
 /// Finds GlassBox `.mcpb` extensions installed for the Claude Desktop whose config file is
@@ -506,15 +511,37 @@ pub fn glassbox_extensions(config_file: &Path) -> Vec<InstalledExtension> {
             let settings = config_dir
                 .join(EXTENSION_SETTINGS_DIR)
                 .join(format!("{id}.json"));
-            let enabled = crate::jsonfile::read_doc(&settings)
+            let is_enabled = crate::jsonfile::read_doc(&settings)
                 .ok()
-                .and_then(|d| d.value.get("isEnabled").and_then(Value::as_bool))
-                .unwrap_or(true);
-            Some(InstalledExtension { dir, id, enabled })
+                .filter(|d| d.existed)
+                .and_then(|d| d.value.get("isEnabled").and_then(Value::as_bool));
+            let enabled = is_enabled.unwrap_or(true);
+            let confirmed = is_enabled == Some(true) && entry_point_present(&dir, &manifest.value);
+            Some(InstalledExtension {
+                dir,
+                id,
+                enabled,
+                confirmed,
+            })
         })
         .collect();
     found.sort_by(|a, b| a.id.cmp(&b.id));
     found
+}
+
+/// Whether the server binary an extension's manifest names (`server.entry_point`, relative to
+/// the extension directory; `.exe` added on Windows) is a file in `dir`.
+fn entry_point_present(dir: &Path, manifest: &Value) -> bool {
+    let Some(entry) = manifest
+        .get("server")
+        .and_then(|s| s.get("entry_point"))
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty())
+    else {
+        return false;
+    };
+    let path = dir.join(entry);
+    path.is_file() || PathBuf::from(format!("{}.exe", path.display())).is_file()
 }
 
 #[cfg(test)]
@@ -829,6 +856,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "local.mcpb.glassbox");
         assert!(found[0].enabled);
+        // No settings file and no server binary: counted, but not confirmed.
+        assert!(!found[0].confirmed);
         let settings = dir.path().join(EXTENSION_SETTINGS_DIR);
         std::fs::create_dir_all(&settings).unwrap();
         std::fs::write(
@@ -837,5 +866,33 @@ mod tests {
         )
         .unwrap();
         assert!(!glassbox_extensions(&cfg)[0].enabled);
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+
+        // Enabled in the settings, but the manifest names no server binary, or it is missing.
+        std::fs::write(
+            settings.join("local.mcpb.glassbox.json"),
+            r#"{"isEnabled": true}"#,
+        )
+        .unwrap();
+        assert!(glassbox_extensions(&cfg)[0].enabled);
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+        std::fs::write(
+            ext.join("local.mcpb.glassbox").join("manifest.json"),
+            r#"{"name": "glassbox", "server": {"entry_point": "server/glassbox-mcp"}}"#,
+        )
+        .unwrap();
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+        // The binary is there (`.exe` as Claude Desktop unpacks it on Windows): confirmed.
+        let server = ext.join("local.mcpb.glassbox").join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::write(server.join("glassbox-mcp.exe"), "").unwrap();
+        assert!(glassbox_extensions(&cfg)[0].confirmed);
+        std::fs::remove_file(server.join("glassbox-mcp.exe")).unwrap();
+        std::fs::write(server.join("glassbox-mcp"), "").unwrap();
+        assert!(glassbox_extensions(&cfg)[0].confirmed);
+        // A settings file without a boolean `isEnabled` is not a confirmation.
+        std::fs::write(settings.join("local.mcpb.glassbox.json"), r#"{}"#).unwrap();
+        assert!(glassbox_extensions(&cfg)[0].enabled);
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
     }
 }
