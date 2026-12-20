@@ -65,8 +65,10 @@ machine.
   or missing token is a plain 404. Requests whose `Host` header is not `127.0.0.1:<port>` or
   `localhost:<port>` for that root's own port are refused (DNS-rebinding defence). Responses carry
   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`,
-  so the token does not leak through `Referer`. At most 16 roots are kept; the oldest one's port
-  is closed when a 17th is added.
+  so the token does not leak through `Referer`. At most 8 roots are kept; the oldest one's port
+  is closed when a 9th is added, and adding one also closes those unused for 30 minutes (no
+  request, no live-reload page open). Opening a closed root again serves it on a new port with a
+  new token.
 - **No token on the command line (Linux and BSD).** A process's command line can be read by other
   local users there, so the browser is started with a one-time link (`/l/<code>`, no token)
   that redirects to the real URL on first use and expires after 60 seconds. On Windows and macOS

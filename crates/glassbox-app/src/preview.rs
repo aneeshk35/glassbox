@@ -33,6 +33,12 @@
 //! (Server-Sent Events) and reloads when the root's generation changes. Each root's listener
 //! hands its requests to one shared pool of [`WORKERS`] threads; each SSE client gets its own
 //! thread (at most [`MAX_SSE_CLIENTS`]) so long-lived streams never starve the pool.
+//!
+//! Cost: a root's listener is a `tiny_http` server, which keeps an accept thread and four
+//! connection threads of its own, plus the root's acceptor here: six idle threads and a port per
+//! root. So at most [`MAX_ROOTS`] roots are open, and adding one first closes those idle for
+//! [`ROOT_IDLE`] (no request and no live-reload page open); the app registers a root again (on a
+//! new port) whenever it opens it.
 
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -54,8 +60,11 @@ pub const REQUEST_QUEUE: usize = 64;
 /// Interval between SSE keep-alive comments.
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
 /// Most roots the server tracks (oldest dropped first, closing its port). Each root has its own
-/// listener and a few idle threads, so this stays small.
-pub const MAX_ROOTS: usize = 16;
+/// listener and six idle threads (see the module docs), so this stays small.
+pub const MAX_ROOTS: usize = 8;
+/// A root with no request and no live-reload stream for this long is closed when another root is
+/// added (see [`Shared::add_root_with`]).
+pub const ROOT_IDLE: Duration = Duration::from_secs(30 * 60);
 /// How long a one-time launch link stays valid.
 pub const LAUNCH_TTL: Duration = Duration::from_secs(60);
 /// Most unspent launch links kept per root.
@@ -98,9 +107,21 @@ struct RootEntry {
     port: u16,
     generation: u64,
     subscribers: Vec<Sender<u64>>,
+    /// Live-reload streams open on this root (each holds a [`RootStream`] on it).
+    streams: Arc<AtomicUsize>,
+    /// When the root was registered, last registered again, or last asked for anything.
+    last_used: Instant,
     launches: Vec<Launch>,
     /// `None` in unit tests that route requests without a socket.
     _listener: Option<Listener>,
+}
+
+impl RootEntry {
+    /// True if nothing used the root for [`ROOT_IDLE`] and no page listens for its reloads.
+    fn idle(&self, now: Instant) -> bool {
+        self.streams.load(Ordering::SeqCst) == 0
+            && now.saturating_duration_since(self.last_used) >= ROOT_IDLE
+    }
 }
 
 /// What a request needs to know about its root.
@@ -144,12 +165,14 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Registers `dir` (must be an existing directory) and returns its root id. Registering the
-    /// same directory twice returns the same id. `bind` gets the new id and returns the root's
-    /// token, port and listener.
+    /// Registers `dir` (must be an existing directory) at `now` and returns its root id.
+    /// Registering the same directory twice returns the same id. `bind` gets the new id and
+    /// returns the root's token, port and listener. A new root first closes the roots that are
+    /// [idle](ROOT_IDLE), then the oldest beyond [`MAX_ROOTS`].
     fn add_root_with(
         &self,
         dir: &Path,
+        now: Instant,
         bind: impl FnOnce(&str) -> io::Result<(String, u16, Option<Listener>)>,
     ) -> io::Result<String> {
         let canonical = dir.canonicalize()?;
@@ -163,23 +186,33 @@ impl Shared {
         let id;
         {
             let mut roots = self.roots();
-            if let Some(r) = roots.iter().find(|r| r.dir == canonical) {
+            if let Some(r) = roots.iter_mut().find(|r| r.dir == canonical) {
+                r.last_used = now;
                 return Ok(r.id.clone());
             }
             id = format!("r{}", self.next_root.fetch_add(1, Ordering::Relaxed));
             let (token, port, listener) = bind(&id)?;
-            roots.push(RootEntry {
+            let (idle, mut kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *roots)
+                .into_iter()
+                .partition(|r| r.idle(now));
+            kept.push(RootEntry {
                 id: id.clone(),
                 dir: canonical,
                 token,
                 port,
                 generation: 1,
                 subscribers: Vec::new(),
+                streams: Arc::new(AtomicUsize::new(0)),
+                last_used: now,
                 launches: Vec::new(),
                 _listener: listener,
             });
-            let excess = roots.len().saturating_sub(MAX_ROOTS);
-            evicted = roots.drain(..excess).collect::<Vec<_>>();
+            let excess = kept.len().saturating_sub(MAX_ROOTS);
+            evicted = idle
+                .into_iter()
+                .chain(kept.drain(..excess))
+                .collect::<Vec<_>>();
+            *roots = kept;
         }
         // Dropping an evicted root closes its port and ends its live-reload streams.
         drop(evicted);
@@ -197,24 +230,28 @@ impl Shared {
         }
     }
 
+    /// What a request on `root_id` needs; notes the root as used.
     fn view(&self, root_id: &str) -> Option<RootView> {
-        self.roots()
-            .iter()
-            .find(|r| r.id == root_id)
-            .map(|r| RootView {
+        self.roots().iter_mut().find(|r| r.id == root_id).map(|r| {
+            r.last_used = Instant::now();
+            RootView {
                 dir: r.dir.clone(),
                 token: r.token.clone(),
                 port: r.port,
                 generation: r.generation,
-            })
+            }
+        })
     }
 
-    fn subscribe(&self, root_id: &str) -> Option<(Receiver<u64>, u64)> {
+    /// A live-reload stream on `root_id`: its generations, the current one, and its place in
+    /// the root's count of open streams (given back when dropped).
+    fn subscribe(&self, root_id: &str) -> Option<(Receiver<u64>, u64, RootStream)> {
         let mut roots = self.roots();
         let r = roots.iter_mut().find(|r| r.id == root_id)?;
         let (tx, rx) = bounded(4);
         r.subscribers.push(tx);
-        Some((rx, r.generation))
+        r.streams.fetch_add(1, Ordering::SeqCst);
+        Some((rx, r.generation, RootStream(Arc::clone(&r.streams))))
     }
 
     /// Port of the most recently registered root, if any.
@@ -665,7 +702,7 @@ impl PreviewServer {
     /// Registers `dir` and returns its root id, binding a new `127.0.0.1:0` listener (a separate
     /// browser origin) for it. Registering the same directory twice returns the same id.
     pub fn add_root(&self, dir: &Path) -> io::Result<String> {
-        self.shared.add_root_with(dir, |id| {
+        self.shared.add_root_with(dir, Instant::now(), |id| {
             let server = Arc::new(Server::http("127.0.0.1:0").map_err(io::Error::other)?);
             let port = server
                 .server_addr()
@@ -845,6 +882,15 @@ fn serve_file(
     ))
 }
 
+/// Guard decrementing a root's count of live-reload streams when its stream ends (or never
+/// started), so the root can be closed once idle.
+struct RootStream(Arc<AtomicUsize>);
+impl Drop for RootStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Guard decrementing the SSE client count when a stream ends.
 struct SseSlot<'a>(&'a AtomicUsize);
 impl Drop for SseSlot<'_> {
@@ -860,7 +906,7 @@ fn start_sse(shared: &Arc<Shared>, req: Request, root_id: &str) {
         let _ = req.respond(text_response(503, "too many live-reload clients"));
         return;
     }
-    let Some((rx, generation)) = shared.subscribe(root_id) else {
+    let Some((rx, generation, streams)) = shared.subscribe(root_id) else {
         shared.sse_active.fetch_sub(1, Ordering::SeqCst);
         let _ = req.respond(text_response(404, "not found"));
         return;
@@ -870,6 +916,7 @@ fn start_sse(shared: &Arc<Shared>, req: Request, root_id: &str) {
         .name("glassbox-preview-sse".into())
         .spawn(move || {
             let _slot = SseSlot(&shared2.sse_active);
+            let _stream = streams;
             let is_head = *req.method() == Method::Head;
             let mut w = req.into_writer();
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
@@ -894,6 +941,7 @@ X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
             }
         });
     if spawned.is_err() {
+        // The closure was dropped with the error, and with it the stream's count on the root.
         shared.sse_active.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -940,7 +988,7 @@ mod tests {
     /// Registers `dir` without a socket, with token `tok` on [`PORT`].
     fn add(shared: &Shared, dir: &Path, token: &str, port: u16) -> String {
         shared
-            .add_root_with(dir, |_| Ok((token.to_string(), port, None)))
+            .add_root_with(dir, Instant::now(), |_| Ok((token.to_string(), port, None)))
             .unwrap()
     }
 
@@ -1250,6 +1298,61 @@ mod tests {
         }
         assert!(s.url(&ids[0], "x").is_none(), "the oldest root is gone");
         assert!(s.url(&ids[MAX_ROOTS], "x").is_some());
+    }
+
+    #[test]
+    fn idle_roots_close_when_another_is_added() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let p = d.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let s = Shared::new();
+        let t0 = Instant::now();
+        let at = |s: &Shared, name: &str, now: Instant| {
+            s.add_root_with(&dir(name), now, |_| Ok(("tok".into(), 4400, None)))
+                .unwrap()
+        };
+        let idle = at(&s, "idle", t0);
+        let watched = at(&s, "watched", t0);
+        let asked = at(&s, "asked", t0);
+        // A page listens for reloads on one; another gets a request a little later.
+        let (_rx, _, stream) = s.subscribe(&watched).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(matches!(
+            route(&s, &asked, &Method::Get, "/", Some("127.0.0.1:4400")),
+            Route::Error(404, _)
+        ));
+        // Re-registering a root counts as using it.
+        assert_eq!(at(&s, "idle", t0), idle);
+
+        // Still within the idle time: nothing closes.
+        let fresh = at(&s, "fresh", t0 + ROOT_IDLE - Duration::from_secs(1));
+        assert!(s.url(&idle, "x").is_some());
+
+        // Past it: the unused root closes; the watched and the recently asked ones stay.
+        let late = t0 + ROOT_IDLE + Duration::from_millis(10);
+        let newest = at(&s, "newest", late);
+        assert!(s.url(&idle, "x").is_none(), "idle root closed");
+        assert!(
+            s.url(&watched, "x").is_some(),
+            "a live-reload page keeps it"
+        );
+        assert!(s.url(&asked, "x").is_some(), "a request keeps it");
+        assert!(s.url(&fresh, "x").is_some());
+        assert!(s.url(&newest, "x").is_some());
+
+        // Once the page is gone, the watched root is idle too.
+        drop(stream);
+        at(&s, "later", late + ROOT_IDLE);
+        assert!(s.url(&watched, "x").is_none());
+        assert!(s.url(&asked, "x").is_none());
+        assert!(s.url(&fresh, "x").is_none());
+        // Opening a closed root again registers it anew.
+        let again = at(&s, "idle", late + ROOT_IDLE);
+        assert_ne!(again, idle);
+        assert!(s.url(&again, "x").is_some());
     }
 
     #[test]
