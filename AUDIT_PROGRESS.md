@@ -8,12 +8,12 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 2 | [x] | 65027db | Copy buttons never reach system clipboard | eframe clipboard feature enabled |
 | 3 | [x] | 65027db | Links in Research panel/feed do nothing | eframe links feature enabled (http/https only) |
 | 4 | [x] | 9888ebd | Secrets shown unredacted | core redact module at normalize choke point; [privacy] redact_secrets on by default |
-| 5 | [ ] | | macOS/Linux socket path mismatch for Claude Desktop | |
+| 5 | [x] | 6cb25e4 | macOS/Linux socket path mismatch for Claude Desktop | unix endpoint depends only on uid; connect tries old 0.3.1 paths too |
 | 6 | [x] | 891958c | Preview pages share one origin | one loopback port + token per preview root |
 | 7 | [x] | 891958c | Preview hidden-file block bypass (8.3 names, symlinks) | canonical-path re-check, 8.3-shaped names refused, symlink escape blocked |
-| 8 | [ ] | | Disk re-read follows UNC paths (NTLM leak) | |
+| 8 | [x] | 6cb25e4 | Disk re-read follows UNC paths (NTLM leak) | no re-read of UNC/device/\\?\/NT/\/net paths (mapped drives still allowed, documented) |
 | 9 | [x] | 891958c | OTLP receiver on 4318 unauthenticated/squattable | receiver requires per-install x-glassbox-key header; squatted port reported |
-| 10 | [~] | 891958c | Linux preview token visible; folders world-readable | Linux one-time preview link; mcp sandbox 0700 (data-folder perms in paths fixer) |
+| 10 | [x] | 6cb25e4 | Linux preview token visible; folders world-readable | Linux one-time preview link; data folder 0700/files 0600, tightened on start |
 | 11 | [x] | f9c79ec | Needs-you cleared by unrelated events | NeedsYou tied to the waiting call/agent; parallel events don't clear it |
 | 12 | [x] | f9c79ec | Needs-you never expires; redraws every second | NeedsYou idles after 10 min silence; ticker stops |
 | 13 | [~] | f9c79ec | Esc/interrupt shows Working then Quiet, never stopped | Claude Code interrupt + Codex turn_aborted end the turn as interrupted (other interrupt paths unverified) |
