@@ -207,35 +207,41 @@ fn raw_round_trip_is_byte_exact_and_mirrored() {
     };
     // The mirror never stalls the pass-through: a second 1 MiB line is skipped (and reported on
     // stderr) when the first is not written to the app within `LARGE_DRAIN_WAIT`, which can
-    // happen on a loaded CI runner. Only that line may be missing, and only with the report.
-    let reported = stderr.contains("not mirrored");
+    // happen on a loaded CI runner. And the exit event never waits behind a backlog: lines still
+    // queued when the final flush runs out are dropped (reported separately). Only those lines
+    // may be missing, and only with their report.
+    let reported = stderr.contains("could not keep up");
+    let cut_at_exit = stderr.contains("still queued at exit");
+    let full = vec![json!(1), Value::Null, json!(2), json!(3)];
+    let without_big = vec![json!(1), Value::Null, json!(3)];
     let mut skipped = 0;
     for dir in [Direction::ClientToServer, Direction::ServerToClient] {
         let got = lines(dir);
         let ids: Vec<Value> = got.iter().map(|p| p["id"].clone()).collect();
-        if got.len() == 3 && reported {
-            assert_eq!(ids, vec![json!(1), Value::Null, json!(3)], "{dir:?}");
+        let ok = if ids == full {
+            true
+        } else if reported && ids == without_big {
             skipped += 1;
+            true
         } else {
-            assert_eq!(got.len(), 4, "{dir:?}: {} lines; {stderr}", got.len());
+            cut_at_exit && (full.starts_with(&ids) || (reported && without_big.starts_with(&ids)))
+        };
+        assert!(ok, "{dir:?}: ids {ids:?}; {stderr}");
+        if let Some(big) = got.iter().find(|p| p["id"] == 2) {
             assert_eq!(
-                ids,
-                vec![json!(1), Value::Null, json!(2), json!(3)],
-                "{dir:?}"
-            );
-            assert_eq!(
-                got[2]["params"]["data"].as_str().map(str::len),
+                big["params"]["data"].as_str().map(str::len),
                 Some(1024 * 1024)
             );
         }
-        assert_eq!(
-            got.last().map(|p| p["params"]["s"].clone()),
-            Some(json!("h\u{e9}llo \u{2713}"))
-        );
+        if let Some(last) = got.iter().find(|p| p["id"] == 3) {
+            assert_eq!(last["params"]["s"], json!("h\u{e9}llo \u{2713}"));
+        }
     }
-    // Both big lines are never lost: the first one always fits the empty background queue.
-    assert!(skipped < 2, "both large lines were skipped: {stderr}");
-    assert_eq!(skipped > 0, reported, "drop report matches: {stderr}");
+    if !cut_at_exit {
+        // Both big lines are never lost: the first one always fits the empty background queue.
+        assert!(skipped < 2, "both large lines were skipped: {stderr}");
+        assert_eq!(skipped > 0, reported, "drop report matches: {stderr}");
+    }
 }
 
 #[test]
@@ -315,8 +321,13 @@ fn no_mirror_flag_and_env_disable_mirroring() {
         assert_eq!(run.out.status.code(), Some(0));
         assert_eq!(run.out.stdout, input);
     }
-    // Give any (wrongly) mirrored envelope time to arrive.
-    std::thread::sleep(Duration::from_millis(700));
+    // Anything they (wrongly) mirrored was written before they exited. A mirrored run started
+    // after them has to start, connect, mirror and exit before its exit event arrives, which
+    // takes far longer than the app reading what is already written, and scales with how
+    // loaded the machine is.
+    let control = run_proxy(&["--name", SERVER], &[("ECHO_MODE", "raw")], input);
+    let envs = proxy_envelopes(control.pid, Duration::from_secs(30), has_exit);
+    assert!(has_exit(&envs), "the mirrored control run was not mirrored");
     for run in [&by_flag, &by_env] {
         let envs = proxy_envelopes(run.pid, Duration::ZERO, |_| true);
         assert!(envs.is_empty(), "mirrored {} envelopes", envs.len());
@@ -447,6 +458,76 @@ fn burst_before_exit_still_delivers_exit_event() {
         json!({"glassbox_proxy_event":"exit","code":0}),
         "the exit event must arrive, after every mirrored line"
     );
+}
+
+#[test]
+fn oversized_response_is_replaced_by_a_drop_marker() {
+    sink();
+    let data = "a".repeat(9 * 1024 * 1024);
+    let req =
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"big","data":data}});
+    let mut input = serde_json::to_vec(&req).expect("encode");
+    input.push(b'\n');
+    let run = run_proxy(&["--name", SERVER], &[], input);
+    assert_eq!(run.out.status.code(), Some(0));
+    assert!(
+        run.out.stdout.len() > 9 * 1024 * 1024,
+        "the reply is forwarded whole"
+    );
+    let envs = proxy_envelopes(run.pid, Duration::from_secs(10), has_exit);
+    let marker = envs
+        .iter()
+        .find(|e| e.payload.get("glassbox_proxy_event") == Some(&json!("dropped")))
+        .unwrap_or_else(|| panic!("no drop marker in {} envelopes", envs.len()));
+    assert_eq!(marker.dir, Some(Direction::ServerToClient));
+    assert_eq!(marker.payload["id"], 5);
+    assert_eq!(marker.payload["error"], false);
+    assert_eq!(marker.payload["reason"], "too large");
+    assert!(marker.payload["bytes"].as_u64().unwrap_or(0) > 9 * 1024 * 1024);
+    // The request is a request, not a response: it is summarised as before.
+    assert!(envs.iter().any(|e| {
+        e.dir == Some(Direction::ClientToServer)
+            && e.payload
+                .as_str()
+                .is_some_and(|t| t.contains("-byte line truncated"))
+    }));
+}
+
+/// A proxy killed outright cannot send its exit event; the app's IPC server makes one when the
+/// proxy's connection closes, so the session and its pending calls still end.
+#[test]
+fn killed_proxy_still_gets_an_exit_event() {
+    sink();
+    let mut proxy = Command::new(PROXY)
+        .args(["--name", SERVER, "--"])
+        .arg(echo_exe())
+        .env_remove("GLASSBOX_PROXY_MIRROR")
+        .env_remove("ECHO_MODE")
+        .env_remove("ECHO_BURST")
+        .env_remove("ECHO_GRANDCHILD")
+        .env_remove("ECHO_PID_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn proxy");
+    let pid = proxy.id();
+    let started = proxy_envelopes(pid, Duration::from_secs(30), |e| !e.is_empty());
+    assert_eq!(
+        started
+            .first()
+            .map(|e| e.payload["glassbox_proxy_event"].clone()),
+        Some(json!("start"))
+    );
+    proxy.kill().expect("kill proxy");
+    let _ = proxy.wait();
+    let envs = proxy_envelopes(pid, Duration::from_secs(10), has_exit);
+    let last = envs.last().expect("exit envelope");
+    assert_eq!(
+        last.payload,
+        json!({"glassbox_proxy_event":"exit","code":null,"lost":true})
+    );
+    assert_eq!(last.server.as_deref(), Some(SERVER));
 }
 
 /// Starts the proxy around a hanging `echo_mcp` with a grandchild, and waits until both started.
