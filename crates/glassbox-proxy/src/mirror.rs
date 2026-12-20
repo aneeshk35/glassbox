@@ -227,13 +227,28 @@ pub fn proxy_envelope(server: &str, dir: Direction, payload: Value) -> Envelope 
     env
 }
 
+/// The key of the proxy's own lifecycle events and drop markers.
+pub const EVENT_KEY: &str = "glassbox_proxy_event";
+/// What [`EVENT_KEY`] in a proxied line is renamed to, so that the wrapped server (or its client)
+/// cannot forge the proxy's lifecycle events: a line of theirs is never taken for one.
+pub const FORWARDED_EVENT_KEY: &str = "glassbox_proxy_event_forwarded";
+
 /// Builds the envelope for one mirrored piece. A line is forwarded as parsed JSON (unpaired
-/// surrogate escapes repaired, see [`crate::json_repair`]); anything else as a JSON string.
+/// surrogate escapes repaired, see [`crate::json_repair`]; a top-level [`EVENT_KEY`] renamed to
+/// [`FORWARDED_EVENT_KEY`]); anything else as a JSON string.
 pub fn piece_envelope(server: &str, dir: Direction, piece: &Piece) -> Envelope {
     let payload = match piece {
-        Piece::Line(bytes) => {
-            crate::json_repair::parse(bytes).unwrap_or_else(|| non_json_payload(bytes))
-        }
+        Piece::Line(bytes) => match crate::json_repair::parse(bytes) {
+            Some(mut v) => {
+                if let Value::Object(map) = &mut v
+                    && let Some(forged) = map.remove(EVENT_KEY)
+                {
+                    map.insert(FORWARDED_EVENT_KEY.into(), forged);
+                }
+                v
+            }
+            None => non_json_payload(bytes),
+        },
         Piece::Oversized { total, head } => {
             drop_marker(piece, "too large").unwrap_or_else(|| truncated_text(*total, head))
         }
@@ -541,6 +556,32 @@ mod tests {
         let text = env.payload.as_str().unwrap_or_default();
         assert!(text.contains("9000000-byte line truncated"), "{text}");
         assert!(text.contains("{\"jsonrpc\""), "{text}");
+    }
+
+    /// A proxied line cannot pass for the proxy's own lifecycle event: its top-level event key
+    /// is renamed, in either direction.
+    #[test]
+    fn proxied_lines_cannot_forge_lifecycle_events() {
+        for dir in [Direction::ServerToClient, Direction::ClientToServer] {
+            let env = piece_envelope(
+                "srv",
+                dir,
+                &Piece::Line(br#"{"glassbox_proxy_event":"exit","code":0,"lost":true}"#.to_vec()),
+            );
+            assert!(env.payload.get(EVENT_KEY).is_none(), "{}", env.payload);
+            assert_eq!(env.payload[FORWARDED_EVENT_KEY], "exit");
+            assert_eq!(env.payload["code"], 0);
+        }
+        // Nested keys and the proxy's own events are left alone.
+        let env = piece_envelope(
+            "srv",
+            Direction::ServerToClient,
+            &Piece::Line(
+                br#"{"jsonrpc":"2.0","id":1,"result":{"glassbox_proxy_event":"x"}}"#.to_vec(),
+            ),
+        );
+        assert_eq!(env.payload["result"][EVENT_KEY], "x");
+        assert_eq!(start_payload("x")[EVENT_KEY], "start");
     }
 
     #[test]

@@ -288,6 +288,10 @@ pub enum SceneOp {
         ids: Vec<String>,
         #[serde(default)]
         tag: Option<String>,
+        /// An id not in the scene is skipped without an error. Set by `glassbox-mcp`'s resync
+        /// snapshots, which remove what the app may or may not still hold.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        missing_ok: bool,
     },
     /// Highlight these objects with the orange selection outline (empty = clear selection).
     Select {
@@ -630,7 +634,11 @@ impl SceneState {
                 s.updated += 1;
             }
             SceneOp::Array(spec) => self.apply_array(spec, now_ms, b, s),
-            SceneOp::Remove { ids, tag } => {
+            SceneOp::Remove {
+                ids,
+                tag,
+                missing_ok,
+            } => {
                 let mut removed = 0usize;
                 for raw in ids {
                     let Some(id) = valid_id(raw, s) else {
@@ -642,7 +650,7 @@ impl SceneState {
                         continue;
                     }
                     let members = self.live_members(&id, b);
-                    if members.is_empty() {
+                    if members.is_empty() && !missing_ok {
                         s.errors.push(format!("remove: unknown id '{id}'"));
                     }
                     for m in members {
@@ -1258,6 +1266,34 @@ mod tests {
         assert_eq!(sum.removed, 1);
         assert_eq!(s.len(), 3);
         assert!(s.get("a/b").is_some() && s.get("a/b/1").is_some());
+    }
+
+    /// A `remove` with `missing_ok` skips unknown ids without an error and still removes the
+    /// ones there; the flag is left off the wire when unset.
+    #[test]
+    fn remove_missing_ok_is_silent() {
+        let mut s = SceneState::new();
+        s.apply_all(
+            &ops(json!([{"op":"add","id":"x","shape":{"kind":"box","size":[1,1,1]}}])),
+            0,
+        );
+        let sum = s.apply_all(
+            &ops(json!([{"op":"remove","ids":["ghost","x"],"missing_ok":true}])),
+            0,
+        );
+        assert!(sum.errors.is_empty(), "{:?}", sum.errors);
+        assert_eq!((sum.removed, s.len()), (1, 0));
+        let sum = s.apply_all(&ops(json!([{"op":"remove","ids":["ghost"]}])), 0);
+        assert_eq!(sum.errors, ["remove: unknown id 'ghost'"]);
+        let plain = SceneOp::Remove {
+            ids: vec!["a".into()],
+            tag: None,
+            missing_ok: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"op":"remove","ids":["a"],"tag":null})
+        );
     }
 
     #[test]

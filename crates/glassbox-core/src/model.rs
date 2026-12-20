@@ -2060,6 +2060,8 @@ impl Model {
                         } if k == kind => {
                             if text.starts_with("Allow ") && !shown.starts_with("Allow ") {
                                 shown.clone_from(text);
+                                // The request names the tool: it says better which call waits.
+                                s.waiting = Some(waiting);
                             }
                         }
                         // An idle prompt after the turn ended changes nothing: Claude is done.
@@ -2436,25 +2438,30 @@ impl Model {
 
     /// What a wait `ev` begins (its text `text`) is about: the session's newest running call
     /// (of the tool the request names, "Allow Bash: ...", when one runs; of the event's agent
-    /// when it names one), else nothing in particular of the event's agent.
+    /// when it names one), else nothing in particular of the event's agent. A wait that names no
+    /// agent is the main agent's when the main agent has a call running: a subagent's call
+    /// running beside it is only taken when the main agent has none.
     fn waiting_for(&self, ev: &Event, text: &str) -> Waiting {
         let named = text
             .strip_prefix("Allow ")
             .and_then(|r| r.split(':').next())
             .map(str::trim);
-        let open = |t: &&ToolCall| {
-            t.session == ev.session
-                && t.is_running(ev.ts_ms)
-                && (ev.agent.is_none() || t.agent == ev.agent)
+        let running = |t: &&ToolCall| t.session == ev.session && t.is_running(ev.ts_ms);
+        // The event's agent's calls (the main agent's when it names none), then, for a wait
+        // naming no agent, any agent's.
+        let own = |t: &&ToolCall| running(t) && t.agent == ev.agent;
+        let any = |t: &&ToolCall| running(t) && ev.agent.is_none();
+        let pick = |open: &dyn Fn(&&ToolCall) -> bool| {
+            named
+                .and_then(|n| {
+                    self.tool_calls
+                        .iter()
+                        .rev()
+                        .find(|t| open(t) && t.tool == n)
+                })
+                .or_else(|| self.tool_calls.iter().rev().find(|t| open(t)))
         };
-        let call = named
-            .and_then(|n| {
-                self.tool_calls
-                    .iter()
-                    .rev()
-                    .find(|t| open(t) && t.tool == n)
-            })
-            .or_else(|| self.tool_calls.iter().rev().find(open));
+        let call = pick(&own).or_else(|| pick(&any));
         match call {
             Some(t) => Waiting {
                 call: Some(t.id.clone()),
@@ -3445,7 +3452,7 @@ fn scene_op_weight(op: &SceneOp) -> usize {
                 + a.heights.as_ref().map_or(0, |h| h.len() * 4)
                 + a.colors.as_ref().map_or(0, |c| c.len() * 32)
         }
-        SceneOp::Remove { ids, tag } => {
+        SceneOp::Remove { ids, tag, .. } => {
             ids.iter().map(|i| 24 + i.len()).sum::<usize>() + opt_len(tag.as_ref())
         }
         SceneOp::Select { ids } => ids.iter().map(|i| 24 + i.len()).sum::<usize>(),
@@ -5529,6 +5536,75 @@ mod tests {
         m.push(ev(5_000, "s", attention(AttentionKind::Permission)));
         m.push(ev(5_100, "s", turn_end()));
         assert_eq!(kind_at(&m, "s", 5_100), RunKind::Done);
+    }
+
+    /// A wait that names no agent is the main agent's: a subagent's newer call running beside it
+    /// does not take it, so the main agent's answer ends it. A generic notification followed by
+    /// the request naming the tool binds the wait to the named call.
+    #[test]
+    fn main_agent_wait_binds_to_main_agent_call() {
+        let of = |agent: &str, mut e: Event| {
+            e.agent = Some(agent.into());
+            e
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("go")));
+        m.push(ev(1_100, "s", tool_start("b")));
+        // A subagent's Bash call, newer than the main agent's.
+        m.push(of("x", ev(1_200, "s", tool_start("x1"))));
+        m.push(ev(1_300, "s", attention(AttentionKind::Permission)));
+        assert_eq!(kind_at(&m, "s", 1_300), RunKind::NeedsYou);
+        // The user answers: the main agent's call ends.
+        m.push(ev(1_400, "s", tool_end("b", true)));
+        assert_eq!(kind_at(&m, "s", 1_400), RunKind::Working);
+        m.push(of("x", ev(1_450, "s", tool_end("x1", true))));
+
+        // With no main-agent call running, a subagent's call is taken.
+        m.push(of("x", ev(1_500, "s", tool_start("x2"))));
+        m.push(ev(1_600, "s", attention(AttentionKind::Permission)));
+        m.push(ev(1_700, "s", tool_start("m1")));
+        m.push(ev(1_750, "s", tool_end("m1", true)));
+        assert_eq!(kind_at(&m, "s", 1_750), RunKind::NeedsYou);
+        m.push(of("x", ev(1_800, "s", tool_end("x2", true))));
+        assert_eq!(kind_at(&m, "s", 1_800), RunKind::Working);
+
+        // The generic notification first, then the request naming the tool.
+        m.push(ev(
+            2_000,
+            "s",
+            tool_call("c", "Bash", json!({"command": "rm -rf build"})),
+        ));
+        m.push(ev(
+            2_100,
+            "s",
+            tool_call("r", "Read", json!({"file_path": "a"})),
+        ));
+        m.push(ev(
+            2_200,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Claude needs your permission to use Bash".into(),
+            },
+        ));
+        m.push(ev(
+            2_210,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash: rm -rf build".into(),
+            },
+        ));
+        // The parallel read ends beside the dialog: the wait stays.
+        m.push(ev(2_300, "s", end_of("r", "Read", true)));
+        let v = m.run_state(&key("s"), 2_300);
+        assert_eq!(
+            (v.kind, v.since_ms, v.text.as_str()),
+            (RunKind::NeedsYou, 2_200, "Allow Bash: rm -rf build")
+        );
+        // The named call's end answers it.
+        m.push(ev(2_400, "s", end_of("c", "Bash", true)));
+        assert_eq!(kind_at(&m, "s", 2_400), RunKind::Working);
     }
 
     /// A wait with nothing heard for the spin limit lost its answer (the agent was closed

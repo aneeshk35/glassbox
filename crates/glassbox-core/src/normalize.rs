@@ -38,7 +38,8 @@
 //!   In-flight requests are tracked per proxy process (envelope `pid`), so overlapping instances
 //!   with the same JSON-RPC ids never complete each other's calls. A `notifications/cancelled`
 //!   for a pending `tools/call` ends it (`ok: false`, "cancelled"). The proxy's synthetic
-//!   `{"glassbox_proxy_event": "start"|"exit"}` lines become `SessionStart`/`SessionEnd`; an
+//!   `{"glassbox_proxy_event": "start"|"exit"}` lines (the proxy renames that key in the lines
+//!   it mirrors, so only its own carry it) become `SessionStart`/`SessionEnd`; an
 //!   `exit` only fails that process's pending calls, and `SessionEnd` is emitted once no other
 //!   process for the server is live. An `exit` with `"lost": true` is made by the app's IPC
 //!   server when a proxy's connection closed without one (the proxy was killed outright). A
