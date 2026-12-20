@@ -113,6 +113,8 @@ pub const MAX_CLOSED: usize = 16;
 pub const WATCH_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 /// A watch list whose chats only showed activity is saved this long after the first of it.
 pub const WATCH_TOUCH_SAVE_AFTER: Duration = Duration::from_secs(60);
+/// While a save runs on its thread, the UI looks for its outcome this often.
+const WATCH_SAVE_POLL: Duration = Duration::from_millis(100);
 /// A shard neither shown nor fed for this many frames may make room for a new chat's shard.
 const SHARD_IDLE_TICKS: u64 = 60 * 60 * 15;
 /// Most chats remembered as having lost their shard to the byte budget.
@@ -498,6 +500,12 @@ pub struct Chats {
     tick: u64,
     watch_path: Option<PathBuf>,
     save_due: Option<Instant>,
+    /// The watch list as last handed to a save that has not failed: a list that has not changed
+    /// since is not written again.
+    saved: Option<WatchList>,
+    /// The save running on its own thread (the file is flushed to disk, which can take a while
+    /// on a busy or scanned drive; the UI never waits for it while running).
+    saving: Option<std::thread::JoinHandle<Result<(), String>>>,
     /// When the first unsaved structural change came (the debounce never waits longer than
     /// [`WATCH_TOUCH_SAVE_AFTER`] after it).
     dirty_since: Option<Instant>,
@@ -539,6 +547,8 @@ impl Chats {
             tick: 0,
             watch_path,
             save_due: None,
+            saved: None,
+            saving: None,
             dirty_since: None,
             settled: None,
             retired_for: None,
@@ -1386,13 +1396,15 @@ impl Chats {
 
     /// Saves the watch list when due: [`WATCH_SAVE_DEBOUNCE`] after the last change to it (at
     /// most [`WATCH_TOUCH_SAVE_AFTER`] after the first unsaved one), or
-    /// [`WATCH_TOUCH_SAVE_AFTER`] after mere activity. Returns when to look again, and the save
-    /// error, if any.
+    /// [`WATCH_TOUCH_SAVE_AFTER`] after mere activity. A list equal to the one last saved is not
+    /// written again, and the write runs on its own thread: the UI thread never waits for the
+    /// disk. Returns when to look again, and the error of a save that finished, if any.
     pub fn persist(&mut self, now: Instant) -> (Option<Instant>, Option<String>) {
         let (structural, touched) = self.gate.lock().take_dirty();
         if self.watch_path.is_none() {
             return (None, None);
         }
+        let error = self.take_finished_save();
         if structural {
             let first = *self.dirty_since.get_or_insert(now);
             let due = (now + WATCH_SAVE_DEBOUNCE).min(first + WATCH_TOUCH_SAVE_AFTER);
@@ -1400,27 +1412,94 @@ impl Chats {
         } else if touched && self.save_due.is_none() {
             self.save_due = Some(now + WATCH_TOUCH_SAVE_AFTER);
         }
-        match self.save_due {
-            Some(due) if now >= due => (None, self.save_now().err()),
-            due => (due, None),
+        // One save at a time, so they land in order: a due one waits for the running one.
+        if self.saving.is_none()
+            && let Some(due) = self.save_due
+            && now >= due
+        {
+            self.start_save();
         }
+        let look = match (self.save_due, self.saving.is_some()) {
+            (due, false) => due,
+            (Some(due), true) => Some(due.min(now + WATCH_SAVE_POLL)),
+            (None, true) => Some(now + WATCH_SAVE_POLL),
+        };
+        (look, error)
     }
 
-    /// Saves the watch list now (on exit, or when due).
-    pub fn save_now(&mut self) -> Result<(), String> {
+    /// The outcome of the save running on its thread, once it is done (`None` meanwhile, or
+    /// when none runs). A failed save is retried at the next change.
+    fn take_finished_save(&mut self) -> Option<String> {
+        if !self.saving.as_ref()?.is_finished() {
+            return None;
+        }
+        self.join_save()
+    }
+
+    /// Waits for the save running on its thread; its error, if it failed.
+    fn join_save(&mut self) -> Option<String> {
+        let done =
+            self.saving.take()?.join().unwrap_or_else(|_| {
+                Err("cannot save the watched chats: the save stopped".to_string())
+            });
+        let error = done.err();
+        if error.is_some() {
+            self.saved = None;
+        }
+        error
+    }
+
+    /// Starts writing the watch list on its own thread, unless it is the one last saved.
+    fn start_save(&mut self) {
         self.save_due = None;
         self.dirty_since = None;
         let Some(path) = self.watch_path.clone() else {
-            return Ok(());
+            return;
         };
         let list = self.gate.lock().watched().clone();
-        list.save(&path)
-            .map_err(|e| format!("cannot save the watched chats: {e}"))
+        if self.saved.as_ref() == Some(&list) {
+            return;
+        }
+        self.saved = Some(list.clone());
+        let write = move || {
+            list.save(&path)
+                .map_err(|e| format!("cannot save the watched chats: {e}"))
+        };
+        match std::thread::Builder::new()
+            .name("glassbox-watch-save".into())
+            .spawn(write)
+        {
+            Ok(handle) => self.saving = Some(handle),
+            Err(e) => {
+                log::warn!("cannot start the watch list save: {e}");
+                self.saved = None;
+                self.save_due = Some(Instant::now() + WATCH_SAVE_DEBOUNCE);
+            }
+        }
     }
 
-    /// A save is waiting (on exit it is done at once).
+    /// Saves the watch list now, on this thread (on exit): after the save that may be running,
+    /// and only when the list changed since the last one.
+    pub fn save_now(&mut self) -> Result<(), String> {
+        let running = self.join_save();
+        self.save_due = None;
+        self.dirty_since = None;
+        let Some(path) = self.watch_path.clone() else {
+            return running.map_or(Ok(()), Err);
+        };
+        let list = self.gate.lock().watched().clone();
+        if self.saved.as_ref() == Some(&list) {
+            return running.map_or(Ok(()), Err);
+        }
+        list.save(&path)
+            .map_err(|e| format!("cannot save the watched chats: {e}"))?;
+        self.saved = Some(list);
+        Ok(())
+    }
+
+    /// A save is waiting or running (on exit it is done, or waited for, at once).
     pub fn save_pending(&self) -> bool {
-        self.save_due.is_some()
+        self.save_due.is_some() || self.saving.is_some()
     }
 }
 
@@ -2476,7 +2555,12 @@ mod tests {
         let late = t0 + WATCH_TOUCH_SAVE_AFTER - Duration::from_millis(500);
         let (due, _) = chats.persist(late);
         assert_eq!(due, Some(t0 + WATCH_TOUCH_SAVE_AFTER));
-        let (due, err) = chats.persist(t0 + WATCH_TOUCH_SAVE_AFTER);
+        // The save runs on its own thread: the UI looks again shortly for its outcome.
+        let at = t0 + WATCH_TOUCH_SAVE_AFTER;
+        let (due, err) = chats.persist(at);
+        assert_eq!((due, err), (Some(at + WATCH_SAVE_POLL), None));
+        assert!(chats.save_pending(), "running");
+        let (due, err) = settle(&mut chats, at);
         assert_eq!((due, err), (None, None));
         assert!(!chats.save_pending());
 
@@ -2486,10 +2570,36 @@ mod tests {
         assert_eq!(e.cwd.as_deref(), Some("/work/alpha"));
         assert_eq!(e.transcript_path.as_deref(), Some("/t/alpha.jsonl"));
 
+        // A list that did not change is not written again.
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        std::fs::remove_file(&path).expect("rm");
+        gate.lock().mark_watch_dirty();
+        chats.persist(at);
+        let (due, err) = chats.persist(at + WATCH_SAVE_DEBOUNCE);
+        assert_eq!((due, err), (None, None), "nothing to write");
+        assert!(!path.exists() && modified.is_some());
+
         // Mere activity is saved, but only a minute later.
         let t1 = t0 + Duration::from_secs(120);
-        gate.lock().mark_touched();
+        {
+            let mut g = gate.lock();
+            g.watched_mut().touch("alpha", 5_000);
+            g.mark_touched();
+        }
         assert_eq!(chats.persist(t1).0, Some(t1 + WATCH_TOUCH_SAVE_AFTER));
+        let t2 = t1 + WATCH_TOUCH_SAVE_AFTER;
+        chats.persist(t2);
+        assert_eq!(settle(&mut chats, t2), (None, None));
+        let e = WatchList::load(&path, 6_000);
+        assert_eq!(e.get("alpha").map(|e| e.last_seen_ms), Some(5_000));
+
+        // On exit, a change not yet saved is written at once.
+        gate.lock().watched_mut().watch("beta", 7_000);
+        gate.lock().mark_watch_dirty();
+        chats.persist(t2);
+        assert!(chats.save_pending());
+        assert_eq!(chats.save_now(), Ok(()));
+        assert!(WatchList::load(&path, 8_000).get("beta").is_some());
 
         // A save that fails says so, once.
         let bad = dir.path().join("a-folder");
@@ -2497,9 +2607,27 @@ mod tests {
         let mut chats = Chats::new(Arc::clone(&gate), None, Some(bad));
         gate.lock().mark_watch_dirty();
         chats.persist(t0);
-        let (due, err) = chats.persist(t0 + WATCH_SAVE_DEBOUNCE);
+        chats.persist(t0 + WATCH_SAVE_DEBOUNCE);
+        let (due, err) = settle(&mut chats, t0 + WATCH_SAVE_DEBOUNCE);
         assert!(due.is_none());
         assert!(err.expect("an error").contains("cannot save"));
+        assert_eq!(
+            settle(&mut chats, t0 + WATCH_SAVE_DEBOUNCE),
+            (None, None),
+            "once"
+        );
+    }
+
+    /// Polls `persist` at `now` until no save runs; what the last poll returned.
+    fn settle(chats: &mut Chats, now: Instant) -> (Option<Instant>, Option<String>) {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = chats.persist(now);
+            if chats.saving.is_none() || Instant::now() > until {
+                return out;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
