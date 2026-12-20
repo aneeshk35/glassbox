@@ -73,6 +73,9 @@ use crate::args::{Args, USAGE};
 use crate::settings::QualitySetting;
 
 fn main() -> ExitCode {
+    // Normaliser and backfill panics are caught (ingest.rs); any other panic, on any thread,
+    // closes the app rather than leaving it running with a dead pipeline.
+    glassbox_core::panic_guard::abort_outside_guards();
     forget_agent_secrets();
     let args = Args::parse(std::env::args().skip(1));
     if args.version {

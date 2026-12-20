@@ -49,6 +49,11 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
+      # The test build cannot see these (dev-dependencies add eframe features; tests unwind).
+      - name: Shipped build keeps clipboard, links, accesskit and panic unwinding
+        shell: bash
+        run: bash scripts/check-release-features.sh
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

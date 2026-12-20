@@ -41,6 +41,8 @@
 //! * [`codex`]: Codex's session logs (rollouts) as hook-shaped payloads ([`codex::CodexLogs`]).
 //! * [`codex_live`]: following a turned-on Codex chat's rollout live, merged with its hooks.
 //! * [`apply_patch`]: reads Codex's `apply_patch` format into per-file changes.
+//! * [`panic_guard`]: `catch_unwind` guards that also hold in release builds, and the hook that
+//!   aborts on any panic outside them.
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
@@ -64,6 +66,7 @@ pub mod loopwatch;
 pub mod mcp_tools;
 pub mod model;
 pub mod normalize;
+pub mod panic_guard;
 pub mod paths;
 pub mod protocol;
 pub mod provider;

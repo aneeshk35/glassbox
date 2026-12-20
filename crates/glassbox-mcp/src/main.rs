@@ -44,6 +44,8 @@ fn write_message(out: &mut impl Write, msg: &Value) -> io::Result<()> {
 }
 
 fn main() {
+    // Tool handler panics are caught (rpc.rs); any other panic ends the server.
+    glassbox_core::panic_guard::abort_outside_guards();
     let link = IpcLink::new(autolaunch_enabled());
     let mut server = Server::new(link, glassbox_core::paths::preview_sandbox_dir());
 

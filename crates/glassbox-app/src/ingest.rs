@@ -382,8 +382,9 @@ pub fn process_envelope(normalizer: &mut Normalizer, env: &Envelope) -> Vec<UiMs
 /// Normalises `env`; a panic in the normaliser (it promises not to) drops the envelope instead
 /// of taking the pipeline down.
 fn normalize_guarded(normalizer: &mut Normalizer, env: &Envelope) -> Vec<Event> {
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| normalizer.normalize(env)));
+    let result = glassbox_core::panic_guard::catch(std::panic::AssertUnwindSafe(|| {
+        normalizer.normalize(env)
+    }));
     result.unwrap_or_else(|_| {
         log::error!("normaliser panicked on a {:?} envelope; dropped", env.src);
         Vec::new()
@@ -1210,12 +1211,13 @@ impl Pipeline {
             let spawned = std::thread::Builder::new()
                 .name("glassbox-backfill".into())
                 .spawn(move || {
-                    let result =
-                        std::panic::catch_unwind(|| read_history(&s, Path::new(&path), &agent))
-                            .unwrap_or_else(|_| {
-                                log::error!("backfill panicked; the chat shows live events only");
-                                None
-                            });
+                    let result = glassbox_core::panic_guard::catch(|| {
+                        read_history(&s, Path::new(&path), &agent)
+                    })
+                    .unwrap_or_else(|_| {
+                        log::error!("backfill panicked; the chat shows live events only");
+                        None
+                    });
                     let _ = tx.send(BackfillDone {
                         session: s,
                         generation,
