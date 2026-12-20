@@ -1,5 +1,6 @@
 //! The main view with no chat to show (the default `chats` setting, nothing turned on yet): how
-//! to turn a chat on, and the Claude Code chats seen so far as buttons that show them.
+//! to turn a chat on (`/glassbox on` in Claude Code, `$glassbox on` in Codex), and the chats seen
+//! so far as buttons that show them.
 
 use egui::{Align, CornerRadius, Layout, Rect, RichText, Sense, Stroke, UiBuilder, vec2};
 use glassbox_core::event::SessionKey;
@@ -13,14 +14,15 @@ use crate::onboarding::SkillCheck;
 use crate::settings_ui::SettingsSection;
 use crate::theme::{self, icon};
 
-/// The empty state's first line, before and after the command.
+/// The empty state's first line, before and after the command. Codex's own command is named
+/// too: its chats are turned on with the `glassbox` skill, `$glassbox on`.
 pub const HEADLINE: (&str, &str, &str) = (
     "Type ",
     "/glassbox on",
-    " in any Claude Code chat to watch it here.",
+    " in any Claude Code chat, or $glassbox on in Codex, to watch it here.",
 );
 /// What follows the command.
-const SUBLINE: &str = "Claude answers with one line, and this window shows what the chat does.";
+const SUBLINE: &str = "The chat answers with one line, and this window shows what it does.";
 /// The heading above the seen chats.
 const SEEN_HEADING: &str = "Chats GlassBox has seen";
 /// The link to the setting.
@@ -110,7 +112,7 @@ pub fn empty_state(
     let opacity = fx.opacity;
     let w = (rect.width() - 24.0).clamp(40.0, CARD_W);
     let painter = ui.painter().clone();
-    // "Type /glassbox on in any Claude Code chat to watch it here."
+    // "Type /glassbox on in any Claude Code chat, or $glassbox on in Codex, to watch it here."
     let mut job = egui::text::LayoutJob::default();
     let text_fmt = |color| egui::TextFormat {
         font_id: theme::heading(),
@@ -394,6 +396,20 @@ fn seen_row(ui: &mut egui::Ui, w: f32, c: &SeenChat, now_ms: u64, opacity: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hint_names_codexs_command_too() {
+        let headline = format!("{}{}{}", HEADLINE.0, HEADLINE.1, HEADLINE.2);
+        for hint in [
+            headline.as_str(),
+            crate::strip::ADD_HINT,
+            crate::strip::ADD_HINT_PLUGIN,
+            crate::settings_ui::chats_hint(crate::settings::ChatsSetting::TurnedOn),
+        ] {
+            assert!(hint.contains("$glassbox on"), "{hint}");
+            assert!(hint.contains("Claude Code chat"), "{hint}");
+        }
+    }
 
     #[test]
     fn ages_read_naturally() {

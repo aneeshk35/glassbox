@@ -260,8 +260,9 @@ pub(crate) fn zen_label(os: Os) -> &'static str {
 pub fn chats_hint(c: ChatsSetting) -> &'static str {
     match c {
         ChatsSetting::TurnedOn => {
-            "Type /glassbox on in a Claude Code chat to show it, /glassbox off to stop. \
-             Claude Desktop, wrapped MCP servers, demos and replays always show."
+            "Type /glassbox on in a Claude Code chat to show it, /glassbox off to stop (in \
+             Codex: $glassbox on, $glassbox off). Claude Desktop, wrapped MCP servers, demos \
+             and replays always show."
         }
         ChatsSetting::Every => {
             "Every Claude Code chat shows as it works. /glassbox off hides a chat until it says \
