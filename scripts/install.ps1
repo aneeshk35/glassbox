@@ -357,26 +357,16 @@ if (-not $SkipConfigure) {
 }
 
 # --- 6. Next steps -------------------------------------------------------------------------------
-# The steps that make something appear: a chat shows in GlassBox only once it is turned on.
+# The steps that make something appear (restart Claude Desktop, /glassbox on, trusting the Codex
+# hooks) depend on what `glassbox install` did, which only it knows (choices of an earlier install
+# it kept, Codex already connected, a config already up to date): it lists them itself, just above.
 $Cmd = if ($OnPath) { 'glassbox' } else { "& `"$Glassbox`"" }
-$CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $Steps = [System.Collections.Generic.List[string]]::new()
 if ($SkipConfigure) {
     $Steps.Add("Connect your agents:  $Cmd install")
 }
 else {
-    if (-not $CodeOnly) {
-        $Steps.Add('Claude Desktop: fully quit it (right-click the tray icon -> Quit) and start it again.')
-    }
-    if (-not $DesktopOnly -and -not $NoHooks) {
-        $Steps.Add('Claude Code: start a new session and type /glassbox on to show it in GlassBox.')
-        if ($Codex) {
-            $Steps.Add('Codex: trust GlassBox''s hooks once (Settings -> Hooks, or /hooks), then type $glassbox on in a chat.')
-        }
-        elseif (-not $CodeOnly -and (Test-Path -LiteralPath $CodexHome -PathType Container)) {
-            $Steps.Add('Codex: to watch Codex chats too, re-run this installer with -Codex.')
-        }
-    }
+    $Steps.Add('Do the steps "glassbox install" listed above: they make your chats show up in GlassBox.')
 }
 $Steps.Add("See it work:  $Cmd demo")
 $Steps.Add("Check the setup:  $Cmd doctor")

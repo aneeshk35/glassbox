@@ -144,7 +144,22 @@ pub fn run_with_timeout(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<RunOutput> {
-    let mut child = Command::new(program)
+    run_with_timeout_in(program, args, envs, timeout, None)
+}
+
+/// [`run_with_timeout`] in the working folder `cwd` (else this process's own).
+pub fn run_with_timeout_in(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    cwd: Option<&Path>,
+) -> Result<RunOutput> {
+    let mut command = Command::new(program);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .args(args)
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
@@ -231,12 +246,20 @@ pub fn display_command(program: &str, args: &[String]) -> String {
 /// Runs `claude` with `args`. `GLASSBOX_AUTOLAUNCH=0` is set so that a health check of the
 /// GlassBox MCP server (which `claude mcp get` performs) does not pop up the app.
 pub fn run_claude(claude: &Path, args: &[String]) -> Result<RunOutput> {
+    run_claude_in(claude, args, None)
+}
+
+/// [`run_claude`] in the working folder `cwd`. Claude Code reads local- and project-scope MCP
+/// servers from the folder it runs in, so `claude mcp get` run in an empty folder shows the
+/// user-scope entry rather than a project's own `glassbox`.
+pub fn run_claude_in(claude: &Path, args: &[String], cwd: Option<&Path>) -> Result<RunOutput> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_with_timeout(
+    run_with_timeout_in(
         claude,
         &refs,
         &[("GLASSBOX_AUTOLAUNCH", "0")],
         CLAUDE_TIMEOUT,
+        cwd,
     )
 }
 

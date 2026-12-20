@@ -161,6 +161,10 @@ git clone https://github.com/aneeshk35/glassbox && cd glassbox
 ./scripts/install.sh --from-source            # macOS / Linux
 ```
 
+On macOS a source build goes to `~/Applications/GlassBox.app` (or `--app-dir`), even when a
+release copy is in `/Applications`, and other copies are left alone; the `~/.local/bin` links and
+the Claude configs then point at the source build.
+
 ```powershell
 .\scripts\install.ps1 -FromSource -AddToPath  # Windows
 ```
@@ -179,8 +183,10 @@ entries of `PATH`, then the default install locations (`%LOCALAPPDATA%\Programs\
 the app somewhere else (for example with `-InstallDir`), start it yourself with
 `glassbox launch` (macOS: or open `GlassBox.app`; Linux has no `.mcpb`), or make `GLASSBOX_APP`
 visible to Claude Desktop (on Windows, a user environment variable, then restart Claude Desktop).
-The extension has no settings of its own for this. Do not install the extension and run
-`glassbox install --desktop` as well: Claude Desktop would then list two GlassBox servers.
+The extension has no settings of its own for this. While the extension is installed and enabled,
+`glassbox install --desktop` leaves the server to it and removes an `mcpServers.glassbox` entry
+from an earlier install (the config is backed up first), so Claude Desktop does not list two
+GlassBox servers.
 
 ## Claude Code plugin
 
