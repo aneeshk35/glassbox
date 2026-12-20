@@ -4,8 +4,10 @@
 
 .DESCRIPTION
     Copies the five GlassBox binaries (glassbox, glassbox-app, glassbox-mcp, glassbox-proxy,
-    glassbox-hook) to %LOCALAPPDATA%\Programs\GlassBox\bin, optionally adds that directory to the
-    user PATH, then runs `glassbox install` to connect Claude Desktop and Claude Code.
+    glassbox-hook) and uninstall.ps1 to %LOCALAPPDATA%\Programs\GlassBox\bin, removes the
+    downloaded-file mark (Mark of the Web) from the installed copies, adds a GlassBox Start menu
+    shortcut, optionally adds the directory to the user PATH and starts GlassBox at sign-in, then
+    runs `glassbox install` to connect Claude Desktop and Claude Code.
 
     Binaries are taken from, in order: a fresh `cargo build --release` (-FromSource), the
     directory of this script, or a "bin" directory next to this script or in the current
@@ -38,7 +40,15 @@
     Only copy the binaries; do not run `glassbox install`.
 
 .PARAMETER InstallDir
-    Where to put the binaries. Default: %LOCALAPPDATA%\Programs\GlassBox\bin.
+    Where to put the binaries. Default: %LOCALAPPDATA%\Programs\GlassBox\bin. A relative path is
+    resolved against the current directory.
+
+.PARAMETER Autostart
+    Also start the GlassBox app when you sign in to Windows (a shortcut in your Startup folder),
+    so "needs you" alerts keep working after a reboot. Off by default.
+
+.PARAMETER NoShortcut
+    Do not create the GlassBox Start menu shortcut.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddToPath
@@ -55,6 +65,8 @@ param(
     [switch]$DesktopOnly,
     [switch]$CodeOnly,
     [switch]$SkipConfigure,
+    [switch]$Autostart,
+    [switch]$NoShortcut,
     [string]$InstallDir = ''
 )
 
@@ -153,6 +165,10 @@ if (-not $env:LOCALAPPDATA) {
 if (-not $InstallDir) {
     $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\GlassBox\bin'
 }
+# An absolute path: it is written into the user PATH, the shortcuts and (through --bin-dir) the
+# agents' configs, where a relative one would resolve against whatever folder a terminal is in.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+if ($InstallDir.Length -gt 3) { $InstallDir = $InstallDir.TrimEnd('\') }
 
 # --- 1. Find or build the binaries ---------------------------------------------------------------
 $SourceDir = $null
@@ -232,6 +248,23 @@ if (-not $SameDir) {
         Copy-Item -LiteralPath $src -Destination $dst -Force
         Write-Host "    $n.exe"
     }
+    # The uninstaller, kept next to the binaries so it is at hand later (it removes itself).
+    $Uninstaller = Join-Path $PSScriptRoot 'uninstall.ps1'
+    if (Test-Path -LiteralPath $Uninstaller -PathType Leaf) {
+        Copy-Item -LiteralPath $Uninstaller -Destination (Join-Path $InstallDir 'uninstall.ps1') -Force
+        Write-Host '    uninstall.ps1'
+    }
+}
+
+# Files extracted from a downloaded zip carry the Mark of the Web (a Zone.Identifier stream) and
+# Copy-Item keeps it. SmartScreen and Smart App Control check it when Claude Code, Codex or Claude
+# Desktop start glassbox-hook / glassbox-mcp / glassbox-proxy, and a blocked hook just shows an
+# empty app. The user chose to install these files, so the mark is removed from the copies here.
+foreach ($f in @($Names | ForEach-Object { Join-Path $InstallDir "$_.exe" }) + @(Join-Path $InstallDir 'uninstall.ps1')) {
+    if (Test-Path -LiteralPath $f -PathType Leaf) {
+        try { Unblock-File -LiteralPath $f -ErrorAction Stop }
+        catch { Write-Warning "Could not remove the downloaded-file mark from ${f}: $($_.Exception.Message)" }
+    }
 }
 
 # --- 3. PATH -------------------------------------------------------------------------------------
@@ -260,7 +293,45 @@ finally {
     if ($null -ne $EnvKey) { $EnvKey.Close() }
 }
 
-# --- 4. Connect Claude ---------------------------------------------------------------------------
+# --- 4. Start menu shortcut and autostart --------------------------------------------------------
+function New-GlassBoxShortcut([string]$LinkPath) {
+    $dir = Split-Path -Parent $LinkPath
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $lnk = $shell.CreateShortcut($LinkPath)
+        $lnk.TargetPath = Join-Path $InstallDir 'glassbox-app.exe'
+        $lnk.WorkingDirectory = $InstallDir
+        $lnk.IconLocation = "$(Join-Path $InstallDir 'glassbox-app.exe'),0"
+        $lnk.Description = 'GlassBox: watch your coding agents work, live'
+        $lnk.Save()
+    }
+    finally {
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+}
+$StartMenuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'GlassBox.lnk'
+$StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'GlassBox.lnk'
+$ShortcutMade = $false
+$AutostartMade = $false
+if (-not $NoShortcut) {
+    try {
+        New-GlassBoxShortcut $StartMenuLink
+        Write-Step 'Added GlassBox to the Start menu'
+        $ShortcutMade = $true
+    }
+    catch { Write-Warning "Could not create the Start menu shortcut: $($_.Exception.Message)" }
+}
+if ($Autostart) {
+    try {
+        New-GlassBoxShortcut $StartupLink
+        Write-Step 'GlassBox will start when you sign in (Startup folder shortcut)'
+        $AutostartMade = $true
+    }
+    catch { Write-Warning "Could not set up autostart: $($_.Exception.Message)" }
+}
+
+# --- 5. Connect Claude ---------------------------------------------------------------------------
 $Glassbox = Join-Path $InstallDir 'glassbox.exe'
 if (-not $SkipConfigure) {
     Write-Step 'Connecting Claude (glassbox install)'
@@ -275,7 +346,7 @@ if (-not $SkipConfigure) {
     }
 }
 
-# --- 5. Next steps -------------------------------------------------------------------------------
+# --- 6. Next steps -------------------------------------------------------------------------------
 Write-Host ''
 Write-Host 'GlassBox is installed.' -ForegroundColor Green
 Write-Host ''
@@ -296,3 +367,16 @@ else {
     Write-Host '     (re-run with -AddToPath to use plain "glassbox" in any terminal)'
 }
 Write-Host '  Optional: glassbox wrap --all   (watch your other Claude Desktop MCP servers too)'
+Write-Host ''
+if ($ShortcutMade) {
+    Write-Host 'Start the app from the Start menu (GlassBox) or with "glassbox launch".'
+}
+if ($AutostartMade) {
+    Write-Host 'GlassBox starts when you sign in (delete the GlassBox shortcut in shell:startup to stop that).'
+}
+else {
+    Write-Host 'Tip: re-run with -Autostart to start GlassBox when you sign in, so alerts keep working after a reboot.'
+}
+Write-Host "If Windows SmartScreen says ""Windows protected your PC"", choose More info > Run anyway (GlassBox is not code-signed yet)."
+Write-Host "To uninstall: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'uninstall.ps1')`""
+
