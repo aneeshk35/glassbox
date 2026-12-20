@@ -19,3 +19,9 @@ crossbeam-channel.workspace = true
 
 [lints]
 workspace = true
+
+# Has its own `main`: the test executable doubles as the fake app that auto-launch starts.
+[[test]]
+name = "autolaunch"
+path = "tests/autolaunch.rs"
+harness = false
