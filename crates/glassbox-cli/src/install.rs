@@ -186,21 +186,25 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                     let edit = |v: &mut serde_json::Value| {
                         // With the extension, an `mcpServers.glassbox` left from before it (or
                         // added by hand) is a second server, perhaps running a binary that is
-                        // gone: it is removed (the edit keeps a backup of the file).
-                        let removed = if extension.is_some() {
-                            desktop::remove_glassbox_server(v)
-                        } else {
-                            desktop::set_glassbox_server(v, &mcp)?;
-                            false
+                        // gone: it is removed (the edit keeps a backup of the file), but only
+                        // when the extension is known to run. A folder Claude Desktop left
+                        // behind may be all there is, and then that entry is the only server.
+                        let (removed, kept) = match &extension {
+                            Some(e) if e.confirmed => (desktop::remove_glassbox_server(v), false),
+                            Some(_) => (false, desktop::glassbox_command(v).is_some()),
+                            None => {
+                                desktop::set_glassbox_server(v, &mcp)?;
+                                (false, false)
+                            }
                         };
                         let repointed = proxy
                             .as_deref()
                             .map(|p| desktop::repoint_wrapped(v, p))
                             .unwrap_or_default();
-                        Ok((removed, repointed))
+                        Ok((removed, kept, repointed))
                     };
                     match edit_json_file(t, opts.dry_run, edit) {
-                        Ok((outcome, (removed, repointed))) => {
+                        Ok((outcome, (removed, kept, repointed))) => {
                             let what = if removed {
                                 "second MCP server \"glassbox\""
                             } else if extension.is_some() {
@@ -217,6 +221,14 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                                     } else {
                                         "removed"
                                     }
+                                );
+                            }
+                            if kept {
+                                println!(
+                                    "  ! kept mcpServers.glassbox: Claude Desktop's settings do not confirm the extension is enabled and complete, so this entry may be the only GlassBox server"
+                                );
+                                println!(
+                                    "    If Claude Desktop shows every GlassBox tool call twice, delete \"glassbox\" under mcpServers in this file (`glassbox uninstall --desktop` does that, and also unwraps wrapped servers)."
                                 );
                             }
                             for name in &repointed {

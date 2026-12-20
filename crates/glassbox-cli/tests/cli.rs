@@ -548,6 +548,35 @@ fn doctor_accepts_desktop_extension() {
     assert!(out.contains("glassbox uninstall --desktop"), "{out}");
     assert!(!out.contains("Run `glassbox install --desktop`"), "{out}");
 
+    // Claude Desktop has written no settings for the extension and its server binary is not
+    // there (a folder left behind, say): that entry may be the only GlassBox server, so install
+    // keeps it and says why.
+    let before = fs::read(&sb.desktop).unwrap();
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("kept mcpServers.glassbox"), "{out}");
+    assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
+    assert_eq!(fs::read(&sb.desktop).unwrap(), before, "{out}");
+    let settings_dir = config_dir.join("Claude Extensions Settings");
+    let ext_settings = settings_dir.join("local.mcpb.glassbox-contributors.glassbox.json");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(&ext_settings, "{\"isEnabled\": true}").unwrap();
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("kept mcpServers.glassbox"), "{out}");
+    assert_eq!(fs::read(&sb.desktop).unwrap(), before, "{out}");
+    // With the server binary the manifest names, the extension is known to run.
+    fs::write(
+        ext.join("manifest.json"),
+        pretty(&json!({
+            "manifest_version": "0.3",
+            "name": "glassbox",
+            "version": "0.1.0",
+            "server": {"type": "binary", "entry_point": "server/glassbox-mcp"}
+        })),
+    )
+    .unwrap();
+    fs::create_dir_all(ext.join("server")).unwrap();
+    fs::write(ext.join("server").join(exe("glassbox-mcp")), "").unwrap();
+
     // Install removes that second server (the file is backed up first), and says so.
     let out = sb.run_ok(&["install", "--desktop", "--dry-run", "--bin-dir", &bin]);
     assert!(out.contains("would remove mcpServers.glassbox"), "{out}");
@@ -572,13 +601,7 @@ fn doctor_accepts_desktop_extension() {
 
     // A disabled extension does not count.
     sb.run_ok(&["uninstall", "--desktop"]);
-    let settings_dir = config_dir.join("Claude Extensions Settings");
-    fs::create_dir_all(&settings_dir).unwrap();
-    fs::write(
-        settings_dir.join("local.mcpb.glassbox-contributors.glassbox.json"),
-        "{\"isEnabled\": false}",
-    )
-    .unwrap();
+    fs::write(&ext_settings, "{\"isEnabled\": false}").unwrap();
     let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(1), "{out}");
