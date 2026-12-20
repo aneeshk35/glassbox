@@ -181,8 +181,9 @@ Arabic, Devanagari...) are drawn with a matching system font, looked up when fir
   machine: the demo end to end and the RAM measurements below.
 - **macOS and Linux:** the code has platform-specific paths for both (Unix sockets, Metal/Vulkan,
   `.app`/`.dmg` and `.tar.gz` packaging, `install.sh`), and CI is set up to build and test on
-  `macos-latest` and `ubuntu-latest`, but they **have not yet been compiled or run on real
-  machines** by the authors. Expect rough edges there, and please report them.
+  `macos-latest`, an Intel macOS runner and `ubuntu-latest` and to run the install and uninstall
+  scripts there, but they **have not yet been compiled or run on real machines** by the authors.
+  Releases label those builds experimental. Expect rough edges there, and please report them.
 
 ## Install
 
@@ -265,12 +266,33 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 ./GlassBox-<version>-linux-x64/install.sh
 ```
 
+The x64 build needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later); on older
+systems install from source.
 Binaries go to `~/.local/bin` and a desktop entry is added to
 `~/.local/share/applications` (same options as on macOS; `--autostart` adds
 `~/.config/autostart/glassbox.desktop`). Uninstall with `~/.local/bin/glassbox-uninstall`.
 Global hotkeys need an X11 session
 (they are unavailable under pure Wayland). Claude Desktop has no official Linux build; the
 Claude Code integration works fully.
+
+### Verifying a download
+
+Each release has a `SHA256SUMS.txt` listing the SHA-256 of every asset. Check the files you
+downloaded against it, in the folder that holds them:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing        # Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing    # macOS
+```
+
+```powershell
+Get-FileHash .\GlassBox-<version>-windows-x64.zip   # compare with its line in SHA256SUMS.txt
+```
+
+The checksums catch corrupted or swapped files only if `SHA256SUMS.txt` itself is genuine. When the
+repository is public, releases also carry a GitHub build provenance attestation, which proves an
+asset was built by this repository's release workflow:
+`gh attestation verify <file> --repo aneeshk35/glassbox`.
 
 ### From source
 
