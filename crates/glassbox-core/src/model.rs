@@ -2436,32 +2436,39 @@ impl Model {
         end && w.call.is_some()
     }
 
-    /// What a wait `ev` begins (its text `text`) is about: the session's newest running call
-    /// (of the tool the request names, "Allow Bash: ...", when one runs; of the event's agent
-    /// when it names one), else nothing in particular of the event's agent. A wait that names no
-    /// agent is the main agent's when the main agent has a call running: a subagent's call
-    /// running beside it is only taken when the main agent has none.
+    /// What a wait `ev` begins (its text `text`) is about, in order: the newest running call of
+    /// the tool the request names ("Allow Bash: ..."), the event's agent's first, then any
+    /// agent's; else the event's agent's newest running call; else any agent's; else nothing in
+    /// particular of the event's agent. Any agent's calls are only looked at for a wait that
+    /// names no agent (the main agent's): a subagent's call running beside it is only taken when
+    /// the main agent has no call of its own running. The main agent's `Agent`/`Task` call that
+    /// started a subagent does not count as its own while a subagent's call runs: the prompt is
+    /// the subagent's then.
     fn waiting_for(&self, ev: &Event, text: &str) -> Waiting {
         let named = text
             .strip_prefix("Allow ")
             .and_then(|r| r.split(':').next())
             .map(str::trim);
         let running = |t: &&ToolCall| t.session == ev.session && t.is_running(ev.ts_ms);
+        let subagent_busy = self
+            .tool_calls
+            .iter()
+            .any(|t| t.agent.is_some() && running(&t));
         // The event's agent's calls (the main agent's when it names none), then, for a wait
         // naming no agent, any agent's.
         let own = |t: &&ToolCall| running(t) && t.agent == ev.agent;
         let any = |t: &&ToolCall| running(t) && ev.agent.is_none();
-        let pick = |open: &dyn Fn(&&ToolCall) -> bool| {
-            named
-                .and_then(|n| {
-                    self.tool_calls
-                        .iter()
-                        .rev()
-                        .find(|t| open(t) && t.tool == n)
-                })
-                .or_else(|| self.tool_calls.iter().rev().find(|t| open(t)))
-        };
-        let call = pick(&own).or_else(|| pick(&any));
+        // Unnamed fallbacks leave out a spawning call whose subagent is at work.
+        let unnamed = |t: &&ToolCall| !(subagent_busy && t.kind == ToolKind::Agent);
+        let newest = |open: &dyn Fn(&&ToolCall) -> bool| self.tool_calls.iter().rev().find(open);
+        let call = named
+            .and_then(|n| {
+                newest(&|t| own(t) && t.tool == n).or_else(|| newest(&|t| any(t) && t.tool == n))
+            })
+            .or_else(|| newest(&|t| own(t) && unnamed(t)))
+            .or_else(|| newest(&|t| any(t) && unnamed(t)))
+            .or_else(|| newest(&own))
+            .or_else(|| newest(&any));
         match call {
             Some(t) => Waiting {
                 call: Some(t.id.clone()),
@@ -5605,6 +5612,104 @@ mod tests {
         // The named call's end answers it.
         m.push(ev(2_400, "s", end_of("c", "Bash", true)));
         assert_eq!(kind_at(&m, "s", 2_400), RunKind::Working);
+    }
+
+    /// A subagent's permission prompt whose hooks name no agent: the main agent's `Agent`/`Task`
+    /// call that started the subagent runs the whole time, but the wait is the subagent's call,
+    /// so the subagent's answer ends it instead of the subagent's whole run.
+    #[test]
+    fn subagent_wait_skips_the_spawning_task_call() {
+        let of = |agent: &str, mut e: Event| {
+            e.agent = Some(agent.into());
+            e
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("go")));
+        m.push(ev(
+            1_100,
+            "s",
+            tool_call("t", "Task", json!({"description": "look around"})),
+        ));
+        m.push(of("x", ev(1_200, "s", tool_start("x1"))));
+        m.push(ev(
+            1_300,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Claude needs your permission to use Bash".into(),
+            },
+        ));
+        assert_eq!(kind_at(&m, "s", 1_300), RunKind::NeedsYou);
+        // The user answers: the subagent's call ends while the Task call still runs.
+        m.push(of("x", ev(1_400, "s", tool_end("x1", true))));
+        assert_eq!(kind_at(&m, "s", 1_400), RunKind::Working);
+        m.push(of("x", ev(1_500, "s", tool_start("x2"))));
+        assert_eq!(kind_at(&m, "s", 1_500), RunKind::Working);
+        m.push(of("x", ev(1_550, "s", tool_end("x2", true))));
+
+        // The Task call alone (its subagent between calls) still counts as the main agent's.
+        m.push(ev(1_600, "s", attention(AttentionKind::Permission)));
+        m.push(of("x", ev(1_700, "s", tool_start("x3"))));
+        assert_eq!(kind_at(&m, "s", 1_700), RunKind::NeedsYou);
+        m.push(ev(1_800, "s", end_of("t", "Task", true)));
+        assert_eq!(kind_at(&m, "s", 1_800), RunKind::Working);
+    }
+
+    /// A request naming a tool that only a subagent runs binds to that call, even when the main
+    /// agent has calls of other tools running (its Task call and a parallel read) and the
+    /// request names no agent.
+    #[test]
+    fn named_wait_prefers_named_call_of_any_agent() {
+        let of = |agent: &str, mut e: Event| {
+            e.agent = Some(agent.into());
+            e
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("go")));
+        m.push(ev(
+            1_100,
+            "s",
+            tool_call("t", "Task", json!({"description": "clean"})),
+        ));
+        m.push(of(
+            "x",
+            ev(
+                1_200,
+                "s",
+                tool_call("x1", "Bash", json!({"command": "rm -rf build"})),
+            ),
+        ));
+        m.push(ev(
+            1_250,
+            "s",
+            tool_call("r", "Read", json!({"file_path": "a"})),
+        ));
+        m.push(ev(
+            1_300,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Claude needs your permission to use Bash".into(),
+            },
+        ));
+        m.push(ev(
+            1_310,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash: rm -rf build".into(),
+            },
+        ));
+        // The main agent's read ends beside the dialog: the wait stays.
+        m.push(ev(1_400, "s", end_of("r", "Read", true)));
+        let v = m.run_state(&key("s"), 1_400);
+        assert_eq!(
+            (v.kind, v.since_ms, v.text.as_str()),
+            (RunKind::NeedsYou, 1_300, "Allow Bash: rm -rf build")
+        );
+        // The named call's end answers it, while the Task call still runs.
+        m.push(of("x", ev(1_500, "s", end_of("x1", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 1_500), RunKind::Working);
     }
 
     /// A wait with nothing heard for the spin limit lost its answer (the agent was closed

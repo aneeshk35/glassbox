@@ -319,6 +319,9 @@ pub struct GlassBoxApp {
     /// A `Fullscreen(true)` held back until the window left every Space (macOS, see
     /// [`Self::send`]).
     fullscreen_pending: bool,
+    /// The window read as full-screen last logic pass (macOS: leaving full-screen drops the
+    /// window level, see [`crate::spaces::relevel_after_fullscreen`]).
+    was_fullscreen: bool,
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
@@ -661,6 +664,7 @@ impl GlassBoxApp {
             window_alpha: crate::window_alpha::WindowAlpha::default(),
             spaces: crate::spaces::Spaces::default(),
             fullscreen_pending: false,
+            was_fullscreen: false,
             viewport,
             gpu_name,
             hotkeys,
@@ -2723,10 +2727,24 @@ impl GlassBoxApp {
         let (now, now_ms) = self.now();
         let hovered = self.update_hud_pointer(ctx, now);
         self.sync_hud(ctx);
+        self.relevel_after_fullscreen(ctx);
         self.update_hud_alpha(hovered, now_ms);
         self.sync_passthrough(ctx);
         // A window that is hidden gets no `ui` pass: hand the wants to egui now.
         self.clock.flush(ctx);
+    }
+
+    /// macOS: winit puts the window at the normal level whenever it enters or leaves native
+    /// full-screen, and nothing puts the level back. A window kept on top (pinned, or the HUD)
+    /// that just left full-screen is raised again here.
+    fn relevel_after_fullscreen(&mut self, ctx: &egui::Context) {
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let was = std::mem::replace(&mut self.was_fullscreen, fullscreen);
+        if cfg!(target_os = "macos")
+            && crate::spaces::relevel_after_fullscreen(was, fullscreen, self.pinned || self.hud)
+        {
+            self.send(ctx, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
     }
 
     /// The window's own shortcuts. Returns whether an Esc pressed this frame may leave
@@ -3848,6 +3866,11 @@ impl GlassBoxApp {
     /// commands (recorded, see [`Self::test_viewport_commands`]).
     pub(crate) fn test_set_hud(&mut self, on: bool) {
         self.hud = on;
+    }
+
+    /// Test hook: keeps the window on top or stops, as the pin button does.
+    pub(crate) fn test_set_pinned(&mut self, ctx: &egui::Context, on: bool) {
+        self.set_pinned(ctx, on);
     }
 
     /// Test hook: as if the window had opened as the HUD (`--hud`, `hud.start_in_hud`).

@@ -855,6 +855,46 @@ fn esc_in_fullscreen_closes_the_topmost_thing_first() {
     assert!(left(&h), "an Esc with nothing open leaves fullscreen");
 }
 
+/// macOS: a pinned window that leaves full-screen is raised to the top level again (winit drops
+/// it to the normal level on the way); elsewhere nothing is sent. Runs without a graphics device.
+#[test]
+fn leaving_full_screen_while_pinned_raises_the_window_again() {
+    use egui::{ViewportCommand, WindowLevel};
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let ctx = h.ctx.clone();
+    h.state_mut().test_set_pinned(&ctx, true);
+    let set_full = |h: &mut Harness<'static, GlassBoxApp>, on: bool| {
+        if let Some(v) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
+            v.fullscreen = Some(on);
+        }
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+    let raised = |h: &Harness<'static, GlassBoxApp>| {
+        h.state()
+            .test_viewport_commands()
+            .iter()
+            .filter(|c| **c == ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop))
+            .count()
+    };
+    set_full(&mut h, true);
+    h.state_mut().test_clear_commands();
+    // Staying full-screen sends nothing.
+    set_full(&mut h, true);
+    assert_eq!(raised(&h), 0);
+    set_full(&mut h, false);
+    let want = usize::from(cfg!(target_os = "macos"));
+    assert_eq!(raised(&h), want, "raised once on leaving, on macOS only");
+    // Unpinned, leaving full-screen keeps the normal level.
+    h.state_mut().test_set_pinned(&ctx, false);
+    set_full(&mut h, true);
+    h.state_mut().test_clear_commands();
+    set_full(&mut h, false);
+    assert_eq!(raised(&h), 0);
+}
+
 /// Keyboard paths: with several panels and the pointer off the feed, J still moves the feed's
 /// selection while no widget has the focus; a panel's title row takes the focus, Enter opens its
 /// menu, and its Pop out pops the panel out. Runs without a graphics device.
