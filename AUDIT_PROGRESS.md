@@ -46,12 +46,12 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 40 | [ ] | | macOS pinned/HUD not over full-screen apps | |
 | 41 | [ ] | | Timestamps in UTC | |
 | 42 | [ ] | | No app icon | |
-| 43 | [ ] | | Linux build needs newest glibc | |
+| 43 | [x] | 2508ef5 | Linux build needs newest glibc | Linux release built in ubuntu:22.04 container + GLIBC<=2.34 check (unverified until Actions runs) |
 | 44 | [x] | 65913c0 | macOS DMG install leaves two copies | one canonical macOS app location, in-place upgrade, exact DMG volume path |
-| 45 | [ ] | | Never-run builds publish as normal releases; macOS Intel not in CI | |
+| 45 | [x] | 2508ef5 | Never-run builds publish as normal releases; macOS Intel not in CI | macOS x86_64 CI job; mac/Linux labelled experimental; suffixed tags prerelease |
 | 46 | [EXTERNAL] | 65913c0 | Unsigned Windows exes; no SmartScreen guidance; Zone.Identifier kept | Unblock-File + SmartScreen/SAC docs + optional signtool step; needs a code-signing certificate |
 | 47 | [EXTERNAL] | 65913c0 | macOS Gatekeeper instructions outdated | Open Anyway / xattr docs, install.sh clears quarantine; notarization needs Apple Developer account |
-| 48 | [ ] | | Needs VC++ runtime | |
+| 48 | [x] | 2508ef5 | Needs VC++ runtime | crt-static Windows release + import-table check |
 | 49 | [x] | 65913c0 | Uninstall leaves dangling hooks; uninstaller not kept | uninstall stops if config cleanup fails; uninstaller kept with the binaries |
 | 50 | [x] | 65913c0 | Uninstaller kills Claude Desktop's MCP servers | uninstaller never kills proxies; asks to quit Claude Desktop |
 | 51 | [ ] | | Uninstall removes hooks loosely; SECURITY.md DeepSeek wrong | |
@@ -73,11 +73,11 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 67 | [ ] | | No screenshot, long README, empty first run, raw release notes | |
 | 68 | [ ] | | Install links 404 while private | |
 | 69 | [ ] | | HUD transparency fades whole window on Windows | |
-| 70 | [ ] | | Release runs no tests / no CI wait / no tag-version check | |
-| 71 | [ ] | | Release permissions, mutable action tags, unsigned checksums | |
+| 70 | [x] | 2508ef5 | Release runs no tests / no CI wait / no tag-version check | release preflight tag==version, runs full CI via workflow_call |
+| 71 | [x] | 2508ef5 | Release permissions, mutable action tags, unsigned checksums | least-privilege perms, SHA-pinned actions, verify docs; provenance only once public |
 | 72 | [ ] | | panic=abort disables crash guards | |
-| 73 | [ ] | | CI JSON check passes on invalid JSON | |
+| 73 | [x] | 2508ef5 | CI JSON check passes on invalid JSON | manifest JSON check fails on invalid JSON |
 | 74 | [ ] | | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | |
-| 75 | [ ] | | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | |
+| 75 | [~] | 2508ef5 | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | CI runs install scripts + MSRV; MCP auto-launch e2e and RAM budget pending |
 | 76 | [x] | 5880236 | Flaky timing tests | timing tests bounded relative to machine load / event-based waits |
 | 77 | [ ] | | API docs fail to build | |
