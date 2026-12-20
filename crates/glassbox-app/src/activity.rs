@@ -1198,10 +1198,41 @@ fn local_hms(ms: u64) -> Option<(u16, u16, u16, u16)> {
     ))
 }
 
+/// macOS and Linux: the system zone (`TZ`, else `/etc/localtime`), with the daylight saving rule
+/// of that date. jiff reads the zone file itself, so there is no `localtime_r` (and none of its
+/// races with `setenv`); it caches the zone and notices when it changes.
+#[cfg(unix)]
+fn local_hms(ms: u64) -> Option<(u16, u16, u16, u16)> {
+    let tz = jiff::tz::TimeZone::try_system().ok()?;
+    local_hms_in(ms, &tz)
+}
+
+/// [`local_hms`] in a given zone.
+#[cfg(unix)]
+fn local_hms_in(ms: u64, tz: &jiff::tz::TimeZone) -> Option<(u16, u16, u16, u16)> {
+    let ts = jiff::Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
+    hms_at_offset(ms, tz.to_offset(ts).seconds())
+}
+
 /// Elsewhere the tooltip shows UTC.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn local_hms(_ms: u64) -> Option<(u16, u16, u16, u16)> {
     None
+}
+
+/// (hour, minute, second, millisecond) of a Unix timestamp in ms at a UTC offset in seconds.
+#[cfg(any(unix, test))]
+fn hms_at_offset(ms: u64, offset_s: i32) -> Option<(u16, u16, u16, u16)> {
+    let local_ms = i64::try_from(ms)
+        .ok()?
+        .checked_add(i64::from(offset_s) * 1000)?;
+    let day_ms = local_ms.rem_euclid(86_400_000);
+    Some((
+        u16::try_from(day_ms / 3_600_000).ok()?,
+        u16::try_from((day_ms / 60_000) % 60).ok()?,
+        u16::try_from((day_ms / 1000) % 60).ok()?,
+        u16::try_from(day_ms % 1000).ok()?,
+    ))
 }
 
 /// Wall-clock time of day (UTC) of a Unix timestamp in ms, e.g. `14:03:27.120 UTC`.
@@ -6062,6 +6093,36 @@ mod tests {
         assert!(t.len() == 12 || t.ends_with(" UTC"), "{t}");
         assert!(t.contains(".123"), "{t}");
         assert_eq!(clock_time(u64::MAX), utc_time(u64::MAX), "out of range");
+    }
+
+    #[test]
+    fn local_time_at_fixed_offsets() {
+        // 2023-11-14 22:13:20.123 UTC.
+        let ms = 1_700_000_000_123;
+        assert_eq!(hms_at_offset(ms, 0), Some((22, 13, 20, 123)));
+        assert_eq!(hms_at_offset(ms, -8 * 3600), Some((14, 13, 20, 123)));
+        // Past midnight, and half-hour zones.
+        assert_eq!(hms_at_offset(ms, 5 * 3600 + 1800), Some((3, 43, 20, 123)));
+        assert_eq!(
+            hms_at_offset(0, -3600),
+            Some((23, 0, 0, 0)),
+            "before the epoch"
+        );
+        assert_eq!(hms_at_offset(u64::MAX, 0), None);
+    }
+
+    /// macOS and Linux read the zone through jiff, with the daylight saving rule of the date.
+    #[cfg(unix)]
+    #[test]
+    fn unix_local_time_follows_the_zone_rules() {
+        let tz = jiff::tz::TimeZone::posix("PST8PDT,M3.2.0,M11.1.0").unwrap();
+        // 2023-11-14 22:13:20 UTC is winter (UTC-8); 2023-07-01 12:00:00 UTC is summer (UTC-7).
+        assert_eq!(
+            local_hms_in(1_700_000_000_123, &tz),
+            Some((14, 13, 20, 123))
+        );
+        assert_eq!(local_hms_in(1_688_212_800_000, &tz), Some((5, 0, 0, 0)));
+        assert_eq!(local_hms_in(u64::MAX, &tz), None);
     }
 
     #[test]

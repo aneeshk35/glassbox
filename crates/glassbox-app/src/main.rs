@@ -45,6 +45,7 @@ mod research_panel;
 mod scene_panel;
 mod settings;
 mod settings_ui;
+mod spaces;
 mod status;
 mod strip;
 mod switcher;

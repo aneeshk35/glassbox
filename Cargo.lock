@@ -1537,9 +1537,12 @@ dependencies = [
  "glassbox-core",
  "glassbox-viewport",
  "global-hotkey",
+ "jiff",
  "log",
  "memory-stats",
+ "objc2 0.6.5",
  "objc2-app-kit 0.2.2",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.2.2",
  "png",
  "raw-window-handle",
@@ -2045,6 +2048,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

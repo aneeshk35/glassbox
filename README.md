@@ -222,6 +222,10 @@ right-click > Open once, or `xattr -dr com.apple.quarantine ~/Applications/Glass
 and prints the line to add. To remove: `uninstall.sh` (`--remove-data` also deletes the data
 directory, `--keep-config` leaves the agents' configs untouched).
 
+A pinned window or the HUD shows on every Space (desktop) and may sit beside full-screen apps,
+so it follows you when you switch; this has not yet been checked on a real Mac (see
+[Platform status](#platform-status)).
+
 ### Linux
 
 ```bash

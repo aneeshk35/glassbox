@@ -295,6 +295,8 @@ pub struct GlassBoxApp {
     transparent_surface: bool,
     headless: bool,
     window_alpha: crate::window_alpha::WindowAlpha,
+    /// macOS: the window on every Space while pinned or in HUD mode.
+    spaces: crate::spaces::Spaces,
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
@@ -615,6 +617,7 @@ impl GlassBoxApp {
             transparent_surface: opts.transparent_surface,
             headless: opts.headless,
             window_alpha: crate::window_alpha::WindowAlpha::default(),
+            spaces: crate::spaces::Spaces::default(),
             viewport,
             gpu_name,
             hotkeys,
@@ -2494,6 +2497,10 @@ impl GlassBoxApp {
             self.note_work_area(crate::window_alpha::work_area(frame));
         }
         self.pump(ctx);
+        if let Some(frame) = frame {
+            // After `pump`, which may pin, unpin or enter HUD mode.
+            self.spaces.apply(frame, self.pinned || self.hud);
+        }
         self.update_live_state(ctx, frame);
         let (now, now_ms) = self.now();
         let hovered = self.update_hud_pointer(ctx, now);
