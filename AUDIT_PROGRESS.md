@@ -30,19 +30,19 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 24 | [x] | 0476f7f | chat off with app closed leaves chat saved | chat off with app closed removes the chat from the saved list |
 | 25 | [x] | 65027db | Screen readers get nothing | AccessKit enabled; idle until an AT connects |
 | 26 | [x] | 43c299b | Clear dialog: Enter on Cancel clears everything | Enter on focused Cancel no longer clears |
-| 27 | [ ] | | Ctrl+Alt hotkeys block AltGr, can't be turned off | |
+| 27 | [x] | 37d422d | Ctrl+Alt hotkeys block AltGr, can't be turned off | defaults Ctrl+Alt+Shift+letter; [hotkeys] per-action chords/off + global switch; Settings > Shortcuts |
 | 28 | [x] | 43c299b | Leaving HUD loses maximized; start_in_hud overwrites size | HUD restores maximized/fullscreen; start_in_hud keeps saved geometry |
 | 29 | [x] | 43c299b | Esc in fullscreen also exits fullscreen | Esc closes topmost thing before leaving fullscreen |
 | 30 | [x] | 43c299b | Mouse-only controls | feed keys work without hover; panel pop-out/dock via keyboard menu |
-| 31 | [ ] | | HUD click-through advertised but off by default | |
-| 32 | [ ] | | Shortcut labels wrong on macOS | |
+| 31 | [x] | 37d422d | HUD click-through advertised but off by default | HUD described as translucent overlay; click-through documented as opt-in |
+| 32 | [x] | 37d422d | Shortcut labels wrong on macOS | macOS labels show Cmd/Option |
 | 33 | [x] | 6fdede5 | Every event redraws UI, even hidden chats | only the ingest thread wakes the UI, once per batch with news |
 | 34 | [x] | 6fdede5 | Timeline replay O(n^2) | replay advances incrementally; rebuild only on backward seek |
 | 35 | [x] | 8c31842 | Memory caps exceed 160 MB; events stored twice | caps total 80 MiB (was ~250); file content shared, not copied; const assert |
 | 36 | [~] | 6fdede5 | History backfill rereads whole transcripts; Codex follow stalls | backfill reads a bounded tail of huge transcripts; Codex follow reads usage backwards |
 | 37 | [x] | 6fdede5 | Watch list fsync on UI thread every 60 s | watch list saved off the UI thread, only when changed |
 | 38 | [~] | 8c31842 | RAM never measured on default mac/Linux backends | measure-ram.sh (mac/Linux) + weekly ram.yml; never run yet (Actions blocked) |
-| 39 | [ ] | | Wayland hotkeys/pin/placement silently fail; click-through trap | |
+| 39 | [x] | 37d422d | Wayland hotkeys/pin/placement silently fail; click-through trap | Wayland detected: no global hotkeys, no click-through, pin disabled with explanation |
 | 40 | [x] | ce80859 | macOS pinned/HUD not over full-screen apps | pinned/HUD join all Spaces + full-screen auxiliary (safe objc2; untested on a real Mac) |
 | 41 | [x] | ce80859 | Timestamps in UTC | unix local time via jiff (TZ or /etc/localtime) |
 | 42 | [x] | ce80859 | No app icon | icons generated from the in-code badge; wired into macOS bundle, Linux .desktop, Windows exe |
