@@ -233,8 +233,8 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 ./GlassBox-<version>-linux-x64/install.sh
 ```
 
-Binaries go to `~/.local/bin` and a desktop entry is added (same options as on macOS; uninstall
-with `uninstall.sh`). Global hotkeys need an X11 session
+Binaries go to `~/.local/bin` and a desktop entry with the GlassBox icon is added (same options
+as on macOS; uninstall with `uninstall.sh`). Global hotkeys need an X11 session
 (they are unavailable under pure Wayland). Claude Desktop has no official Linux build; the
 Claude Code integration works fully.
 
@@ -778,7 +778,7 @@ crates/
   glassbox-proxy/      byte-exact MCP stdio proxy with mirroring
   glassbox-cli/        the `glassbox` command
 scripts/               installers and packaging scripts
-packaging/             macOS Info.plist, MCPB manifest, Claude Code plugin
+packaging/             macOS Info.plist, app icons, MCPB manifest, Claude Code plugin
 docs/                  ARCHITECTURE, PROTOCOL, SCENE_API, PERFORMANCE, SECURITY
 .claude-plugin/        Claude Code plugin marketplace
 ```

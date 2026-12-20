@@ -69,6 +69,9 @@ if [[ "$OS" == Darwin && -d "$APP" ]]; then
 fi
 if [[ "$OS" == Linux ]]; then
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/glassbox.desktop"
+  for s in 16 32 48 64 128 256 512; do
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/${s}x${s}/apps/glassbox.png"
+  done
 fi
 
 # --- 4. Data -------------------------------------------------------------------------------------

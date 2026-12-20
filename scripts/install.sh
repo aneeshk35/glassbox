@@ -127,6 +127,21 @@ if [[ "$OS" == Darwin ]]; then
     if [[ -f "$PLIST" ]]; then
       sed "s/__VERSION__/$(workspace_version)/g" "$PLIST" > "$APP/Contents/Info.plist"
     fi
+    # The app icon, as scripts/package-macos.sh builds it.
+    ICON_SRC="$REPO_ROOT/packaging/icons"
+    if [[ -f "$APP/Contents/Info.plist" && -f "$ICON_SRC/glassbox-1024.png" ]] &&
+      command -v iconutil >/dev/null 2>&1; then
+      ICON_TMP="$(mktemp -d)"
+      mkdir -p "$ICON_TMP/GlassBox.iconset"
+      for s in 16 32 128 256 512; do
+        cp "$ICON_SRC/glassbox-$s.png" "$ICON_TMP/GlassBox.iconset/icon_${s}x${s}.png"
+        cp "$ICON_SRC/glassbox-$((s * 2)).png" "$ICON_TMP/GlassBox.iconset/icon_${s}x${s}@2x.png"
+      done
+      if iconutil --convert icns --output "$APP/Contents/Resources/GlassBox.icns" "$ICON_TMP/GlassBox.iconset"; then
+        /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+      fi
+      rm -rf "$ICON_TMP"
+    fi
     if command -v codesign >/dev/null 2>&1; then
       codesign --force --deep -s - "$APP" >/dev/null 2>&1 || echo "    (ad-hoc codesign failed; the app still runs locally)"
     fi
@@ -164,7 +179,23 @@ TryExec=$TRY_EXEC
 Exec="$EXEC_ARG"
 Terminal=false
 Categories=Development;
+StartupWMClass=glassbox
 EOF
+  # The icon, in the user's hicolor theme (from the release archive, or the source tree).
+  ICON_SRC=""
+  for cand in "$SCRIPT_DIR/icons" "$REPO_ROOT/packaging/icons"; do
+    if [[ -f "$cand/glassbox-256.png" ]]; then ICON_SRC="$cand"; break; fi
+  done
+  if [[ -n "$ICON_SRC" ]]; then
+    ICON_THEME="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+    for s in 16 32 48 64 128 256 512; do
+      if [[ -f "$ICON_SRC/glassbox-$s.png" ]]; then
+        mkdir -p "$ICON_THEME/${s}x${s}/apps"
+        install -m 0644 "$ICON_SRC/glassbox-$s.png" "$ICON_THEME/${s}x${s}/apps/glassbox.png"
+      fi
+    done
+    echo "Icon=glassbox" >> "$DESKTOP_DIR/glassbox.desktop"
+  fi
 fi
 
 # --- 3. Connect Claude ---------------------------------------------------------------------------

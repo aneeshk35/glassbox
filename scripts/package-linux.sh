@@ -3,6 +3,7 @@
 #
 #   dist/GlassBox-<version>-linux-<arch>.tar.gz
 #     GlassBox-<version>-linux-<arch>/bin/{glassbox,glassbox-app,glassbox-mcp,glassbox-proxy,glassbox-hook}
+#     GlassBox-<version>-linux-<arch>/icons/glassbox-<size>.png   (the desktop entry's icon)
 #     GlassBox-<version>-linux-<arch>/{install.sh,uninstall.sh,README.md,LICENSE}
 #
 # Usage: scripts/package-linux.sh [--skip-build]
@@ -39,6 +40,8 @@ for n in "${NAMES[@]}"; do
   [[ -f "$f" ]] || { echo "error: missing $f (build failed?)" >&2; exit 1; }
   install -m 0755 "$f" "$STAGE/bin/$n"
 done
+mkdir -p "$STAGE/icons"
+install -m 0644 packaging/icons/glassbox-*.png "$STAGE/icons/"
 install -m 0755 scripts/install.sh scripts/uninstall.sh "$STAGE/"
 install -m 0644 README.md LICENSE "$STAGE/"
 tar -C "$DIST" -czf "$DIST/$PKG.tar.gz" "$PKG"
