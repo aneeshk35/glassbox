@@ -1576,6 +1576,7 @@ mod tests {
             2_000,
             EventKind::TurnEnd {
                 stop_hook_active: false,
+                interrupted: false,
             },
         ));
         let call = m.tool("r").expect("call");

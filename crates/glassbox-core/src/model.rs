@@ -102,6 +102,7 @@ use std::sync::Arc;
 use crate::event::{
     AttentionKind, Event, EventKind, Level, Origin, SessionKey, TextEdit, ToolDetail,
 };
+use crate::loopwatch;
 use crate::normalize::{truncate_chars, truncate_value};
 use crate::provider::{self, Provider, ToolKind};
 use crate::scene::{ApplySummary, SceneOp, SceneState, Shape};
@@ -176,7 +177,9 @@ pub const QUIET_AFTER_MS: u64 = 90_000;
 pub const DONE_FADES_AFTER_MS: u64 = 10 * 60_000;
 /// A running tool older than this has probably lost its end: it stops counting as running, and a
 /// working session silent for this long reads as idle even with a tool still open. Equal to
-/// [`DONE_FADES_AFTER_MS`], so such a session goes straight to idle.
+/// [`DONE_FADES_AFTER_MS`], so such a session goes straight to idle. A wait for the user
+/// ([`RunKind::NeedsYou`]) silent for this long probably lost its answer (the agent was closed
+/// mid-prompt) and reads as idle too.
 pub const SPIN_LIMIT_MS: u64 = DONE_FADES_AFTER_MS;
 /// An implicit turn of a session that never sends a turn end (MCP client, proxied server) reads
 /// as done once no tool runs and nothing happened for this long. A call open for
@@ -213,14 +216,16 @@ pub enum RunState {
     Idle,
     /// A turn is in progress since `since_ms` (the prompt, or the first tool call).
     Working { since_ms: u64 },
-    /// Claude waits on the user (a permission prompt, an idle prompt) since `since_ms`.
+    /// Claude waits on the user (a permission prompt, an idle prompt) since `since_ms`. Only the
+    /// waiting call's own events, the waiting agent's next call or end, a prompt or the turn end
+    /// answer it; with nothing heard for [`SPIN_LIMIT_MS`] it reads as idle.
     NeedsYou {
         kind: AttentionKind,
         text: String,
         since_ms: u64,
     },
     /// The turn ended at `at_ms` after `took_ms`, with `tools` tool calls of which `failed`
-    /// failed.
+    /// failed (or the user stopped it: [`Turn::interrupted`]).
     Done {
         at_ms: u64,
         took_ms: u64,
@@ -299,8 +304,12 @@ pub struct Turn {
     pub first_failed_tool: Option<String>,
     /// Summary (first line) of the turn's latest shell command.
     pub last_bash: Option<String>,
-    /// Error of the turn's latest tool call when it failed and nothing succeeded after it.
+    /// Error of the turn's latest tool call when it failed and nothing succeeded after it. A
+    /// failure that is no error ([`loopwatch::quiet_failure`]: an interrupted call, a `grep`
+    /// finding nothing) counts as a success here.
     pub last_error: Option<String>,
+    /// The user interrupted the turn (a `TurnEnd` that says so): it ended stopped.
+    pub interrupted: bool,
 }
 
 /// Status of a [`PlanItem`].
@@ -395,6 +404,18 @@ pub struct Session {
     pub provider: Option<Provider>,
     /// The model backend the agent runs on when it is not its own (`SessionStart.backend`).
     pub backend: Option<String>,
+    /// What a [`RunState::NeedsYou`] wait waits on (set when it begins).
+    waiting: Option<Waiting>,
+}
+
+/// The call a wait is about: the call open when it began (the one asking for permission), and
+/// the agent that runs it (`None`: the main agent). Only that call's own events, the agent's
+/// next call or the agent's end answer the wait: calls and subagents running beside the dialog
+/// do not.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Waiting {
+    call: Option<String>,
+    agent: Option<String>,
 }
 
 impl Session {
@@ -1421,6 +1442,12 @@ impl Model {
                 (kind, s.last_ms, "", tools, failed)
             }
             RunState::Working { since_ms } => (RunKind::Working, *since_ms, "", tools, failed),
+            // A wait with nothing heard for SPIN_LIMIT_MS probably lost its answer (the terminal
+            // closed or the agent was killed mid-prompt): it stops asking (and ticking), as a
+            // silent working session does.
+            RunState::NeedsYou { .. } if idle_for >= SPIN_LIMIT_MS => {
+                (RunKind::Idle, s.last_ms, "", tools, failed)
+            }
             RunState::NeedsYou { text, since_ms, .. } => {
                 (RunKind::NeedsYou, *since_ms, text.as_str(), tools, failed)
             }
@@ -1733,7 +1760,7 @@ impl Model {
                         .iter()
                         .any(|t| t.id == *id && t.session == ev.session);
                 if !late {
-                    self.begin_tool(ev, prev_last, true);
+                    self.begin_tool(ev, id, prev_last, true);
                     if let Some(s) = self.sessions.get_mut(&ev.session) {
                         s.open_tools = s.open_tools.saturating_add(1);
                     }
@@ -1927,14 +1954,14 @@ impl Model {
                 if let Some(t) = self.turn_mut(&ev.session) {
                     t.agents = t.agents.saturating_add(1);
                 }
-                self.resume_working(ev);
+                self.resume_working(ev, None, Some(agent_id), false);
             }
             EventKind::SubagentStop { agent_id } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     let node = agent_node(s, agent_id, ev.ts_ms, ev.seq);
                     node.ended_ms = Some(ev.ts_ms);
                 }
-                self.resume_working(ev);
+                self.resume_working(ev, None, Some(agent_id), false);
             }
             EventKind::McpMessage { .. } => {}
             EventKind::Status { text, level } => {
@@ -2013,8 +2040,9 @@ impl Model {
                     open_requested: was_open || *open,
                 });
             }
-            EventKind::TurnEnd { .. } => self.end_turn(ev),
+            EventKind::TurnEnd { interrupted, .. } => self.end_turn(ev, *interrupted),
             EventKind::Attention { kind, text } => {
+                let waiting = self.waiting_for(ev, text);
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     match &mut s.state {
                         // One dialog sends both a `PermissionRequest` ("Allow Bash: rm -rf
@@ -2039,6 +2067,7 @@ impl Model {
                                 text: text.clone(),
                                 since_ms: ev.ts_ms,
                             };
+                            s.waiting = Some(waiting);
                         }
                         _ => {}
                     }
@@ -2076,6 +2105,7 @@ impl Model {
             first_failed_tool: None,
             last_bash: None,
             last_error: None,
+            interrupted: false,
         });
         while self.turns.len() > MAX_TURNS {
             self.turns.pop_front();
@@ -2087,11 +2117,13 @@ impl Model {
         }
     }
 
-    /// A tool call started (or its end arrived first): opens an implicit turn when needed,
-    /// counts the call and marks the session working. A call that starts (`started`) soon after
+    /// A tool call (`id`) started (or its end arrived first): opens an implicit turn when needed,
+    /// counts the call and marks the session working (unless it waits on the user and the call
+    /// does not answer that: [`Model::keeps_wait`]). A call that starts (`started`) soon after
     /// its turn ended without a new prompt (a background task's follow-up) reopens that turn, so
     /// it reads as running again.
-    fn begin_tool(&mut self, ev: &Event, prev_last: Option<u64>, started: bool) {
+    fn begin_tool(&mut self, ev: &Event, id: &str, prev_last: Option<u64>, started: bool) {
+        let keep_wait = self.keeps_wait(ev, Some(id), ev.agent.as_deref(), !started);
         let Some(s) = self.sessions.get(&ev.session) else {
             return;
         };
@@ -2119,6 +2151,7 @@ impl Model {
             if started && t.end_ms.is_some() {
                 t.end_ms = None;
                 t.end_seq = None;
+                t.interrupted = false;
                 reopened = Some(t.prompt_ts);
             }
         }
@@ -2126,11 +2159,14 @@ impl Model {
             && let Some(s) = self.sessions.get_mut(&ev.session)
         {
             s.turn_started_ms = Some(prompt_ts);
-            s.state = RunState::Working {
-                since_ms: prompt_ts,
-            };
+            if !keep_wait {
+                s.state = RunState::Working {
+                    since_ms: prompt_ts,
+                };
+            }
         }
-        if let Some(s) = self.sessions.get_mut(&ev.session)
+        if !keep_wait
+            && let Some(s) = self.sessions.get_mut(&ev.session)
             && !matches!(s.state, RunState::Working { .. })
         {
             s.state = RunState::Working {
@@ -2355,8 +2391,13 @@ impl Model {
         })
     }
 
-    /// Progress after a permission or idle prompt means Claude is working again.
-    fn resume_working(&mut self, ev: &Event) {
+    /// Progress after a permission or idle prompt means Claude is working again: `ev`, an event of
+    /// `agent` (`None`: the main agent) about call `call` (`end`: the call's end), when it answers
+    /// the wait ([`Model::keeps_wait`]).
+    fn resume_working(&mut self, ev: &Event, call: Option<&str>, agent: Option<&str>, end: bool) {
+        if self.keeps_wait(ev, call, agent, end) {
+            return;
+        }
         if let Some(s) = self.sessions.get_mut(&ev.session)
             && matches!(s.state, RunState::NeedsYou { .. })
         {
@@ -2366,16 +2407,74 @@ impl Model {
         }
     }
 
-    /// `TurnEnd`: ends the session's turn as done, or as an error when its last tool call failed.
-    fn end_turn(&mut self, ev: &Event) {
+    /// Whether the session's wait on the user (a permission or idle prompt) outlasts `ev`, an
+    /// event of `agent` (`None`: the main agent) about call `call`, if any (`end`: the call's
+    /// end). The waiting call's own start or end answers it, and so do the waiting agent's next
+    /// call and its end; calls and subagents running beside the dialog (another agent's, or a
+    /// call of the same batch that ends) do not. False when nothing waits.
+    fn keeps_wait(&self, ev: &Event, call: Option<&str>, agent: Option<&str>, end: bool) -> bool {
+        let Some(s) = self.sessions.get(&ev.session) else {
+            return false;
+        };
+        let (RunState::NeedsYou { .. }, Some(w)) = (&s.state, &s.waiting) else {
+            return false;
+        };
+        if call.is_some() && call == w.call.as_deref() {
+            return false;
+        }
+        if agent != w.agent.as_deref() {
+            return true;
+        }
+        // The waiting agent's: a call that ends while the waiting one is known ran beside it.
+        end && w.call.is_some()
+    }
+
+    /// What a wait `ev` begins (its text `text`) is about: the session's newest running call
+    /// (of the tool the request names, "Allow Bash: ...", when one runs; of the event's agent
+    /// when it names one), else nothing in particular of the event's agent.
+    fn waiting_for(&self, ev: &Event, text: &str) -> Waiting {
+        let named = text
+            .strip_prefix("Allow ")
+            .and_then(|r| r.split(':').next())
+            .map(str::trim);
+        let open = |t: &&ToolCall| {
+            t.session == ev.session
+                && t.is_running(ev.ts_ms)
+                && (ev.agent.is_none() || t.agent == ev.agent)
+        };
+        let call = named
+            .and_then(|n| {
+                self.tool_calls
+                    .iter()
+                    .rev()
+                    .find(|t| open(t) && t.tool == n)
+            })
+            .or_else(|| self.tool_calls.iter().rev().find(open));
+        match call {
+            Some(t) => Waiting {
+                call: Some(t.id.clone()),
+                agent: t.agent.clone(),
+            },
+            None => Waiting {
+                call: None,
+                agent: ev.agent.clone(),
+            },
+        }
+    }
+
+    /// `TurnEnd`: ends the session's turn as done, or as an error when its last tool call failed;
+    /// a turn the user `interrupted` ends as done (stopped: [`Turn::interrupted`]).
+    fn end_turn(&mut self, ev: &Event, interrupted: bool) {
         let summary = self.turn_mut(&ev.session).map(|t| {
             t.end_ms = Some(ev.ts_ms.max(t.prompt_ts));
             t.end_seq = Some(ev.seq);
+            // A second end of a stopped turn (a hook's after the log's) keeps it stopped.
+            t.interrupted |= interrupted;
             (
                 ev.ts_ms.saturating_sub(t.prompt_ts),
                 t.tools,
                 t.failed,
-                t.last_error.clone(),
+                t.last_error.clone().filter(|_| !t.interrupted),
             )
         });
         let Some(s) = self.sessions.get_mut(&ev.session) else {
@@ -2459,6 +2558,7 @@ impl Model {
                 title: None,
                 provider,
                 backend,
+                waiting: None,
             },
         );
         while self.sessions.len() > MAX_SESSIONS {
@@ -2537,7 +2637,7 @@ impl Model {
                 i
             }
             None => {
-                self.begin_tool(ev, prev_last, false);
+                self.begin_tool(ev, id, prev_last, false);
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
                     s.tool_count = s.tool_count.saturating_add(1);
                     if let Some(agent) = &ev.agent {
@@ -2617,20 +2717,27 @@ impl Model {
                 }
             }
         }
-        let error = (!ok).then(|| {
-            let exit = self
-                .terminal
-                .iter()
-                .rev()
-                .find(|t| t.id == id && t.session == ev.session)
-                .and_then(|t| t.exit_code);
-            match exit {
-                Some(code) => format!("{tool} failed (exit {code})"),
-                None => format!("{tool} failed"),
-            }
+        // A failure that is no error (interrupted, or `grep` finding nothing) does not make the
+        // turn end in one: the Problems view skips it too.
+        let term = (!ok)
+            .then(|| {
+                self.terminal
+                    .iter()
+                    .rev()
+                    .find(|t| t.id == id && t.session == ev.session)
+            })
+            .flatten();
+        let quiet = !ok
+            && self
+                .tool_calls
+                .get(idx)
+                .is_some_and(|c| loopwatch::quiet_failure(c, term));
+        let error = (!ok && !quiet).then(|| match term.and_then(|t| t.exit_code) {
+            Some(code) => format!("{tool} failed (exit {code})"),
+            None => format!("{tool} failed"),
         });
         if let Some(t) = self.turn_mut(&ev.session) {
-            if error.is_some() {
+            if !ok {
                 t.failed = t.failed.saturating_add(1);
                 if t.first_failed_tool.is_none() {
                     t.first_failed_tool = Some(tool.to_string());
@@ -2639,7 +2746,7 @@ impl Model {
             t.last_error = error;
         }
         self.finish_task_create(&ev.session, id, ok, output_preview);
-        self.resume_working(ev);
+        self.resume_working(ev, Some(id), ev.agent.as_deref(), true);
     }
 
     fn apply_assistant_text(
@@ -4889,6 +4996,7 @@ mod tests {
     fn turn_end() -> EventKind {
         EventKind::TurnEnd {
             stop_hook_active: false,
+            interrupted: false,
         }
     }
 
@@ -5072,7 +5180,7 @@ mod tests {
         // Attention{Idle} while Working -> NeedsYou.
         m.push(ev(5_000, "s", attention(AttentionKind::Idle)));
         assert_eq!(kind_at(&m, "s", 5_000), RunKind::NeedsYou);
-        // SubagentStart and SubagentStop leave NeedsYou for Working.
+        // A subagent starting beside the prompt does not answer it ...
         m.push(ev(
             6_000,
             "s",
@@ -5081,15 +5189,20 @@ mod tests {
                 agent_type: None,
             },
         ));
-        assert_eq!(kind_at(&m, "s", 6_000), RunKind::Working);
+        assert_eq!(kind_at(&m, "s", 6_000), RunKind::NeedsYou);
+        // ... the main agent's next call does.
+        m.push(ev(6_500, "s", tool_start("m1")));
+        assert_eq!(kind_at(&m, "s", 6_500), RunKind::Working);
+        m.push(ev(6_600, "s", tool_end("m1", true)));
+        // A subagent's permission request: its call's end answers it.
+        let mut sub = ev(6_800, "s", tool_start("a1"));
+        sub.agent = Some("a".into());
+        m.push(sub);
         m.push(ev(7_000, "s", attention(AttentionKind::Permission)));
-        m.push(ev(
-            8_000,
-            "s",
-            EventKind::SubagentStop {
-                agent_id: "a".into(),
-            },
-        ));
+        assert_eq!(kind_at(&m, "s", 7_000), RunKind::NeedsYou);
+        let mut sub = ev(8_000, "s", tool_end("a1", true));
+        sub.agent = Some("a".into());
+        m.push(sub);
         assert_eq!(kind_at(&m, "s", 8_000), RunKind::Working);
 
         // Quiet only after 90 s without events and with no tool running.
@@ -5120,13 +5233,13 @@ mod tests {
             RunState::Done {
                 at_ms: 11_000,
                 took_ms: 10_000,
-                tools: 2,
+                tools: 4,
                 failed: 0
             }
         );
         assert_eq!(m.sessions()[&key("s")].turn_started_ms, None);
         let v = m.run_state(&key("s"), 12_000);
-        assert_eq!((v.kind, v.since_ms, v.tools), (RunKind::Done, 11_000, 2));
+        assert_eq!((v.kind, v.since_ms, v.tools), (RunKind::Done, 11_000, 4));
         // Done stays Done on an idle prompt ...
         m.push(ev(12_000, "s", attention(AttentionKind::Idle)));
         assert_eq!(kind_at(&m, "s", 12_000), RunKind::Done);
@@ -5195,6 +5308,225 @@ mod tests {
         assert_eq!(m.sessions()[&key("s")].state, RunState::Idle);
         assert_eq!(m.current_turn(&key("s")).unwrap().end_ms, Some(35_000));
         assert_eq!(m.current_turn(&key("s")).unwrap().end_seq, None);
+    }
+
+    /// A permission wait outlasts the work running beside its dialog (a subagent's calls, a call
+    /// of the same batch that ends): only the waiting call's end, the waiting agent's next call
+    /// or its end, a prompt or the turn's end answer it.
+    #[test]
+    fn needs_you_outlasts_parallel_work() {
+        let of = |agent: &str, mut e: Event| {
+            e.agent = Some(agent.into());
+            e
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("clean up")));
+        m.push(ev(
+            1_100,
+            "s",
+            tool_call("r", "Read", json!({"file_path": "a"})),
+        ));
+        m.push(of("x", ev(1_150, "s", tool_start("x1"))));
+        m.push(ev(1_200, "s", tool_start("b")));
+        m.push(ev(1_300, "s", attention(AttentionKind::Permission)));
+        assert_eq!(kind_at(&m, "s", 1_300), RunKind::NeedsYou);
+        // The subagent works on: its calls, a new subagent, its end.
+        m.push(of("x", ev(1_400, "s", tool_end("x1", true))));
+        m.push(of("x", ev(1_500, "s", tool_start("x2"))));
+        m.push(ev(
+            1_600,
+            "s",
+            EventKind::SubagentStart {
+                agent_id: "y".into(),
+                agent_type: None,
+            },
+        ));
+        m.push(of("x", ev(1_650, "s", tool_end("x2", false))));
+        m.push(ev(
+            1_700,
+            "s",
+            EventKind::SubagentStop {
+                agent_id: "x".into(),
+            },
+        ));
+        // The main agent's parallel read ends.
+        m.push(ev(1_800, "s", end_of("r", "Read", true)));
+        let v = m.run_state(&key("s"), 1_900);
+        assert_eq!(
+            (v.kind, v.since_ms, v.text.as_str()),
+            (RunKind::NeedsYou, 1_300, "Allow Bash: ls")
+        );
+        // The waiting call's end answers it.
+        m.push(ev(2_000, "s", tool_end("b", true)));
+        assert_eq!(kind_at(&m, "s", 2_000), RunKind::Working);
+
+        // Denied: the main agent's next call answers it.
+        m.push(ev(3_000, "s", tool_start("c")));
+        m.push(ev(3_100, "s", attention(AttentionKind::Permission)));
+        m.push(of("y", ev(3_200, "s", tool_start("y1"))));
+        assert_eq!(kind_at(&m, "s", 3_200), RunKind::NeedsYou);
+        m.push(ev(3_300, "s", tool_start("d")));
+        assert_eq!(kind_at(&m, "s", 3_300), RunKind::Working);
+
+        // A subagent's request (its hook names it): the main agent's events leave it open, the
+        // subagent's end answers it.
+        m.push(of(
+            "y",
+            ev(4_000, "s", attention(AttentionKind::Permission)),
+        ));
+        m.push(ev(4_100, "s", tool_end("d", true)));
+        m.push(ev(4_200, "s", tool_start("e")));
+        assert_eq!(kind_at(&m, "s", 4_200), RunKind::NeedsYou);
+        m.push(ev(
+            4_300,
+            "s",
+            EventKind::SubagentStop {
+                agent_id: "y".into(),
+            },
+        ));
+        assert_eq!(kind_at(&m, "s", 4_300), RunKind::Working);
+
+        // The turn's end answers any wait.
+        m.push(ev(5_000, "s", attention(AttentionKind::Permission)));
+        m.push(ev(5_100, "s", turn_end()));
+        assert_eq!(kind_at(&m, "s", 5_100), RunKind::Done);
+    }
+
+    /// A wait with nothing heard for the spin limit lost its answer (the agent was closed
+    /// mid-prompt): it reads as idle, no longer urgent, and stops ticking.
+    #[test]
+    fn needs_you_expires_when_nothing_is_heard() {
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("go")));
+        m.push(ev(1_100, "s", tool_start("b")));
+        m.push(ev(1_200, "s", attention(AttentionKind::Permission)));
+        m.push(ev(2_000, "live", prompt("other")));
+        m.push(ev(2_100, "live", tool_start("l1")));
+        let end = 1_200 + SPIN_LIMIT_MS;
+        assert_eq!(kind_at(&m, "s", end - 1), RunKind::NeedsYou);
+        let (v, urgent) = m.global_run_state(None, end - 1);
+        assert_eq!((v.kind, urgent), (RunKind::NeedsYou, 1));
+        let v = m.run_state(&key("s"), end);
+        assert_eq!(
+            (v.kind, v.since_ms, v.text.as_str()),
+            (RunKind::Idle, 1_200, "")
+        );
+        // The live chat outranks it now.
+        m.push(ev(end - 10, "live", tool_start("l2")));
+        let (v, urgent) = m.global_run_state(None, end);
+        assert_eq!(
+            (v.kind, v.session.as_str(), urgent),
+            (RunKind::Working, "live", 0)
+        );
+        // An answer that comes after all still counts.
+        m.push(ev(end + 5, "s", tool_end("b", true)));
+        assert_eq!(kind_at(&m, "s", end + 5), RunKind::Working);
+    }
+
+    fn interrupted_end() -> EventKind {
+        EventKind::TurnEnd {
+            stop_hook_active: false,
+            interrupted: true,
+        }
+    }
+
+    /// An interrupted turn ends stopped: done, not failed, whatever its last call did.
+    #[test]
+    fn an_interrupted_turn_ends_stopped() {
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("build")));
+        m.push(ev(1_100, "s", tool_start("b1")));
+        m.push(ev(
+            2_000,
+            "s",
+            EventKind::CommandOutput {
+                id: "b1".into(),
+                stdout: String::new(),
+                stderr: "Interrupted".into(),
+                exit_code: None,
+                interrupted: true,
+            },
+        ));
+        m.push(ev(2_000, "s", tool_end("b1", false)));
+        // The interrupted command is no error ...
+        let t = m.current_turn(&key("s")).unwrap();
+        assert_eq!((t.failed, t.last_error.as_deref()), (1, None));
+        m.push(ev(2_000, "s", interrupted_end()));
+        // ... and the turn ends at once, done (stopped).
+        let v = m.run_state(&key("s"), 2_100);
+        assert_eq!((v.kind, v.since_ms), (RunKind::Done, 2_000));
+        let t = m.current_turn(&key("s")).unwrap();
+        assert!(t.interrupted);
+        assert_eq!(t.end_ms, Some(2_000));
+        // A non-shell call cut short has no terminal entry: the interrupt still wins.
+        m.push(ev(3_000, "s", prompt("fetch")));
+        m.push(ev(
+            3_100,
+            "s",
+            tool_call("w", "WebFetch", json!({"url": "x"})),
+        ));
+        m.push(ev(3_500, "s", end_of("w", "WebFetch", false)));
+        m.push(ev(3_500, "s", interrupted_end()));
+        assert_eq!(kind_at(&m, "s", 3_600), RunKind::Done);
+        // A plain end after it (a hook's after the log's) keeps it stopped.
+        m.push(ev(3_550, "s", turn_end()));
+        assert_eq!(kind_at(&m, "s", 3_600), RunKind::Done);
+        assert!(m.current_turn(&key("s")).unwrap().interrupted);
+        // A turn the agent reopens runs again, no longer stopped.
+        m.push(ev(4_000, "s", tool_start("again")));
+        assert_eq!(kind_at(&m, "s", 4_000), RunKind::Working);
+        assert!(!m.current_turn(&key("s")).unwrap().interrupted);
+    }
+
+    /// A turn ending on a `grep` that found nothing (exit 1) is done, as the Problems view says;
+    /// a real failure still ends it in an error.
+    #[test]
+    fn an_expected_nonzero_exit_is_no_error() {
+        let shell = |m: &mut Model, at: u64, id: &str, command: &str, exit: i32| {
+            m.push(ev(
+                at,
+                "s",
+                tool_call(id, "Bash", json!({ "command": command })),
+            ));
+            m.push(ev(
+                at + 10,
+                "s",
+                EventKind::CommandOutput {
+                    id: id.into(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: Some(exit),
+                    interrupted: false,
+                },
+            ));
+            m.push(ev(at + 10, "s", end_of(id, "Bash", false)));
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("is oldApi used?")));
+        shell(&mut m, 1_100, "g", "grep -rn oldApi src", 1);
+        m.push(ev(1_200, "s", turn_end()));
+        let v = m.run_state(&key("s"), 1_300);
+        assert_eq!((v.kind, v.text.as_str()), (RunKind::Done, ""));
+        assert_eq!(m.global_run_state(None, 1_300).1, 0);
+        // Exit 2 of grep is a real error, as is exit 1 of a test run.
+        m.push(ev(2_000, "s", prompt("again")));
+        shell(&mut m, 2_100, "g2", "grep -rn oldApi missing/", 2);
+        m.push(ev(2_200, "s", turn_end()));
+        assert_eq!(kind_at(&m, "s", 2_300), RunKind::Error);
+        m.push(ev(3_000, "s", prompt("test")));
+        shell(&mut m, 3_100, "t", "npm test", 1);
+        m.push(ev(3_200, "s", turn_end()));
+        let v = m.run_state(&key("s"), 3_300);
+        assert_eq!(
+            (v.kind, v.text.as_str()),
+            (RunKind::Error, "Bash failed (exit 1)")
+        );
+        // A quiet failure after a real one clears it, as a success would.
+        m.push(ev(4_000, "s", prompt("fix")));
+        shell(&mut m, 4_100, "t2", "npm test", 1);
+        shell(&mut m, 4_200, "g3", "git diff --exit-code", 1);
+        m.push(ev(4_300, "s", turn_end()));
+        assert_eq!(kind_at(&m, "s", 4_400), RunKind::Done);
     }
 
     #[test]

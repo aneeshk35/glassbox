@@ -19,7 +19,7 @@ use glassbox_core::ipc::{IpcServer, ServerStats};
 use glassbox_core::layout::PanelId;
 use glassbox_core::loopwatch::Thresholds;
 use glassbox_core::model::{
-    DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind,
+    DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind, SPIN_LIMIT_MS,
 };
 use glassbox_core::normalize::truncate_chars;
 use glassbox_core::provider::Provider;
@@ -1556,7 +1556,8 @@ impl GlassBoxApp {
     }
 
     /// When (Unix ms) the glance changes on its own with no event and no timer: a done or error
-    /// state fades to idle, and a settling implicit turn reads as done.
+    /// state fades to idle, a wait for the user nothing is heard of lapses (its ticker may not
+    /// run, say in the tray), and a settling implicit turn reads as done.
     fn glance_changes_at(&self) -> Option<u64> {
         let at = |g: &Glance, model: &Model| {
             let v = &g.view;
@@ -1564,6 +1565,10 @@ impl GlassBoxApp {
                 RunKind::Done | RunKind::Error => {
                     Some(v.since_ms.saturating_add(DONE_FADES_AFTER_MS))
                 }
+                RunKind::NeedsYou => model
+                    .sessions()
+                    .get(&v.session)
+                    .map(|s| s.last_ms.saturating_add(SPIN_LIMIT_MS)),
                 RunKind::Working if g.settling => model
                     .sessions()
                     .get(&v.session)

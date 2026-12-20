@@ -149,6 +149,14 @@ fn build_from(
             _ => same("Working\u{2026}".to_string()),
         },
         RunKind::NeedsYou => needs_headline(attention, &state.text),
+        // A turn the user interrupted reads as stopped, as its receipt does.
+        RunKind::Done if turn.is_some_and(|t| t.interrupted) => {
+            let took = duration_words(took_ms.unwrap_or(0));
+            (
+                format!("Stopped after {took}"),
+                format!("Stopped after {took}"),
+            )
+        }
         RunKind::Done => {
             let took = took_ms.unwrap_or(0);
             (
@@ -1149,6 +1157,7 @@ mod tests {
             5_000,
             EventKind::TurnEnd {
                 stop_hook_active: false,
+                interrupted: false,
             },
         );
         let mcp = |id: &str, end: bool, ts: u64| {
@@ -1178,6 +1187,44 @@ mod tests {
         assert!(!g.settling);
         assert!(g.headline.starts_with("Done in 4s"), "{}", g.headline);
         assert_eq!(g.view.session, SessionKey::new("s"));
+    }
+
+    /// An interrupted turn reads as stopped; a wait nothing is heard of for the spin limit stops
+    /// asking and ticking.
+    #[test]
+    fn stopped_turns_and_lapsed_waits() {
+        let mut m = Model::new(1000);
+        let prompt = |text: &str| EventKind::UserPrompt { text: text.into() };
+        push(&mut m, 1_000, prompt("build it"));
+        push(
+            &mut m,
+            13_000,
+            EventKind::TurnEnd {
+                stop_hook_active: false,
+                interrupted: true,
+            },
+        );
+        let g = build(&m, None, 14_000);
+        assert_eq!(g.view.kind, RunKind::Done);
+        assert_eq!(g.headline, "Stopped after 12s");
+        assert_eq!(g.timer, None);
+
+        push(&mut m, 20_000, prompt("again"));
+        push(
+            &mut m,
+            21_000,
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash: rm -rf build".into(),
+            },
+        );
+        let g = build(&m, None, 22_000);
+        assert_eq!(g.view.kind, RunKind::NeedsYou);
+        assert_eq!(g.timer.as_deref(), Some("waiting 0:01"));
+        let lapsed = 21_000 + crate::activity::SPIN_LIMIT_MS;
+        let g = build(&m, None, lapsed);
+        assert_eq!((g.view.kind, g.urgent), (RunKind::Idle, 0));
+        assert_eq!(g.timer, None, "nothing ticks");
     }
 
     #[test]

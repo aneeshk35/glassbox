@@ -864,15 +864,19 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
     })
 }
 
-/// How a finished turn ended: by its latest finished call (of `calls`, indices into the model's
-/// calls), when the turn's last call failed (`Turn::last_error`). A failure that is not loud
-/// ([`FailInfo`]) counts as done, an interrupted call as stopped.
+/// How a finished turn ended: stopped when the user interrupted it (`Turn::interrupted`), else by
+/// its latest finished call (of `calls`, indices into the model's calls), when the turn's last
+/// call failed (`Turn::last_error`). A failure that is not loud ([`FailInfo`]) counts as done, an
+/// interrupted call as stopped.
 fn turn_outcome(
     turn: &Turn,
     model: &Model,
     calls: &[usize],
     fails: &HashMap<usize, FailInfo>,
 ) -> Outcome {
+    if turn.interrupted {
+        return Outcome::Stopped;
+    }
     if turn.last_error.is_none() {
         return Outcome::Done;
     }
@@ -6451,6 +6455,7 @@ mod tests {
             ts,
             EventKind::TurnEnd {
                 stop_hook_active: false,
+                interrupted: false,
             },
         )
     }
@@ -7147,6 +7152,39 @@ mod tests {
         let r = c.receipt.as_ref().expect("receipt");
         assert_eq!((c.failed, r.outcome), (1, Outcome::Failed));
         assert!(r.line().starts_with("Failed after"), "{}", r.line());
+    }
+
+    /// A turn the user interrupted reads as stopped, whatever its last call did.
+    #[test]
+    fn an_interrupted_turns_receipt_says_stopped() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "fetch"));
+        m.push(ev(1_100, call("w", "WebFetch", json!({"url": "x"}))));
+        m.push(ev(41_000, end("w", "WebFetch", false, "Interrupted", 10)));
+        m.push(ev(
+            41_000,
+            EventKind::TurnEnd {
+                stop_hook_active: false,
+                interrupted: true,
+            },
+        ));
+        let turns = feed_turns(&m, None);
+        assert!(turns[0].interrupted);
+        let built = build_feed(&m, None, &turns, true);
+        let c = make_cards(
+            &m,
+            None,
+            &turns,
+            &built.items,
+            &HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .into_iter()
+        .next()
+        .expect("card");
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!(r.outcome, Outcome::Stopped);
+        assert!(r.line().starts_with("Stopped after 0:40"), "{}", r.line());
     }
 
     #[test]
