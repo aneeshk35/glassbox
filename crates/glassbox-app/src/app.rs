@@ -337,6 +337,8 @@ pub struct GlassBoxApp {
     otel: Option<OtelReceiver>,
     /// Why the usage receiver could not start.
     otel_error: Option<String>,
+    /// The notice about telemetry sent without this install's key was raised (once a run).
+    otel_keyless_noticed: bool,
     /// The usage receiver's per-install secret, loaded on first use (see [`crate::otel`]).
     usage_key: Option<String>,
     /// The main window's view: its panels and all they remember.
@@ -669,6 +671,7 @@ impl GlassBoxApp {
             last_preview_gen: 0,
             otel: None,
             otel_error: None,
+            otel_keyless_noticed: false,
             usage_key: None,
             stats: FrameStats::new(),
             toasts,
@@ -1293,6 +1296,25 @@ impl GlassBoxApp {
         });
         self.usage_key = Some(key.clone());
         key
+    }
+
+    /// Raises, once a run, a notice that telemetry reaches the usage receiver without this
+    /// install's key (an exporter set up before the key existed), pointing at Settings > Usage
+    /// where the new setup is. The receiver wakes the UI only for the first such request.
+    fn note_keyless_usage(&mut self) {
+        let keyless = self
+            .otel
+            .as_ref()
+            .map_or(0, |o| o.stats().unauthorized.load(Ordering::Relaxed));
+        if keyless_notice_due(self.otel_keyless_noticed, keyless) {
+            self.otel_keyless_noticed = true;
+            self.notice(
+                "usage receiver: Claude Code's telemetry arrives without this install's key and \
+                 is ignored; copy the new setup from Settings > Usage",
+                Level::Warning,
+                Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
+            );
+        }
     }
 
     fn set_usage_receiver(&mut self, on: bool) {
@@ -2603,6 +2625,8 @@ impl GlassBoxApp {
         // Replay cache.
         self.main.sync_replay(self.chats.main_model(&self.model));
 
+        self.note_keyless_usage();
+
         if let Some(t) = self.settings_dirty {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
                 if let Some(merged) = self.save_settings_now() {
@@ -3035,6 +3059,7 @@ impl GlassBoxApp {
             usage: match &self.otel {
                 Some(o) => UsageReceiver::Listening {
                     batches: o.stats().accepted.load(Ordering::Relaxed),
+                    keyless: o.stats().unauthorized.load(Ordering::Relaxed),
                 },
                 None if self.settings.usage_receiver_enabled => UsageReceiver::Failed {
                     error: self.otel_error.as_deref(),
@@ -3130,6 +3155,12 @@ fn platform_button_down() -> Option<bool> {
 /// must take clicks.
 fn wants_passthrough(hud: bool, click_through: bool, escape: bool, dialog: bool) -> bool {
     hud && click_through && escape && !dialog
+}
+
+/// True when the notice about keyless telemetry should be raised now: `keyless` requests were
+/// turned away and it was not raised yet this run.
+fn keyless_notice_due(noticed: bool, keyless: u64) -> bool {
+    !noticed && keyless > 0
 }
 
 /// True when a screen `logical_width` points wide at `ui_scale` deserves the zoom hint.
@@ -4182,6 +4213,14 @@ mod tests {
         assert_eq!(tier(900.0, MIN_INNER_SIZE.y), Tier::Ticker);
         // Leaving HUD mode never restores a window too small for the full app.
         assert_eq!(tier(RESTORE_MIN_SIZE.x, RESTORE_MIN_SIZE.y), Tier::Full);
+    }
+
+    #[test]
+    fn keyless_telemetry_is_noticed_once() {
+        assert!(!keyless_notice_due(false, 0));
+        assert!(keyless_notice_due(false, 1));
+        assert!(!keyless_notice_due(true, 1));
+        assert!(!keyless_notice_due(true, 50));
     }
 
     #[test]

@@ -114,7 +114,9 @@ body cap and a loopback `Host` header, and only extracts usage counters from the
   carry `x-glassbox-key: <key>` (Claude Code sends it from `OTEL_EXPORTER_OTLP_HEADERS`, which
   the setup snippet in Settings > Token and cost usage includes). The key is 128 random bits in
   `<data dir>/usage-receiver.key` (0600 on macOS/Linux), kept across runs. Requests without it
-  get `401` and are never read, so another user cannot inject usage records.
+  get `401` and are never read, so another user cannot inject usage records. Settings counts
+  them ("N requests without this install's key"), and the first one raises a notice once a run,
+  so a setup copied before the key existed is not mistaken for "no data yet".
 - **Squatting.** The port is fixed because Claude Code's exporter is configured once. If another
   program already holds `127.0.0.1:4318` when you turn the receiver on, GlassBox does not start
   and says so plainly (in Settings and as a notice): Claude Code would be sending its telemetry,

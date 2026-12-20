@@ -100,6 +100,8 @@ pub enum UsageReceiver<'a> {
     Listening {
         /// Batches received.
         batches: u64,
+        /// Requests turned away for a missing or wrong key (a setup from before the key).
+        keyless: u64,
     },
     /// Turned on, but the port could not be opened.
     Failed {
@@ -703,48 +705,77 @@ fn vitals(cx: &SettingsCx) -> String {
     format!("GlassBox: {}", parts.join(" \u{b7} "))
 }
 
-/// The usage receiver's status line: a dot and what it is doing.
-fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
+/// What the usage receiver's status line says about requests that lacked this install's key.
+fn keyless_text(keyless: u64) -> String {
+    let n = if keyless == 1 {
+        "1 request".to_owned()
+    } else {
+        format!("{keyless} requests")
+    };
+    format!("{n} without this install's key \u{b7} copy the new setup below")
+}
+
+/// The usage receiver's status line: its dot's colour, its text's colour and its text.
+fn receiver_line(state: UsageReceiver) -> (egui::Color32, egui::Color32, String) {
     /// Characters of the bind error shown.
     const MAX_ERROR_CHARS: usize = 320;
-    let (dot, color, text) = match state {
+    match state {
         UsageReceiver::Off => (
-            theme::FAINT_DECOR,
-            theme::FAINT,
+            *theme::FAINT_DECOR,
+            *theme::FAINT,
             "Off: turn the receiver on to see what Claude Code spends".to_owned(),
         ),
-        UsageReceiver::Listening { batches: 0 } => (
-            theme::INFO,
-            theme::DIM,
+        // Telemetry arrives but is turned away: an exporter set up before the key existed.
+        UsageReceiver::Listening {
+            batches: 0,
+            keyless: k @ 1..,
+        } => (
+            *theme::WARN,
+            *theme::WARN,
+            format!("Listening on {DEFAULT_ADDR} \u{b7} {}", keyless_text(k)),
+        ),
+        UsageReceiver::Listening {
+            batches: 0,
+            keyless: 0,
+        } => (
+            *theme::INFO,
+            *theme::DIM,
             format!("Listening on {DEFAULT_ADDR} \u{b7} no data yet"),
         ),
-        UsageReceiver::Listening { batches: 1 } => (
-            theme::OK,
-            theme::TEXT,
-            "Receiving \u{b7} 1 batch".to_owned(),
-        ),
-        UsageReceiver::Listening { batches } => (
-            theme::OK,
-            theme::TEXT,
-            format!("Receiving \u{b7} {batches} batches"),
-        ),
+        UsageReceiver::Listening { batches, keyless } => {
+            let mut text = if batches == 1 {
+                "Receiving \u{b7} 1 batch".to_owned()
+            } else {
+                format!("Receiving \u{b7} {batches} batches")
+            };
+            if keyless > 0 {
+                text.push_str(" \u{b7} ");
+                text.push_str(&keyless_text(keyless));
+            }
+            (*theme::OK, *theme::TEXT, text)
+        }
         UsageReceiver::Failed { error: Some(e) } => (
-            theme::ERR,
-            theme::ERR,
+            *theme::ERR,
+            *theme::ERR,
             format!(
                 "Cannot listen on {DEFAULT_ADDR}: {}",
                 glassbox_core::normalize::truncate_chars(e, MAX_ERROR_CHARS)
             ),
         ),
         UsageReceiver::Failed { error: None } => (
-            theme::ERR,
-            theme::ERR,
+            *theme::ERR,
+            *theme::ERR,
             format!(
                 "Cannot listen on {DEFAULT_ADDR}: another program may be using the port (see \
                  Diagnostics)"
             ),
         ),
-    };
+    }
+}
+
+/// The usage receiver's status line: a dot and what it is doing.
+fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
+    let (dot, color, text) = receiver_line(state);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 3.5, dot);
@@ -1351,6 +1382,34 @@ fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_line_counts_requests_without_the_key() {
+        let line =
+            |batches, keyless| receiver_line(UsageReceiver::Listening { batches, keyless }).2;
+        assert!(line(0, 0).ends_with("no data yet"), "{}", line(0, 0));
+        // An exporter set up before the key: telemetry arrives but is turned away. Not "no data
+        // yet", and the user is told what to do.
+        let (dot, _, text) = receiver_line(UsageReceiver::Listening {
+            batches: 0,
+            keyless: 3,
+        });
+        assert_eq!(dot, *theme::WARN);
+        assert!(!text.contains("no data yet"), "{text}");
+        assert!(
+            text.contains("3 requests without this install's key"),
+            "{text}"
+        );
+        assert!(text.contains("copy the new setup"), "{text}");
+        assert!(line(0, 1).contains("1 request without"), "{}", line(0, 1));
+        // Data flows, but something else still sends keyless: both are said.
+        assert_eq!(line(2, 0), "Receiving \u{b7} 2 batches");
+        let both = line(1, 4);
+        assert!(
+            both.starts_with("Receiving \u{b7} 1 batch \u{b7} 4 requests"),
+            "{both}"
+        );
+    }
 
     #[test]
     fn platform_caveats_name_what_each_os_lacks() {
