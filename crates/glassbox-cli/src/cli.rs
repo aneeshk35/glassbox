@@ -62,20 +62,29 @@ pub struct InstallArgs {
     #[arg(long)]
     pub code: bool,
     /// Codex (CLI and app): its hooks and the `$glassbox` skill. Without any of these flags
-    /// Codex is set up when its folder (`$CODEX_HOME`, default `~/.codex`) exists.
+    /// Codex is updated only when GlassBox's Codex hooks are already there (an upgrade); when
+    /// Codex is found without them, install says how to add them.
     #[arg(long)]
     pub codex: bool,
     /// Print the changes as a unified diff without writing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Do not add Claude Code hooks (MCP tools only).
+    /// Do not add Claude Code hooks (MCP tools only). Remembered: a later install without
+    /// `--hooks` keeps them off.
     #[arg(long)]
     pub no_hooks: bool,
+    /// Add the Claude Code hooks even though an earlier install was run with `--no-hooks`.
+    #[arg(long, conflicts_with = "no_hooks")]
+    pub hooks: bool,
     /// Also add the Claude Code `MessageDisplay` hook, which streams assistant text into the app
     /// as it is written. Claude Code waits for this hook on every batch of displayed lines, so it
-    /// is off by default (text then appears at the end of each turn).
+    /// is off by default (text then appears at the end of each turn). Kept on by later installs
+    /// until `--no-stream-text`.
     #[arg(long, conflicts_with = "no_hooks")]
     pub stream_text: bool,
+    /// Remove the `MessageDisplay` hook an earlier `--stream-text` added.
+    #[arg(long, conflicts_with = "stream_text")]
+    pub no_stream_text: bool,
     /// Connect DeepSeek Harness (dsh, experimental) through its Claude Code hook bridge: writes
     /// a hooks file and profile patch under $DSH_HOME and prints the dsh commands to run.
     #[arg(long)]
@@ -226,8 +235,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     targets: Targets::from_flags(a.desktop, a.code, a.codex, false),
                     bin_dir,
                     dry_run: a.dry_run,
-                    no_hooks: a.no_hooks,
-                    stream_text: a.stream_text,
+                    no_hooks: flag(a.no_hooks, a.hooks),
+                    stream_text: flag(a.stream_text, a.no_stream_text),
+                    codex_hint: false,
                 })?;
             }
             Ok(0)
@@ -244,12 +254,17 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Install(a) => {
+            // Codex only when asked, or when GlassBox's Codex hooks are already there (an
+            // upgrade): never just because Codex is installed.
+            let configured = install::codex_configured();
+            let targets = Targets::from_flags(a.desktop, a.code, a.codex, configured);
             install::install(&InstallOptions {
-                targets: Targets::from_flags(a.desktop, a.code, a.codex, install::codex_found()),
+                targets,
                 bin_dir,
                 dry_run: a.dry_run,
-                no_hooks: a.no_hooks,
-                stream_text: a.stream_text,
+                no_hooks: flag(a.no_hooks, a.hooks),
+                stream_text: flag(a.stream_text, a.no_stream_text),
+                codex_hint: !targets.codex && !(a.desktop || a.code) && install::codex_found(),
             })?;
             Ok(0)
         }
@@ -303,6 +318,16 @@ pub fn run(cli: Cli) -> Result<i32> {
             run_chat(&a, bin_dir)?;
             Ok(0)
         }
+    }
+}
+
+/// A `--x` / `--no-x` pair: `Some(true)` for `--x`, `Some(false)` for `--no-x`, `None` (keep the
+/// earlier choice) for neither.
+fn flag(on: bool, off: bool) -> Option<bool> {
+    match (on, off) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
     }
 }
 

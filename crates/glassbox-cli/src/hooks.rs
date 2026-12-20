@@ -31,8 +31,8 @@
 //! message. The reference does not say that `async` is honoured for it, so by default GlassBox
 //! does not sit on Claude Code's text-render path: assistant text still reaches the app at the end
 //! of each turn through `Stop.last_assistant_message`. Users who want text streamed live can opt
-//! in; `glassbox install` without the flag removes a GlassBox `MessageDisplay` hook that an older
-//! version installed by default.
+//! in, and later installs keep it until `--no-stream-text` removes it (an upgrade that re-runs
+//! the installer without the flag must not undo the choice).
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};

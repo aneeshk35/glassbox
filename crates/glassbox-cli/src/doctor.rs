@@ -667,11 +667,14 @@ fn check_codex(r: &mut Report) -> bool {
     let (slots, commands) = codex::hook_slots(&doc.value);
     let present = slots.iter().filter(|(_, slot)| slot.is_some()).count();
     if present == 0 {
+        // Codex is set up only when asked: not having it is a choice, not a problem.
         s.push(check(
-            Level::Warn,
-            format!("GlassBox hooks not installed ({})", file.display()),
+            Level::Info,
+            format!(
+                "Codex found, GlassBox not set up for it ({}); `glassbox install --codex` shows Codex chats too",
+                file.display()
+            ),
         ));
-        advice.push("Run `glassbox install --codex` to show Codex chats in GlassBox.".into());
     } else {
         let missing: Vec<&str> = slots
             .iter()

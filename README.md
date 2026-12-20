@@ -350,15 +350,18 @@ still waiting for their result), and it is only read; nothing in it leaves your 
    `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `Notification`, `PermissionRequest` and `Stop`. Claude's reply
    text arrives with `Stop` at the end of each turn. To stream it as it displays, add
    `--stream-text`, which also registers `MessageDisplay`. That is opt-in because Claude Code holds
-   each displayed batch until that hook returns. Each hook is `async` (Claude never waits for it), has a 5 s timeout, and
+   each displayed batch until that hook returns. A later install (an upgrade) keeps it on;
+   `--no-stream-text` takes it out. Each hook is `async` (Claude never waits for it), has a 5 s timeout, and
    `glassbox-hook` itself gives up after 150 ms (`GLASSBOX_HOOK_TIMEOUT_MS`). Existing hooks from
    other tools are left untouched. The hooks use Claude Code's *exec form* (`"args": []`), so
    the absolute path to `glassbox-hook` is run directly, with no shell and no quoting issues,
    even when it contains spaces.
 2. **MCP tools.** If `claude` is on your `PATH`, it runs
    `claude mcp add --scope user glassbox -- <path to glassbox-mcp>` so Claude Code can also call
-   `scene_apply` and friends; otherwise it prints that command for you. GlassBox never edits
-   `~/.claude.json` directly.
+   `scene_apply` and friends; otherwise it prints that command for you. It first checks
+   `claude mcp get glassbox` and leaves a registration that already points at this
+   `glassbox-mcp` alone; if adding fails, the earlier registration is put back and the install
+   carries on with a warning. GlassBox never edits `~/.claude.json` directly.
 3. **The `/glassbox` command.** It writes the `glassbox` skill to
    `~/.claude/skills/glassbox/SKILL.md` (or `$CLAUDE_CONFIG_DIR/skills/...`); see
    [Watching a chat](#watching-a-chat-glassbox-on). The file is marked as GlassBox's; if a skill
@@ -367,7 +370,10 @@ still waiting for their result), and it is only read; nothing in it leaves your 
    `glassbox uninstall --code` removes only GlassBox's own file.
 
 Hooks apply to sessions started after installing. Use `--no-hooks` to register only the tools
-(that also skips the `/glassbox` command, which needs the hooks).
+(that also skips the `/glassbox` command, which needs the hooks); later installs remember it
+until `--hooks`. If the GlassBox Claude Code plugin is enabled, `glassbox install` leaves Claude
+Code to it (both would forward every event twice), and if the GlassBox `.mcpb` extension is
+installed in Claude Desktop, it does not add a second GlassBox server there.
 
 ## Watching a chat: /glassbox on
 
