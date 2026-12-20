@@ -529,6 +529,18 @@ pub fn glassbox_extensions(config_file: &Path) -> Vec<InstalledExtension> {
     found
 }
 
+/// The GlassBox extension that decides how Claude Desktop (config file `config_file`) gets its
+/// GlassBox server: a confirmed one if there is any (it runs, so it is the server), else the
+/// first enabled one (perhaps a folder left behind: its state cannot be verified). `None` when
+/// no extension is installed, or all are disabled. `glassbox install` and `glassbox doctor`
+/// both decide from this, so they agree.
+pub fn serving_extension(config_file: &Path) -> Option<InstalledExtension> {
+    let found = glassbox_extensions(config_file);
+    let confirmed = found.iter().position(|e| e.confirmed);
+    let pick = confirmed.or_else(|| found.iter().position(|e| e.enabled))?;
+    found.into_iter().nth(pick)
+}
+
 /// Whether the server binary an extension's manifest names (`server.entry_point`, relative to
 /// the extension directory; `.exe` added on Windows) is a file in `dir`.
 fn entry_point_present(dir: &Path, manifest: &Value) -> bool {
@@ -894,5 +906,36 @@ mod tests {
         std::fs::write(settings.join("local.mcpb.glassbox.json"), r#"{}"#).unwrap();
         assert!(glassbox_extensions(&cfg)[0].enabled);
         assert!(!glassbox_extensions(&cfg)[0].confirmed);
+    }
+
+    #[test]
+    fn a_confirmed_extension_wins_over_a_leftover_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("claude_desktop_config.json");
+        assert_eq!(serving_extension(&cfg), None);
+        let ext = dir.path().join(EXTENSIONS_DIR);
+        let settings = dir.path().join(EXTENSION_SETTINGS_DIR);
+        std::fs::create_dir_all(&settings).unwrap();
+        // "a.old" sorts first: a folder left behind (no settings, no server binary).
+        // "b.new" is enabled in the settings and has its server binary.
+        for id in ["a.old", "b.new"] {
+            std::fs::create_dir_all(ext.join(id).join("server")).unwrap();
+            std::fs::write(
+                ext.join(id).join("manifest.json"),
+                r#"{"name": "glassbox", "server": {"entry_point": "server/glassbox-mcp"}}"#,
+            )
+            .unwrap();
+        }
+        assert_eq!(serving_extension(&cfg).unwrap().id, "a.old");
+        assert!(!serving_extension(&cfg).unwrap().confirmed);
+        std::fs::write(settings.join("b.new.json"), r#"{"isEnabled": true}"#).unwrap();
+        std::fs::write(ext.join("b.new").join("server").join("glassbox-mcp"), "").unwrap();
+        let e = serving_extension(&cfg).unwrap();
+        assert_eq!(e.id, "b.new");
+        assert!(e.confirmed);
+        // Disabled extensions never serve.
+        std::fs::write(settings.join("a.old.json"), r#"{"isEnabled": false}"#).unwrap();
+        std::fs::write(settings.join("b.new.json"), r#"{"isEnabled": false}"#).unwrap();
+        assert_eq!(serving_extension(&cfg), None);
     }
 }
