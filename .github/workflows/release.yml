@@ -186,6 +186,9 @@ jobs:
       id-token: write     # sign the build provenance attestation (Sigstore)
       attestations: write # store the attestation
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
@@ -219,6 +222,8 @@ jobs:
               echo "Build provenance: \`gh attestation verify <file> --repo $REPO\`."
             fi
             echo
+            # The version's CHANGELOG section (fails the release if it has none).
+            scripts/release-notes.sh "${GITHUB_REF_NAME}"
           } > notes.md
           cat notes.md
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -226,7 +231,7 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           body_path: notes.md
-          generate_release_notes: true
+          generate_release_notes: false
           draft: false
           # Tags with a suffix (v0.4.0-rc.1) are prereleases.
           prerelease: ${{ contains(github.ref_name, '-') }}

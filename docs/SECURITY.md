@@ -80,7 +80,8 @@ machine.
 ## App auto-launch
 
 `glassbox-mcp` does not start `glassbox-app` unless you opt in with `GLASSBOX_AUTOLAUNCH=1` in
-the server's environment; without it, a tool call while the app is closed only reports that
+the server's environment (the Claude Desktop entry `glassbox install` writes, and the `.mcpb`
+extension, set it; the Claude Code registration does not); without it, a tool call while the app is closed only reports that
 GlassBox is not running. With the opt-in it starts the app at most once per server process, and
 only when the app is not reachable. It starts the sibling binary when there is
 one; otherwise (a `.mcpb` install) it tries `GLASSBOX_APP`, then the **absolute** entries of

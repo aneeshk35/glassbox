@@ -233,7 +233,7 @@ fn install_fresh_creates_configs_and_is_idempotent() {
     let desk = read_json(&sb.desktop);
     assert_eq!(
         desk["mcpServers"]["glassbox"],
-        json!({"command": sb.mcp_path(), "args": [], "env": {}})
+        json!({"command": sb.mcp_path(), "args": [], "env": {"GLASSBOX_AUTOLAUNCH": "1"}})
     );
     let settings = read_json(&sb.settings());
     for event in [

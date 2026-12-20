@@ -62,14 +62,21 @@ pub fn select_targets(candidates: &[PathBuf], create: bool, force_first: bool) -
         .collect()
 }
 
-/// The `mcpServers.glassbox` entry for an MCP server binary at `mcp_path`.
+/// The environment variable that lets the GlassBox MCP server start the app on a tool call.
+pub const ENV_AUTOLAUNCH: &str = "GLASSBOX_AUTOLAUNCH";
+
+/// The `mcpServers.glassbox` entry for an MCP server binary at `mcp_path`. Claude Desktop has no
+/// per-chat "GlassBox on" switch, and Claude only calls GlassBox's tools when asked, so the entry
+/// lets a tool call start the app (`GLASSBOX_AUTOLAUNCH=1`); Claude Code sessions do not.
 pub fn glassbox_server_entry(mcp_path: &str) -> Value {
-    json!({"command": mcp_path, "args": [], "env": {}})
+    json!({"command": mcp_path, "args": [], "env": {ENV_AUTOLAUNCH: "1"}})
 }
 
 /// Registers (or updates) `mcpServers.glassbox`. An existing entry keeps its position, its `env`
-/// object (users may set e.g. `GLASSBOX_AUTOLAUNCH`) and any extra keys; `command` and `args` are
-/// replaced. Returns whether anything changed.
+/// object (users may set e.g. `GLASSBOX_AUTOLAUNCH=0`) and any extra keys; `command` and `args` are
+/// replaced. An entry from before auto-launch became opt-in (no `GLASSBOX_AUTOLAUNCH`, which then
+/// meant "launch") gets `GLASSBOX_AUTOLAUNCH=1`, so it keeps starting the app. Returns whether
+/// anything changed.
 pub fn set_glassbox_server(cfg: &mut Value, mcp_path: &str) -> Result<bool> {
     let servers = object_entry(cfg, MCP_SERVERS)?;
     let desired = glassbox_server_entry(mcp_path);
@@ -80,6 +87,11 @@ pub fn set_glassbox_server(cfg: &mut Value, mcp_path: &str) -> Result<bool> {
             e.insert("args".into(), json!([]));
             if !e.get("env").is_some_and(Value::is_object) {
                 e.insert("env".into(), json!({}));
+            }
+            if let Some(Value::Object(env)) = e.get_mut("env")
+                && !env.contains_key(ENV_AUTOLAUNCH)
+            {
+                env.insert(ENV_AUTOLAUNCH.into(), json!("1"));
             }
             Value::Object(e)
         }
@@ -492,6 +504,23 @@ mod tests {
     use super::*;
 
     const PROXY: &str = r"C:\Program Files\GlassBox\glassbox-proxy.exe";
+
+    #[test]
+    fn new_and_old_entries_may_start_the_app() {
+        let mut cfg = json!({});
+        assert!(set_glassbox_server(&mut cfg, "/g/glassbox-mcp").unwrap());
+        assert_eq!(
+            cfg["mcpServers"]["glassbox"]["env"],
+            json!({"GLASSBOX_AUTOLAUNCH": "1"})
+        );
+        // An entry written before auto-launch became opt-in keeps launching the app.
+        let mut cfg = json!({"mcpServers": {"glassbox": {"command": "/g/glassbox-mcp", "args": [], "env": {"K": "v"}}}});
+        assert!(set_glassbox_server(&mut cfg, "/g/glassbox-mcp").unwrap());
+        assert_eq!(
+            cfg["mcpServers"]["glassbox"]["env"],
+            json!({"K": "v", "GLASSBOX_AUTOLAUNCH": "1"})
+        );
+    }
 
     #[test]
     fn set_preserves_order_and_env() {

@@ -540,7 +540,9 @@ you write it"*, *"Make a landing page and preview it in GlassBox"*. The server's
 Claude only describe the tools; Claude calls them when you ask for GlassBox output. Start the app
 first (`glassbox launch`): a tool call does not open it, and when it is closed the tool tells
 Claude so. To have the server start the app on its first tool call instead, set
-`GLASSBOX_AUTOLAUNCH=1` in the server's `env`. The server keeps its own copy of the scene, so a
+`GLASSBOX_AUTOLAUNCH=1` in the server's `env`. The Claude Desktop entry written by
+`glassbox install` and the `.mcpb` extension set it (Claude only calls GlassBox's tools there when
+you ask for them); Claude Code sessions do not. The server keeps its own copy of the scene, so a
 scene built while the app was closed, or before it restarted, appears on the next tool call after
 it is running.
 
