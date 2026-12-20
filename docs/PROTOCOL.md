@@ -75,7 +75,25 @@ Besides mirroring traffic, `glassbox-proxy` sends two synthetic envelopes with
 `code` is an integer or `null` (killed by a signal). When the wrapped command could not be
 started, the exit payload also has `"error": "<message>"` (and the proxy exits with 127).
 Mirroring, including these two events, is off with `--no-mirror` or `GLASSBOX_PROXY_MIRROR=0`.
-The normaliser maps them to `SessionStart` / `SessionEnd` for session `proxy:<server>`.
+The normaliser maps them to `SessionStart` / `SessionEnd` for session `proxy:<server>`. The exit
+event is always the proxy's last envelope; lines still queued for the app when the proxy exits
+get a bounded time to be written and are then dropped, so the exit event is never held up.
+
+A response that is not mirrored whole (a line over 8 MiB, or one dropped because the app fell
+behind) is replaced, when its id can be read from the start of the line, by a marker in the
+response's direction:
+
+```json
+{"glassbox_proxy_event": "dropped", "id": 7, "error": false, "bytes": 10485760, "reason": "too large"}
+```
+
+`reason` is `"too large"` or `"mirror busy"`. The normaliser ends the call with that id. A
+response that arrives before its request is kept for 10 s (by envelope timestamps), so the
+request still ends at once when it arrives.
+
+When a proxy's connection to the app closes without an exit event (the proxy was killed
+outright), the app's IPC server delivers one in its place, from the same `server` and `pid`:
+`{"glassbox_proxy_event": "exit", "code": null, "lost": true}`.
 
 ### 2. `preview_write` augmentation
 

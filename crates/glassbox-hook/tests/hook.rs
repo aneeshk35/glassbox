@@ -517,9 +517,11 @@ fn dsh_glassbox_on_turns_the_chat_on_and_blocks_the_prompt() {
 }
 
 /// dsh runs its hooks one at a time and waits for each, so with no app the hook must return in
-/// milliseconds, not wait out its send deadline. The first run warms the binary up (a freshly
-/// linked one can be slowed by a virus scan); the fastest of three timed runs is compared with
-/// the 2 s deadline the hook is given: a hook that waited for the app could not beat it.
+/// milliseconds, not wait out its 2 s send deadline. Each timed run is paired with a run of
+/// `--version`, which measures what merely starting the binary costs right now (a freshly linked
+/// binary can be slowed by a virus scan, a loaded machine slows every start), and the hook may
+/// take at most 1 s more than that. A hook that waited for the app takes 2 s more, so the
+/// check is not fooled by a slow machine and cannot be passed by a hook that waits.
 #[test]
 fn dsh_hook_without_the_app_returns_in_milliseconds() {
     sink();
@@ -527,23 +529,32 @@ fn dsh_hook_without_the_app_returns_in_milliseconds() {
                          "tool_name": "read", "tool_input": {"path": "/w/a"}});
     let raw = serde_json::to_vec(&payload).expect("encode");
     let nowhere = unique_endpoint("dsh-fast");
+    let envs = [
+        (ENV_SOCKET, nowhere.as_str()),
+        ("GLASSBOX_HOOK_TIMEOUT_MS", "2000"),
+    ];
     let run = || {
-        let (_, out, took) = run_hook(
-            raw.clone(),
-            &[
-                (ENV_SOCKET, nowhere.as_str()),
-                ("GLASSBOX_HOOK_TIMEOUT_MS", "2000"),
-            ],
-            &["--client", "dsh"],
-        );
+        let (_, out, took) = run_hook(raw.clone(), &envs, &["--client", "dsh"]);
+        assert_eq!(out.status.code(), Some(0));
+        took
+    };
+    let start_only = || {
+        let (_, out, took) = run_hook(Vec::new(), &envs, &["--version"]);
         assert_eq!(out.status.code(), Some(0));
         took
     };
     run();
-    let fastest = (0..3).map(|_| run()).min().expect("three runs");
+    start_only();
+    let extra = (0..3)
+        .map(|_| {
+            let base = start_only();
+            run().saturating_sub(base)
+        })
+        .min()
+        .expect("three runs");
     assert!(
-        fastest < Duration::from_millis(1500),
-        "the hook waited for an app that is not there: {fastest:?}"
+        extra < Duration::from_millis(1000),
+        "the hook waited for an app that is not there: {extra:?} over a bare start"
     );
 }
 

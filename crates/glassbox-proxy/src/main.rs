@@ -27,6 +27,7 @@
 //! [`Source::Proxy`]: glassbox_core::protocol::Source::Proxy
 
 mod args;
+mod head;
 mod json_repair;
 mod mirror;
 mod os;
@@ -183,10 +184,16 @@ fn run(run_args: RunArgs) -> i32 {
     let (code, signal) = status.map_or((None, None), os::exit_code_of);
     if let Some(m) = &mirror {
         m.finish(code, signal);
+        // stderr goes to the MCP client's server log, never to the protocol stream.
         let dropped = m.dropped();
         if dropped > 0 {
-            // stderr goes to the MCP client's server log, never to the protocol stream.
-            eprintln!("glassbox-proxy: {dropped} line(s) not mirrored (mirror queue full)");
+            eprintln!(
+                "glassbox-proxy: {dropped} line(s) not mirrored (GlassBox could not keep up)"
+            );
+        }
+        let discarded = m.discarded();
+        if discarded > 0 {
+            eprintln!("glassbox-proxy: {discarded} line(s) still queued at exit were not mirrored");
         }
     }
     if let Some(t) = termination {

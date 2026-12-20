@@ -40,7 +40,12 @@
 //!   for a pending `tools/call` ends it (`ok: false`, "cancelled"). The proxy's synthetic
 //!   `{"glassbox_proxy_event": "start"|"exit"}` lines become `SessionStart`/`SessionEnd`; an
 //!   `exit` only fails that process's pending calls, and `SessionEnd` is emitted once no other
-//!   process for the server is live.
+//!   process for the server is live. An `exit` with `"lost": true` is made by the app's IPC
+//!   server when a proxy's connection closed without one (the proxy was killed outright). A
+//!   `{"glassbox_proxy_event": "dropped", "id": ...}` marker stands in for a response the proxy
+//!   did not mirror whole (too large, or GlassBox was behind) and ends its call. A response that
+//!   arrives before its request (or without one) is kept for a few seconds, so a request
+//!   mirrored after it is still paired with it.
 //! * Claude Code `Stop` always emits `TurnEnd` (after the final `AssistantText` when no
 //!   `MessageDisplay` streamed it). `Notification`s of type `permission_prompt` / `idle_prompt`
 //!   and `PermissionRequest` become `Attention` (the latter "Allow <tool>: <summary>"); other
@@ -150,6 +155,9 @@ pub struct Normalizer {
     pending: BoundedMap<PendingKey, PendingRpc>,
     /// Live proxy process ids per server name (most recent last).
     proxy_pids: HashMap<String, Vec<u32>>,
+    /// Proxied responses that matched no pending request, keyed like `pending` (by the direction
+    /// of the request they answer), so a request that arrives after its response is paired.
+    early_replies: BoundedMap<PendingKey, EarlyReply>,
     /// Counter for synthesised ids.
     next_id: u64,
 }
@@ -174,6 +182,39 @@ type PendingKey = (String, u32, Direction, String);
 const MAX_TRACKED_SERVERS: usize = 256;
 /// Most live proxy processes remembered per server.
 const MAX_PIDS_PER_SERVER: usize = 16;
+
+/// Most unmatched proxied responses remembered for pairing (see [`EarlyReply`]).
+const MAX_EARLY_REPLIES: usize = 64;
+/// How long (by producer timestamps) an unmatched response waits for its request.
+const EARLY_REPLY_PAIR_MS: u64 = 10_000;
+/// Largest result kept with an unmatched response (for a research tool's detail).
+const MAX_EARLY_RESULT_BYTES: usize = 16 * 1024;
+
+/// A proxied response that matched no pending request. The proxy queues a request for mirroring
+/// before forwarding it, so this is rare, but a request can still arrive late (or never, if it
+/// was not mirrored).
+#[derive(Clone, Debug)]
+struct EarlyReply {
+    ts_ms: u64,
+    ok: bool,
+    output_preview: String,
+    /// The result, when small enough to keep.
+    result: Option<Value>,
+}
+
+/// A proxied response: in full, or only what a drop marker says about it.
+enum Reply<'a> {
+    Full {
+        result: &'a Value,
+        error: Option<&'a Value>,
+    },
+    /// A response the proxy did not mirror (`glassbox_proxy_event: "dropped"`).
+    Unmirrored {
+        error: bool,
+        bytes: u64,
+        reason: &'a str,
+    },
+}
 
 /// A proxied request awaiting its response.
 #[derive(Clone, Debug)]
@@ -204,6 +245,7 @@ impl Normalizer {
             message_display: BoundedMap::new(MAX_TRACKED_SESSIONS),
             pending: BoundedMap::new(MAX_PENDING_RPC),
             proxy_pids: HashMap::new(),
+            early_replies: BoundedMap::new(MAX_EARLY_REPLIES),
             next_id: 0,
         }
     }
@@ -256,6 +298,7 @@ impl Normalizer {
         self.message_display.clear();
         self.pending.clear();
         self.proxy_pids.clear();
+        self.early_replies.clear();
     }
 
     fn synth_id(&mut self, prefix: &str) -> String {
@@ -872,8 +915,17 @@ impl Normalizer {
                     });
                 }
                 "exit" => {
+                    // Made by the app when the proxy's connection closed without an exit event.
+                    let lost = env.payload.get("lost").and_then(Value::as_bool) == Some(true);
+                    let why = if lost {
+                        "proxy stopped before the server responded"
+                    } else {
+                        "server exited before responding"
+                    };
                     let flushed = self
                         .pending
+                        .remove_where(|(s, p, _, _), _| *s == server && *p == pid);
+                    self.early_replies
                         .remove_where(|(s, p, _, _), _| *s == server && *p == pid);
                     for (_, p) in flushed {
                         if let Some((id, tool)) = p.tool {
@@ -881,12 +933,9 @@ impl Normalizer {
                                 id,
                                 tool,
                                 ok: false,
-                                output_preview: "server exited before responding".to_string(),
+                                output_preview: why.to_string(),
                                 duration_ms: Some(env.ts_ms.saturating_sub(p.ts_ms)),
-                                detail: failed_detail(
-                                    p.research,
-                                    "server exited before responding",
-                                ),
+                                detail: failed_detail(p.research, why),
                             });
                         }
                     }
@@ -895,12 +944,41 @@ impl Normalizer {
                     if self.forget_proxy_pid(&server, pid) {
                         let reason = match env.payload.get("code").and_then(Value::as_i64) {
                             Some(code) => format!("exit code {code}"),
+                            None if lost => "proxy stopped".to_string(),
                             None => "exited".to_string(),
                         };
                         out.push(EventKind::SessionEnd {
                             reason: Some(reason),
                         });
                         self.sessions.remove(&session);
+                    }
+                }
+                "dropped" => {
+                    self.note_proxy_pid(&server, pid);
+                    if self.sessions.insert(session, None) {
+                        out.push(EventKind::SessionStart {
+                            cwd: None,
+                            label,
+                            transcript_path: None,
+                            provider: None,
+                            backend: None,
+                        });
+                    }
+                    let p = &env.payload;
+                    if let Some(id) = p.get("id").filter(|v| v.is_number() || v.is_string()) {
+                        let rpc = Rpc {
+                            server: &server,
+                            pid,
+                            dir: env.dir,
+                            ts_ms: env.ts_ms,
+                        };
+                        let reply = Reply::Unmirrored {
+                            error: p.get("error").and_then(Value::as_bool) == Some(true),
+                            bytes: p.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                            reason: p.get("reason").and_then(Value::as_str).unwrap_or(""),
+                        };
+                        let dir = env.dir.unwrap_or(Direction::ServerToClient);
+                        self.proxy_reply(&rpc, dir, id, &reply, &mut out);
                     }
                 }
                 _ => {}
@@ -1045,8 +1123,28 @@ impl Normalizer {
                         });
                     }
                     let research = tool_detail::from_input(&tool, args).map(Box::new);
+                    let key = (server.to_string(), rpc.pid, dir, id_key);
+                    if let Some(reply) = self.take_early_reply(&key, ts_ms) {
+                        // Its response was mirrored first: the call is already over.
+                        let detail = match (reply.ok, research) {
+                            (true, r) => r.map(|r| {
+                                let result = reply.result.as_ref().unwrap_or(&Value::Null);
+                                Arc::new(tool_detail::complete(*r, &tool, result))
+                            }),
+                            (false, r) => failed_detail(r, &reply.output_preview),
+                        };
+                        out.push(EventKind::ToolEnd {
+                            id: event_id,
+                            tool,
+                            ok: reply.ok,
+                            output_preview: reply.output_preview,
+                            duration_ms: Some(reply.ts_ms.saturating_sub(ts_ms)),
+                            detail,
+                        });
+                        return;
+                    }
                     self.pending.insert(
-                        (server.to_string(), rpc.pid, dir, id_key),
+                        key,
                         PendingRpc {
                             method: method.to_string(),
                             tool: Some((event_id, tool)),
@@ -1061,8 +1159,12 @@ impl Normalizer {
                         method: Some(method.to_string()),
                         summary: clip(&request_summary(method, params), MAX_SUMMARY_CHARS),
                     });
+                    let key = (server.to_string(), rpc.pid, dir, id_key);
+                    if self.take_early_reply(&key, ts_ms).is_some() {
+                        return;
+                    }
                     self.pending.insert(
-                        (server.to_string(), rpc.pid, dir, id_key),
+                        key,
                         PendingRpc {
                             method: method.to_string(),
                             tool: None,
@@ -1084,63 +1186,11 @@ impl Normalizer {
                 }
             }
             (None, Some(id)) => {
-                let request_dir = match dir {
-                    Direction::ClientToServer => Direction::ServerToClient,
-                    Direction::ServerToClient => Direction::ClientToServer,
+                let reply = Reply::Full {
+                    result: obj.get("result").unwrap_or(&Value::Null),
+                    error: obj.get("error").filter(|e| !e.is_null()),
                 };
-                let key = (
-                    server.to_string(),
-                    rpc.pid,
-                    request_dir,
-                    compact_json(id, 256),
-                );
-                let pending = self.pending.remove(&key);
-                let error = obj.get("error").filter(|e| !e.is_null());
-                let result = obj.get("result").unwrap_or(&Value::Null);
-                match pending {
-                    Some(PendingRpc {
-                        tool: Some((event_id, tool)),
-                        ts_ms: started,
-                        research,
-                        ..
-                    }) => {
-                        let is_error = result
-                            .get("isError")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let ok = error.is_none() && !is_error;
-                        let output_preview = match error {
-                            Some(e) => clip(&rpc_error_text(e), MAX_OUTPUT_PREVIEW_CHARS),
-                            None => clip(&mcp_result_text(result), MAX_OUTPUT_PREVIEW_CHARS),
-                        };
-                        let detail = if ok {
-                            research.map(|r| Arc::new(tool_detail::complete(*r, &tool, result)))
-                        } else {
-                            failed_detail(research, &output_preview)
-                        };
-                        out.push(EventKind::ToolEnd {
-                            id: event_id,
-                            tool,
-                            ok,
-                            output_preview,
-                            duration_ms: Some(ts_ms.saturating_sub(started)),
-                            detail,
-                        });
-                    }
-                    other => {
-                        let method = other.map(|p| p.method);
-                        let summary = match error {
-                            Some(e) => rpc_error_text(e),
-                            None => response_summary(method.as_deref(), result),
-                        };
-                        out.push(EventKind::McpMessage {
-                            server: server.to_string(),
-                            direction: dir,
-                            method,
-                            summary: clip(&summary, MAX_SUMMARY_CHARS),
-                        });
-                    }
-                }
+                self.proxy_reply(rpc, dir, id, &reply, out);
             }
             (None, None) => {
                 let summary = match obj.get("error").filter(|e| !e.is_null()) {
@@ -1168,6 +1218,115 @@ struct Rpc<'a> {
 }
 
 impl Normalizer {
+    /// Handles a proxied response travelling in `dir`: ends the pending request it answers, or
+    /// shows it as a message (and keeps it briefly in case its request is mirrored after it).
+    fn proxy_reply(
+        &mut self,
+        rpc: &Rpc<'_>,
+        dir: Direction,
+        id: &Value,
+        reply: &Reply<'_>,
+        out: &mut Out,
+    ) {
+        let server = rpc.server;
+        let request_dir = match dir {
+            Direction::ClientToServer => Direction::ServerToClient,
+            Direction::ServerToClient => Direction::ClientToServer,
+        };
+        let key = (
+            server.to_string(),
+            rpc.pid,
+            request_dir,
+            compact_json(id, 256),
+        );
+        let pending = self.pending.remove(&key);
+        // Whether it succeeded, and its output preview (only worked out when a call needs it).
+        let outcome = || match *reply {
+            Reply::Full { result, error } => {
+                let is_error = result
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let preview = match error {
+                    Some(e) => clip(&rpc_error_text(e), MAX_OUTPUT_PREVIEW_CHARS),
+                    None => clip(&mcp_result_text(result), MAX_OUTPUT_PREVIEW_CHARS),
+                };
+                (error.is_none() && !is_error, preview)
+            }
+            Reply::Unmirrored {
+                error,
+                bytes,
+                reason,
+            } => (!error, unmirrored_text(error, bytes, reason)),
+        };
+        let result = match *reply {
+            Reply::Full { result, .. } => result,
+            Reply::Unmirrored { .. } => &Value::Null,
+        };
+        match pending {
+            Some(PendingRpc {
+                tool: Some((event_id, tool)),
+                ts_ms: started,
+                research,
+                ..
+            }) => {
+                let (ok, output_preview) = outcome();
+                let detail = if ok {
+                    research.map(|r| Arc::new(tool_detail::complete(*r, &tool, result)))
+                } else {
+                    failed_detail(research, &output_preview)
+                };
+                out.push(EventKind::ToolEnd {
+                    id: event_id,
+                    tool,
+                    ok,
+                    output_preview,
+                    duration_ms: Some(rpc.ts_ms.saturating_sub(started)),
+                    detail,
+                });
+            }
+            other => {
+                let matched = other.is_some();
+                let method = other.map(|p| p.method);
+                let summary = match *reply {
+                    Reply::Full { error: Some(e), .. } => rpc_error_text(e),
+                    Reply::Full { result, .. } => response_summary(method.as_deref(), result),
+                    Reply::Unmirrored {
+                        error,
+                        bytes,
+                        reason,
+                    } => unmirrored_text(error, bytes, reason),
+                };
+                out.push(EventKind::McpMessage {
+                    server: server.to_string(),
+                    direction: dir,
+                    method,
+                    summary: clip(&summary, MAX_SUMMARY_CHARS),
+                });
+                if !matched {
+                    let (ok, output_preview) = outcome();
+                    let result = (json_len(result) <= MAX_EARLY_RESULT_BYTES && !result.is_null())
+                        .then(|| result.clone());
+                    self.early_replies.insert(
+                        key,
+                        EarlyReply {
+                            ts_ms: rpc.ts_ms,
+                            ok,
+                            output_preview,
+                            result,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Takes the response kept for the request `key` sent at `ts_ms`, if it arrived recently.
+    fn take_early_reply(&mut self, key: &PendingKey, ts_ms: u64) -> Option<EarlyReply> {
+        let reply = self.early_replies.remove(key)?;
+        (reply.ts_ms.abs_diff(ts_ms) <= EARLY_REPLY_PAIR_MS).then_some(reply)
+    }
+
     /// Handles `notifications/cancelled`: the request it names gets no response (MCP says the
     /// receiver should not answer), so a pending `tools/call` is ended here as failed. The
     /// cancellation travels in the same direction as the request it cancels. If a response
@@ -1551,6 +1710,21 @@ fn detail_duration(d: &ToolDetail) -> Option<u64> {
         ToolDetail::Fetch(f) => f.duration_ms,
         _ => None,
     }
+}
+
+/// What is shown for a response the proxy did not mirror.
+fn unmirrored_text(error: bool, bytes: u64, reason: &str) -> String {
+    let kind = if error { "error response" } else { "response" };
+    let size = if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    };
+    let why = match reason {
+        "too large" => "too large to show",
+        _ => "not shown: GlassBox was busy",
+    };
+    format!("{kind} {why} ({size})")
 }
 
 /// A planned research detail marked failed with `error`.
@@ -3159,6 +3333,110 @@ mod tests {
         );
         assert!(
             matches!(&ev[1].kind, EventKind::SessionEnd { reason: Some(r) } if r == "exit code 1")
+        );
+    }
+
+    #[test]
+    fn proxy_response_before_its_request_is_paired() {
+        let mut n = Normalizer::new();
+        let mut resp = proxy_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"fast"}]}}),
+        );
+        resp.ts_ms = 2_000;
+        let ev = n.normalize(&resp);
+        assert!(matches!(
+            &ev.last().unwrap().kind,
+            EventKind::McpMessage { method: None, .. }
+        ));
+        let mut req = proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"t"}}),
+        );
+        req.ts_ms = 2_001;
+        let ev = n.normalize(&req);
+        let k = kinds(&ev);
+        assert!(matches!(k[0], EventKind::ToolStart { id, .. } if id == "blender:3"));
+        assert!(
+            matches!(k[1], EventKind::ToolEnd { id, ok: true, output_preview, .. }
+            if id == "blender:3" && output_preview == "fast")
+        );
+        assert_eq!(n.pending.len(), 0, "nothing left running");
+
+        // Too old to belong to a new request with the same id.
+        let mut resp = proxy_env(
+            Direction::ServerToClient,
+            json!({"jsonrpc":"2.0","id":4,"result":{}}),
+        );
+        resp.ts_ms = 3_000;
+        n.normalize(&resp);
+        let mut req = proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"t"}}),
+        );
+        req.ts_ms = 3_000 + EARLY_REPLY_PAIR_MS + 1;
+        let ev = n.normalize(&req);
+        assert_eq!(ev.len(), 1);
+        assert!(matches!(&ev[0].kind, EventKind::ToolStart { .. }));
+    }
+
+    #[test]
+    fn proxy_drop_marker_ends_the_call() {
+        let mut n = Normalizer::new();
+        n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"shot"}}),
+        ));
+        let marker = |id: Value, error: bool, reason: &str| {
+            proxy_env(
+                Direction::ServerToClient,
+                json!({"glassbox_proxy_event":"dropped","id":id,"error":error,
+                    "bytes":10_485_760u64,"reason":reason}),
+            )
+        };
+        let ev = n.normalize(&marker(json!(7), false, "too large"));
+        assert_eq!(ev.len(), 1);
+        assert!(
+            matches!(&ev[0].kind, EventKind::ToolEnd { id, ok: true, output_preview, .. }
+            if id == "blender:7" && output_preview == "response too large to show (10.0 MB)"),
+            "{ev:?}"
+        );
+
+        // A marker for a response whose request is mirrored after it.
+        let ev = n.normalize(&marker(json!("k"), true, "mirror busy"));
+        assert!(matches!(&ev[0].kind, EventKind::McpMessage { summary, .. }
+            if summary == "error response not shown: GlassBox was busy (10.0 MB)"));
+        let ev = n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":"k","method":"tools/call","params":{"name":"t"}}),
+        ));
+        assert!(matches!(&ev[1].kind, EventKind::ToolEnd { ok: false, .. }));
+
+        // A marker without a usable id is ignored.
+        assert!(n.normalize(&marker(Value::Null, false, "x")).is_empty());
+    }
+
+    #[test]
+    fn proxy_connection_lost_ends_session_and_calls() {
+        let mut n = Normalizer::new();
+        n.normalize(&proxy_env(
+            Direction::ServerToClient,
+            json!({"glassbox_proxy_event":"start"}),
+        ));
+        n.normalize(&proxy_env(
+            Direction::ClientToServer,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow"}}),
+        ));
+        let ev = n.normalize(&proxy_env(
+            Direction::ServerToClient,
+            json!({"glassbox_proxy_event":"exit","code":null,"lost":true}),
+        ));
+        assert!(
+            matches!(&ev[0].kind, EventKind::ToolEnd { ok: false, output_preview, .. }
+            if output_preview == "proxy stopped before the server responded")
+        );
+        assert!(
+            matches!(&ev[1].kind, EventKind::SessionEnd { reason: Some(r) } if r == "proxy stopped")
         );
     }
 
