@@ -22,9 +22,9 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 16 | [x] | b3ffd78 | Late subagent event revives finished subagent | stopped subagents remembered; late hooks don't restart them |
 | 17 | [x] | b3ffd78 | Codewhale calls without id show twice/spin | id-less calls paired via per-tool FIFO |
 | 18 | [x] | b3ffd78 | DeepSeek Harness edits: no diffstat, no revert | file target reads path/file_path/filePath |
-| 19 | [ ] | | Proxy can lose server-exited event after burst | |
-| 20 | [ ] | | Proxied calls with huge/dropped responses spin forever | |
-| 21 | [ ] | | Killed proxy never ends server session | |
+| 19 | [x] | 5880236 | Proxy can lose server-exited event after burst | exit event jumps the backlog, bounded flush |
+| 20 | [x] | 5880236 | Proxied calls with huge/dropped responses spin forever | dropped/oversized responses end the call; requests mirrored before responses |
+| 21 | [x] | 5880236 | Killed proxy never ends server session | app ends a proxy session whose connection closed without exit |
 | 22 | [x] | 9598afe | Scene not resent after app restart; resync wipes other chat's scene | scene resent after app restart; resync scoped to the chat's own objects |
 | 23 | [ ] | | /glassbox on cold-start timeout; busy-app wrong replies | |
 | 24 | [ ] | | chat off with app closed leaves chat saved | |
@@ -79,5 +79,5 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 73 | [ ] | | CI JSON check passes on invalid JSON | |
 | 74 | [ ] | | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | |
 | 75 | [ ] | | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | |
-| 76 | [ ] | | Flaky timing tests | |
+| 76 | [x] | 5880236 | Flaky timing tests | timing tests bounded relative to machine load / event-based waits |
 | 77 | [ ] | | API docs fail to build | |
