@@ -17,7 +17,8 @@
 //!   number) is left alone. An upper-case key set with a tight `=` (`API_KEY=abc`, in an env
 //!   file, a shell command, a diff or a `--from-literal=KEY=value` flag) has its value taken
 //!   whatever it is, unless the key is a member (`cfg.API_KEY=`, `self->TOKEN=`) or the value is
-//!   code; a spaced `KEY = value` (code style) has it taken only when it is quoted, looks random
+//!   code (a path, which after another assignment, `X=1 API_KEY=a.b`, or a `--flag=` is taken
+//!   too, and a dotted token such as `SG.<id>.<key>` is not); a spaced `KEY = value` (code style) has it taken only when it is quoted, looks random
 //!   or starts its line (`const API_KEY = process.env.API_KEY` stays).
 //! * Every value of a `.env` file ([`is_env_file`]), when that file is written, edited or shown.
 //!
@@ -856,12 +857,15 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     // `--from-literal=KEY=value` flag): any value is taken for a secret, unless the assignment
     // reads as code. Code spaces its `=` (`const API_KEY = ...`; there only a quoted value is
     // taken, or any value of an assignment at a line's start), sets a member (`cfg.API_KEY=`,
-    // `self->TOKEN=`), or assigns a path (`API_KEY=settings.API_KEY`).
+    // `self->TOKEN=`), or assigns a path (`API_KEY=settings.API_KEY`). Where only a shell sets a
+    // variable (after another one, `NODE_ENV=prod API_KEY=a.b`, or as a `--flag=`'s value), a
+    // path is taken too.
     let upper = !key.iter().any(u8::is_ascii_lowercase);
     let env_like = eq
         && upper
         && (quoted
             || assignment_start(b, i)
+            || (!spaced && shell_assignment_context(b, i))
             || (!spaced && !member_key(b, i, key) && !is_code_path(value)));
     if !value_is_secret(value, quoted, env_like) {
         return Err(k);
@@ -935,6 +939,59 @@ fn assignment_start(b: &[u8], i: usize) -> bool {
         s -= 1;
     }
     s == 0 || matches!(b[s - 1], b'\n' | b'\r' | b';' | b'&' | b'|') || b[..s].ends_with(b"\\n")
+}
+
+/// Whether the key at `i` is set where only a shell or a command line sets one: after another
+/// environment assignment (`NODE_ENV=prod API_KEY=...`) or as a `--flag=`'s value
+/// (`--from-literal=API_KEY=...`, `--env=TOKEN=...`). Looks back a bounded distance.
+fn shell_assignment_context(b: &[u8], i: usize) -> bool {
+    const LOOK_BACK: usize = 256;
+    // `--flag=KEY=`
+    if i > 0 && b[i - 1] == b'=' {
+        let mut f = i - 1;
+        let lo = f.saturating_sub(64);
+        while f > lo && (b[f - 1].is_ascii_alphanumeric() || b[f - 1] == b'-') {
+            f -= 1;
+        }
+        return b[f..i - 1].starts_with(b"--")
+            && b[f + 2..i - 1]
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && (f == 0 || !is_word(b[f - 1]));
+    }
+    // `NAME=value KEY=`
+    let mut end = i;
+    while end > 0 && matches!(b[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == i || end == 0 {
+        return false;
+    }
+    let lo = end.saturating_sub(LOOK_BACK);
+    let mut t = end;
+    while t > lo && !b[t - 1].is_ascii_whitespace() {
+        t -= 1;
+    }
+    if t > 0 && !b[t - 1].is_ascii_whitespace() {
+        return false;
+    }
+    let mut tok = &b[t..end];
+    if let [b'"' | b'\'' | b'`', rest @ ..] = tok {
+        tok = rest;
+    }
+    let Some(eq) = tok.iter().position(|&c| c == b'=') else {
+        return false;
+    };
+    let (name, value) = (&tok[..eq], &tok[eq + 1..]);
+    name.first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && name.iter().all(|c| is_word(*c))
+        && !value.iter().any(|c| {
+            matches!(
+                c,
+                b',' | b';' | b'(' | b')' | b'{' | b'}' | b'[' | b']' | b'=' | b'<' | b'>'
+            )
+        })
 }
 
 /// Bytes that end an unquoted value.
@@ -1067,7 +1124,8 @@ fn value_is_secret(v: &str, quoted: bool, env_like: bool) -> bool {
 }
 
 /// Whether an unquoted value reads as a member or item path (`self.token`,
-/// `process.env.API_KEY`, `TokenKind::Ident`, `std::env::var`).
+/// `process.env.API_KEY`, `TokenKind::Ident`, `std::env::var`): identifier segments, none of
+/// them random-looking (a dotted token such as SendGrid's `SG.<id>.<secret>` is no path).
 fn is_code_path(v: &str) -> bool {
     (v.contains('.') || v.contains("::"))
         && v.split("::").flat_map(|s| s.split('.')).all(|seg| {
@@ -1075,7 +1133,16 @@ fn is_code_path(v: &str) -> bool {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
                 && seg.bytes().all(is_word)
+                && !random_segment(seg.as_bytes())
         })
+}
+
+/// Whether a word reads as random rather than as an identifier: at least 12 bytes holding a
+/// letter and two digits or more (`wXyZ0123abcd...`, not `oauth2ClientSecret`).
+fn random_segment(seg: &[u8]) -> bool {
+    seg.len() >= 12
+        && seg.iter().filter(|c| c.is_ascii_digit()).count() >= 2
+        && seg.iter().any(u8::is_ascii_alphabetic)
 }
 
 /// A `Bearer` or `Basic` credential after the word at `i`: the credential's range.
@@ -1421,6 +1488,62 @@ mod tests {
         ];
         for (text, want) in cases {
             assert_eq!(r(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn dotted_tokens_set_tight_away_from_a_line_start_are_masked() {
+        // Synthetic SendGrid- and Discord-shaped values: dotted, every segment a word.
+        let sendgrid = format!(
+            "{}.{}",
+            fake("SG.", "aBcDeFgHiJk", 2),
+            fake("wXyZ", "0123abcdEFGH", 3)
+        );
+        let discord = format!("MTI3NjA0.GxYzAb.{}", fake("abc", "DEFghi01", 4));
+        assert_eq!(
+            r(&format!(
+                "NODE_ENV=production SENDGRID_API_KEY={sendgrid} npm start"
+            )),
+            "NODE_ENV=production SENDGRID_API_KEY=••• npm start"
+        );
+        assert_eq!(
+            r(&format!(
+                "kubectl create secret generic m --from-literal=DISCORD_TOKEN={discord}"
+            )),
+            "kubectl create secret generic m --from-literal=DISCORD_TOKEN=MTI•••"
+        );
+        // Anywhere tight, a random-looking dotted value is no code path.
+        assert_eq!(
+            r(&format!("run: SENDGRID_API_KEY={sendgrid} ./x")),
+            "run: SENDGRID_API_KEY=••• ./x"
+        );
+        assert_eq!(
+            r(&format!("echo \"DISCORD_TOKEN={discord}\"")),
+            "echo \"DISCORD_TOKEN=MTI•••\""
+        );
+        // After another environment assignment or as a flag's value, any dotted value.
+        for (text, want) in [
+            (
+                "NODE_ENV=prod DB_PASSWORD=hunter.prod ./run",
+                "NODE_ENV=prod DB_PASSWORD=••• ./run",
+            ),
+            (
+                "bash -c \"A=1 TOKEN=a.b ./run\"",
+                "bash -c \"A=1 TOKEN=••• ./run\"",
+            ),
+            ("tool --env=API_KEY=x.y", "tool --env=API_KEY=•••"),
+        ] {
+            assert_eq!(r(text), want, "{text}");
+        }
+        // Code paths stay, an identifier with a digit in it too.
+        for text in [
+            "var API_KEY=e.apiKey,b=1",
+            "x = f(a, API_KEY=cfg.key)",
+            "f(a=1, SECRET=cfg.secret)",
+            "if a==b SECRET=cfg.x",
+            "f(TOKEN=config.oauth2ClientSecret)",
+        ] {
+            assert_eq!(r(text), text, "{text}");
         }
     }
 
