@@ -91,6 +91,69 @@ pub fn sanitize_component(s: &str, fallback: &str) -> String {
     }
 }
 
+/// Whether `path` names a plain file on this machine that GlassBox may open for reading on its
+/// own initiative (the disk re-read after an agent's edit, whose path the agent chose).
+///
+/// Refused, on every platform, without touching the filesystem:
+/// * anything starting with two separators (`\\host\share`, `//host/share`, `\\host@SSL\x`,
+///   `\\?\UNC\host\share`, `\\?\C:\x`, `\\.\pipe\x`, `\\.\COM1`): opening a UNC path makes
+///   Windows connect to that host over SMB or WebDAV and offer the user's NTLM credentials, and
+///   `\\?\` / `\\.\` paths reach devices and the object namespace;
+/// * NT object paths (`\??\UNC\host\share`), which Win32 file APIs pass through as they are;
+/// * an empty path or one containing NUL.
+///
+/// Also refused on Windows: a final component that is a DOS device name (`CON`, `NUL`, `AUX`,
+/// `PRN`, `COM1`..`COM9`, `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`, with or without an extension),
+/// which would open a console or a port instead of a file. On macOS and Linux: paths under the
+/// `/net` automounter, where looking a name up mounts that host's NFS exports.
+///
+/// A mapped network drive (`Z:\x`) cannot be told apart from a local one without asking the OS,
+/// so it is allowed: mapping it was the user's own choice, not the agent's.
+pub fn is_plain_local_path(path: &str) -> bool {
+    let p = path.trim_start();
+    if p.is_empty() || p.contains('\0') {
+        return false;
+    }
+    let is_sep = |c: char| c == '/' || c == '\\';
+    let mut chars = p.chars();
+    let (first, second) = (chars.next(), chars.next());
+    if first.is_some_and(is_sep) && second.is_some_and(is_sep) {
+        return false;
+    }
+    // `\??\…` (and its `/` spellings): an NT object-manager path.
+    let b = p.as_bytes();
+    if b.len() >= 4 && is_sep(b[0] as char) && &b[1..3] == b"??" && is_sep(b[3] as char) {
+        return false;
+    }
+    if cfg!(windows) {
+        let last = p.rsplit(is_sep).next().unwrap_or(p);
+        if is_dos_device_name(last) {
+            return false;
+        }
+    }
+    // The `/net` automounter (on by default on macOS) mounts the named host's exports.
+    !(cfg!(unix) && (p == "/net" || p.starts_with("/net/")))
+}
+
+/// Whether a final path component is a reserved DOS device name, which Windows opens as that
+/// device whatever the folder and extension (`C:\x\nul.txt` is `NUL`).
+fn is_dos_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches([' ', ':']).to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            }),
+    }
+}
+
 /// Where the IPC endpoint lives, in a form [`crate::ipc`] can turn into a socket name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
@@ -352,6 +415,63 @@ mod tests {
     fn sandbox_cannot_escape() {
         let p = preview_sandbox_for("..\\..\\Windows");
         assert!(p.starts_with(preview_sandbox_dir()));
+    }
+
+    #[test]
+    fn network_and_device_paths_are_not_plain_local() {
+        for p in [
+            r"\\host\share\x.txt",
+            r"\\attacker.example@SSL\s\x.txt",
+            r"\\attacker.example@80\DavWWWRoot\x",
+            "//host/share/x.txt",
+            r"\/host/share",
+            r"/\host\share",
+            r"  \\host\share",
+            r"\\?\UNC\host\share\x",
+            r"\\?\C:\x.txt",
+            r"\\?\GLOBALROOT\Device\Mup\host\share",
+            r"\\.\pipe\glassbox",
+            r"\\.\C:",
+            r"\??\UNC\host\share\x",
+            "/??/UNC/host/share",
+            "",
+            "   ",
+            "/w/a\0b",
+        ] {
+            assert!(!is_plain_local_path(p), "{p:?}");
+        }
+        for p in [
+            "/w/src/lib.rs",
+            r"C:\w\src\lib.rs",
+            "C:/w/lib.rs",
+            r"\w\lib.rs",
+            "relative/lib.rs",
+            "/w/console.rs",
+            "/w/com10.rs",
+            "/w/?/x",
+            "/network/x",
+        ] {
+            assert!(is_plain_local_path(p), "{p:?}");
+        }
+        let devices = [
+            r"C:\w\CON",
+            r"C:\w\nul.txt",
+            r"C:\w\aux.rs",
+            "C:/w/com1",
+            r"C:\w\LPT9.log",
+            r"C:\w\COM¹",
+            r"C:\w\conout$",
+            r"C:\w\nul ",
+        ];
+        for p in devices {
+            assert_eq!(is_plain_local_path(p), !cfg!(windows), "{p:?}");
+        }
+        for p in ["/net/host/export/x", "/net"] {
+            assert_eq!(is_plain_local_path(p), !cfg!(unix), "{p:?}");
+        }
+        // Never panics on non-ASCII names.
+        assert!(is_plain_local_path(r"C:\w\ÄÄ"));
+        assert!(is_plain_local_path(r"C:\w\Ä"));
     }
 
     #[test]

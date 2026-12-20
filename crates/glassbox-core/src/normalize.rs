@@ -190,8 +190,18 @@ impl Normalizer {
 
     /// Enables reading edited files from disk after `Edit`/`MultiEdit`/`Write` so the code panel
     /// can show the whole file.
+    ///
+    /// The paths come from what an agent attempted, not from what it was allowed to do, so the
+    /// reader is never called for a path that could leave this machine or open a device (a UNC
+    /// share, a `\\?\` or `\\.\` device path, a DOS device name; see
+    /// [`crate::paths::is_plain_local_path`]): opening `\\host\share\x` would make Windows
+    /// connect to `host` over SMB or WebDAV and offer the user's NTLM credentials.
     pub fn with_file_reader(mut self, reader: FileReader) -> Self {
-        self.file_reader = Some(reader);
+        self.file_reader = Some(Box::new(move |path: &str| {
+            crate::paths::is_plain_local_path(path)
+                .then(|| reader(path))
+                .flatten()
+        }));
         self
     }
 
@@ -3115,6 +3125,54 @@ mod tests {
             "needle"
         );
         assert_eq!(s("update_plan", json!({"plan": [{}, {}]})), "2 steps");
+    }
+
+    #[test]
+    fn network_and_device_paths_are_never_read_back() {
+        // The reader records every path it is asked for: none of these may reach it, whether
+        // the call succeeded or failed (an agent's sandbox may have refused it).
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&asked);
+        let mut n = Normalizer::new().with_file_reader(Box::new(move |p: &str| {
+            seen.lock().expect("lock").push(p.to_string());
+            Some("content".to_string())
+        }));
+        let remote = [
+            r"\\attacker.example@SSL\s\x.txt",
+            r"\\203.0.113.5\s\x.txt",
+            "//203.0.113.5/s/x.txt",
+            r"\\?\UNC\host\share\x.txt",
+            r"\\.\pipe\x",
+            r"\??\UNC\host\share\x.txt",
+        ];
+        for path in remote {
+            for event in ["PostToolUse", "PostToolUseFailure"] {
+                let edit = json!({"session_id":"s","hook_event_name":event,"tool_name":"Write",
+                    "tool_input":{"file_path":path,"content":"x"},"tool_response":"ok",
+                    "error":"denied","tool_use_id":"w"});
+                n.normalize(&env(Source::Hook, edit));
+                let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch\n");
+                let call = json!({"session_id":"c","hook_event_name":event,
+                    "tool_name":"apply_patch","cwd":"/w","tool_input":{"command":patch},
+                    "tool_response":"ok","error":"denied","tool_use_id":"p",
+                    "glassbox_provider":"codex"});
+                n.normalize(&env(Source::Hook, call));
+            }
+        }
+        // A relative patch path in a call whose folder is a share is not read either.
+        let patch = "*** Begin Patch\n*** Add File: x.txt\n+x\n*** End Patch\n";
+        let call = json!({"session_id":"c","hook_event_name":"PostToolUse",
+            "tool_name":"apply_patch","cwd":r"\\host\share\proj","tool_input":{"command":patch},
+            "tool_response":"ok","tool_use_id":"p","glassbox_provider":"codex"});
+        n.normalize(&env(Source::Hook, call));
+        assert!(asked.lock().expect("lock").is_empty(), "{asked:?}");
+
+        // A local path still is.
+        let edit = json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Write",
+            "tool_input":{"file_path":"/w/a.rs","content":"x"},"tool_response":"ok",
+            "tool_use_id":"w2"});
+        n.normalize(&env(Source::Hook, edit));
+        assert_eq!(*asked.lock().expect("lock"), ["/w/a.rs"]);
     }
 
     #[test]

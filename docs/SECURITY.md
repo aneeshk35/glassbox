@@ -188,6 +188,11 @@ names are contacted (never an IP address, `localhost` or a local name), redirect
 by GlassBox itself and checked the same way, at most 16 KB per icon, no cookies or credentials.
 Details: [docs/CONFIG.md](CONFIG.md#research).
 
+The app re-reads a file after an agent edits it (`read_files_from_disk`). The path comes from the
+agent's tool call, possibly one its sandbox refused, so the app never opens a UNC, `\\?\` or
+`\\.\` path, an NT `\??\` path or a DOS device name (Windows would connect to the named host
+over SMB or WebDAV and offer your NTLM credentials), or a path under the `/net` automounter.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository rather than a public issue.

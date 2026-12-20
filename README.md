@@ -666,7 +666,8 @@ macOS and Linux have not been measured yet (see [Platform status](#platform-stat
 - Events live in memory (bounded) and are gone when the app quits. Preview files stay in the
   sandbox until you delete them (`uninstall.ps1 -RemoveData` / `uninstall.sh --remove-data`).
 - With "Read edited files from disk" on (the default), the app reads a file Claude Code edited
-  (up to 2 MiB) to show it in full. It never writes to your project.
+  (up to 2 MiB) to show it in full. It never writes to your project, and it never opens a
+  network or device path (`\\host\share`, `\\?\UNC\...`, `\\.\...`) an agent named.
 - The data directory (preview sandbox, `config.toml` and `state.json`) is
   `%LOCALAPPDATA%\GlassBox\GlassBox\data` on Windows,
   `~/Library/Application Support/dev.GlassBox.GlassBox` on macOS and
