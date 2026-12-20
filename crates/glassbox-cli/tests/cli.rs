@@ -548,6 +548,28 @@ fn doctor_accepts_desktop_extension() {
     assert!(out.contains("glassbox uninstall --desktop"), "{out}");
     assert!(!out.contains("Run `glassbox install --desktop`"), "{out}");
 
+    // Install removes that second server (the file is backed up first), and says so.
+    let out = sb.run_ok(&["install", "--desktop", "--dry-run", "--bin-dir", &bin]);
+    assert!(out.contains("would remove mcpServers.glassbox"), "{out}");
+    assert!(
+        read_json(&sb.desktop)["mcpServers"]
+            .get("glassbox")
+            .is_some()
+    );
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("removed mcpServers.glassbox"), "{out}");
+    assert!(
+        read_json(&sb.desktop)["mcpServers"]
+            .get("glassbox")
+            .is_none(),
+        "{out}"
+    );
+    assert_eq!(sb.backups(&sb.desktop), 1, "{out}");
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(!out.contains("lists two GlassBox servers"), "{out}");
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
+
     // A disabled extension does not count.
     sb.run_ok(&["uninstall", "--desktop"]);
     let settings_dir = config_dir.join("Claude Extensions Settings");
@@ -787,8 +809,9 @@ fn demo_sends_over_ipc() {
 }
 
 /// Puts a fake `claude` on the sandbox PATH. It logs its arguments to `claude-args.txt`; `mcp get`
-/// prints `get.txt` (exit 0) when that file exists, else fails; `mcp add` fails while the file
-/// `add-fails` exists; everything else succeeds.
+/// prints `local-get.txt` of the folder it runs in when there is one (a project's own entry, which
+/// Claude Code shows first), else `get.txt` (exit 0) when that file exists, else fails; `mcp add`
+/// fails while the file `add-fails` exists; everything else succeeds.
 fn fake_claude(sb: &Sandbox) {
     if cfg!(windows) {
         fs::write(
@@ -799,6 +822,7 @@ fn fake_claude(sb: &Sandbox) {
              if \"%2\"==\"add\" if exist \"%~dp0add-fails\" exit /b 1\r\n\
              exit /b 0\r\n\
              :get\r\n\
+             if exist \"%CD%\\local-get.txt\" (type \"%CD%\\local-get.txt\" & exit /b 0)\r\n\
              if not exist \"%~dp0get.txt\" exit /b 1\r\n\
              type \"%~dp0get.txt\"\r\n\
              exit /b 0\r\n",
@@ -812,7 +836,8 @@ fn fake_claude(sb: &Sandbox) {
              d=\"$(dirname \"$0\")\"\n\
              echo \"$@\" >> \"$d/claude-args.txt\"\n\
              case \"$2\" in\n\
-             get) [ -f \"$d/get.txt\" ] || exit 1; cat \"$d/get.txt\"; exit 0 ;;\n\
+             get) [ -f local-get.txt ] && { cat local-get.txt; exit 0; }\n\
+                  [ -f \"$d/get.txt\" ] || exit 1; cat \"$d/get.txt\"; exit 0 ;;\n\
              add) [ -f \"$d/add-fails\" ] && exit 1; exit 0 ;;\n\
              esac\n\
              exit 0\n",
@@ -829,9 +854,21 @@ fn fake_claude(sb: &Sandbox) {
 /// Runs `glassbox args...` with the fake `claude` of [`fake_claude`]; returns (success, stdout,
 /// the `claude` calls made, one per line).
 fn run_with_fake_claude(sb: &Sandbox, args: &[&str]) -> (bool, String, Vec<String>) {
+    run_with_fake_claude_in(sb, None, args)
+}
+
+/// [`run_with_fake_claude`] with `glassbox` run in the folder `cwd`.
+fn run_with_fake_claude_in(
+    sb: &Sandbox,
+    cwd: Option<&Path>,
+    args: &[&str],
+) -> (bool, String, Vec<String>) {
     let log = sb.path_dir.join("claude-args.txt");
     let _ = fs::remove_file(&log);
     let mut c = sb.cmd(args);
+    if let Some(dir) = cwd {
+        c.current_dir(dir);
+    }
     // The shell script needs a PATH with `dirname` and `cat`; cmd.exe is found via the system
     // directory.
     if !cfg!(windows) {
@@ -936,6 +973,64 @@ fn claude_code_registration_is_kept_when_current_and_restored_when_add_fails() {
     assert!(ok, "{out}");
     assert!(out.contains("warning: `claude mcp add` failed"), "{out}");
     assert_eq!(lines.len(), 2, "{lines:?}");
+}
+
+/// A local- or project-scope `glassbox` in the folder `glassbox install` runs in is what
+/// `claude mcp get` shows there; the user-scope entry behind it is still checked, and replaced
+/// when it is out of date.
+#[test]
+fn claude_code_user_registration_is_checked_behind_a_project_entry() {
+    let sb = Sandbox::new();
+    fake_claude(&sb);
+    let bin = sb.bin_arg();
+    let install = ["install", "--code", "--no-hooks", "--bin-dir", bin.as_str()];
+    let get = |scope: &str, command: &str| {
+        format!(
+            "glassbox:\n  Scope: {scope}\n  Status: Connected\n  Type: stdio\n  Command: {command}\n  Args: \n  Environment:\n"
+        )
+    };
+    let user = "User config (available in all your projects)";
+    let project = sb.root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("local-get.txt"),
+        get(
+            "Local config (private to you in this project)",
+            &sb.mcp_path(),
+        ),
+    )
+    .unwrap();
+
+    // The user-scope entry is an older install's: replaced, though the project's entry is current.
+    let old = sb.root.join("old").join(exe("glassbox-mcp"));
+    let old = old.to_string_lossy().into_owned();
+    fs::write(sb.path_dir.join("get.txt"), get(user, &old)).unwrap();
+    let (ok, out, lines) = run_with_fake_claude_in(&sb, Some(&project), &install);
+    assert!(ok, "{out}");
+    assert!(out.contains("registered (user scope)"), "{out}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0], "mcp get glassbox");
+    assert_eq!(lines[1], "mcp remove --scope user glassbox");
+    assert!(
+        lines[2].starts_with("mcp add --scope user glassbox --"),
+        "{lines:?}"
+    );
+    assert!(lines[2].contains(&sb.mcp_path()), "{lines:?}");
+
+    // And put back when the new one cannot be added.
+    fs::write(sb.path_dir.join("add-fails"), "").unwrap();
+    let (ok, out, lines) = run_with_fake_claude_in(&sb, Some(&project), &install);
+    assert!(ok, "{out}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[3].contains(&old), "the old one, back: {lines:?}");
+    fs::remove_file(sb.path_dir.join("add-fails")).unwrap();
+
+    // The user-scope entry is current: left alone.
+    fs::write(sb.path_dir.join("get.txt"), get(user, &sb.mcp_path())).unwrap();
+    let (ok, out, lines) = run_with_fake_claude_in(&sb, Some(&project), &install);
+    assert!(ok, "{out}");
+    assert!(out.contains("already registered"), "{out}");
+    assert_eq!(lines, ["mcp get glassbox"]);
 }
 
 #[test]

@@ -184,22 +184,41 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                         );
                     }
                     let edit = |v: &mut serde_json::Value| {
-                        if extension.is_none() {
+                        // With the extension, an `mcpServers.glassbox` left from before it (or
+                        // added by hand) is a second server, perhaps running a binary that is
+                        // gone: it is removed (the edit keeps a backup of the file).
+                        let removed = if extension.is_some() {
+                            desktop::remove_glassbox_server(v)
+                        } else {
                             desktop::set_glassbox_server(v, &mcp)?;
-                        }
-                        Ok(proxy
+                            false
+                        };
+                        let repointed = proxy
                             .as_deref()
                             .map(|p| desktop::repoint_wrapped(v, p))
-                            .unwrap_or_default())
+                            .unwrap_or_default();
+                        Ok((removed, repointed))
                     };
                     match edit_json_file(t, opts.dry_run, edit) {
-                        Ok((outcome, repointed)) => {
-                            let what = if extension.is_some() {
+                        Ok((outcome, (removed, repointed))) => {
+                            let what = if removed {
+                                "second MCP server \"glassbox\""
+                            } else if extension.is_some() {
                                 "wrapped servers"
                             } else {
                                 "MCP server \"glassbox\""
                             };
                             desktop_changed |= report_edit(what, t, &outcome);
+                            if removed {
+                                println!(
+                                    "    {} mcpServers.glassbox: the extension provides the GlassBox server, and two would show every tool call twice",
+                                    if opts.dry_run {
+                                        "would remove"
+                                    } else {
+                                        "removed"
+                                    }
+                                );
+                            }
                             for name in &repointed {
                                 println!(
                                     "    wrapped server \"{name}\" now runs through {}",
@@ -678,7 +697,16 @@ fn register_claude_code_mcp(mcp: &str, dry_run: bool) {
         );
         return;
     }
-    let state = match claude_cli::run_claude(&claude, &claude_cli::mcp_get_args()) {
+    // `claude mcp get` shows the entry Claude Code would use in the folder it runs in: a local-
+    // or project-scope `glassbox` there hides the user-scope one, which this install manages (and
+    // which an older install may have left pointing at a binary that is gone). Asked from an empty
+    // folder, it shows the user-scope entry.
+    let neutral = tempfile::tempdir().ok();
+    let state = match claude_cli::run_claude_in(
+        &claude,
+        &claude_cli::mcp_get_args(),
+        neutral.as_ref().map(tempfile::TempDir::path),
+    ) {
         Ok(out) if out.timed_out => McpRegistration::Unknown("`claude mcp get` timed out".into()),
         Ok(out) if !out.success() => McpRegistration::Missing,
         Ok(out) => parse_mcp_get(&out.stdout, mcp),

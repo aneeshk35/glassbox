@@ -1,8 +1,10 @@
 //! Claude Desktop `claude_desktop_config.json` edits: registering the GlassBox MCP server and
 //! wrapping / unwrapping other stdio MCP servers with `glassbox-proxy`.
 //!
-//! Every function here is pure: it takes the parsed config as a [`Value`] and reports what it
-//! changed. File I/O is done by [`crate::jsonfile::edit_json_file`].
+//! Every function here takes the parsed config as a [`Value`] and reports what it changed; file
+//! I/O is done by [`crate::jsonfile::edit_json_file`]. The only reads of the file system are
+//! [`same_binary`] (does a wrapped server's proxy path name this install's proxy?) and
+//! [`glassbox_extensions`].
 
 use std::path::{Path, PathBuf};
 
@@ -224,7 +226,7 @@ pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus 
         return WrapStatus::Invalid("no \"command\"".into());
     };
     if bins::command_is(&command, bins::PROXY) {
-        if command == proxy_path {
+        if same_binary(&command, proxy_path) {
             return WrapStatus::AlreadyWrapped;
         }
         entry.insert("command".into(), json!(proxy_path));
@@ -249,8 +251,24 @@ pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus 
     WrapStatus::Wrapped
 }
 
+/// True when the commands `a` and `b` name the same binary: the same string, or two paths that
+/// resolve to the same file (on macOS `~/.local/bin/glassbox-proxy` is a symlink into the app
+/// bundle, and a wrap from a terminal and one from the app must not keep swapping the two). A
+/// path that does not resolve (a deleted install) is the same only as itself.
+pub fn same_binary(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Points every wrapped server that runs a `glassbox-proxy` other than `proxy_path` (one from an
-/// older or moved install) at `proxy_path`, keeping everything else. Returns the names changed.
+/// older or moved install, or one that is gone) at `proxy_path`, keeping everything else. A proxy
+/// path that resolves to the same file as `proxy_path` (a symlink to it) is left alone. Returns
+/// the names changed.
 pub fn repoint_wrapped(cfg: &mut Value, proxy_path: &str) -> Vec<String> {
     let mut changed = Vec::new();
     for name in server_names(cfg) {
@@ -259,7 +277,7 @@ pub fn repoint_wrapped(cfg: &mut Value, proxy_path: &str) -> Vec<String> {
             .and_then(|s| s.get(&name))
             .and_then(|e| e.get("command"))
             .and_then(Value::as_str)
-            .is_some_and(|c| bins::command_is(c, bins::PROXY) && c != proxy_path);
+            .is_some_and(|c| bins::command_is(c, bins::PROXY) && !same_binary(c, proxy_path));
         if wrapped_elsewhere
             && matches!(
                 wrap_server(cfg, &name, proxy_path),
@@ -620,6 +638,65 @@ mod tests {
         }
         assert!(repoint_wrapped(&mut cfg, PROXY).is_empty());
         assert!(repoint_wrapped(&mut json!({}), PROXY).is_empty());
+    }
+
+    #[test]
+    fn a_proxy_path_to_the_same_file_is_not_repointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("glassbox-proxy{}", std::env::consts::EXE_SUFFIX);
+        let real = dir.path().join("app").join(&name);
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "proxy").unwrap();
+        let real = real.to_string_lossy().into_owned();
+        let wrapped = |command: &str| json!({"mcpServers": {"a": {"command": command, "args": ["--name", "a", "--", "uvx", "a"]}}});
+
+        // The same path spelled another way (`dir/./app/...`) resolves to the same file.
+        let dotted = dir.path().join(".").join("app").join(&name);
+        let dotted = dotted.to_string_lossy().into_owned();
+        assert!(same_binary(&dotted, &real));
+        let mut cfg = wrapped(&dotted);
+        assert!(repoint_wrapped(&mut cfg, &real).is_empty());
+        assert_eq!(
+            wrap_server(&mut cfg, "a", &real),
+            WrapStatus::AlreadyWrapped
+        );
+        assert_eq!(cfg, wrapped(&dotted));
+
+        // A proxy that is gone, or another file: repointed.
+        let gone = dir.path().join("old").join(&name);
+        let gone = gone.to_string_lossy().into_owned();
+        assert!(!same_binary(&gone, &real));
+        let mut cfg = wrapped(&gone);
+        assert_eq!(repoint_wrapped(&mut cfg, &real), ["a"]);
+        assert_eq!(cfg, wrapped(&real));
+        let other = dir.path().join("other").join(&name);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "proxy").unwrap();
+        let other = other.to_string_lossy().into_owned();
+        assert!(!same_binary(&other, &real));
+        let mut cfg = wrapped(&other);
+        assert_eq!(repoint_wrapped(&mut cfg, &real), ["a"]);
+
+        // macOS: `~/.local/bin/glassbox-proxy` is a symlink into the app bundle. A server wrapped
+        // through either stays as it is when the other one installs.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("bin").join(&name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let link = link.to_string_lossy().into_owned();
+            assert!(same_binary(&link, &real) && same_binary(&real, &link));
+            let mut cfg = wrapped(&link);
+            assert!(repoint_wrapped(&mut cfg, &real).is_empty());
+            assert_eq!(cfg, wrapped(&link));
+            let mut cfg = wrapped(&real);
+            assert!(repoint_wrapped(&mut cfg, &link).is_empty());
+            assert_eq!(
+                wrap_server(&mut cfg, "a", &link),
+                WrapStatus::AlreadyWrapped
+            );
+            assert_eq!(cfg, wrapped(&real));
+        }
     }
 
     #[test]

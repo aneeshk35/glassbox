@@ -177,8 +177,10 @@ entries of `PATH`, then the default install locations (`%LOCALAPPDATA%\Programs\
 the app somewhere else (for example with `-InstallDir`), start it yourself with
 `glassbox launch` (macOS: or open `GlassBox.app`; Linux has no `.mcpb`), or make `GLASSBOX_APP`
 visible to Claude Desktop (on Windows, a user environment variable, then restart Claude Desktop).
-The extension has no settings of its own for this. Do not install the extension and run
-`glassbox install --desktop` as well: Claude Desktop would then list two GlassBox servers.
+The extension has no settings of its own for this. While the extension is installed and enabled,
+`glassbox install --desktop` leaves the server to it and removes an `mcpServers.glassbox` entry
+from an earlier install (the config is backed up first), so Claude Desktop does not list two
+GlassBox servers.
 
 ## Claude Code plugin
 
