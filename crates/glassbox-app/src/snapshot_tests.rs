@@ -5280,10 +5280,8 @@ fn empty_state_lists_seen_chats_and_shows_one() {
         h.step();
     }
     assert!(
-        h.query_by_label_contains(
-            "in any Claude Code chat, or $glassbox on in Codex, to watch it here"
-        )
-        .is_some(),
+        h.query_by_label_contains("in any Claude Code chat to watch it here")
+            .is_some(),
         "the empty state shows before any chat is seen"
     );
     save_if(gpu, &mut h, "chats_empty_state_nothing_seen_1440x900");
@@ -5388,10 +5386,8 @@ fn empty_state_lists_seen_chats_and_shows_one() {
             .contains("chat-parser")
     );
     assert!(
-        h.query_by_label_contains(
-            "in any Claude Code chat, or $glassbox on in Codex, to watch it here"
-        )
-        .is_none(),
+        h.query_by_label_contains("in any Claude Code chat to watch it here")
+            .is_none(),
         "a chat is shown"
     );
     let picker: Vec<String> = h
