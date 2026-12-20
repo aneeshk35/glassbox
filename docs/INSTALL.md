@@ -159,6 +159,10 @@ git clone https://github.com/aneeshk35/glassbox && cd glassbox
 ./scripts/install.sh --from-source            # macOS / Linux
 ```
 
+On macOS a source build goes to `~/Applications/GlassBox.app` (or `--app-dir`), even when a
+release copy is in `/Applications`, and other copies are left alone; the `~/.local/bin` links and
+the Claude configs then point at the source build.
+
 ```powershell
 .\scripts\install.ps1 -FromSource -AddToPath  # Windows
 ```

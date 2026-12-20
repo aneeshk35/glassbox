@@ -4,6 +4,7 @@
 #   macOS: GlassBox.app is installed in one place and updated in place on every run: the existing
 #          /Applications/GlassBox.app if there is one, else ~/Applications (or --app-dir). All
 #          five binaries live in GlassBox.app/Contents/MacOS; symlinks go to ~/.local/bin.
+#          --from-source builds into ~/Applications (or --app-dir) and leaves other copies alone.
 #   Linux: the binaries are copied to ~/.local/bin and a desktop entry is added.
 #   Both:  the uninstaller is kept as glassbox-uninstall next to the binaries; --autostart
 #          starts the app at login (macOS LaunchAgent, Linux ~/.config/autostart entry).
@@ -32,7 +33,7 @@ APP_DIR_SET=0
 AUTOSTART=0
 
 usage() {
-  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 step() { printf '\033[36m==>\033[0m %s\n' "$*"; }
@@ -100,13 +101,44 @@ is_glassbox_app() { has_all_bins "$1/Contents/MacOS"; }
 # macOS: the one place GlassBox.app lives. An explicit --app-dir wins; otherwise a copy already in
 # /Applications (dragged there from the disk image) is the install and is updated in place, so
 # replacing it later in Finder also updates what the hooks, MCP server and CLI symlinks run.
+# A --from-source build is a developer's own: it goes to ~/Applications (or --app-dir) and never
+# replaces or removes the signed release app in /Applications.
 APP=""
 if [[ "$OS" == Darwin ]]; then
-  if [[ "$APP_DIR_SET" == 0 ]] && is_glassbox_app "/Applications/GlassBox.app"; then
+  if [[ "$APP_DIR_SET" == 0 && "$FROM_SOURCE" == 0 ]] && is_glassbox_app "/Applications/GlassBox.app"; then
     APP_DIR="/Applications"
   fi
   APP="$APP_DIR/GlassBox.app"
 fi
+
+# macOS: a new GlassBox.app is put together next to the target ($NEW_APP) and swapped in by
+# renames, so a failure at any point leaves the old app working. The temporary copy is removed
+# if the script stops early.
+NEW_APP=""
+cleanup_new_app() {
+  if [[ -n "$NEW_APP" && -e "$NEW_APP" ]]; then rm -rf "$NEW_APP"; fi
+}
+trap cleanup_new_app EXIT
+
+# Replaces $APP with the bundle $NEW_APP: the old app is moved aside, the new one moved in, and only
+# then is the old one deleted. If the new one cannot be moved in, the old one is moved back.
+swap_in_app() {
+  local old="$APP_DIR/.GlassBox.app.old.$$"
+  rm -rf "$old"
+  if [[ -e "$APP" || -L "$APP" ]] && ! mv "$APP" "$old"; then
+    die "cannot replace $APP; move it to the Trash and run this installer again"
+  fi
+  if ! mv "$NEW_APP" "$APP"; then
+    if [[ -e "$old" || -L "$old" ]] && ! mv "$old" "$APP"; then
+      die "cannot move the new GlassBox.app into $APP_DIR, nor the old one back; it is at $old"
+    fi
+    die "cannot move the new GlassBox.app into $APP_DIR; the old one was kept"
+  fi
+  NEW_APP=""
+  if [[ -e "$old" || -L "$old" ]]; then
+    rm -rf "$old" || echo "    could not remove the old copy at $old; move it to the Trash yourself" >&2
+  fi
+}
 
 # --- 1. Find or build the binaries ---------------------------------------------------------------
 SRC_BIN=""
@@ -149,22 +181,25 @@ if [[ "$OS" == Darwin ]]; then
       rm -rf "$NEW_APP"
       die "cannot write to $APP_DIR. Drag GlassBox.app from the disk image onto $APP in Finder, then run this installer again"
     fi
-    rm -rf "$APP" || die "cannot replace $APP; move it to the Trash and run this installer again"
-    mv "$NEW_APP" "$APP"
+    swap_in_app
   elif [[ -z "$SRC_APP" ]]; then
     step "Assembling GlassBox.app in $APP_DIR"
-    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+    mkdir -p "$APP_DIR"
+    NEW_APP="$APP_DIR/.GlassBox.app.installing.$$"
+    rm -rf "$NEW_APP"
+    mkdir -p "$NEW_APP/Contents/MacOS" "$NEW_APP/Contents/Resources" ||
+      die "cannot write to $APP_DIR; choose another folder with --app-dir"
     for n in "${NAMES[@]}"; do
-      install -m 0755 "$SRC_BIN/$n" "$APP/Contents/MacOS/$n"
+      install -m 0755 "$SRC_BIN/$n" "$NEW_APP/Contents/MacOS/$n"
     done
     PLIST="$REPO_ROOT/packaging/macos/Info.plist"
     [[ -f "$PLIST" ]] || PLIST="$SCRIPT_DIR/Info.plist"
     if [[ -f "$PLIST" ]]; then
-      sed "s/__VERSION__/$(workspace_version)/g" "$PLIST" > "$APP/Contents/Info.plist"
+      sed "s/__VERSION__/$(workspace_version)/g" "$PLIST" > "$NEW_APP/Contents/Info.plist"
     fi
     # The app icon, as scripts/package-macos.sh builds it.
     ICON_SRC="$REPO_ROOT/packaging/icons"
-    if [[ -f "$APP/Contents/Info.plist" && -f "$ICON_SRC/glassbox-1024.png" ]] &&
+    if [[ -f "$NEW_APP/Contents/Info.plist" && -f "$ICON_SRC/glassbox-1024.png" ]] &&
       command -v iconutil >/dev/null 2>&1; then
       ICON_TMP="$(mktemp -d)"
       mkdir -p "$ICON_TMP/GlassBox.iconset"
@@ -172,23 +207,25 @@ if [[ "$OS" == Darwin ]]; then
         cp "$ICON_SRC/glassbox-$s.png" "$ICON_TMP/GlassBox.iconset/icon_${s}x${s}.png"
         cp "$ICON_SRC/glassbox-$((s * 2)).png" "$ICON_TMP/GlassBox.iconset/icon_${s}x${s}@2x.png"
       done
-      if iconutil --convert icns --output "$APP/Contents/Resources/GlassBox.icns" "$ICON_TMP/GlassBox.iconset"; then
-        /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+      if iconutil --convert icns --output "$NEW_APP/Contents/Resources/GlassBox.icns" "$ICON_TMP/GlassBox.iconset"; then
+        /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$NEW_APP/Contents/Info.plist" >/dev/null 2>&1 || true
       fi
       rm -rf "$ICON_TMP"
     fi
     if command -v codesign >/dev/null 2>&1; then
-      codesign --force --deep -s - "$APP" >/dev/null 2>&1 || echo "    (ad-hoc codesign failed; the app still runs locally)"
+      codesign --force --deep -s - "$NEW_APP" >/dev/null 2>&1 || echo "    (ad-hoc codesign failed; the app still runs locally)"
     fi
+    swap_in_app
   fi
   # The user explicitly chose to install this copy: clear the download quarantine flag, so
   # Gatekeeper does not block the app or the hook and MCP binaries the agents start from it.
   xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
   # One copy only: an older install in the other default location would keep showing up in
-  # Launchpad and Spotlight (an explicit --app-dir leaves other copies alone).
+  # Launchpad and Spotlight (an explicit --app-dir, or a --from-source build, leaves other copies
+  # alone).
   for other in "$HOME/Applications/GlassBox.app" "/Applications/GlassBox.app"; do
     if [[ "$other" == "$APP" ]] || ! is_glassbox_app "$other"; then continue; fi
-    if [[ "$APP_DIR_SET" == 0 ]]; then
+    if [[ "$APP_DIR_SET" == 0 && "$FROM_SOURCE" == 0 ]]; then
       step "Removing the older copy at $other (GlassBox now lives in $APP)"
       rm -rf "$other" || echo "    could not remove $other; move it to the Trash yourself" >&2
     else
@@ -296,11 +333,9 @@ if [[ "$SKIP_CONFIGURE" == 0 ]]; then
 fi
 
 # --- 4. Next steps -------------------------------------------------------------------------------
-# The steps that make something appear: a chat shows in GlassBox only once it is turned on.
-NEXT_HOOKS=1
-for f in ${INSTALL_FLAGS[@]+"${INSTALL_FLAGS[@]}"}; do
-  if [[ "$f" == --no-hooks ]]; then NEXT_HOOKS=0; fi
-done
+# The steps that make something appear (restart Claude Desktop, /glassbox on, trusting the Codex
+# hooks) depend on what `glassbox install` did, which only it knows (choices of an earlier install
+# it kept, Codex already connected, a config already up to date): it lists them itself, just above.
 case ":$PATH:" in
   *":$BIN_DIR:"*) GB="glassbox" ;;
   *) GB="$BIN_DIR/glassbox"
@@ -314,21 +349,7 @@ echo "Next steps:"
 if [[ "$SKIP_CONFIGURE" == 1 ]]; then
   next "Connect your agents: $GB install"
 else
-  if [[ "$CODE_ONLY" == 0 ]]; then
-    if [[ "$OS" == Darwin ]]; then
-      next "Claude Desktop: quit it completely (Claude menu -> Quit, or Cmd+Q) and open it again."
-    else
-      next "Claude Desktop (if you use it): restart it."
-    fi
-  fi
-  if [[ "$DESKTOP_ONLY" == 0 && "$NEXT_HOOKS" == 1 ]]; then
-    next "Claude Code: start a new session and type /glassbox on to show it in GlassBox."
-    if [[ "$CODEX" == 1 ]]; then
-      next "Codex: trust GlassBox's hooks once (Settings -> Hooks, or /hooks), then type \$glassbox on in a chat."
-    elif [[ "$CODE_ONLY" == 0 && -d "${CODEX_HOME:-$HOME/.codex}" ]]; then
-      next "Codex: to watch Codex chats too, re-run this installer with --codex."
-    fi
-  fi
+  next "Do the steps 'glassbox install' listed above: they make your chats show up in GlassBox."
 fi
 next "See it work: $GB demo"
 next "Check the setup: $GB doctor"
