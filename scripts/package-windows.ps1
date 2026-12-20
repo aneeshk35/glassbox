@@ -15,7 +15,11 @@
       GLASSBOX_SIGN_CERT_SHA1      thumbprint of a code-signing certificate in the certificate
                                    store (signtool /sha1), e.g. a hardware token or cloud HSM
       GLASSBOX_SIGN_PFX            path to a .pfx file (signtool /f), with
-      GLASSBOX_SIGN_PFX_PASSWORD   its password (signtool /p), if it has one
+      GLASSBOX_SIGN_PFX_PASSWORD   its password, if it has one. The password never goes on a
+                                   command line (where other processes could read it): a
+                                   protected .pfx is imported into Cert:\CurrentUser\My for the
+                                   signing, used by thumbprint (signtool /sha1) and removed with
+                                   its key afterwards
       GLASSBOX_SIGN_TIMESTAMP_URL  RFC 3161 timestamp server (default http://timestamp.digicert.com)
       GLASSBOX_SIGNTOOL            signtool.exe to use (default: on PATH, else the newest x64 one
                                    in the Windows SDK)
@@ -138,8 +142,12 @@ if ($env:GLASSBOX_SIGN_CERT_SHA1) {
     $SignArgs = @('/sha1', $env:GLASSBOX_SIGN_CERT_SHA1)
 }
 elseif ($env:GLASSBOX_SIGN_PFX) {
+    if (-not (Test-Path -LiteralPath $env:GLASSBOX_SIGN_PFX -PathType Leaf)) {
+        throw "GLASSBOX_SIGN_PFX: no such file: $env:GLASSBOX_SIGN_PFX"
+    }
+    # A password-protected .pfx is imported for the signing instead (see Invoke-CodeSign), so
+    # the password is never put on signtool's command line.
     $SignArgs = @('/f', $env:GLASSBOX_SIGN_PFX)
-    if ($env:GLASSBOX_SIGN_PFX_PASSWORD) { $SignArgs += @('/p', $env:GLASSBOX_SIGN_PFX_PASSWORD) }
 }
 $SignTool = $null
 if ($SignArgs) {
@@ -167,8 +175,33 @@ else {
 function Invoke-CodeSign([string[]]$Files) {
     if (-not $SignArgs) { return }
     $Timestamp = if ($env:GLASSBOX_SIGN_TIMESTAMP_URL) { $env:GLASSBOX_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
-    & $SignTool sign /fd SHA256 /tr $Timestamp /td SHA256 @SignArgs @Files
-    if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+    $ToolArgs = $SignArgs
+    $Store = 'Cert:\CurrentUser\My'
+    # Thumbprints this run added to the store (the .pfx's certificates that were not there yet).
+    $ToRemove = @()
+    try {
+        if (-not $env:GLASSBOX_SIGN_CERT_SHA1 -and $env:GLASSBOX_SIGN_PFX_PASSWORD) {
+            # Into the user's own store for this run only; certificates that were already there
+            # (same thumbprint) are left in place afterwards.
+            $Password = ConvertTo-SecureString -String $env:GLASSBOX_SIGN_PFX_PASSWORD -AsPlainText -Force
+            $Pfx = Get-PfxData -FilePath $env:GLASSBOX_SIGN_PFX -Password $Password
+            $Signer = @($Pfx.EndEntityCertificates) | Select-Object -First 1
+            if (-not $Signer) { throw "GLASSBOX_SIGN_PFX: no certificate in $env:GLASSBOX_SIGN_PFX" }
+            $Before = @(Get-ChildItem -LiteralPath $Store | ForEach-Object { $_.Thumbprint })
+            $ToRemove = @(@($Pfx.EndEntityCertificates) + @($Pfx.OtherCertificates) |
+                Where-Object { $_ -and $Before -notcontains $_.Thumbprint } | ForEach-Object { $_.Thumbprint })
+            Import-PfxCertificate -FilePath $env:GLASSBOX_SIGN_PFX -CertStoreLocation $Store -Password $Password | Out-Null
+            $ToolArgs = @('/sha1', $Signer.Thumbprint)
+        }
+        & $SignTool sign /fd SHA256 /tr $Timestamp /td SHA256 @ToolArgs @Files
+        if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+    }
+    finally {
+        foreach ($t in $ToRemove) {
+            $c = Join-Path $Store $t
+            if (Test-Path -LiteralPath $c) { Remove-Item -LiteralPath $c -DeleteKey -ErrorAction SilentlyContinue }
+        }
+    }
     & $SignTool verify /pa @Files
     if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
 }
