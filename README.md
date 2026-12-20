@@ -196,31 +196,62 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddToPath
 ```
 
 Binaries go to `%LOCALAPPDATA%\Programs\GlassBox\bin` (change with `-InstallDir <dir>`). Options:
-`-DesktopOnly`, `-CodeOnly`, `-NoHooks`, `-SkipConfigure` (copy the binaries only). Without
-`-AddToPath` the `glassbox` command is not on your `PATH`; the installer prints the full path to
-use instead. The installer does not create a Start menu entry: start the app with
-`glassbox launch` (or run `glassbox-app.exe` from the install directory). To remove:
-`.\uninstall.ps1` (add `-RemoveData` to also delete `%LOCALAPPDATA%\GlassBox`, the preview
-sandbox and settings; `-KeepConfig` leaves the agents' configs untouched; pass the same
-`-InstallDir` if you used one).
+`-DesktopOnly`, `-CodeOnly`, `-NoHooks`, `-SkipConfigure` (copy the binaries only), `-Autostart`
+(start the app when you sign in, so "needs you" alerts keep working after a reboot),
+`-NoShortcut` (no Start menu entry). Without `-AddToPath` the `glassbox` command is not on your
+`PATH`; the installer prints the full path to use instead. Start the app from the Start menu
+(**GlassBox**) or with `glassbox launch`.
+
+**SmartScreen and Smart App Control.** The Windows binaries are not code-signed yet. The
+installer removes the downloaded-file mark from the copies it installs, which is usually enough.
+If Windows still shows "Windows protected your PC", click **More info > Run anyway**. If Smart
+App Control is on (Windows Security > App & browser control), it can block unsigned programs
+outright, including the hook and MCP server that Claude starts in the background, and GlassBox
+then stays empty. Run `glassbox doctor` to check, and see
+[Troubleshooting](#troubleshooting).
+
+To remove, run the uninstaller that the installer keeps next to the binaries:
+`powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\GlassBox\bin\uninstall.ps1"`.
+`-RemoveData` also deletes `%LOCALAPPDATA%\GlassBox` (the preview sandbox and settings), and
+`-KeepConfig` leaves the agents' configs untouched. Quit Claude Desktop first if you wrapped
+MCP servers with `glassbox wrap`. The uninstaller will not stop those servers mid-session; it
+asks you to quit Claude Desktop. If it cannot remove GlassBox from every agent config, it keeps
+the binaries and stops, so no agent is left pointing at a deleted program. Fix the reported
+problem and run it again, or pass `-Force`.
 
 ### macOS
 
 Download `GlassBox-<version>-macos-universal.dmg` (Apple Silicon and Intel), open it and run the
-installer from Terminal:
+installer from Terminal, using the version you just opened:
 
 ```bash
-/Volumes/GlassBox*/install.sh
+"/Volumes/GlassBox <version>/install.sh"
 ```
 
-It copies `GlassBox.app` to `~/Applications`, links the command-line tools into `~/.local/bin`
-and connects Claude. You can also drag `GlassBox.app` to Applications yourself and then run
-`install.sh`. The app is ad-hoc signed but **not notarized**; if macOS refuses to open it, use
-right-click > Open once, or `xattr -dr com.apple.quarantine ~/Applications/GlassBox.app`.
+Or drag `install.sh` from the disk image window into Terminal and press Return. If an older
+GlassBox disk image is still mounted, eject it first.
+
+GlassBox lives in one place. If `/Applications/GlassBox.app` already exists (for example you
+dragged it there), the installer uses and updates that copy. Otherwise it installs to
+`~/Applications`. Either way it links the command-line tools into `~/.local/bin` and connects
+Claude. To upgrade, run the new version's `install.sh`. It replaces the installed app in place
+and removes a leftover second copy, so the hooks, MCP server and `glassbox` command always run
+the version you see.
+
+The app is ad-hoc signed but **not notarized**. The installer clears the download quarantine on
+the copy it installs, so that copy opens normally. If macOS still refuses to open GlassBox, open
+**System Settings > Privacy & Security**, scroll down to the message about GlassBox and click
+**Open Anyway** (Control-click > Open no longer works for apps that are not notarized on current
+macOS). You can also run `xattr -dr com.apple.quarantine /Applications/GlassBox.app`, or
+`~/Applications/GlassBox.app`, whichever copy you have.
+
 `install.sh` options: `--desktop-only`, `--code-only`, `--no-hooks`, `--skip-configure`,
-`--bin-dir DIR`, `--app-dir DIR`. If `~/.local/bin` is not on your `PATH`, the installer says so
-and prints the line to add. To remove: `uninstall.sh` (`--remove-data` also deletes the data
-directory, `--keep-config` leaves the agents' configs untouched).
+`--bin-dir DIR`, `--app-dir DIR`, and `--autostart`, which opens the app at login (a LaunchAgent
+in `~/Library/LaunchAgents`) so "needs you" alerts keep working after a restart. If
+`~/.local/bin` is not on your `PATH`, the installer says so and prints the line to add. To
+remove, run `~/.local/bin/glassbox-uninstall` (the installed copy of `uninstall.sh`):
+`--remove-data` also deletes the data directory, and `--keep-config` leaves the agents' configs
+untouched. If the config cleanup fails, it deletes nothing and stops (`--force` overrides).
 
 ### Linux
 
@@ -229,8 +260,10 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 ./GlassBox-<version>-linux-x64/install.sh
 ```
 
-Binaries go to `~/.local/bin` and a desktop entry is added (same options as on macOS; uninstall
-with `uninstall.sh`). Global hotkeys need an X11 session
+Binaries go to `~/.local/bin` and a desktop entry is added to
+`~/.local/share/applications` (same options as on macOS; `--autostart` adds
+`~/.config/autostart/glassbox.desktop`). Uninstall with `~/.local/bin/glassbox-uninstall`.
+Global hotkeys need an X11 session
 (they are unavailable under pure Wayland). Claude Desktop has no official Linux build; the
 Claude Code integration works fully.
 
@@ -691,6 +724,20 @@ It exits with status 1 when something is broken. `--skip-claude` skips the
   Check `glassbox doctor` for "hooks installed for all 11 events" and that the hook path exists.
 - **The app is not running.** `glassbox launch` (or `glassbox launch --hud`). Events sent while it
   is closed are dropped by design; only the GlassBox MCP server's 3D scene is kept and replayed.
+  To have it running after every restart, re-run the installer with `-Autostart` (Windows) or
+  `--autostart` (macOS, Linux).
+- **Windows: nothing appears and `glassbox doctor` will not run, or Windows Security reports a
+  blocked app.** Smart App Control or SmartScreen blocked the unsigned GlassBox binaries. The
+  installer removes the downloaded-file mark from the copies it installs. If you copied the files
+  yourself, run `Get-ChildItem "$env:LOCALAPPDATA\Programs\GlassBox\bin" | Unblock-File`. With
+  Smart App Control on, Windows may block unsigned programs anyway. In that case GlassBox cannot
+  run until signed builds are available, unless you turn Smart App Control off (Windows Security >
+  App & browser control > Smart App Control settings).
+- **Uninstall stopped with "No files were deleted".** `glassbox uninstall` could not edit an
+  agent's config (often a hand-edited `claude_desktop_config.json` that is not valid JSON). Fix or
+  restore that file from its `.glassbox-backup-*` copy, then run the uninstaller again. If you
+  wrapped servers in a custom file with `glassbox wrap --config <file>`, run
+  `glassbox unwrap --all --config <file>` before uninstalling.
 - **"glassbox-app not found" from a GlassBox tool.** The MCP server could not find the app to
   start it (typical for a `.mcpb` install with the app in a custom folder). Start the app with
   `glassbox launch`, or set `GLASSBOX_APP` to the app's path where the server can see it (the
