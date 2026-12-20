@@ -101,14 +101,19 @@ body cap and a loopback `Host` header, and only extracts usage counters from the
 | File | When | Change |
 |---|---|---|
 | `claude_desktop_config.json` (every location that exists, including the MSIX one) | `install`, `uninstall` (plain or `--desktop`), `wrap`, `unwrap` | adds / removes `mcpServers.glassbox`; `wrap` rewrites chosen server entries to run through `glassbox-proxy` (keeping `env` and other fields), `unwrap` restores them |
-| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | `install`, `uninstall` (plain or `--code`) | adds / removes GlassBox hook handlers (identified by a command containing `glassbox-hook`) |
+| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | `install`, `uninstall` (plain or `--code`) | adds / removes GlassBox hook handlers (identified by their exact command: the path of a `glassbox-hook` binary and nothing else; a hook that only mentions `glassbox-hook`, such as `~/bin/glassbox-hook-logger.sh`, is not GlassBox's) |
 | `~/.claude/skills/glassbox/SKILL.md` (or under `$CLAUDE_CONFIG_DIR`) | `install`, `uninstall` (plain or `--code`) | writes / removes the `/glassbox` skill; a `glassbox` skill that is not GlassBox's is left alone |
 | `~/.claude.json` | `install`, `uninstall` (plain or `--code`) | **never edited directly**; GlassBox runs `claude mcp add/remove --scope user glassbox` |
-| `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) | `install --codex`, and a **plain `install` whenever the Codex home directory exists**; `uninstall` (plain or `--codex`) | adds / removes GlassBox's handlers (`glassbox-hook --client codex`), one matcher group per event; other hooks are kept |
+| `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) | `install --codex`, and a plain `install` only when GlassBox's Codex hooks are already there (an upgrade); `uninstall` (plain or `--codex`) | adds / removes GlassBox's handlers (`glassbox-hook --client codex`), one matcher group per event; other hooks are kept |
 | `~/.agents/skills/glassbox/SKILL.md` | as `$CODEX_HOME/hooks.json` | writes / removes the `$glassbox` skill for Codex; a `glassbox` skill that is not GlassBox's is left alone |
-| `$DSH_HOME/glassbox/hooks.json` and `$DSH_HOME/glassbox/glassbox.patch.yml` (default `~/.dsh`) | only `install --dsh` / `uninstall --dsh` | writes / removes GlassBox's hooks file and profile patch for DeepSeek Harness (removed only when they are GlassBox's); GlassBox never runs `dsh` itself, it prints the commands |
-| `~/.codewhale/config.toml` | only `install --codewhale` / `uninstall --codewhale` | appends / removes GlassBox's `[[hooks.hooks]]` entries (named `glassbox:<event>`); comments and other entries are kept |
+| `$DSH_HOME/glassbox/hooks.json` and `$DSH_HOME/glassbox/glassbox.patch.yml` (default `~/.dsh`) | `install --dsh`; `uninstall --dsh`, and a plain `uninstall` (what the uninstall scripts run) when GlassBox's files are there | writes / removes GlassBox's hooks file and profile patch for DeepSeek Harness (removed only when they are GlassBox's); GlassBox never runs `dsh` itself, it prints the commands |
+| `~/.codewhale/config.toml` | `install --codewhale`; `uninstall --codewhale`, and a plain `uninstall` when GlassBox's entries are there | appends / removes GlassBox's `[[hooks.hooks]]` entries (named `glassbox:<event>`); comments and other entries are kept |
 | `HKCU\Software\Classes\AppUserModelId\GlassBox.App` (Windows registry) | plain `uninstall` | removed, only when the app's `notifications-registered` marker says the app created it (see below); the marker and the app's `glassbox.ico` go with it |
+
+`install` also keeps two small notes in GlassBox's own data folder (see below):
+`install-choices.json`, present only while you chose `--no-hooks` (so an upgrade keeps that
+choice; `uninstall --code` removes it), and `codex-trust.json`, the Codex trust hashes an install
+made stale (for `doctor`).
 
 Codex asks you to trust new or changed hooks once (Settings > Hooks, or `/hooks`). GlassBox
 **never writes that trust**: it does not touch Codex's `config.toml`, it only reads its
@@ -189,6 +194,13 @@ on (off by default; Windows only in 0.3), the app asks each site shown in the Re
 names are contacted (never an IP address, `localhost` or a local name), redirects are followed
 by GlassBox itself and checked the same way, at most 16 KB per icon, no cookies or credentials.
 Details: [docs/CONFIG.md](CONFIG.md#research).
+
+GlassBox never checks for updates by itself. `glassbox update --check` is the one command that
+does, and only when you run it: it runs the system's `curl` once (HTTPS only) for
+`https://api.github.com/repos/<owner>/<repo>/releases/latest` and prints whether a newer release
+exists; nothing is downloaded or installed. `glassbox doctor` compares the versions of the
+installed binaries offline (`glassbox --version`, `glassbox-hook --version`,
+`glassbox-proxy --version`).
 
 ## Reporting a vulnerability
 

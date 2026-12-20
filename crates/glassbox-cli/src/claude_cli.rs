@@ -58,7 +58,10 @@ pub fn native_claude(dir: &Path) -> Option<PathBuf> {
 /// Where [`find_claude`] looks, for messages when it finds nothing.
 pub const CLAUDE_NOT_FOUND: &str = "`claude` is not on PATH or in ~/.local/bin";
 
-/// [`find_on_path`] with an explicit `PATH` value.
+/// [`find_on_path`] with an explicit `PATH` value. Empty and relative entries (`.`,
+/// `node_modules\.bin`) are skipped: they resolve against the current folder, which may be a
+/// repository just cloned, and GlassBox must not run a `claude` script shipped there (the same
+/// rule as `glassbox-mcp`'s app lookup; see docs/SECURITY.md).
 pub fn find_in(path_var: &OsStr, name: &str) -> Option<PathBuf> {
     let exts: Vec<String> = if cfg!(windows) {
         let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
@@ -71,7 +74,7 @@ pub fn find_in(path_var: &OsStr, name: &str) -> Option<PathBuf> {
         vec![String::new()]
     };
     for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
         for ext in &exts {
@@ -258,6 +261,41 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        assert_eq!(find_in(&path, "claude"), Some(f));
+    }
+
+    #[test]
+    fn path_lookup_skips_relative_entries() {
+        // A relative PATH entry resolves against the current folder; a `claude` there is never
+        // run. The test's current folder is the crate, so plant the file under it by a relative
+        // path and check only the absolute form finds it.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let name = if cfg!(windows) {
+            "claude.cmd"
+        } else {
+            "claude"
+        };
+        let f = dir.path().join(name);
+        std::fs::write(&f, "echo").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rel = dir
+            .path()
+            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+            .to_path_buf();
+        assert!(rel.is_relative());
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            cwd.join(&rel).join(name).is_file(),
+            "tests run in the crate folder"
+        );
+        let path = std::env::join_paths([rel.clone(), PathBuf::from(".")]).unwrap();
+        assert_eq!(find_in(&path, "claude"), None);
+        let path = std::env::join_paths([rel, dir.path().to_path_buf()]).unwrap();
         assert_eq!(find_in(&path, "claude"), Some(f));
     }
 

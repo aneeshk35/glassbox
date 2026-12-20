@@ -148,9 +148,38 @@ fn shell_command_for(program: &str, args: &[&str], windows: bool) -> String {
     out
 }
 
-/// The program a hook command line runs (undoes [`shell_command`]).
+/// What makes `cmd /C`, given a line as it is, drop the quotes around its first word: any of
+/// these between them (its "special characters" rule: it then strips the line's first and last
+/// quote instead of keeping both).
+const CMD_SPECIAL: [char; 8] = ['&', '<', '>', '(', ')', '@', '^', '|'];
+
+/// [`shell_command`] for an agent that hands the line to `cmd /C` as it is, without quotes of its
+/// own: Codewhale runs `cmd /C <line>`. (Codex runs `cmd /C "<line>"`, and Node's shell
+/// `cmd /d /s /c "<line>"`: cmd strips their pair and keeps the program's quotes, so for them
+/// [`shell_command`] is right as it is.) On Windows, a program whose quotes would hold a
+/// character in [`CMD_SPECIAL`] (a profile folder such as `C:\Users\Sam (Work)`) gets the whole
+/// line in one more pair of quotes, which cmd strips, keeping the program's own. Any other line
+/// is [`shell_command`]'s, unchanged.
+pub fn raw_cmd_command(program: &str, args: &[&str]) -> String {
+    raw_cmd_command_for(program, args, cfg!(windows))
+}
+
+/// [`raw_cmd_command`] for Windows (`windows`) or not.
+fn raw_cmd_command_for(program: &str, args: &[&str], windows: bool) -> String {
+    let line = shell_command_for(program, args, windows);
+    if windows && program.contains(CMD_SPECIAL) {
+        format!("\"{line}\"")
+    } else {
+        line
+    }
+}
+
+/// The program a hook command line runs (undoes [`shell_command`] and [`raw_cmd_command`]).
 pub fn program_of(command: &str) -> Cow<'_, str> {
     let c = command.trim();
+    let c = c
+        .strip_prefix("\"\"")
+        .map_or(c, |rest| &c[c.len() - rest.len() - 1..]);
     if let Some(rest) = c.strip_prefix('"') {
         return Cow::Borrowed(rest.split('"').next().unwrap_or(""));
     }
@@ -483,7 +512,7 @@ pub fn add_codewhale_hooks(text: &str, hook: &str) -> Result<(String, Option<boo
         let mut t = Table::new();
         t["name"] = value(format!("{CODEWHALE_NAME_PREFIX}{event}"));
         t["event"] = value(event);
-        t["command"] = value(shell_command(
+        t["command"] = value(raw_cmd_command(
             hook,
             &["--client", "codewhale", "--event", event],
         ));
@@ -851,6 +880,75 @@ mod tests {
             shell_command_for(r"C:\Program Files\GlassBox\glassbox-hook.exe", &[], true),
             r#""C:\Program Files\GlassBox\glassbox-hook.exe""#
         );
+    }
+
+    #[test]
+    fn codewhale_lines_survive_cmd_specials() {
+        let odd = r"C:\Users\Sam (Work) & Co\GlassBox\glassbox-hook.exe";
+        let args = ["--client", "codewhale", "--event", "stop"];
+        let line = raw_cmd_command_for(odd, &args, true);
+        assert_eq!(
+            line,
+            format!("\"\"{odd}\" --client codewhale --event stop\"")
+        );
+        assert_eq!(program_of(&line), odd);
+        assert!(is_glassbox_command(&line, "codewhale"));
+        // Paths cmd keeps as they are: unchanged (configs written before stay as they were).
+        let plain = r"C:\Program Files\GlassBox\glassbox-hook.exe";
+        assert_eq!(
+            raw_cmd_command_for(plain, &args, true),
+            shell_command_for(plain, &args, true)
+        );
+        assert_eq!(
+            raw_cmd_command_for("/opt/a (b)/glassbox-hook", &args, false),
+            shell_command_for("/opt/a (b)/glassbox-hook", &args, false)
+        );
+    }
+
+    /// The command lines really run through `cmd.exe` the way each agent hands them over, from a
+    /// folder with every character cmd treats specially: the program found is GlassBox's (here a
+    /// copy of this test binary, which then rejects the unknown `--client` option), never a
+    /// command cut at the first space or `&`.
+    #[cfg(windows)]
+    #[test]
+    fn hook_commands_run_through_cmd_from_an_odd_folder() {
+        use std::os::windows::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("Sam (Work) & Co ^1 @x");
+        fs::create_dir_all(&odd).unwrap();
+        let hook = odd.join("glassbox-hook.exe");
+        fs::copy(std::env::current_exe().unwrap(), &hook).unwrap();
+        let hook = hook.to_string_lossy().into_owned();
+        let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        let run = |args: &[&str], raw: String| {
+            let out = std::process::Command::new(&comspec)
+                .args(args)
+                .raw_arg(raw)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        };
+        let ran = |out: &str| out.contains("Unrecognized option") && out.contains("client");
+        // Codex: `cmd /C "<line>"`.
+        let codex = crate::codex::hook_command(&hook);
+        let out = run(&["/C"], format!("\"{codex}\""));
+        assert!(ran(&out), "Codex: {codex}\n{out}");
+        // Codewhale: `cmd /C <line>`.
+        let codewhale = raw_cmd_command(&hook, &["--client", "codewhale", "--event", "stop"]);
+        let out = run(&["/C"], codewhale.clone());
+        assert!(ran(&out), "Codewhale: {codewhale}\n{out}");
+        // (Without the extra quotes cmd cuts that line apart: what they are for.)
+        let bare = shell_command(&hook, &["--client", "codewhale", "--event", "stop"]);
+        assert!(!ran(&run(&["/C"], bare)));
+        // Node's shell (DeepSeek Harness's bridge): `cmd /d /s /c "<line>"`.
+        let dsh = shell_command(&hook, &["--client", "dsh"]);
+        let out = run(&["/d", "/s", "/c"], format!("\"{dsh}\""));
+        assert!(ran(&out), "dsh: {dsh}\n{out}");
     }
 
     #[test]

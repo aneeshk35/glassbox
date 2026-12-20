@@ -108,6 +108,9 @@ pub enum WrapStatus {
     Wrapped,
     /// Already runs through `glassbox-proxy`; left alone.
     AlreadyWrapped,
+    /// Ran through a `glassbox-proxy` elsewhere (an older or moved install); now runs through
+    /// this one. The old path is given.
+    Repointed(String),
     /// No server of that name.
     NotFound,
     /// The GlassBox server itself is never wrapped.
@@ -124,6 +127,7 @@ impl WrapStatus {
         match self {
             WrapStatus::Wrapped => "wrapped".into(),
             WrapStatus::AlreadyWrapped => "already wrapped".into(),
+            WrapStatus::Repointed(old) => format!("already wrapped; proxy updated (was {old})"),
             WrapStatus::NotFound => "not found".into(),
             WrapStatus::IsGlassbox => "skipped (GlassBox's own server)".into(),
             WrapStatus::Remote => {
@@ -208,7 +212,11 @@ pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus 
         return WrapStatus::Invalid("no \"command\"".into());
     };
     if bins::command_is(&command, bins::PROXY) {
-        return WrapStatus::AlreadyWrapped;
+        if command == proxy_path {
+            return WrapStatus::AlreadyWrapped;
+        }
+        entry.insert("command".into(), json!(proxy_path));
+        return WrapStatus::Repointed(command);
     }
     if name == SERVER_NAME || bins::command_is(&command, bins::MCP) {
         return WrapStatus::IsGlassbox;
@@ -227,6 +235,29 @@ pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus 
     entry.insert("command".into(), json!(proxy_path));
     entry.insert("args".into(), Value::Array(new_args));
     WrapStatus::Wrapped
+}
+
+/// Points every wrapped server that runs a `glassbox-proxy` other than `proxy_path` (one from an
+/// older or moved install) at `proxy_path`, keeping everything else. Returns the names changed.
+pub fn repoint_wrapped(cfg: &mut Value, proxy_path: &str) -> Vec<String> {
+    let mut changed = Vec::new();
+    for name in server_names(cfg) {
+        let wrapped_elsewhere = cfg
+            .get(MCP_SERVERS)
+            .and_then(|s| s.get(&name))
+            .and_then(|e| e.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| bins::command_is(c, bins::PROXY) && c != proxy_path);
+        if wrapped_elsewhere
+            && matches!(
+                wrap_server(cfg, &name, proxy_path),
+                WrapStatus::Repointed(_)
+            )
+        {
+            changed.push(name);
+        }
+    }
+    changed
 }
 
 /// Decodes a wrapped server's original command line from the proxy `args`.
@@ -520,9 +551,46 @@ mod tests {
             wrap_server(&mut cfg, "blender", PROXY),
             WrapStatus::AlreadyWrapped
         );
+        // Installed elsewhere since: wrapping again points it at the new proxy.
+        let moved = r"D:\GlassBox\glassbox-proxy.exe";
+        assert_eq!(
+            wrap_server(&mut cfg, "blender", moved),
+            WrapStatus::Repointed(PROXY.into())
+        );
+        assert_eq!(cfg["mcpServers"]["blender"]["command"], moved);
+        assert_eq!(
+            cfg["mcpServers"]["blender"]["args"],
+            json!(["--name", "blender", "--", "uvx", "blender-mcp"])
+        );
         assert_eq!(unwrap_server(&mut cfg, "blender"), UnwrapStatus::Unwrapped);
         assert_eq!(cfg, original);
         assert_eq!(unwrap_server(&mut cfg, "blender"), UnwrapStatus::NotWrapped);
+    }
+
+    #[test]
+    fn install_repoints_servers_wrapped_by_another_install() {
+        let mut cfg = json!({"mcpServers": {
+            "glassbox": {"command": "/old/glassbox-mcp", "args": []},
+            "a": {"command": "/old/glassbox-proxy", "args": ["--name", "a", "--", "uvx", "a"]},
+            "b": {"command": PROXY, "args": ["--name", "b", "--", "npx", "b"]},
+            "c": {"command": "uvx", "args": ["c"]},
+            "r": {"url": "https://example.invalid/mcp"}
+        }});
+        let before = cfg.clone();
+        assert_eq!(repoint_wrapped(&mut cfg, PROXY), ["a"]);
+        assert_eq!(cfg["mcpServers"]["a"]["command"], PROXY);
+        assert_eq!(
+            cfg["mcpServers"]["a"]["args"],
+            before["mcpServers"]["a"]["args"]
+        );
+        for unchanged in ["glassbox", "b", "c", "r"] {
+            assert_eq!(
+                cfg["mcpServers"][unchanged],
+                before["mcpServers"][unchanged]
+            );
+        }
+        assert!(repoint_wrapped(&mut cfg, PROXY).is_empty());
+        assert!(repoint_wrapped(&mut json!({}), PROXY).is_empty());
     }
 
     #[test]

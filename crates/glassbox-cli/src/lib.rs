@@ -20,3 +20,4 @@ pub mod launch;
 pub mod servers;
 pub mod skill;
 pub mod transcript;
+pub mod update;

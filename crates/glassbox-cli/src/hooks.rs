@@ -18,8 +18,12 @@
 //! * **matcher.** Only set for events whose hooks support matchers; Claude Code ignores it on the
 //!   others, and omitting it keeps the config honest.
 //!
-//! GlassBox's entries are recognised by a `command` containing `glassbox-hook`. Install replaces
-//! them in place; uninstall removes exactly them and leaves every other hook untouched.
+//! GlassBox's entries are recognised by their exact `command`: a path whose file is
+//! `glassbox-hook` (`glassbox-hook.exe` on Windows), bare or quoted, and nothing after it (see
+//! [`is_hook_command`]). A user's own hook that merely mentions `glassbox-hook`
+//! (`~/bin/glassbox-hook-logger.sh`, `tee /tmp/glassbox-hook.log`) is not GlassBox's. Install
+//! replaces GlassBox's entries in place; uninstall removes exactly them and leaves every other
+//! hook untouched.
 //!
 //! **`MessageDisplay` is opt-in** (`glassbox install --stream-text`). The Claude Code hooks
 //! reference says that for this display-transform event "Claude Code holds each batch until your
@@ -27,15 +31,15 @@
 //! message. The reference does not say that `async` is honoured for it, so by default GlassBox
 //! does not sit on Claude Code's text-render path: assistant text still reaches the app at the end
 //! of each turn through `Stop.last_assistant_message`. Users who want text streamed live can opt
-//! in; `glassbox install` without the flag removes a GlassBox `MessageDisplay` hook that an older
-//! version installed by default.
+//! in, and later installs keep it until `--no-stream-text` removes it (an upgrade that re-runs
+//! the installer without the flag must not undo the choice).
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::jsonfile::object_entry;
 
-/// Marker that identifies GlassBox's hook commands.
+/// The bare name of GlassBox's hook binary (the command the Claude Code plugin's hooks run).
 pub const HOOK_MARKER: &str = "glassbox-hook";
 
 /// Per-hook timeout in seconds (the hook itself gives up after ~150 ms).
@@ -152,24 +156,77 @@ pub fn hook_group(event: &HookEvent, hook_path: &str) -> Value {
     Value::Object(group)
 }
 
-/// True if a hook handler belongs to GlassBox.
+/// True if a Claude Code hook handler belongs to GlassBox: its `command` is exactly GlassBox's
+/// (see [`is_hook_command`]), with no arguments after the path.
 pub fn is_glassbox_handler(handler: &Value) -> bool {
     handler
         .get("command")
         .and_then(Value::as_str)
-        .is_some_and(|c| c.contains(HOOK_MARKER))
+        .is_some_and(|c| is_hook_command(c, ""))
 }
 
-/// Removes GlassBox handlers from one event's matcher-group array. Groups left without handlers
-/// are dropped. Returns how many handlers were removed.
-fn remove_from_groups(groups: &mut Vec<Value>) -> usize {
+/// Whether a hook `command` line is one GlassBox writes: the program, bare, in double quotes or
+/// in single quotes (`'\''` read as `'`), is a file named `glassbox-hook` (`.exe` on Windows;
+/// see [`crate::bins::command_is`]), followed by exactly `args` (nothing when `args` is empty).
+/// A bare program runs to the end of the line, or to ` <args>` when there are args (a bare
+/// Windows path may hold spaces). These are every form GlassBox has written: Claude Code's
+/// exec-form path, and Codex's `"<path>" --client codex` or `'<path>' --client codex`.
+pub fn is_hook_command(command: &str, args: &str) -> bool {
+    let c = command.trim();
+    let (program, rest): (std::borrow::Cow<'_, str>, &str) = if let Some(r) = c.strip_prefix('"') {
+        let Some(end) = r.find('"') else {
+            return false;
+        };
+        (r[..end].into(), &r[end + 1..])
+    } else if let Some(r) = c.strip_prefix('\'') {
+        let Some((word, rest)) = single_quoted_word(r) else {
+            return false;
+        };
+        (word.into(), rest)
+    } else if args.is_empty() {
+        (c.into(), "")
+    } else {
+        match c.strip_suffix(args).and_then(|p| p.strip_suffix(' ')) {
+            Some(p) => (p.trim_end().into(), args),
+            None => return false,
+        }
+    };
+    // A bare program with spaces must be an absolute path (`tee /tmp/glassbox-hook` is not one).
+    let absolute =
+        program.starts_with(['/', '\\']) || program.as_bytes().get(1..3) == Some(b":\\".as_slice());
+    let bare = !command.trim_start().starts_with(['"', '\'']);
+    crate::bins::command_is(&program, crate::bins::HOOK)
+        && rest.trim() == args
+        && !(bare && program.contains(char::is_whitespace) && !absolute)
+}
+
+/// The word a single-quoted shell string starting at `rest` (just after its opening quote)
+/// stands for, with each `'\''` read as one `'`, and what follows its closing quote.
+fn single_quoted_word(mut rest: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    loop {
+        let i = rest.find('\'')?;
+        out.push_str(&rest[..i]);
+        match rest[i + 1..].strip_prefix("\\''") {
+            Some(more) => {
+                out.push('\'');
+                rest = more;
+            }
+            None => return Some((out, &rest[i + 1..])),
+        }
+    }
+}
+
+/// Removes the handlers `is_ours` accepts from one event's matcher-group array. Groups left
+/// without handlers are dropped. Returns how many handlers were removed.
+fn remove_from_groups(groups: &mut Vec<Value>, is_ours: fn(&Value) -> bool) -> usize {
     let mut removed = 0;
     groups.retain_mut(|group| {
         let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
             return true;
         };
         let before = handlers.len();
-        handlers.retain(|h| !is_glassbox_handler(h));
+        handlers.retain(|h| !is_ours(h));
         let n = before - handlers.len();
         removed += n;
         // Drop a group only if we emptied it (keep groups the user left empty themselves).
@@ -217,7 +274,7 @@ pub fn install_hooks(settings: &mut Value, hook_path: &str, stream_text: bool) -
             continue;
         }
         let first_group_index = ours.first().copied();
-        remove_from_groups(groups);
+        remove_from_groups(groups, is_glassbox_handler);
         let at = first_group_index.unwrap_or(groups.len()).min(groups.len());
         groups.insert(at, desired);
         changed += 1;
@@ -231,7 +288,7 @@ fn remove_event_handlers(hooks: &mut Map<String, Value>, event: &str) -> usize {
     let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
         return 0;
     };
-    let n = remove_from_groups(groups);
+    let n = remove_from_groups(groups, is_glassbox_handler);
     if n > 0 && groups.is_empty() {
         hooks.shift_remove(event);
     }
@@ -242,6 +299,11 @@ fn remove_event_handlers(hooks: &mut Map<String, Value>, event: &str) -> usize {
 /// object are removed only if GlassBox's removal emptied them. Returns the number of handlers
 /// removed.
 pub fn remove_hooks(settings: &mut Value) -> usize {
+    remove_hooks_with(settings, is_glassbox_handler)
+}
+
+/// [`remove_hooks`] for the handlers `is_ours` accepts (Codex's `hooks.json` shares the shape).
+pub fn remove_hooks_with(settings: &mut Value, is_ours: fn(&Value) -> bool) -> usize {
     let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
         return 0;
     };
@@ -251,7 +313,7 @@ pub fn remove_hooks(settings: &mut Value) -> usize {
         let Some(groups) = groups.as_array_mut() else {
             continue;
         };
-        let n = remove_from_groups(groups);
+        let n = remove_from_groups(groups, is_ours);
         removed += n;
         if n > 0 && groups.is_empty() {
             emptied.push(event.clone());
@@ -426,6 +488,58 @@ mod tests {
             s,
             json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}})
         );
+    }
+
+    #[test]
+    fn only_glassboxs_exact_commands_are_its_own() {
+        for ours in [
+            HOOK,
+            "/x/glassbox-hook",
+            "glassbox-hook",
+            "\"C:\\a b\\glassbox-hook.exe\"",
+            "/Users/x/Applications/GlassBox.app/Contents/MacOS/glassbox-hook",
+        ] {
+            assert!(is_hook_command(ours, ""), "{ours}");
+        }
+        for theirs in [
+            "~/bin/glassbox-hook-logger.sh",
+            "tee /tmp/glassbox-hook.log",
+            "tee /tmp/glassbox-hook",
+            "/x/glassbox-hook --verbose",
+            "\"/x/glassbox-hook\" --client codex",
+            "my-glassbox-hook",
+            "",
+        ] {
+            assert!(!is_hook_command(theirs, ""), "{theirs}");
+        }
+        // Codex's forms.
+        for ours in [
+            "\"C:\\Program Files\\gb\\glassbox-hook.exe\" --client codex",
+            "'/home/a$b/it'\\''s/glassbox-hook' --client codex",
+            "/opt/gb/glassbox-hook --client codex",
+        ] {
+            assert!(is_hook_command(ours, "--client codex"), "{ours}");
+        }
+        for theirs in [
+            "\"/x/glassbox-hook\"",
+            "\"/x/glassbox-hook\" --client codex --log /tmp/x",
+            "\"/x/glassbox-hook-wrapper.sh\" --client codex",
+            "\"/x/glassbox-hook --client codex",
+            "tee /tmp/glassbox-hook.log --client codex",
+        ] {
+            assert!(!is_hook_command(theirs, "--client codex"), "{theirs}");
+        }
+
+        // A user's own hooks that mention glassbox-hook survive install and uninstall.
+        let mine = json!({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "~/bin/glassbox-hook-logger.sh"},
+            {"type": "command", "command": "tee /tmp/glassbox-hook.log"}
+        ]}]}});
+        let mut s = mine.clone();
+        install_hooks(&mut s, HOOK, false).unwrap();
+        assert_eq!(s["hooks"]["Stop"][0], mine["hooks"]["Stop"][0]);
+        assert_eq!(remove_hooks(&mut s), wanted_count(false));
+        assert_eq!(s, mine);
     }
 
     #[test]

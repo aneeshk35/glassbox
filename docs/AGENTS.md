@@ -29,8 +29,9 @@ GlassBox's files or hook entries are there; nobody else's hooks are touched.
 glassbox install --codex
 ```
 
-Without any flag, `glassbox install` also sets up Codex when its folder exists (`$CODEX_HOME`,
-default `~/.codex`). It:
+Codex is set up only when you ask: a plain `glassbox install` that finds Codex (`$CODEX_HOME`,
+default `~/.codex`) only says how, and once GlassBox's Codex hooks are there, a plain install
+(an upgrade) keeps them up to date. It:
 
 1. Adds GlassBox's hooks to `$CODEX_HOME/hooks.json`, one per event, each running
    `"<path>/glassbox-hook" --client codex`. Other hooks in the file are left alone. Most events

@@ -377,13 +377,26 @@ fn no_hooks_and_code_only() {
     sb.run_ok(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
     assert!(!sb.settings().exists());
     assert!(!sb.desktop.exists());
-    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    // Re-running the installer (an upgrade) keeps that choice.
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(out.contains("earlier `--no-hooks` install"), "{out}");
+    assert!(!sb.settings().exists());
+    // `--hooks` changes it.
+    sb.run_ok(&["install", "--code", "--hooks", "--bin-dir", &bin]);
     assert!(sb.settings().exists());
     assert!(!sb.desktop.exists());
+    // ... for good.
+    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(read_json(&sb.settings())["hooks"]["Stop"].is_array());
+    // Uninstalling forgets the choice.
+    sb.run_ok(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
+    sb.run_ok(&["uninstall", "--code"]);
+    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(read_json(&sb.settings())["hooks"]["Stop"].is_array());
 }
 
 #[test]
-fn stream_text_is_opt_in_and_removed_on_reinstall() {
+fn stream_text_is_opt_in_and_kept_on_reinstall() {
     let sb = Sandbox::new();
     let bin = sb.bin_arg();
     sb.run_ok(&["install", "--code", "--stream-text", "--bin-dir", &bin]);
@@ -396,8 +409,14 @@ fn stream_text_is_opt_in_and_removed_on_reinstall() {
     assert!(out.contains("hooks installed for all 12 events"), "{out}");
     assert!(out.contains("live assistant text: on"), "{out}");
 
-    // Installing again without the flag (an upgrade) takes the MessageDisplay hook out.
-    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    // Installing again without the flag (an upgrade) keeps it.
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(out.contains("live assistant text stays on"), "{out}");
+    assert!(out.contains("already up to date"), "{out}");
+    assert!(read_json(&sb.settings())["hooks"]["MessageDisplay"].is_array());
+
+    // `--no-stream-text` takes the MessageDisplay hook out.
+    sb.run_ok(&["install", "--code", "--no-stream-text", "--bin-dir", &bin]);
     let settings = read_json(&sb.settings());
     assert!(settings["hooks"].get("MessageDisplay").is_none());
     assert!(settings["hooks"]["Stop"].is_array());
@@ -433,7 +452,7 @@ fn doctor_accepts_claude_code_plugin() {
     // The plugin runs glassbox-hook / glassbox-mcp from PATH; the sandbox PATH has neither.
     assert!(out.contains("glassbox-hook is not on PATH"), "{out}");
 
-    // Plugin and settings hooks together: flagged as duplicates.
+    // Install leaves Claude Code to the plugin rather than duplicate its hooks.
     let o = sb.run(&["install", "--code", "--bin-dir", &bin]);
     let install_out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{install_out}");
@@ -441,6 +460,21 @@ fn doctor_accepts_claude_code_plugin() {
         install_out.contains("GlassBox Claude Code plugin (glassbox@glassbox) is enabled"),
         "{install_out}"
     );
+    assert_eq!(
+        read_json(&sb.settings()),
+        json!({"enabledPlugins": {"glassbox@glassbox": true}}),
+        "{install_out}"
+    );
+
+    // Plugin and settings hooks together (installed before the plugin was enabled): flagged as
+    // duplicates.
+    fs::write(sb.settings(), "{}").unwrap();
+    sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    let mut settings = read_json(&sb.settings());
+    settings["enabledPlugins"] = json!({"glassbox@glassbox": true});
+    fs::write(sb.settings(), pretty(&settings)).unwrap();
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(out.contains("still has GlassBox hooks"), "{out}");
     let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("every event is forwarded twice"), "{out}");
@@ -482,8 +516,27 @@ fn doctor_accepts_desktop_extension() {
     assert!(!out.contains("install --desktop"), "{out}");
     assert!(!out.contains("not connected to any Claude app"), "{out}");
 
-    // The extension plus mcpServers.glassbox: two GlassBox servers in Claude Desktop.
-    sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    // Install leaves the server to the extension rather than add a second one.
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(
+        out.contains("the GlassBox extension (.mcpb) is installed"),
+        "{out}"
+    );
+    assert!(
+        !sb.desktop.exists()
+            || read_json(&sb.desktop)["mcpServers"]
+                .get("glassbox")
+                .is_none(),
+        "no second server"
+    );
+
+    // The extension plus mcpServers.glassbox (added by hand, or before the extension): two
+    // GlassBox servers in Claude Desktop.
+    fs::write(
+        &sb.desktop,
+        pretty(&json!({"mcpServers": {"glassbox": {"command": sb.mcp_path(), "args": []}}})),
+    )
+    .unwrap();
     let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
     assert!(out.contains("lists two GlassBox servers"), "{out}");
     assert!(out.contains("glassbox uninstall --desktop"), "{out}");
@@ -557,6 +610,41 @@ fn wrap_unwrap_list() {
 
     let out = sb.run_ok(&["wrap", "nope", "--bin-dir", &bin]);
     assert!(out.contains("nope: not found"), "{out}");
+}
+
+#[test]
+fn servers_wrapped_by_a_moved_install_follow_the_new_proxy() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.desktop.parent().unwrap()).unwrap();
+    let old_proxy = sb.root.join("old").join(exe("glassbox-proxy"));
+    let old_proxy = old_proxy.to_string_lossy().into_owned();
+    let wrapped = |name: &str| json!({"command": old_proxy, "args": ["--name", name, "--", "uvx", name], "env": {"K": "v"}});
+    fs::write(
+        &sb.desktop,
+        pretty(&json!({"mcpServers": {"a": wrapped("a"), "b": wrapped("b")}})),
+    )
+    .unwrap();
+    let bin = sb.bin_arg();
+
+    // `wrap` points a server wrapped elsewhere at this proxy instead of calling it done.
+    let out = sb.run_ok(&["wrap", "a", "--bin-dir", &bin]);
+    assert!(out.contains("proxy updated"), "{out}");
+    let cfg = read_json(&sb.desktop);
+    assert_eq!(cfg["mcpServers"]["a"]["command"], sb.proxy_path());
+    assert_eq!(cfg["mcpServers"]["a"]["args"], wrapped("a")["args"]);
+    assert_eq!(cfg["mcpServers"]["b"], wrapped("b"));
+
+    // `install --desktop` moves the rest along with the GlassBox server.
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(
+        out.contains("wrapped server \"b\" now runs through"),
+        "{out}"
+    );
+    let cfg = read_json(&sb.desktop);
+    assert_eq!(cfg["mcpServers"]["b"]["command"], sb.proxy_path());
+    assert_eq!(cfg["mcpServers"]["b"]["env"], json!({"K": "v"}));
+    let out = sb.run_ok(&["wrap", "--all", "--bin-dir", &bin]);
+    assert!(out.contains("a: already wrapped"), "{out}");
 }
 
 #[test]
@@ -692,21 +780,36 @@ fn demo_sends_over_ipc() {
     );
 }
 
-#[test]
-fn fake_claude_cli_is_invoked() {
-    let sb = Sandbox::new();
-    let log = sb.path_dir.join("claude-args.txt");
+/// Puts a fake `claude` on the sandbox PATH. It logs its arguments to `claude-args.txt`; `mcp get`
+/// prints `get.txt` (exit 0) when that file exists, else fails; `mcp add` fails while the file
+/// `add-fails` exists; everything else succeeds.
+fn fake_claude(sb: &Sandbox) {
     if cfg!(windows) {
         fs::write(
             sb.path_dir.join("claude.cmd"),
-            "@echo off\r\necho %*>>\"%~dp0claude-args.txt\"\r\nexit /b 0\r\n",
+            "@echo off\r\n\
+             echo %*>>\"%~dp0claude-args.txt\"\r\n\
+             if \"%2\"==\"get\" goto get\r\n\
+             if \"%2\"==\"add\" if exist \"%~dp0add-fails\" exit /b 1\r\n\
+             exit /b 0\r\n\
+             :get\r\n\
+             if not exist \"%~dp0get.txt\" exit /b 1\r\n\
+             type \"%~dp0get.txt\"\r\n\
+             exit /b 0\r\n",
         )
         .unwrap();
     } else {
         let script = sb.path_dir.join("claude");
         fs::write(
             &script,
-            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/claude-args.txt\"\nexit 0\n",
+            "#!/bin/sh\n\
+             d=\"$(dirname \"$0\")\"\n\
+             echo \"$@\" >> \"$d/claude-args.txt\"\n\
+             case \"$2\" in\n\
+             get) [ -f \"$d/get.txt\" ] || exit 1; cat \"$d/get.txt\"; exit 0 ;;\n\
+             add) [ -f \"$d/add-fails\" ] && exit 1; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -715,9 +818,16 @@ fn fake_claude_cli_is_invoked() {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
-    let bin = sb.bin_arg();
-    let mut c = sb.cmd(&["install", "--code", "--no-hooks", "--bin-dir", &bin]);
-    // The shell script needs a PATH with `dirname`; cmd.exe is found via the system directory.
+}
+
+/// Runs `glassbox args...` with the fake `claude` of [`fake_claude`]; returns (success, stdout,
+/// the `claude` calls made, one per line).
+fn run_with_fake_claude(sb: &Sandbox, args: &[&str]) -> (bool, String, Vec<String>) {
+    let log = sb.path_dir.join("claude-args.txt");
+    let _ = fs::remove_file(&log);
+    let mut c = sb.cmd(args);
+    // The shell script needs a PATH with `dirname` and `cat`; cmd.exe is found via the system
+    // directory.
     if !cfg!(windows) {
         c.env(
             "PATH",
@@ -730,21 +840,96 @@ fn fake_claude_cli_is_invoked() {
         );
     }
     let o = c.output().unwrap();
-    let out = String::from_utf8_lossy(&o.stdout);
-    assert!(
-        o.status.success(),
-        "{out}\n{}",
+    let out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
+    let calls = fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    (o.status.success(), out, calls)
+}
+
+#[test]
+fn fake_claude_cli_is_invoked() {
+    let sb = Sandbox::new();
+    fake_claude(&sb);
+    let bin = sb.bin_arg();
+    let (ok, out, lines) =
+        run_with_fake_claude(&sb, &["install", "--code", "--no-hooks", "--bin-dir", &bin]);
+    assert!(ok, "{out}");
     assert!(out.contains("registered (user scope)"), "{out}");
-    let calls = fs::read_to_string(&log).unwrap();
-    let lines: Vec<&str> = calls.lines().map(str::trim).collect();
-    assert_eq!(lines[0], "mcp remove --scope user glassbox");
+    // Not registered yet: checked, then added (nothing removed).
+    assert_eq!(lines[0], "mcp get glassbox", "{lines:?}");
     assert!(
         lines[1].starts_with("mcp add --scope user glassbox --"),
-        "{calls}"
+        "{lines:?}"
     );
-    assert!(lines[1].contains("glassbox-mcp"), "{calls}");
+    assert!(lines[1].contains("glassbox-mcp"), "{lines:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}
+
+#[test]
+fn claude_code_registration_is_kept_when_current_and_restored_when_add_fails() {
+    let sb = Sandbox::new();
+    fake_claude(&sb);
+    let bin = sb.bin_arg();
+    let install = ["install", "--code", "--no-hooks", "--bin-dir", bin.as_str()];
+    let get = |command: &str| {
+        format!(
+            "glassbox:\n  Scope: User config (available in all your projects)\n  Status: Connected\n  Type: stdio\n  Command: {command}\n  Args: \n  Environment:\n"
+        )
+    };
+
+    // Already registered as wanted: only checked.
+    fs::write(sb.path_dir.join("get.txt"), get(&sb.mcp_path())).unwrap();
+    let (ok, out, lines) = run_with_fake_claude(&sb, &install);
+    assert!(ok, "{out}");
+    assert!(out.contains("already registered"), "{out}");
+    assert_eq!(lines, ["mcp get glassbox"]);
+
+    // Registered for an older install: replaced.
+    let old = sb.root.join("old").join(exe("glassbox-mcp"));
+    let old = old.to_string_lossy().into_owned();
+    fs::write(sb.path_dir.join("get.txt"), get(&old)).unwrap();
+    let (ok, out, lines) = run_with_fake_claude(&sb, &install);
+    assert!(ok, "{out}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[1], "mcp remove --scope user glassbox");
+    assert!(lines[2].contains(&sb.mcp_path()), "{lines:?}");
+
+    // `claude mcp add` fails: the old registration is put back, and the install still succeeds
+    // (a warning, with the command to run).
+    fs::write(sb.path_dir.join("add-fails"), "").unwrap();
+    let (ok, out, lines) = run_with_fake_claude(&sb, &install);
+    assert!(ok, "a failed `claude mcp add` is a warning: {out}");
+    assert!(out.contains("warning: `claude mcp add` failed"), "{out}");
+    assert!(
+        out.contains("was put back") || out.contains("could not be put back"),
+        "{out}"
+    );
+    assert!(
+        out.contains("claude mcp add --scope user glassbox --"),
+        "{out}"
+    );
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[1], "mcp remove --scope user glassbox");
+    assert!(lines[2].contains(&sb.mcp_path()), "{lines:?}");
+    assert!(
+        lines[3].starts_with("mcp add --scope user glassbox --"),
+        "{lines:?}"
+    );
+    assert!(lines[3].contains(&old), "the old one, back: {lines:?}");
+
+    // Not registered and the add fails: a warning too.
+    fs::remove_file(sb.path_dir.join("get.txt")).unwrap();
+    let (ok, out, lines) = run_with_fake_claude(&sb, &install);
+    assert!(ok, "{out}");
+    assert!(out.contains("warning: `claude mcp add` failed"), "{out}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
 }
 
 #[test]
@@ -809,7 +994,7 @@ fn glassbox_skill_is_installed_reported_and_removed() {
 
     // Nor does a failed hooks install (no glassbox-hook next to the CLI).
     fs::remove_file(sb.bin.join(exe("glassbox-hook"))).unwrap();
-    let o = sb.run(&["install", "--code", "--bin-dir", &sb.bin_arg()]);
+    let o = sb.run(&["install", "--code", "--hooks", "--bin-dir", &sb.bin_arg()]);
     assert!(!o.status.success());
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -908,7 +1093,15 @@ fn codex_hooks_and_skill_round_trip() {
     let config = "model = \"gpt-5.5\"\n";
     fs::write(sb.codex_home().join("config.toml"), config).unwrap();
 
+    // A plain install does not set Codex up unasked: it says how.
     let out = sb.run_ok(&["install", "--bin-dir", &bin]);
+    assert!(out.contains("glassbox install --codex"), "{out}");
+    assert_eq!(read_json(&hooks_file), mine);
+    assert!(!sb.codex_skill().exists());
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(out.contains("GlassBox not set up for it"), "{out}");
+
+    let out = sb.run_ok(&["install", "--codex", "--bin-dir", &bin]);
     assert!(out.contains("\nCodex\n"), "{out}");
     assert!(out.contains("trust GlassBox's hooks once"), "{out}");
     let doc = read_json(&hooks_file);
@@ -941,11 +1134,15 @@ fn codex_hooks_and_skill_round_trip() {
         config
     );
 
-    // Idempotent, so Codex's trust holds.
+    // Idempotent, so Codex's trust holds; once set up, a plain install (an upgrade) keeps it up
+    // to date.
     let text = fs::read_to_string(&hooks_file).unwrap();
     let out = sb.run_ok(&["install", "--codex", "--bin-dir", &bin]);
     assert!(out.contains("already up to date"), "{out}");
     assert!(!out.contains("Claude Desktop"), "--codex alone: {out}");
+    assert_eq!(fs::read_to_string(&hooks_file).unwrap(), text);
+    let out = sb.run_ok(&["install", "--bin-dir", &bin]);
+    assert!(out.contains("\nCodex\n"), "{out}");
     assert_eq!(fs::read_to_string(&hooks_file).unwrap(), text);
 
     // Doctor: installed, not trusted yet, with the hint.
@@ -1108,4 +1305,115 @@ fn a_full_uninstall_disconnects_deepseeks_agents() {
     // Uninstalling again finds nothing to do.
     let out = sb.run_ok(&["uninstall"]);
     assert!(!out.contains("DeepSeek Harness"), "{out}");
+}
+
+/// `glassbox update` asks nothing; `--check` runs `curl` (here a fake one) once, for GitHub's
+/// latest release, and says whether it is newer.
+#[test]
+fn update_check_is_opt_in_and_compares_versions() {
+    let sb = Sandbox::new();
+    let log = sb.root.join("curl-args.txt");
+    let reply = sb.root.join("release.json");
+    let curl = if cfg!(windows) {
+        let p = sb.root.join("curl.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\necho %*>>\"%~dp0curl-args.txt\"\r\ntype \"%~dp0release.json\"\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = sb.root.join("curl");
+        fs::write(
+            &p,
+            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/curl-args.txt\"\ncat \"$d/release.json\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+    let run = |args: &[&str]| {
+        let mut c = sb.cmd(args);
+        c.env("GLASSBOX_CURL", &curl);
+        if !cfg!(windows) {
+            c.env("PATH", "/usr/bin:/bin");
+        }
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+
+    let (ok, out) = run(&["update"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("never checks for updates by itself"), "{out}");
+    assert!(!log.exists(), "no request without --check");
+
+    fs::write(
+        &reply,
+        r#"{"tag_name": "v999.0.0", "html_url": "https://github.com/x/y/releases/tag/v999.0.0"}"#,
+    )
+    .unwrap();
+    let (ok, out) = run(&["update", "--check"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("GlassBox 999.0.0 is available"), "{out}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(
+        calls.contains("https://api.github.com/repos/") && calls.contains("/releases/latest"),
+        "{calls}"
+    );
+    assert!(calls.contains("=https"), "HTTPS only: {calls}");
+
+    fs::write(
+        &reply,
+        format!(
+            r#"{{"tag_name": "v{}", "html_url": "x"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    let (ok, out) = run(&["update", "--check"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("is up to date"), "{out}");
+
+    fs::write(&reply, r#"{"message": "Not Found"}"#).unwrap();
+    let (ok, out) = run(&["update", "--check"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("Not Found"), "{out}");
+}
+
+/// Doctor compares the versions the binaries report with its own, offline.
+#[test]
+fn doctor_notices_binaries_from_another_release() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    // A real binary of this release answers `--version` with the same version: no warning.
+    fs::copy(env!("CARGO_BIN_EXE_glassbox"), sb.bin.join(exe("glassbox"))).unwrap();
+    let out = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!out.contains("different releases"), "{out}");
+    assert!(out.contains("glassbox update --check"), "{out}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = sb.bin.join("glassbox-hook");
+        fs::write(&hook, "#!/bin/sh\necho glassbox-hook 0.0.1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.contains("glassbox-hook is version 0.0.1") && out.contains("different releases"),
+            "{out}"
+        );
+    }
 }
