@@ -26,8 +26,8 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 20 | [x] | 5880236 | Proxied calls with huge/dropped responses spin forever | dropped/oversized responses end the call; requests mirrored before responses |
 | 21 | [x] | 5880236 | Killed proxy never ends server session | app ends a proxy session whose connection closed without exit |
 | 22 | [x] | 9598afe | Scene not resent after app restart; resync wipes other chat's scene | scene resent after app restart; resync scoped to the chat's own objects |
-| 23 | [ ] | | /glassbox on cold-start timeout; busy-app wrong replies | |
-| 24 | [ ] | | chat off with app closed leaves chat saved | |
+| 23 | [x] | 0476f7f | /glassbox on cold-start timeout; busy-app wrong replies | UserPromptSubmit waits (10 s) for /glassbox on; chat commands get 3 s deadline |
+| 24 | [x] | 0476f7f | chat off with app closed leaves chat saved | chat off with app closed removes the chat from the saved list |
 | 25 | [ ] | | Screen readers get nothing | |
 | 26 | [x] | 43c299b | Clear dialog: Enter on Cancel clears everything | Enter on focused Cancel no longer clears |
 | 27 | [ ] | | Ctrl+Alt hotkeys block AltGr, can't be turned off | |
@@ -65,8 +65,8 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 59 | [x] | 65913c0 | No Start menu entry / autostart | Start menu shortcut + opt-in autostart on all OSes (no Apps & Features entry) |
 | 60 | [x] | ed4d528 | Codex hooks silently untrusted after upgrade; Codex configured unasked | Codex set up only with --codex or on upgrade; re-trust notice |
 | 61 | [~] | ed4d528 | No update notice | doctor version-mismatch + opt-in update --check; app version not compared |
-| 62 | [ ] | | /glassbox skill claims success on failure | |
-| 63 | [ ] | | No Codex in-app guidance; wrong Codex config advice | |
+| 62 | [x] | 0476f7f | /glassbox skill claims success on failure | hook reports the real outcome; skill relays it |
+| 63 | [x] | 0476f7f | No Codex in-app guidance; wrong Codex config advice | Codex replies fixed; in-app hints mention $glassbox on |
 | 64 | [x] | 51bc736 | Installer next steps skip the essential steps | installers end with /glassbox on, Codex trust + $glassbox on, full-path commands |
 | 65 | [x] | 51bc736 | Demo button only copies; errors say run cargo | onboarding copies full-path commands; release-aware missing-binary advice |
 | 66 | [x] | 51bc736 | Stale README facts | README numbers/panels/graphics fixed; config accepts gl/opengl |
