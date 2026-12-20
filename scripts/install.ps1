@@ -36,6 +36,10 @@
 .PARAMETER CodeOnly
     Only connect Claude Code (passes --code).
 
+.PARAMETER Codex
+    Also connect Codex (passes --codex). Without it, Codex is only updated if GlassBox's Codex
+    hooks are already installed.
+
 .PARAMETER SkipConfigure
     Only copy the binaries; do not run `glassbox install`.
 
@@ -64,6 +68,7 @@ param(
     [switch]$StreamText,
     [switch]$DesktopOnly,
     [switch]$CodeOnly,
+    [switch]$Codex,
     [switch]$SkipConfigure,
     [switch]$Autostart,
     [switch]$NoShortcut,
@@ -338,6 +343,11 @@ if (-not $SkipConfigure) {
     $InstallArgs = @('install', '--bin-dir', $InstallDir)
     if ($DesktopOnly) { $InstallArgs += '--desktop' }
     if ($CodeOnly) { $InstallArgs += '--code' }
+    if ($Codex) {
+        # A target flag limits `glassbox install` to the named targets: keep Desktop and Code too.
+        if (-not $DesktopOnly -and -not $CodeOnly) { $InstallArgs += @('--desktop', '--code') }
+        $InstallArgs += '--codex'
+    }
     if ($NoHooks) { $InstallArgs += '--no-hooks' }
     if ($StreamText) { $InstallArgs += '--stream-text' }
     & $Glassbox @InstallArgs

@@ -11,7 +11,7 @@
 # Then `glassbox install` connects Claude Desktop and Claude Code. Every config file it edits is
 # backed up next to itself first (<file>.glassbox-backup-<unix-ms>).
 #
-# Usage: install.sh [--from-source] [--no-hooks | --stream-text] [--desktop-only | --code-only]
+# Usage: install.sh [--from-source] [--no-hooks | --stream-text] [--desktop-only | --code-only] [--codex]
 #                   [--bin-dir DIR] [--app-dir DIR] [--skip-configure] [--autostart]
 set -euo pipefail
 
@@ -23,6 +23,7 @@ FROM_SOURCE=0
 SKIP_CONFIGURE=0
 DESKTOP_ONLY=0
 CODE_ONLY=0
+CODEX=0
 INSTALL_FLAGS=()
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/Applications"
@@ -44,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --stream-text) INSTALL_FLAGS+=(--stream-text) ;;
     --desktop-only) DESKTOP_ONLY=1 ;;
     --code-only) CODE_ONLY=1 ;;
+    --codex) CODEX=1 ;;
     --skip-configure) SKIP_CONFIGURE=1 ;;
     --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir needs a value"; BIN_DIR="$2"; shift ;;
     --app-dir) [[ $# -ge 2 ]] || die "--app-dir needs a value"; APP_DIR="$2"; APP_DIR_SET=1; shift ;;
@@ -65,6 +67,11 @@ if [[ "$DESKTOP_ONLY" == 1 && "$CODE_ONLY" == 1 ]]; then
 fi
 if [[ "$DESKTOP_ONLY" == 1 ]]; then INSTALL_FLAGS+=(--desktop); fi
 if [[ "$CODE_ONLY" == 1 ]]; then INSTALL_FLAGS+=(--code); fi
+if [[ "$CODEX" == 1 ]]; then
+  # A target flag limits `glassbox install` to the named targets: keep Desktop and Code too.
+  if [[ "$DESKTOP_ONLY" == 0 && "$CODE_ONLY" == 0 ]]; then INSTALL_FLAGS+=(--desktop --code); fi
+  INSTALL_FLAGS+=(--codex)
+fi
 
 OS="$(uname -s)"
 case "$OS" in

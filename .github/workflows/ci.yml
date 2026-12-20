@@ -245,10 +245,13 @@ jobs:
 
           Push-Location $Pkg
           try {
-            # Twice: a fresh install, then an upgrade over it.
+            # Twice: a fresh install with Codex, then an upgrade over it without the flag (an
+            # upgrade keeps an existing Codex setup).
             foreach ($pass in 1, 2) {
               Write-Host "::group::install.ps1 (pass $pass)"
-              & "$env:GITHUB_WORKSPACE\scripts\install.ps1" -InstallDir $InstallDir -AddToPath
+              $CodexFlag = @{}
+              if ($pass -eq 1) { $CodexFlag['Codex'] = $true }
+              & "$env:GITHUB_WORKSPACE\scripts\install.ps1" -InstallDir $InstallDir -AddToPath @CodexFlag
               Write-Host '::endgroup::'
             }
           }
@@ -315,9 +318,11 @@ jobs:
 
           # Twice: a fresh install, then an upgrade over it. Run from the sandbox so the script
           # finds the binaries in ./bin, as in the release archive.
+          # Pass 1 connects Codex; pass 2 (an upgrade without the flag) must keep it.
           for pass in 1 2; do
             echo "::group::install.sh (pass $pass)"
-            (cd "$sb/pkg" && "$GITHUB_WORKSPACE/scripts/install.sh" --bin-dir "$bin" --app-dir "$app_dir")
+            codex_flag=(); if [ "$pass" = 1 ]; then codex_flag=(--codex); fi
+            (cd "$sb/pkg" && "$GITHUB_WORKSPACE/scripts/install.sh" --bin-dir "$bin" --app-dir "$app_dir" "${codex_flag[@]}")
             echo "::endgroup::"
           done
 

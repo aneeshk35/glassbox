@@ -202,7 +202,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddToPath
 ```
 
 Binaries go to `%LOCALAPPDATA%\Programs\GlassBox\bin` (change with `-InstallDir <dir>`). Options:
-`-DesktopOnly`, `-CodeOnly`, `-NoHooks`, `-SkipConfigure` (copy the binaries only), `-Autostart`
+`-DesktopOnly`, `-CodeOnly`, `-Codex` (also connect Codex), `-NoHooks`, `-SkipConfigure` (copy the
+binaries only), `-Autostart`
 (start the app when you sign in, so "needs you" alerts keep working after a reboot),
 `-NoShortcut` (no Start menu entry). Without `-AddToPath` the `glassbox` command is not on your
 `PATH`; the installer prints the full path to use instead. Start the app from the Start menu
@@ -251,7 +252,8 @@ the copy it installs, so that copy opens normally. If macOS still refuses to ope
 macOS). You can also run `xattr -dr com.apple.quarantine /Applications/GlassBox.app`, or
 `~/Applications/GlassBox.app`, whichever copy you have.
 
-`install.sh` options: `--desktop-only`, `--code-only`, `--no-hooks`, `--skip-configure`,
+`install.sh` options: `--desktop-only`, `--code-only`, `--codex` (also connect Codex), `--no-hooks`,
+`--skip-configure`,
 `--bin-dir DIR`, `--app-dir DIR`, and `--autostart`, which opens the app at login (a LaunchAgent
 in `~/Library/LaunchAgents`) so "needs you" alerts keep working after a restart. If
 `~/.local/bin` is not on your `PATH`, the installer says so and prints the line to add. To
