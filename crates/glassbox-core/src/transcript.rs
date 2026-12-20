@@ -869,7 +869,12 @@ fn line_title(obj: &Map<String, Value>) -> Option<String> {
     str_field(obj, key)
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| t.chars().take(MAX_TITLE_CHARS).collect())
+        .map(|t| {
+            crate::redact::redact_title(t)
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect()
+        })
 }
 
 /// A streaming conversion: an iterator of the transcript's steps that reads a line only once the
@@ -1703,7 +1708,12 @@ impl<'a> Converter<'a> {
         if self.stats.first_prompt.is_none() && crate::chat_cmd::parse(&prompt).is_none() {
             let first = prompt.trim();
             if !first.is_empty() {
-                self.stats.first_prompt = Some(first.chars().take(MAX_TITLE_CHARS).collect());
+                self.stats.first_prompt = Some(
+                    crate::redact::redact_title(first)
+                        .chars()
+                        .take(MAX_TITLE_CHARS)
+                        .collect(),
+                );
             }
         }
         if self.turn_open {
@@ -3099,6 +3109,19 @@ mod tests {
         );
         let untitled = convert(&jsonl(&[prompt(1, "hello")]));
         assert_eq!(untitled.stats.title, None);
+
+        // Secrets in a title or the first prompt are masked: they name the chat in the list and
+        // are saved with the watch list.
+        let ghp = format!("ghp_{}", "A1b2".repeat(9));
+        let secret = convert(&jsonl(&[
+            prompt(1, &format!("push with {ghp} please")),
+            json!({"type": "custom-title", "customTitle": "deploy API_KEY=abc123", "sessionId": SESSION}),
+        ]));
+        assert_eq!(secret.stats.title.as_deref(), Some("deploy API_KEY=•••"));
+        assert_eq!(
+            secret.stats.first_prompt.as_deref(),
+            Some("push with ghp_••• please")
+        );
     }
 
     #[test]

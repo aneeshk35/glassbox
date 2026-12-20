@@ -715,6 +715,14 @@ fn backfill_reads_history_with_a_title() {
         Some("not this")
     );
     assert_eq!(session_title(dir.path(), "nope"), None);
+    // A secret in a name is masked.
+    let secret = "0199a213-81c0-7800-8aa1-000000000001";
+    let index = json!({"id": secret, "thread_name": "use password: hunter2 here"}).to_string();
+    std::fs::write(dir.path().join("session_index.jsonl"), index).unwrap();
+    assert_eq!(
+        session_title(dir.path(), secret).as_deref(),
+        Some("use password: ••• here")
+    );
 
     // Bounded: the newest events only.
     let bf = logs.backfill(&p, 5).unwrap();

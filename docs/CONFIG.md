@@ -165,7 +165,7 @@ Turned on, GlassBox asks each site the agent opened (a page it read or visited) 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, the Research panel, replays and the HUD. Settings > General > Display has the same switch. |
+| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, the Research panel, chat titles, replays and the HUD. Settings > General > Display has the same switch. |
 
 **What is masked.** API keys and tokens of well-known shapes (Anthropic `sk-ant-`, OpenAI `sk-`,
 GitHub `ghp_`/`gho_`/`github_pat_`, GitLab `glpat-`, AWS `AKIA`, Slack `xox.-`, Google `AIza`,

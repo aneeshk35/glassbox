@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::chat_cmd::{self, ChatCmd};
 use crate::protocol::{Envelope, Source};
 use crate::provider::{self, Provider};
+use crate::redact;
 
 /// Most chats on the watch list; the least recently active is dropped beyond it.
 pub const MAX_WATCHED: usize = 50;
@@ -460,7 +461,7 @@ impl WatchList {
             title
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .map(|t| clip_chars(t, MAX_TITLE_CHARS)),
+                .map(|t| clip_chars(&redact::redact_title(t), MAX_TITLE_CHARS)),
         );
         changed
     }
@@ -572,7 +573,8 @@ impl WatchList {
                     .as_deref()
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
-                    .map(|t| clip_chars(t, MAX_TITLE_CHARS)),
+                    // A title saved before redaction knew it, masked now.
+                    .map(|t| clip_chars(&redact::redact_title(t), MAX_TITLE_CHARS)),
                 cwd: clip_opt(e.cwd.as_deref(), MAX_PATH_BYTES),
                 transcript_path: clip_opt(e.transcript_path.as_deref(), MAX_PATH_BYTES),
                 last_seen_ms: e.last_seen_ms.max(e.since_ms),
@@ -753,7 +755,7 @@ impl SeenChats {
                 .prompt
                 .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
         {
-            chat.last_prompt = Some(clip_chars(p, MAX_SEEN_PROMPT_CHARS));
+            chat.last_prompt = Some(clip_chars(&redact::redact_title(p), MAX_SEEN_PROMPT_CHARS));
         }
         // As on the watch list: the agent every payload names, the backend when one does.
         chat.provider = info.provider;
@@ -965,6 +967,9 @@ mod tests {
         assert_eq!(a.cwd.as_deref(), Some("/w/a"));
         assert_eq!(a.transcript_path.as_deref(), Some("/t/a.jsonl"));
         assert_eq!(a.title.as_deref(), Some("Title"));
+        // A secret in a title is masked before it is kept (and saved).
+        assert!(w.set_info("b", None, None, Some("token=ab12cd34ef")));
+        assert_eq!(w.get("b").unwrap().title.as_deref(), Some("token=•••"));
 
         assert_eq!(w.unwatch("a").map(|e| e.session), Some("a".to_string()));
         assert!(w.unwatch("a").is_none());
@@ -1228,6 +1233,11 @@ mod tests {
             Some(MAX_SEEN_PROMPT_CHARS)
         );
         assert_eq!(a.cwd.as_deref(), Some("/w"));
+        seen.note(&info("c", Some("login --password hunter2")), 31);
+        assert_eq!(
+            seen.get("c").unwrap().last_prompt.as_deref(),
+            Some("login --password •••")
+        );
         // A subagent's event refreshes the time but not the prompt; a later event without a
         // path keeps the known one.
         let sub = ChatInfo {

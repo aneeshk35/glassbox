@@ -21,8 +21,10 @@
 //!
 //! [`crate::normalize::Normalizer::normalize`] applies it to every event it makes
 //! ([`redact_event`]), on the ingest thread: the model, and so every panel, the HUD and replays,
-//! only ever hold the masked text. It is on by default; [`set_enabled`] (the app's
-//! `[privacy] redact_secrets`) turns it off for the events that arrive afterwards.
+//! only ever hold the masked text. Chat titles and first prompts read from transcripts, Codex
+//! chat names and the prompts the chat list shows are masked where they are read
+//! ([`redact_title`]), so the watch list saves them masked. It is on by default; [`set_enabled`]
+//! (the app's `[privacy] redact_secrets`) turns it off for the events that arrive afterwards.
 //!
 //! The scan is linear in the text and allocates nothing when nothing matches. It is a heuristic:
 //! a secret with no recognisable shape and no telling key (a bare password in a prompt) is not
@@ -60,6 +62,18 @@ pub fn enabled() -> bool {
 /// Turns redaction on or off for every event normalised from now on (process-wide).
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// A chat's title or prompt as GlassBox lists it and saves it with the watch list (a transcript's
+/// title or first prompt, a Codex chat's name, the last prompt of a chat seen): masked as
+/// [`redact`] does unless [`set_enabled`] turned redaction off. Masked before it is clipped, so
+/// a token the clip would cut short is still found.
+pub fn redact_title(title: &str) -> Cow<'_, str> {
+    if enabled() {
+        redact(title)
+    } else {
+        Cow::Borrowed(title)
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
