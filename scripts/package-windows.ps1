@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     dist\GlassBox-<version>-windows-x64.zip   the five .exe files, install.ps1, uninstall.ps1,
-                                              README.md, LICENSE and docs\{INSTALL,USAGE,
-                                              TROUBLESHOOTING}.md (the README links to them)
+                                              README.md, LICENSE, CHANGELOG.md and docs\*.md +
+                                              docs\images (the README links to them)
     dist\glassbox-<version>-windows.mcpb      Claude Desktop extension (MCP server only)
 
     Zip entries are written with forward slashes (Windows PowerShell 5.1's Compress-Archive
@@ -242,12 +242,15 @@ Copy-Item -LiteralPath (Join-Path $Root 'scripts\install.ps1') -Destination $Sta
 Copy-Item -LiteralPath (Join-Path $Root 'scripts\uninstall.ps1') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'README.md') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination $Stage
-# The docs the README links to for install options, uninstalling and troubleshooting, in docs\ as
-# in the repository so the README's links work from the unpacked zip.
-New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'docs') | Out-Null
-foreach ($d in 'INSTALL.md', 'USAGE.md', 'TROUBLESHOOTING.md') {
-    Copy-Item -LiteralPath (Join-Path $Root "docs\$d") -Destination (Join-Path $Stage 'docs')
-}
+Copy-Item -LiteralPath (Join-Path $Root 'CHANGELOG.md') -Destination $Stage
+# The docs the README links to (every docs\*.md and the screenshot), in docs\ as in the repository
+# so the README's links work from the unpacked zip.
+$StageDocs = Join-Path $Stage 'docs'
+New-Item -ItemType Directory -Force -Path (Join-Path $StageDocs 'images') | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $Root 'docs') -Filter '*.md' -File |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $StageDocs }
+Get-ChildItem -LiteralPath (Join-Path $Root 'docs\images') -File |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageDocs 'images') }
 $ZipPath = Join-Path $Dist "$PkgName.zip"
 New-ZipFromDirectory $Stage $ZipPath
 
