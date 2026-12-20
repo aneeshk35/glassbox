@@ -171,6 +171,26 @@ jobs:
             fi
           done
           exit "$fail"
+      - name: Packaged binaries start on Ubuntu 22.04
+        # Runs the binaries from the tarball users download (not target/), in this glibc 2.35
+        # container. --version returns before any window, log or IPC code, so no display is needed.
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          tarballs=(dist/GlassBox-*-linux-*.tar.gz)
+          [[ ${#tarballs[@]} -eq 1 && -f "${tarballs[0]}" ]] || { echo "::error::expected one Linux tarball in dist/"; exit 1; }
+          smoke="$RUNNER_TEMP/linux-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          tar -xzf "${tarballs[0]}" -C "$smoke"
+          pkg="$(find "$smoke" -mindepth 1 -maxdepth 1 -type d)"
+          for f in install.sh uninstall.sh README.md LICENSE docs/INSTALL.md docs/USAGE.md docs/TROUBLESHOOTING.md; do
+            [[ -f "$pkg/$f" ]] || { echo "::error::$f missing from the Linux tarball"; exit 1; }
+          done
+          for n in glassbox glassbox-app glassbox-proxy glassbox-hook; do
+            out="$("$pkg/bin/$n" --version)"
+            echo "$out"
+            [[ "$out" == *"$version"* ]] || { echo "::error::$n --version printed '$out', not version $version"; exit 1; }
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux
@@ -212,9 +232,11 @@ jobs:
         run: |
           {
             echo '> [!NOTE]'
-            echo '> **The macOS and Linux builds are experimental.** CI builds and tests them (macOS on'
-            echo '> Apple Silicon and Intel, Linux for glibc 2.34 and newer), but they have not yet been run on real'
-            echo '> machines by the authors. Windows is the tested platform. Please report problems.'
+            echo '> **The macOS and Linux builds are experimental.** CI runs the test suite on macOS (Apple Silicon'
+            echo '> and Intel) and Linux (Ubuntu). The Linux release binaries are built on Ubuntu 22.04, checked to'
+            echo '> need glibc 2.34 or older, and started (`--version`) there; the app window itself has not yet'
+            echo '> been run on real macOS or Linux machines by the authors. Windows is the tested platform.'
+            echo '> Please report problems.'
             echo
             echo '**Verify a download:** `sha256sum -c SHA256SUMS.txt --ignore-missing` (macOS: `shasum -a 256 -c`,'
             echo 'Windows: compare `Get-FileHash <file>` with the line in `SHA256SUMS.txt`).'

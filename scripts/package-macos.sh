@@ -2,7 +2,9 @@
 # Builds the macOS release artifacts (run on macOS with Xcode command line tools):
 #
 #   dist/GlassBox.app                               universal (arm64 + x86_64), ad-hoc signed
-#   dist/GlassBox-<version>-macos-universal.dmg     the app, an Applications symlink, install.sh
+#   dist/GlassBox-<version>-macos-universal.dmg     the app, an Applications symlink, install.sh,
+#                                                   uninstall.sh, README.md, LICENSE and
+#                                                   docs/{INSTALL,USAGE,TROUBLESHOOTING}.md
 #   dist/glassbox-<version>-macos.mcpb              Claude Desktop extension (MCP server only)
 #
 # Usage: scripts/package-macos.sh [--skip-build]
@@ -93,6 +95,10 @@ ln -s /Applications "$STAGE/Applications"
 cp scripts/install.sh scripts/uninstall.sh "$STAGE/"
 chmod 0755 "$STAGE/install.sh" "$STAGE/uninstall.sh"
 cp README.md LICENSE "$STAGE/"
+# The docs the README links to for install options, uninstalling and troubleshooting, in docs/ as
+# in the repository so the README's links work from the mounted image.
+mkdir -p "$STAGE/docs"
+cp docs/INSTALL.md docs/USAGE.md docs/TROUBLESHOOTING.md "$STAGE/docs/"
 hdiutil create -volname "GlassBox $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 rm -rf "$STAGE"
 
