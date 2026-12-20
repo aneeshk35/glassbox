@@ -142,7 +142,10 @@ The [RAM workflow](../.github/workflows/ram.yml) runs both scripts weekly (and o
 GitHub's macOS, Linux and Windows runners with the default backend (Metal; Vulkan on Mesa's
 software lavapipe under Xvfb; on Windows Direct3D 12 on WARP, since the runner has no OpenGL 3.3
 driver). Software renderers hold more than a GPU driver does, so its Linux and Windows numbers are
-a regression check rather than what users see.
+a regression check rather than what users see. For the same reason only the macOS run fails over
+the idle and active budgets; Linux and Windows run with `--no-budget` / `-NoBudget` (report only)
+until their software renderers have a baseline of their own. Run the workflow by hand with
+`budget: all` to check every runner, or `budget: none` to only report.
 
 ### Producers
 

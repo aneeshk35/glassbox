@@ -5,6 +5,7 @@
 #     GlassBox-<version>-linux-<arch>/bin/{glassbox,glassbox-app,glassbox-mcp,glassbox-proxy,glassbox-hook}
 #     GlassBox-<version>-linux-<arch>/icons/glassbox-<size>.png   (the desktop entry's icon)
 #     GlassBox-<version>-linux-<arch>/{install.sh,uninstall.sh,README.md,LICENSE}
+#     GlassBox-<version>-linux-<arch>/docs/{INSTALL,USAGE,TROUBLESHOOTING}.md   (the README links them)
 #
 # Usage: scripts/package-linux.sh [--skip-build]
 set -euo pipefail
@@ -44,6 +45,10 @@ mkdir -p "$STAGE/icons"
 install -m 0644 packaging/icons/glassbox-*.png "$STAGE/icons/"
 install -m 0755 scripts/install.sh scripts/uninstall.sh "$STAGE/"
 install -m 0644 README.md LICENSE "$STAGE/"
+# The docs the README links to for install options, uninstalling and troubleshooting, in docs/ as
+# in the repository so the README's links work from the unpacked archive.
+mkdir -p "$STAGE/docs"
+install -m 0644 docs/INSTALL.md docs/USAGE.md docs/TROUBLESHOOTING.md "$STAGE/docs/"
 tar -C "$DIST" -czf "$DIST/$PKG.tar.gz" "$PKG"
 rm -rf "$STAGE"
 

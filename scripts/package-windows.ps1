@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     dist\GlassBox-<version>-windows-x64.zip   the five .exe files, install.ps1, uninstall.ps1,
-                                              README.md and LICENSE
+                                              README.md, LICENSE and docs\{INSTALL,USAGE,
+                                              TROUBLESHOOTING}.md (the README links to them)
     dist\glassbox-<version>-windows.mcpb      Claude Desktop extension (MCP server only)
 
     Zip entries are written with forward slashes (Windows PowerShell 5.1's Compress-Archive
@@ -241,6 +242,12 @@ Copy-Item -LiteralPath (Join-Path $Root 'scripts\install.ps1') -Destination $Sta
 Copy-Item -LiteralPath (Join-Path $Root 'scripts\uninstall.ps1') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'README.md') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination $Stage
+# The docs the README links to for install options, uninstalling and troubleshooting, in docs\ as
+# in the repository so the README's links work from the unpacked zip.
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'docs') | Out-Null
+foreach ($d in 'INSTALL.md', 'USAGE.md', 'TROUBLESHOOTING.md') {
+    Copy-Item -LiteralPath (Join-Path $Root "docs\$d") -Destination (Join-Path $Stage 'docs')
+}
 $ZipPath = Join-Path $Dist "$PkgName.zip"
 New-ZipFromDirectory $Stage $ZipPath
 

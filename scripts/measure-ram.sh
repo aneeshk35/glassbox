@@ -69,7 +69,8 @@ need() {
   fi
 }
 
-# Kept for the xvfb-run restart (Linux only, where bash is new enough for an empty array).
+# Kept for the xvfb-run restart. Expanded as ${a[@]+"${a[@]}"} below: bash 3.2 (macOS) treats
+# "${a[@]}" of an empty array as unbound under set -u.
 orig_args=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -114,7 +115,7 @@ if [[ "$os" == Linux && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
     exit 2
   fi
   export GLASSBOX_MEASURE_UNDER_XVFB=1
-  exec xvfb-run -a -s "-screen 0 1920x1080x24" bash "$0" "${orig_args[@]}"
+  exec xvfb-run -a -s "-screen 0 1920x1080x24" bash "$0" ${orig_args[@]+"${orig_args[@]}"}
 fi
 
 app_exe="$bin_dir/glassbox-app"
