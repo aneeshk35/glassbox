@@ -590,8 +590,8 @@ fn tool_key(event: &str, id: &str) -> u64 {
 ///
 /// Of a transcript longer than twice [`BACKFILL_TAIL_BYTES`] only the end is converted: the last
 /// [`BACKFILL_TAIL_BYTES`], four times more each time those leave fewer than
-/// [`BACKFILL_TAIL_MARGIN`] older events out (the whole file at worst). Its first prompt is then
-/// read from its first [`BACKFILL_HEAD_BYTES`], and its title, when the tail sets none, from
+/// `BACKFILL_TAIL_MARGIN` older events out (the whole file at worst). Its first prompt is then
+/// read from its first `BACKFILL_HEAD_BYTES`, and its title, when the tail sets none, from
 /// the lines before the tail without converting them. [`Backfill::dropped`] and
 /// [`Backfill::stats`] then count only what the tail held.
 pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfill> {

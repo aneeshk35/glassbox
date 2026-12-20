@@ -14,7 +14,7 @@
 //! * **DeepSeek Harness** (`--client dsh`): the payload of its Claude Code hook bridge, tagged
 //!   with the provider. The bridge runs hooks one at a time and waits for each, so this path does
 //!   nothing more than the Claude one. A `/glassbox on|off` prompt exits with code 2 and a short
-//!   reason on stderr, so dsh drops the prompt without a model call ([`Client::blocks_commands`]).
+//!   reason on stderr, so dsh drops the prompt without a model call.
 //! * **Codewhale** (`--client codewhale --event <name>`): no payload on stdin for most events;
 //!   the hook-shaped payload is built from its `DEEPSEEK_*` variables (see
 //!   [`glassbox_core::deepseek::codewhale_payload`]). A `/glassbox on|off` `message_submit` exits

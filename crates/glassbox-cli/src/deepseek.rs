@@ -157,7 +157,7 @@ const CMD_SPECIAL: [char; 8] = ['&', '<', '>', '(', ')', '@', '^', '|'];
 /// own: Codewhale runs `cmd /C <line>`. (Codex runs `cmd /C "<line>"`, and Node's shell
 /// `cmd /d /s /c "<line>"`: cmd strips their pair and keeps the program's quotes, so for them
 /// [`shell_command`] is right as it is.) On Windows, a program whose quotes would hold a
-/// character in [`CMD_SPECIAL`] (a profile folder such as `C:\Users\Sam (Work)`) gets the whole
+/// character in `CMD_SPECIAL` (a profile folder such as `C:\Users\Sam (Work)`) gets the whole
 /// line in one more pair of quotes, which cmd strips, keeping the program's own. Any other line
 /// is [`shell_command`]'s, unchanged.
 pub fn raw_cmd_command(program: &str, args: &[&str]) -> String {
