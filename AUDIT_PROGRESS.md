@@ -81,3 +81,20 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Commit: the item'
 | 75 | [x] | d8ff8e2 … 658d801 | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | CI covers install scripts, MSRV, MCP auto-launch e2e (new test) and RAM budgets (ram.yml); first CI run pending (Actions blocked) |
 | 76 | [x] | 5880236 | Flaky timing tests | timing tests bounded relative to machine load / event-based waits |
 | 77 | [x] | 00acb5a … 66db3da | API docs fail to build | rustdoc -D warnings passes |
+
+## Review of the merged fixes
+
+After the fixes were merged, six reviewers read the whole merged diff by area, and a skeptic tried
+to refute each finding. 36 findings survived (1 high, 10 medium, 25 low). All were fixed in the
+`fix(review)` and `docs(review)` commits, except where noted in their commit messages:
+
+- High: the macOS install-scripts CI step expanded an empty array under `set -u` (bash 3.2), which
+  would have failed CI and every release.
+- Medium: secrets shown unmasked in the Research panel, chat titles and value-only `.env` edits; a
+  main-agent permission wait attaching to a subagent's call; the usage receiver's new key failing
+  silently for old setups; macOS full-screen blocked while pinned; the CHANGELOG (now the source of
+  release notes) missing tonight's changes; the README quick start claiming Codex is connected by
+  default.
+- Low: redaction false positives in ordinary code, forgeable proxy control events, false scene
+  resync errors, hotkey statuses, preview-server threads, installer and packaging edge cases, an
+  unpinned workflow, and doc inaccuracies.
