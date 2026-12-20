@@ -131,9 +131,13 @@ pub fn handler(event: &CodexEvent, hook_path: &str) -> Value {
     Value::Object(h)
 }
 
-/// True if a handler belongs to GlassBox.
+/// True if a handler belongs to GlassBox: its command is exactly GlassBox's (the hook's path,
+/// quoted, then `--client codex`; see [`crate::hooks::is_hook_command`]).
 pub fn is_glassbox_handler(handler: &Value) -> bool {
-    crate::hooks::is_glassbox_handler(handler)
+    handler
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| crate::hooks::is_hook_command(c, CLIENT_ARGS))
 }
 
 /// Installs GlassBox's hooks into a Codex `hooks.json` document. An event whose GlassBox handler
@@ -201,7 +205,7 @@ pub fn install_hooks(doc: &mut Value, hook_path: &str) -> Result<usize> {
 /// Removes every GlassBox handler from a Codex `hooks.json` document (see
 /// [`crate::hooks::remove_hooks`], whose rules it shares). Returns the number removed.
 pub fn remove_hooks(doc: &mut Value) -> usize {
-    crate::hooks::remove_hooks(doc)
+    crate::hooks::remove_hooks_with(doc, is_glassbox_handler)
 }
 
 /// Where GlassBox's handler of an event is in `hooks.json`: its group and handler index.
