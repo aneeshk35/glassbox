@@ -396,8 +396,8 @@ impl StaleTrust {
 
     /// Writes it to `path` (its folder made if needed).
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            glassbox_core::paths::create_private_dir_all(dir)?;
         }
         let stale: Vec<Value> = self
             .entries

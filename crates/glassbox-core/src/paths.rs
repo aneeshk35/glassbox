@@ -24,13 +24,121 @@ pub fn home_dir() -> Option<PathBuf> {
 /// * Windows: `%LOCALAPPDATA%\GlassBox\GlassBox\data`
 /// * macOS: `~/Library/Application Support/dev.GlassBox.GlassBox`
 /// * Linux: `$XDG_DATA_HOME/glassbox`
+///
+/// With no home directory it falls back to the temp dir (`glassbox-data-<uid>` on macOS and
+/// Linux, so it is never a name another user could have made first in a shared `/tmp`).
+/// Whatever creates or writes it should go through [`ensure_data_dir`] or
+/// [`create_private_dir_all`], which keep it private on macOS and Linux.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(ENV_DATA_DIR).filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     directories::ProjectDirs::from("dev", "GlassBox", "GlassBox")
         .map(|p| p.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| std::env::temp_dir().join("glassbox"))
+        .unwrap_or_else(|| std::env::temp_dir().join(temp_data_dir_name()))
+}
+
+#[cfg(unix)]
+fn temp_data_dir_name() -> String {
+    format!("glassbox-data-{}", crate::ipc_auth::current_uid())
+}
+
+#[cfg(not(unix))]
+fn temp_data_dir_name() -> String {
+    "glassbox".to_string()
+}
+
+/// Creates GlassBox's data directory ([`data_dir`]) if needed and returns it.
+///
+/// On macOS and Linux it holds chat titles, project folders and every page Claude previewed, so
+/// it is made private: created with mode 0700, and an existing one that belongs to this user
+/// but is open to others (made by an older GlassBox under the usual umask 022) is tightened to
+/// 0700. One that belongs to someone else is refused. Missing parent directories (e.g.
+/// `~/.local/share`) are created with the default mode. On Windows the data directory is under
+/// `%LOCALAPPDATA%`, which only the user can read, and it is simply created.
+pub fn ensure_data_dir() -> std::io::Result<PathBuf> {
+    let dir = data_dir();
+    make_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Creates `dir` and its missing parents, privately on macOS and Linux: directories it creates
+/// get mode 0700, and when `dir` is inside [`data_dir`] the data directory itself is made
+/// private first (see [`ensure_data_dir`]). Existing directories other than the data directory
+/// keep their mode. On Windows: [`std::fs::create_dir_all`].
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if dir.starts_with(data_dir()) {
+            ensure_data_dir()?;
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Opens a new file at `path` for writing (failing if it exists), with mode 0600 on macOS and
+/// Linux so only its owner can read it. For the temp file of an atomic write: the rename keeps
+/// the mode.
+pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Creates `dir` (parents with the default mode) and makes it a private directory of this user:
+/// see [`ensure_data_dir`].
+#[cfg(unix)]
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    // Followed if it is a link: a data directory moved elsewhere and linked back is fine, as
+    // long as what it points to is ours.
+    let meta = std::fs::metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    if meta.uid() != crate::ipc_auth::current_uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} belongs to uid {}, not to you",
+                dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// Directory where `glassbox-mcp` writes files from the `preview_write` tool. The app's preview
@@ -504,6 +612,45 @@ mod tests {
     fn sandbox_cannot_escape() {
         let p = preview_sandbox_for("..\\..\\Windows");
         assert!(p.starts_with(preview_sandbox_dir()));
+    }
+
+    #[test]
+    fn private_dirs_and_files_are_created() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let nested = tmp.path().join("a").join("b");
+        create_private_dir_all(&nested).expect("create");
+        create_private_dir_all(&nested).expect("exists is fine");
+        assert!(nested.is_dir());
+        let data = tmp.path().join("share").join("glassbox");
+        make_private_dir(&data).expect("data dir");
+        make_private_dir(&data).expect("again");
+        let file = nested.join("x.json");
+        drop(create_private_file(&file).expect("new file"));
+        assert!(
+            create_private_file(&file).is_err(),
+            "never opens an existing file"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode(&tmp.path().join("a")), 0o700);
+            assert_eq!(mode(&nested), 0o700);
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(&data), 0o700);
+            // A data directory an older GlassBox made under umask 022 is tightened.
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            make_private_dir(&data).expect("tighten");
+            assert_eq!(mode(&data), 0o700);
+            // Other existing directories keep their mode.
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            create_private_dir_all(&nested).expect("exists");
+            assert_eq!(mode(&nested), 0o755);
+            // A file in its place is refused.
+            assert!(make_private_dir(&file).is_err());
+        }
     }
 
     #[test]

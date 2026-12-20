@@ -901,8 +901,12 @@ mod tests {
             .create_sync()
             .expect("listen");
         let accept = std::thread::spawn(move || listener.accept().map(|_| ()));
-        connect_any(&[missing.clone(), old], Duration::from_secs(2)).expect("fallback");
+        // Kept open until the accept returned: a pipe client that disconnects before the
+        // server's accept runs leaves that accept waiting for the next client.
+        let stream =
+            connect_any(&[missing.clone(), old], Duration::from_secs(2)).expect("fallback");
         let _ = accept.join();
+        drop(stream);
         assert!(connect_any(&[missing.clone(), ep("none")], Duration::from_millis(200)).is_err());
         assert!(connect_any(&[], Duration::from_millis(200)).is_err());
     }

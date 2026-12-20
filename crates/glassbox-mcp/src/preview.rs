@@ -121,7 +121,9 @@ pub fn write_all(root: &Path, files: &[PlannedFile]) -> Result<(), (Vec<String>,
 }
 
 fn prepare_root(root: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(root)
+    // Private on macOS and Linux (0700, and the data folder above it too): the pages Claude
+    // writes are nobody else's to read.
+    glassbox_core::paths::create_private_dir_all(root)
         .map_err(|e| format!("cannot create preview directory {}: {e}", root.display()))?;
     let meta = fs::symlink_metadata(root)
         .map_err(|e| format!("cannot inspect preview directory {}: {e}", root.display()))?;

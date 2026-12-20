@@ -672,6 +672,8 @@ macOS and Linux have not been measured yet (see [Platform status](#platform-stat
   `%LOCALAPPDATA%\GlassBox\GlassBox\data` on Windows,
   `~/Library/Application Support/dev.GlassBox.GlassBox` on macOS and
   `${XDG_DATA_HOME:-~/.local/share}/glassbox` on Linux (override with `GLASSBOX_DATA_DIR`).
+  On macOS and Linux it is private to you (mode 0700; the files GlassBox writes there are 0600),
+  and the app tightens one an older version created readable by others.
 
 ## Troubleshooting
 
