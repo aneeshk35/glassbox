@@ -16,7 +16,7 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Commit: the item'
 | 10 | [x] | 66e8e59 … 6cb25e4 | Linux preview token visible; folders world-readable | Linux one-time preview link; data folder 0700/files 0600, tightened on start |
 | 11 | [x] | f9c79ec | Needs-you cleared by unrelated events | NeedsYou tied to the waiting call/agent; parallel events don't clear it |
 | 12 | [x] | f9c79ec | Needs-you never expires; redraws every second | NeedsYou idles after 10 min silence; ticker stops |
-| 13 | [~] | f9c79ec | Esc/interrupt shows Working then Quiet, never stopped | Claude Code interrupt + Codex turn_aborted end the turn as interrupted (other interrupt paths unverified) |
+| 13 | [~] | f9c79ec | Esc/interrupt shows Working then Quiet, never stopped | interrupt during a tool (Claude Code) and Codex turn_aborted end the turn; Esc while Claude is only writing text fires no hook (would need live transcript polling, against the idle budget) |
 | 14 | [x] | f9c79ec | No-match grep/diff/test ends turn in red Error | shared quiet_failure: no-match grep/diff/test and interrupts don't set Error |
 | 15 | [x] | 4ce7a46 | Codex exit code read from command output | exit code only from Codex's header |
 | 16 | [x] | 4ce7a46 | Late subagent event revives finished subagent | stopped subagents remembered; late hooks don't restart them |
