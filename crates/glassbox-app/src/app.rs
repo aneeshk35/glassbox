@@ -1671,7 +1671,7 @@ impl GlassBoxApp {
             return None;
         }
         let server = self.ensure_preview()?;
-        match server.shared().add_root(Path::new(root)) {
+        match server.add_root(Path::new(root)) {
             Ok(id) => {
                 if reload {
                     server.shared().notify(&id);
@@ -1711,7 +1711,11 @@ impl GlassBoxApp {
         if let Some(p) = self.model.preview().cloned() {
             if let Some(id) = self.register_preview_root(&p.root, false) {
                 let entry = p.entry.unwrap_or_else(|| "index.html".into());
-                if let Some(url) = self.preview.as_ref().map(|s| s.shared().url(&id, &entry)) {
+                if let Some(url) = self
+                    .preview
+                    .as_ref()
+                    .and_then(|s| s.browser_url(&id, &entry))
+                {
                     self.open_url(url);
                 }
             }
@@ -1730,10 +1734,11 @@ impl GlassBoxApp {
         let Some(server) = self.ensure_preview() else {
             return;
         };
-        match server.shared().add_root(&dir) {
+        match server.add_root(&dir) {
             Ok(id) => {
-                let url = server.shared().url(&id, &entry);
-                self.open_url(url);
+                if let Some(url) = server.browser_url(&id, &entry) {
+                    self.open_url(url);
+                }
             }
             Err(e) => self.notice(
                 format!("cannot serve {}: {e}", truncate_chars(&cwd, 120)),
@@ -2419,7 +2424,11 @@ impl GlassBoxApp {
             && let Some(id) = self.register_preview_root(&req.root, false)
         {
             let entry = req.entry.unwrap_or_else(|| "index.html".into());
-            if let Some(url) = self.preview.as_ref().map(|s| s.shared().url(&id, &entry)) {
+            if let Some(url) = self
+                .preview
+                .as_ref()
+                .and_then(|s| s.browser_url(&id, &entry))
+            {
                 self.open_url(url);
             }
         }
@@ -2730,7 +2739,7 @@ impl GlassBoxApp {
                 .otel
                 .as_ref()
                 .map(|o| (o.port(), o.stats().accepted.load(Ordering::Relaxed))),
-            preview_port: self.preview.as_ref().map(PreviewServer::port),
+            preview_port: self.preview.as_ref().and_then(PreviewServer::port),
             notice: self.toasts.status_line(),
             opacity: self.panel_opacity(),
         }
@@ -3216,7 +3225,7 @@ impl eframe::App for GlassBoxApp {
                 replaying: replay_seq.is_some(),
                 preview_available: self.model.preview().is_some()
                     || session_cwd(live, self.main.session.as_ref()).is_some(),
-                preview_port: self.preview.as_ref().map(PreviewServer::port),
+                preview_port: self.preview.as_ref().and_then(PreviewServer::port),
                 now_ms,
                 opacity,
                 fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),

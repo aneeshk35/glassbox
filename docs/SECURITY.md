@@ -52,28 +52,42 @@ machine.
   `<data dir>/preview/<project>`, where `<project>` is reduced to `[A-Za-z0-9_-]` (at most 64
   characters). Every file path is validated: relative, 1..16 components of `[A-Za-z0-9._-]`, no
   empty, `.` or `..` components, no drive letters or absolute paths. At most 64 files of 4 MiB
-  each per call.
-- **Served on loopback only.** The app's preview server binds `127.0.0.1` on a random port, never
+  each per call. On macOS and Linux the sandbox and project folders are created owner-only
+  (0700), and tightened to 0700 if an older version left them readable.
+- **Served on loopback only.** The app's preview server binds `127.0.0.1` on random ports, never
   `0.0.0.0`, so other machines on your network cannot reach it.
-- **Unguessable URLs.** Every URL contains a 128-bit random token generated per app run; a wrong
+- **One origin per root.** Every served folder (each `preview_write` project, and a session
+  folder you open) gets its own listener on its own random port, which makes it a separate
+  browser origin, and its own 128-bit random token. A page from one root can neither read another
+  root's responses (same-origin policy) nor name its URL (it does not know that token). A wrong
   or missing token is a plain 404. Requests whose `Host` header is not `127.0.0.1:<port>` or
-  `localhost:<port>` are refused (DNS-rebinding defence). Responses carry `Cache-Control:
-  no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, so the token
-  does not leak through `Referer`.
+  `localhost:<port>` for that root's own port are refused (DNS-rebinding defence). Responses carry
+  `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`,
+  so the token does not leak through `Referer`. At most 16 roots are kept; the oldest one's port
+  is closed when a 17th is added.
+- **No token on the command line (Linux and BSD).** A process's command line can be read by other
+  local users there, so the browser is started with a one-time link (`/l/<code>`, no token)
+  that redirects to the real URL on first use and expires after 60 seconds. On Windows and macOS
+  the URL is passed to the browser directly.
 - **Serves registered roots only.** `preview_write` roots announced over IPC are accepted only if
   they are inside the preview sandbox. Requests are resolved inside their root; `..`, backslashes,
   drive prefixes and paths that resolve outside it (including through symlinks) are refused, and
-  so is any path with a hidden component (`.env`, `.git/`, `.ssh/`...). No directory listings; files over 32 MiB are refused. Only GET/HEAD are served.
+  so is any path with a hidden component (`.env`, `.git/`, `.ssh/`...) or a name shaped like a
+  Windows 8.3 short name (`ENV~1`, `GIT~1`), which can be an alias of a hidden one. The resolved
+  (canonical) path is checked again, so a symlink or junction inside the root that points at a
+  hidden file or folder is refused too. No directory listings; files over 32 MiB are refused.
+  Only GET/HEAD are served.
 - **Exception, on your request only:** when no `preview_write` project exists yet, the preview
   button / Ctrl+Alt+P serves the active Claude Code session's working directory (if it has an
-  `index.html`) as a root, under the same token, loopback and Host rules. Everything inside that
-  directory except hidden files and folders, not only the web page, is then reachable at the
-  tokenised URL for the rest of the app's run.
+  `index.html`) as a root, on its own port with its own token, under the same loopback and Host
+  rules. Everything inside that directory except hidden files and folders, not only the web page,
+  is then reachable at that root's tokenised URL until the app exits or the root is evicted.
+  Pages from `preview_write` projects run on other origins and cannot read it.
 - **No server-side execution.** Files are served as static content; scripts run only in the
-  browser's normal web sandbox, on a `127.0.0.1` origin that holds no other data. The only change
-  the server makes is to HTML responses: it inserts a small live-reload script that listens on
-  `/t/<token>/__events` (Server-Sent Events, same token rules) and reloads the page when Claude
-  writes new files.
+  browser's normal web sandbox, on that root's own `127.0.0.1:<port>` origin, which holds no
+  other root's data. The only change the server makes is to HTML responses: it inserts a small
+  live-reload script that listens on `/__events/<token>` (Server-Sent Events, same token rules)
+  and reloads the page when Claude writes new files.
 - Preview content is untrusted (Claude may have been prompt-injected). Treat it like any web page
   you did not write. It cannot reach GlassBox's IPC endpoint, which is not HTTP.
 

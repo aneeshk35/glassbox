@@ -583,15 +583,18 @@ prefer the integrated one.
 - Files are written only inside a per-project sandbox in GlassBox's data directory
   (`<data dir>/preview/<project>`). Paths are validated: relative, no `..`, no drive letters,
   only `[A-Za-z0-9._-]` components, at most 64 files of 4 MiB per call.
-- The app serves previews from a server bound to `127.0.0.1` only, never to your network, on a
-  random port. Every URL carries a random per-run token and requests with a foreign `Host`
-  header are refused, so other web pages cannot read it.
+- The app serves previews from a server bound to `127.0.0.1` only, never to your network. Each
+  project gets its own random port (so its own browser origin) and its own random token, and
+  requests with a foreign `Host` header are refused, so other web pages, including other
+  previews, cannot read it. On Linux the browser is opened with a one-time link, so the token
+  never appears on a command line other users could see.
 - The app only serves `preview_write` roots that are inside the sandbox; symlinks and traversal
   attempts are rejected.
 - **One exception:** when there is no `preview_write` project yet, the preview button / Ctrl+Alt+P
   serves the active Claude Code session's working folder (if it contains an `index.html`), which
   can include files other than the page itself. Hidden files and folders (`.env`, `.git/`...)
-  are never served. This happens only when you ask for it.
+  are never served, also not through symlinks, junctions or Windows short names (`GIT~1`). This
+  happens only when you ask for it.
 - Nothing is executed on your machine except in your browser's normal web sandbox.
 
 Details: [docs/SECURITY.md](docs/SECURITY.md).
