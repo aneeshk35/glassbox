@@ -36,7 +36,9 @@
 //! once it is turned on. A shard keeps at most [`SHARD_CAPACITY`]
 //! events, [`SHARD_EVENT_BYTES`] of event log and [`SHARD_FILE_BYTES`] of file contents; at most
 //! [`MAX_LIVE_SHARDS`] are live at once, holding at most [`SHARDS_EVENT_BUDGET`] of event log
-//! together. A chat beyond that keeps its place in [`Chats::list`] (and the global model keeps
+//! together (shards a view draws are never dropped for it). An event's written file content
+//! ([`glassbox_core::event::SharedText`]) is shared with the global model, not copied; its other
+//! payloads are, and count in both models' caps. A chat beyond that keeps its place in [`Chats::list`] (and the global model keeps
 //! its events); its shard is rebuilt when it is shown ([`Chats::ensure_shard`]): at once from
 //! the global model's events of that chat, then from its transcript by a backfill on a
 //! background thread when it has one. Live events that reach the shard before that backfill
