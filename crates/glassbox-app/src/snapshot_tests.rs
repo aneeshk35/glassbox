@@ -3104,7 +3104,7 @@ fn hud_bottom_corner_dialogs_and_alerts() {
         grip.min.y >= window_size(&h).y - CAPSULE_SIZE.y - 0.5,
         "the capsule row stays at the bottom: {grip:?}"
     );
-    assert!(h.query_by_label("Open full window (Ctrl+Alt+H)").is_some());
+    assert!(h.query_by_label("Open full window").is_some());
     save(&mut h, "hud_bottom_right_expanded_with_alert");
     h.event(egui::Event::PointerGone);
     h.step();
@@ -3116,7 +3116,7 @@ fn hud_bottom_corner_dialogs_and_alerts() {
     assert!(!h.state().test_hud_expanded());
     assert_eq!(h.state().test_tier_alert(), None, "read");
 
-    // Ctrl+Alt+R in HUD mode: the window grows for the dialog, whose buttons are on screen.
+    // The clear shortcut in HUD mode: the window grows for the dialog, whose buttons are on screen.
     let ctx = h.ctx.clone();
     h.state_mut().test_apply(
         &ctx,
@@ -3141,7 +3141,7 @@ fn hud_bottom_corner_dialogs_and_alerts() {
     // "Open full window" leaves HUD mode.
     hover_expand(&mut h);
     h.state_mut().test_clear_commands();
-    h.get_by_label("Open full window (Ctrl+Alt+H)").click();
+    h.get_by_label("Open full window").click();
     for _ in 0..4 {
         h.step();
     }
@@ -4163,10 +4163,11 @@ fn alert_and_hud_settings_are_editable() {
         h.step();
     }
     assert!(h.state().test_settings().hud_click_through);
+    // Headless renders register no system-wide shortcut, so click-through cannot be left and
+    // the setting says it stays off.
     assert!(
-        h.query_by_label_contains("Leave the HUD with Ctrl+Alt+H")
-            .is_some(),
-        "click-through says how to get out"
+        h.query_by_label_contains("stays clickable").is_some(),
+        "click-through says it needs the HUD shortcut"
     );
 
     h.state_mut().test_set_hud_free(true);

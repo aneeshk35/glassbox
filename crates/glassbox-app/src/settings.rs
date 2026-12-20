@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::{Binding, HotkeyAction};
+
 /// Largest settings file we are willing to parse (anything bigger is certainly not ours).
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 
@@ -497,6 +499,17 @@ pub struct Settings {
     /// Mask secrets (API keys, tokens, private keys, `.env` values) in everything shown
     /// (`[privacy] redact_secrets`; see `glassbox_core::redact`).
     pub redact_secrets: bool,
+    /// Register the shortcuts system-wide (`[hotkeys] enabled`); off, they work only while
+    /// GlassBox has focus.
+    pub hotkeys_enabled: bool,
+    /// The HUD shortcut (`[hotkeys] toggle_hud`): the way out of click-through.
+    pub hotkey_toggle_hud: Binding,
+    /// The pin shortcut (`[hotkeys] toggle_pin`).
+    pub hotkey_toggle_pin: Binding,
+    /// The preview shortcut (`[hotkeys] open_preview`).
+    pub hotkey_open_preview: Binding,
+    /// The clear shortcut (`[hotkeys] clear_session`).
+    pub hotkey_clear_session: Binding,
 }
 
 impl Default for Settings {
@@ -548,6 +561,11 @@ impl Default for Settings {
             research_friendly_errors: true,
             restore_layout: true,
             redact_secrets: true,
+            hotkeys_enabled: true,
+            hotkey_toggle_hud: Binding::default_for(HotkeyAction::ToggleHud),
+            hotkey_toggle_pin: Binding::default_for(HotkeyAction::TogglePin),
+            hotkey_open_preview: Binding::default_for(HotkeyAction::OpenPreview),
+            hotkey_clear_session: Binding::default_for(HotkeyAction::Reset),
         }
     }
 }
@@ -833,6 +851,11 @@ mod tests {
             research_friendly_errors: false,
             restore_layout: false,
             redact_secrets: false,
+            hotkeys_enabled: false,
+            hotkey_toggle_hud: Binding(crate::hotkeys::Chord::parse("Ctrl+F9").unwrap()),
+            hotkey_toggle_pin: Binding(None),
+            hotkey_open_preview: Binding::default_for(HotkeyAction::OpenPreview),
+            hotkey_clear_session: Binding(None),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

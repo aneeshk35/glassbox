@@ -190,6 +190,28 @@ password typed into a prompt) is not found, and code that only names a secret
 | `lock` | `false` | Panels keep their place: no automatic tab switching or relayout. |
 | `inspector_width` | `400.0` | Width of the inspector docked at the right, in points (360 to 480). |
 
+### `[hotkeys]`
+
+Keyboard shortcuts for the window toggles. Each one is modifiers and a key joined by `+`, in any
+order and case: modifiers `Ctrl`, `Alt` (or `Option`), `Shift`, `Cmd` (or `Win`, `Super`); keys
+`A` to `Z`, `0` to `9`, `F1` to `F12`. A shortcut needs Ctrl, Alt or Cmd. `"off"` (or `""`) turns
+one off. A value GlassBox cannot read keeps its default, with a log line. Settings > Shortcuts
+has the switches; edits to the file apply while GlassBox runs.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Register the shortcuts system-wide, so they work while another app has focus. `false`: they work only while GlassBox has focus. |
+| `toggle_hud` | `"Ctrl+Alt+Shift+H"` | Enter or leave HUD mode. With HUD click-through on, it is the only way back. |
+| `toggle_pin` | `"Ctrl+Alt+Shift+G"` | Keep the window on top, or stop. |
+| `open_preview` | `"Ctrl+Alt+Shift+P"` | Open the live preview in the browser. |
+| `clear_session` | `"Ctrl+Alt+Shift+R"` | Clear the session (asks first). |
+
+The defaults include Shift because Windows sends AltGr as Ctrl+Alt: a system-wide
+`Ctrl+Alt+G` would also catch AltGr+G, which types `]` on Czech, Slovak, Croatian and Hungarian
+layouts. On macOS, Alt is the Option key. A shortcut another app already owns, and every
+shortcut on a Wayland session (which has no global hotkeys), works only while GlassBox has
+focus; the status bar says so.
+
 ### `[advanced]`
 
 The 0.2 settings that have no better home.
@@ -198,11 +220,11 @@ The 0.2 settings that have no better home.
 |---|---|---|
 | `quality` | `"medium"` | 3D scene quality: `low`, `medium` or `high`. |
 | `graphics` | `"auto"` | Graphics API at the next start: `auto`, `open_gl` or `native` (`gl` and `opengl` are read as `open_gl`). Auto is OpenGL on Windows, Metal on macOS and wgpu's default (Vulkan, falling back to OpenGL) on Linux. See the README. |
-| `pinned` | `false` | Keep the window above other windows. |
+| `pinned` | `false` | Keep the window above other windows (not available on Wayland). |
 | `start_in_hud` | `false` | Start in HUD mode. |
 | `hud_opacity` | `0.55` | The HUD's resting opacity, 0.35 to 1. |
 | `hud_corner` | `"top_right"` | Where the HUD docks: `top_left`, `top_right`, `bottom_left`, `bottom_right`. |
-| `hud_click_through` | `false` | The HUD lets clicks through to the windows below. |
+| `hud_click_through` | `false` | The HUD lets clicks through to the windows below. Applies only while `hotkeys.toggle_hud` works system-wide (never on Wayland), since it is then the only way back to a clickable window. |
 | `hud_expanded_on_hover` | `true` | The HUD capsule opens into a card while the pointer rests on it. |
 | `usage_receiver` | `false` | Run the OTLP usage receiver on `127.0.0.1:4318`. |
 | `read_files_from_disk` | `true` | After an edit, read the file (up to 2 MiB) to show it in full. |

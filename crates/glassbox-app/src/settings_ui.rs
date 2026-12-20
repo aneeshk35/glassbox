@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{CornerRadius, Sense, Stroke, vec2};
 use glassbox_core::provider::Provider;
 
-use crate::hotkeys::{HotkeyAction, Hotkeys};
+use crate::hotkeys::{Binding, HotkeyAction, Hotkeys, Status};
 use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
 use crate::settings::{
@@ -530,13 +530,12 @@ pub fn settings_window(
                                 "Click-through (clicks reach the windows below)",
                             )
                             .changed();
-                        if settings.hud_click_through {
+                        hint(ui, &click_through_hint(settings, cx.hotkeys));
+                        if cx.hotkeys.wayland() {
                             hint(
                                 ui,
-                                &format!(
-                                    "Leave the HUD with {} while it ignores the mouse.",
-                                    HotkeyAction::ToggleHud.binding()
-                                ),
+                                "On Wayland the HUD cannot stay on top or dock in a corner: the \
+                                 compositor places windows.",
                             );
                         }
                     });
@@ -620,7 +619,9 @@ pub fn settings_window(
                         "Shortcuts",
                         at(SettingsSection::Hotkeys),
                     );
-                    group(ui, |ui| shortcuts(ui, cx.hotkeys));
+                    group(ui, |ui| {
+                        changed |= shortcuts(ui, settings, cx.hotkeys, cx.settings_path);
+                    });
 
                     heading(
                         ui,
@@ -1075,7 +1076,7 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
             )
             .step_by(0.05)
             .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-            .text("Zoom (Ctrl+= / Ctrl+- / Ctrl+0)"),
+            .text(format!("Zoom ({})", zoom_keys(Os::CURRENT))),
         )
         .changed();
     changed
@@ -1217,8 +1218,48 @@ fn color_row(
     changed
 }
 
-/// The hotkey table.
-fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
+/// The zoom keys on `os` (egui's Command modifier: Cmd on macOS, Ctrl elsewhere).
+pub(crate) fn zoom_keys(os: Os) -> &'static str {
+    match os {
+        Os::Mac => "Cmd+= / Cmd+- / Cmd+0",
+        _ => "Ctrl+= / Ctrl+- / Ctrl+0",
+    }
+}
+
+/// What the HUD click-through checkbox needs, under it (#31: it is off by default; #39: it
+/// needs the HUD shortcut to work system-wide, which Wayland does not allow).
+fn click_through_hint(settings: &Settings, hotkeys: &Hotkeys) -> String {
+    let leave = hotkeys.label(HotkeyAction::ToggleHud);
+    match (leave, hotkeys.hud_escape_available()) {
+        (Some(k), true) => {
+            format!("The HUD ignores the mouse; leave it with {k}. Off by default.")
+        }
+        _ if !settings.hud_click_through => {
+            "Off by default. It needs the HUD shortcut to work system-wide, which it does not \
+             now (see Shortcuts)."
+                .into()
+        }
+        _ => "Not active: the HUD shortcut does not work system-wide (see Shortcuts), so the \
+              HUD stays clickable."
+            .into(),
+    }
+}
+
+/// What a shortcut's row says about it, after its description (`None`: works system-wide).
+fn status_text(status: &Status) -> Option<&'static str> {
+    match status {
+        Status::Global => None,
+        Status::Off => Some("off"),
+        Status::InWindow(_) => Some("in GlassBox only"),
+    }
+}
+
+/// The shortcuts: system-wide on or off, each window toggle's on or off (back on, it takes its
+/// default keys), and how to pick other keys (`[hotkeys]` in `config.toml`). Returns whether the
+/// settings changed.
+fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path: &Path) -> bool {
+    let os = Os::CURRENT;
+    let mut changed = false;
     let key = |ui: &mut egui::Ui, k: &str| {
         ui.label(
             egui::RichText::new(k)
@@ -1227,34 +1268,84 @@ fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
                 .color(theme::ACCENT),
         );
     };
+    changed |= ui
+        .checkbox(&mut settings.hotkeys_enabled, "System-wide shortcuts")
+        .changed();
+    hint(
+        ui,
+        "On, they work while another app has focus; off, only while GlassBox has it.",
+    );
+    if hotkeys.wayland() {
+        hint(
+            ui,
+            "Wayland has no system-wide shortcuts: they work while GlassBox has focus, and HUD \
+             click-through stays off.",
+        );
+    }
     egui::Grid::new("hotkeys_grid")
-        .num_columns(2)
+        .num_columns(3)
         .spacing([16.0, 6.0])
         .show(ui, |ui| {
             for a in HotkeyAction::ALL {
-                key(ui, a.binding());
-                let state = if hotkeys.is_registered(a) {
-                    ""
-                } else {
-                    "  (unavailable)"
-                };
-                ui.label(format!("{}{state}", a.description()));
+                let binding = a.binding_mut(settings);
+                let mut on = binding.0.is_some();
+                if ui.checkbox(&mut on, a.description()).changed() {
+                    *binding = if on {
+                        Binding::default_for(a)
+                    } else {
+                        Binding(None)
+                    };
+                    changed = true;
+                }
+                match binding.0 {
+                    Some(c) => key(ui, &c.label(os)),
+                    None => {
+                        ui.label("");
+                    }
+                }
+                let status = hotkeys.status(a);
+                match (status_text(status), status) {
+                    (Some(t), Status::InWindow(why)) => {
+                        ui.label(
+                            egui::RichText::new(t)
+                                .size(theme::FONT_SMALL)
+                                .color(theme::FAINT),
+                        )
+                        .on_hover_text(why.as_str());
+                    }
+                    (Some(t), _) => {
+                        ui.label(
+                            egui::RichText::new(t)
+                                .size(theme::FONT_SMALL)
+                                .color(theme::FAINT),
+                        );
+                    }
+                    (None, _) => {
+                        ui.label("");
+                    }
+                }
                 ui.end_row();
             }
-            key(ui, "F11");
             ui.label("Fullscreen (Esc leaves it)");
+            key(ui, "F11");
             ui.end_row();
-            key(ui, "Ctrl+= / Ctrl+- / Ctrl+0");
             ui.label("Zoom in, out, reset");
+            key(ui, zoom_keys(os));
             ui.end_row();
-            key(ui, zen_key(Os::CURRENT));
             ui.label("Zen mode (no 3D scene)");
+            key(ui, zen_key(os));
             ui.end_row();
         });
     hint(
         ui,
-        "Ctrl+Alt shortcuts work system-wide, even when GlassBox is not focused.",
+        &format!(
+            "Other keys: edit [hotkeys] in {} (for example toggle_hud = \"{}\", or \"off\"). \
+             Edits apply while GlassBox runs.",
+            path.display(),
+            HotkeyAction::ToggleHud.default_chord()
+        ),
     );
+    changed
 }
 
 #[cfg(test)]
@@ -1299,6 +1390,33 @@ mod tests {
         for os in [Os::Windows, Os::Mac, Os::Linux, Os::Other] {
             assert!(zen_label(os).contains(zen_key(os)), "{os:?}");
         }
+    }
+
+    #[test]
+    fn zoom_keys_name_cmd_on_macos() {
+        // #32: egui's zoom shortcuts use the Command modifier (Cmd on macOS).
+        assert_eq!(zoom_keys(Os::Mac), "Cmd+= / Cmd+- / Cmd+0");
+        for os in [Os::Windows, Os::Linux, Os::Other] {
+            assert_eq!(zoom_keys(os), "Ctrl+= / Ctrl+- / Ctrl+0");
+        }
+    }
+
+    #[test]
+    fn click_through_hint_says_when_it_cannot_work() {
+        // No system-wide HUD shortcut (headless here, like Wayland): the hint says click-through
+        // cannot be used, on or off.
+        let hotkeys = Hotkeys::disabled();
+        let mut s = Settings::default();
+        assert!(click_through_hint(&s, &hotkeys).contains("Off by default"));
+        s.hud_click_through = true;
+        assert!(click_through_hint(&s, &hotkeys).contains("stays clickable"));
+        // With it, the hint names the keys that leave the HUD.
+        let mut hotkeys = Hotkeys::disabled();
+        hotkeys.fake_global(HotkeyAction::ToggleHud);
+        let k = HotkeyAction::ToggleHud.default_chord().label(Os::CURRENT);
+        assert!(click_through_hint(&s, &hotkeys).contains(&format!("leave it with {k}")));
+        assert_eq!(status_text(&Status::Global), None);
+        assert_eq!(status_text(&Status::Off), Some("off"));
     }
 
     #[test]

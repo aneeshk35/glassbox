@@ -78,7 +78,7 @@ machine.
   hidden file or folder is refused too. No directory listings; files over 32 MiB are refused.
   Only GET/HEAD are served.
 - **Exception, on your request only:** when no `preview_write` project exists yet, the preview
-  button / Ctrl+Alt+P serves the active Claude Code session's working directory (if it has an
+  button / Ctrl+Alt+Shift+P serves the active Claude Code session's working directory (if it has an
   `index.html`) as a root, on its own port with its own token, under the same loopback and Host
   rules. Everything inside that directory except hidden files and folders, not only the web page,
   is then reachable at that root's tokenised URL until the app exits or the root is evicted.

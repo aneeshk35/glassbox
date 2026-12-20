@@ -205,7 +205,7 @@ pub struct ReplayArgs {
 /// `glassbox launch`.
 #[derive(Args, Debug)]
 pub struct LaunchArgs {
-    /// Start in click-through HUD mode.
+    /// Start in HUD mode (a small translucent overlay).
     #[arg(long)]
     pub hud: bool,
 }
