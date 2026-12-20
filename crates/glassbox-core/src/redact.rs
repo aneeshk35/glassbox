@@ -824,19 +824,49 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
 }
 
 /// Whether the key at `i` starts a shell or env-file assignment: it begins its line (after
-/// indentation, or an escaped `\n` in flattened JSON), follows `export`, `set` or `env`, or
-/// follows a shell separator (`;`, `&&`, `|`).
+/// indentation, a line-number gutter, a YAML list's `- `, or an escaped `\n` in flattened JSON),
+/// follows `export`, `set`, `env`, `-e`, Docker's `ENV` / `ARG` or `--build-arg`, or follows a
+/// shell separator (`;`, `&&`, `|`).
 fn assignment_start(b: &[u8], i: usize) -> bool {
-    let mut s = i;
-    while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
-        s -= 1;
-    }
+    let blank = |mut s: usize| {
+        while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
+            s -= 1;
+        }
+        s
+    };
+    let mut s = blank(i);
     if s < i {
-        for kw in [&b"export"[..], b"set", b"env"] {
+        for kw in [
+            &b"export"[..],
+            b"set",
+            b"env",
+            b"-e",
+            b"ENV",
+            b"ARG",
+            b"--build-arg",
+        ] {
             if b[..s].ends_with(kw) && (s == kw.len() || !is_word(b[s - kw.len() - 1])) {
                 return true;
             }
         }
+    }
+    // A YAML list item (`- API_KEY=...`).
+    if s < i && s > 0 && b[s - 1] == b'-' {
+        s = blank(s - 1);
+    }
+    // A line-number gutter (`  12\t`, `12→`, `12:`, `12|`).
+    let mut g = s;
+    if b[..g].ends_with("→".as_bytes()) {
+        g -= "→".len();
+    } else if g > 0 && matches!(b[g - 1], b':' | b'|') {
+        g -= 1;
+    }
+    let digits_end = g;
+    while g > 0 && b[g - 1].is_ascii_digit() {
+        g -= 1;
+    }
+    if g < digits_end {
+        s = blank(g);
     }
     s == 0 || matches!(b[s - 1], b'\n' | b'\r' | b';' | b'&' | b'|') || b[..s].ends_with(b"\\n")
 }
@@ -1246,6 +1276,19 @@ mod tests {
             ("  set DB_PASSWORD=pa.ss", "  set DB_PASSWORD=•••"),
             (r#""A=1\nSECRET=xyz""#, r#""A=1\nSECRET=•••""#),
             ("x\nexport TOKEN=a.b", "x\nexport TOKEN=•••"),
+            (
+                "docker run -e API_KEY=abc img",
+                "docker run -e API_KEY=••• img",
+            ),
+            ("ENV API_TOKEN=abc", "ENV API_TOKEN=•••"),
+            (
+                "environment:\n  - DB_PASSWORD=abc",
+                "environment:\n  - DB_PASSWORD=•••",
+            ),
+            (
+                "     3\tSECRET=abc\n4→TOKEN=xyz",
+                "     3\tSECRET=•••\n4→TOKEN=•••",
+            ),
             // In code, a quoted value is still taken.
             ("const API_KEY = \"abc\";", "const API_KEY = \"•••\";"),
         ];
@@ -1648,11 +1691,14 @@ mod tests {
             "password='x ".repeat(50_000),
             "eyJ".repeat(200_000),
             "x://".repeat(150_000),
+            "  12\t- export TOKEN=a.b ".repeat(50_000),
+            "abc123old\n".repeat(100_000),
         ];
         let t = std::time::Instant::now();
         for w in &worst {
             let _ = redact(w);
             let _ = redact_env_file(w);
+            let _ = redact_env_snippet(w);
         }
         assert!(
             t.elapsed() < std::time::Duration::from_secs(5),
