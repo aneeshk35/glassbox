@@ -1061,7 +1061,7 @@ pub struct SessionFiles {
     /// Index of the source of the last line returned.
     current: usize,
     /// Read from the middle of the session's transcript: subagent lines older than its first
-    /// line read are skipped (`Some(time)` once that line is read ahead).
+    /// line read with a time are skipped (`floor`: `Some(time)` once that line is read ahead).
     from_middle: bool,
     floor: Option<u64>,
 }
@@ -1184,7 +1184,13 @@ impl LineSource for SessionFiles {
             s.fill(if s.agent.is_some() { sub_cap } else { cap })?;
         }
         if self.from_middle && self.floor.is_none() {
-            self.floor = Some(self.sources[0].ahead.as_ref().map_or(0, |a| a.2));
+            // The first line of the session's own with a time sets it: one without (a
+            // `file-history-snapshot`) reads as time 0 and would let every subagent line in.
+            self.floor = self.sources[0]
+                .ahead
+                .as_ref()
+                .map(|a| a.2)
+                .filter(|ts| *ts > 0);
         }
         if let Some(floor) = self.floor.filter(|f| *f > 0) {
             // What the subagents did before the part of the session read is not read either.
@@ -1769,7 +1775,7 @@ impl<'a> Converter<'a> {
                     .map(|e| strip_tool_use_error(&e))
                     .filter(|e| !e.trim().is_empty())
                     .unwrap_or_else(|| "tool failed".to_string());
-                let interrupted = error.contains("interrupted by user");
+                let interrupted = is_interrupt_marker(&error);
                 extra.insert("error".into(), Value::String(error));
                 extra.insert("is_interrupt".into(), Value::Bool(interrupted));
                 self.emit(ctx.ts, "PostToolUseFailure", agent.as_deref(), extra, bytes);
@@ -2507,6 +2513,15 @@ fn unwrap_pasted(text: &str) -> String {
 }
 
 /// A tool error without the `<tool_use_error>…</tool_use_error>` Claude Code wraps it in.
+/// Whether a failed call's error is Claude Code's own mark of a call the user interrupted (Esc):
+/// the text is, or starts with, `[Request interrupted by user]` or `[Request interrupted by user
+/// for tool use]`. A command's output that only mentions the words (a `grep` hit) is not.
+fn is_interrupt_marker(error: &str) -> bool {
+    let t = error.trim_start();
+    t.starts_with("[Request interrupted by user]")
+        || t.starts_with("[Request interrupted by user for tool use]")
+}
+
 fn strip_tool_use_error(error: &str) -> String {
     let t = error.trim();
     match t.strip_prefix("<tool_use_error>") {
@@ -2962,6 +2977,35 @@ mod tests {
             extra["agentId"] = json!(a);
         }
         with(v, extra)
+    }
+
+    /// Read from the middle, a first line without a time (a `file-history-snapshot`) does not
+    /// set the floor: the subagent lines before the first dated line read are still left out.
+    #[test]
+    fn tail_floor_waits_for_a_dated_line() {
+        let ts = |s: u32| format!("2026-01-01T00:00:{s:02}.000Z");
+        let main = [
+            json!({"type": "user", "timestamp": ts(1), "message": {"role": "user", "content": "a"}}),
+            json!({"type": "file-history-snapshot", "messageId": "m"}),
+            json!({"type": "user", "timestamp": ts(5), "message": {"role": "user", "content": "b"}}),
+        ];
+        let agent = vec![
+            json!({"type": "user", "timestamp": ts(2), "isSidechain": true, "tag": "old"}),
+            json!({"type": "user", "timestamp": ts(6), "isSidechain": true, "tag": "new"}),
+        ];
+        let (_dir, path) = session_dir(&main, &[("x", None, agent)]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let second = u64::try_from(text.find('\n').unwrap() + 1).unwrap();
+        let mut files = SessionFiles::open_at(&path, true, second).unwrap();
+        let mut lines = Vec::new();
+        let mut buf = Vec::new();
+        while files.read_line(usize::MAX, &mut buf).unwrap().is_some() {
+            lines.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("file-history-snapshot"));
+        assert!(lines[1].contains("\"b\""));
+        assert!(lines[2].contains("\"new\""));
     }
 
     #[test]
@@ -3760,6 +3804,24 @@ mod tests {
                 true,
                 None,
             ),
+            // A failed search whose output only mentions the words is no interrupt.
+            prompt(7, "find it"),
+            tool_use(
+                8,
+                "m3",
+                "toolu_g",
+                "Bash",
+                json!({"command": "grep -r x log"}),
+            ),
+            tool_result(
+                9,
+                "toolu_g",
+                json!(
+                    "Exit code 2\nlog/a.txt: [Request interrupted by user] at 12:00\ngrep: b: No such file"
+                ),
+                true,
+                None,
+            ),
         ]);
         let c = convert(&input);
         let failures: Vec<&Value> = c
@@ -3768,12 +3830,27 @@ mod tests {
             .map(|s| &s.envelope.payload)
             .filter(|p| p["hook_event_name"] == "PostToolUseFailure")
             .collect();
-        assert_eq!(failures.len(), 2);
+        assert_eq!(failures.len(), 3);
         assert_eq!(failures[0]["error"], "Exit code 2\nmake: *** no rule");
         assert_eq!(failures[0]["is_interrupt"], false);
         assert_eq!(failures[0]["tool_input"]["command"], "make");
         assert_eq!(failures[1]["is_interrupt"], true);
+        assert_eq!(failures[2]["is_interrupt"], false);
         let kinds = normalise(&c);
+        // Only the real interrupt ends a turn as stopped.
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| matches!(
+                    k,
+                    EventKind::TurnEnd {
+                        interrupted: true,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
         assert!(kinds.iter().any(|k| matches!(
             k,
             EventKind::CommandOutput {
@@ -3786,7 +3863,7 @@ mod tests {
                 .iter()
                 .filter(|k| matches!(k, EventKind::ToolEnd { ok: false, .. }))
                 .count(),
-            2
+            3
         );
     }
 
