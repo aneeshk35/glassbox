@@ -477,7 +477,8 @@ conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the 
   deliberate sideways swipe on a trackpad over the main view switches to the next or previous
   chat, once per swipe (not over the code and files panels, which scroll sideways themselves).
   The new chat slides in, unless Reduce Motion is on. Selection keys (J, K, Enter...) go to the
-  view under the pointer, else the one you clicked last, else the main view. The chat-switching
+  view under the pointer, else the one you clicked last, else the main view, wherever the pointer is
+  in that view while no button has the keyboard focus (Esc drops it). The chat-switching
   keys and swipes work in the main window; a pop-out stays on its own chat.
 - **Overview.** The **Overview** chip at the left of the strip shows every chat at once, each as
   a live tile: its state, title and folder, what it is doing, its last tool calls and, when it
@@ -582,7 +583,7 @@ also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are n
   Harness", "Codewhale").
 - **Widgets and layout.** Overview tiles come in three sizes (Small 1×1, Medium 2×1, Large
   2×2 cells): drag a tile to move it, drag its corner grip or use its right-click menu to
-  resize. Panels get the same sizes (right-click a panel's title row; Small folds it to a
+  resize. Panels get the same sizes (right-click a panel's title row, or Tab to it and press Enter; Small folds it to a
   header bar with its live line) and can be dragged by the title row to dock left, right, at
   the bottom or as a tab next to another panel; Esc cancels a drag. A panel with nothing to show joins a neighbour as a
   tab until it has content. **Pop out** in the same menu gives a panel (Activity, Code, Scene,

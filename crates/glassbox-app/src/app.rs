@@ -96,14 +96,22 @@ const RESTORE_MIN_SIZE: Vec2 = vec2(360.0, 260.0);
 const DRAG_SETTLE: Duration = Duration::from_millis(150);
 /// The smallest window in HUD mode (below the capsule, so the capsule's size always applies).
 const HUD_MIN_INNER_SIZE: Vec2 = vec2(120.0, 40.0);
+/// After leaving HUD mode, how long the window's geometry is not noted for the next start: the
+/// platform is still moving it back, and the capsule's (or a size on the way) must not be kept as
+/// the main window's.
+const GEOM_SETTLE: Duration = Duration::from_millis(600);
 
 /// Where the window was before it became the HUD, to go back there when it leaves.
 #[derive(Clone, Copy, Debug)]
 struct RestoreGeom {
     /// Outer position (unknown on some platforms).
     pos: Option<Pos2>,
-    /// Inner size.
-    size: Vec2,
+    /// Inner size (unknown on some platforms).
+    size: Option<Vec2>,
+    /// It was maximized (its normal geometry is the one noted in `state.json`).
+    maximized: bool,
+    /// It was fullscreen.
+    fullscreen: bool,
 }
 
 /// A HUD drag in progress (the OS moves the window).
@@ -367,6 +375,11 @@ pub struct GlassBoxApp {
     hud_applied: bool,
     /// Where the window was before HUD mode.
     restore_geom: Option<RestoreGeom>,
+    /// The window opened as the HUD (`--hud`, `hud.start_in_hud`): it never was the main window,
+    /// so leaving goes to the geometry noted at the last run instead.
+    hud_at_start: bool,
+    /// Until when the main window's geometry is not noted (it is still coming back from HUD).
+    geom_settle_until: Option<Instant>,
     /// The HUD window's size and position as last sent.
     hud_geom_sent: Option<(Vec2, Option<Pos2>)>,
     /// The HUD card is expanded (the pointer rested on the capsule).
@@ -646,6 +659,8 @@ impl GlassBoxApp {
             passthrough: false,
             hud_applied: false,
             restore_geom: None,
+            hud_at_start: opts.hud,
+            geom_settle_until: None,
             hud_geom_sent: None,
             hud_expanded: false,
             hud_hover_since: None,
@@ -878,6 +893,53 @@ impl GlassBoxApp {
             })
     }
 
+    /// Leaving HUD mode: the window goes back to where it was, maximized or fullscreen as it
+    /// was. A maximized or fullscreen window (or one that opened as the HUD) has no normal
+    /// geometry of its own: it goes back to the one last noted for the next start (`state.json`),
+    /// so un-maximizing it later finds its old size.
+    fn leave_hud_geometry(&mut self, ctx: &egui::Context) {
+        let geom = self.restore_geom.take();
+        let maximized = geom.is_some_and(|g| g.maximized);
+        let fullscreen = geom.is_some_and(|g| g.fullscreen);
+        let noted = match geom {
+            Some(g) if !g.maximized && !g.fullscreen && g.size.is_some() => None,
+            _ => self.ui_state.state().windows.main.clone(),
+        };
+        if let Some(noted) = noted {
+            let noted = crate::ui_state::MainWindow {
+                maximized: geom.map_or(noted.maximized, |_| maximized),
+                ..noted
+            };
+            let monitors = self.place.monitors();
+            for cmd in crate::place::restore_commands(
+                &noted,
+                ctx.pixels_per_point(),
+                ctx.zoom_factor(),
+                monitors.as_deref(),
+            ) {
+                self.send(ctx, cmd);
+            }
+        } else {
+            let size = geom
+                .and_then(|g| g.size)
+                .map_or(DEFAULT_INNER_SIZE, |s| s.max(RESTORE_MIN_SIZE));
+            self.send(ctx, ViewportCommand::InnerSize(size));
+            if let Some(p) = geom.and_then(|g| g.pos) {
+                self.send(ctx, ViewportCommand::OuterPosition(p));
+            }
+            if maximized {
+                self.send(ctx, ViewportCommand::Maximized(true));
+            }
+        }
+        if fullscreen {
+            self.send(ctx, ViewportCommand::Fullscreen(true));
+        }
+        // Noted again once it is back (a frame then, so it is noted even when nothing moves).
+        let at = self.now().0 + GEOM_SETTLE;
+        self.geom_settle_until = Some(at);
+        self.clock.want(at, Class::Indicator);
+    }
+
     /// The window's outer rect in global points, when the platform reports it.
     fn outer_rect(&self, ctx: &egui::Context) -> Option<Rect> {
         #[cfg(test)]
@@ -950,10 +1012,17 @@ impl GlassBoxApp {
                     )
                 });
                 let outer = self.outer_rect(ctx);
-                self.restore_geom = inner.or(outer).map(|r| RestoreGeom {
-                    pos: outer.map(|o| o.min),
-                    size: r.size(),
-                });
+                // A window that opened as the HUD has no geometry of its own to go back to.
+                self.restore_geom = if std::mem::take(&mut self.hud_at_start) {
+                    None
+                } else {
+                    Some(RestoreGeom {
+                        pos: outer.map(|o| o.min),
+                        size: inner.or(outer).map(|r| r.size()),
+                        maximized,
+                        fullscreen,
+                    })
+                };
                 // Where the monitor is is unknown and the window is not on the one assumed: keep
                 // it where it is rather than send it to another monitor.
                 self.hud_free = self.hud_area(ctx).is_some_and(|a| {
@@ -977,12 +1046,7 @@ impl GlassBoxApp {
                 };
                 self.send(ctx, ViewportCommand::WindowLevel(level));
                 self.send(ctx, ViewportCommand::MinInnerSize(MIN_INNER_SIZE));
-                let geom = self.restore_geom.take();
-                let size = geom.map_or(DEFAULT_INNER_SIZE, |g| g.size.max(RESTORE_MIN_SIZE));
-                self.send(ctx, ViewportCommand::InnerSize(size));
-                if let Some(p) = geom.and_then(|g| g.pos) {
-                    self.send(ctx, ViewportCommand::OuterPosition(p));
-                }
+                self.leave_hud_geometry(ctx);
             }
         }
         if !self.hud || self.hud_drag.is_some() {
@@ -1313,33 +1377,39 @@ impl GlassBoxApp {
                     .font(theme::caption())
                     .color(theme::FAINT),
             );
-            // Not the Enter that activated what opened the dialog (egui leaves it unconsumed).
+            ui.add_space(10.0);
+            let cancel_id = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clear =
+                        egui::Button::new(egui::RichText::new("Clear").color(theme::BG).strong())
+                            .fill(theme::ERR)
+                            .min_size(vec2(72.0, theme::CONTROL_H));
+                    if ui.add(clear).clicked() {
+                        confirm = true;
+                    }
+                    let resp =
+                        ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, theme::CONTROL_H)));
+                    if resp.clicked() {
+                        cancel = true;
+                    }
+                    resp.id
+                })
+                .inner;
+            // Enter clears, unless it is meant for a focused Cancel (egui turns that Enter into
+            // a click on it). Not the Enter that activated what opened the dialog either (egui
+            // leaves it unconsumed).
             if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !ui.memory(|m| m.has_focus(cancel_id))
                 && ui.ctx().cumulative_pass_nr() > self.clear_opened_pass
             {
                 confirm = true;
             }
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let clear =
-                    egui::Button::new(egui::RichText::new("Clear").color(theme::BG).strong())
-                        .fill(theme::ERR)
-                        .min_size(vec2(72.0, theme::CONTROL_H));
-                if ui.add(clear).clicked() {
-                    confirm = true;
-                }
-                if ui
-                    .add(egui::Button::new("Cancel").min_size(vec2(72.0, theme::CONTROL_H)))
-                    .clicked()
-                {
-                    cancel = true;
-                }
-            });
         });
-        if confirm {
-            self.confirm_clear();
-        } else if cancel || modal.should_close() {
+        // Cancel (or Esc, or a click outside) always wins: it never clears.
+        if cancel || modal.should_close() {
             self.clear_confirm = false;
+        } else if confirm {
+            self.confirm_clear();
         }
     }
 
@@ -2508,7 +2578,9 @@ impl GlassBoxApp {
         self.clock.flush(ctx);
     }
 
-    fn local_shortcuts(&mut self, ctx: &egui::Context) {
+    /// The window's own shortcuts. Returns whether an Esc pressed this frame may leave
+    /// fullscreen (see [`Self::esc_leaves_fullscreen`]).
+    fn local_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         use egui::gui_zoom::kb_shortcuts;
         let (f11, esc, fullscreen) = ctx.input(|i| {
             (
@@ -2517,12 +2589,23 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        // Esc cancels a tile's or a panel's drag first (see `overview` and `dock_ui`), or a chip's
-        // drag or rename, then clears a selection (the feed's keys); only then does it leave
+        // Esc closes the topmost thing first: it cancels a tile's or a panel's drag (see
+        // `overview` and `dock_ui`) or a chip's drag or rename, closes a menu, a dialog or the
+        // overview, leaves a text field, clears a selection (the feed's keys). Only an Esc
+        // nothing was open for (as of the last frame), and that nothing took this frame, leaves
         // fullscreen.
         let esc = esc && !self.strip.owns_escape();
         let dragging = self.overview_state.busy() || self.main.docking.dragging();
-        if f11 || (esc && fullscreen && !dragging && self.main.selected.is_none()) {
+        let esc_free = esc
+            && fullscreen
+            && !dragging
+            && self.main.selected.is_none()
+            && !self.overview
+            && !self.dialog_open()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && !ctx.text_edit_focused();
+        if f11 {
             self.send(ctx, ViewportCommand::Fullscreen(!fullscreen));
         }
         // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
@@ -2581,6 +2664,15 @@ impl GlassBoxApp {
             if !self.hotkeys.is_registered(a) {
                 self.apply_action(ctx, a);
             }
+        }
+        esc_free && !f11
+    }
+
+    /// At the end of the frame: an Esc that `esc_free` (from [`Self::local_shortcuts`]) let
+    /// through, and that nothing consumed since, leaves fullscreen.
+    fn esc_leaves_fullscreen(&mut self, ctx: &egui::Context, esc_free: bool) {
+        if esc_free && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.send(ctx, ViewportCommand::Fullscreen(false));
         }
     }
 
@@ -2810,6 +2902,13 @@ impl GlassBoxApp {
             // Noted again once it is there.
             return;
         }
+        // Not while it comes back from HUD mode (the capsule's geometry is not the window's).
+        if let Some(until) = self.geom_settle_until {
+            if now < until {
+                return;
+            }
+            self.geom_settle_until = None;
+        }
         let prev = self.ui_state.state().windows.main.as_ref();
         if let Some(w) =
             ctx.input(|i| crate::place::capture(i.viewport(), i.pixels_per_point, prev))
@@ -3005,7 +3104,7 @@ impl eframe::App for GlassBoxApp {
             .min(0.25);
         self.last_frame_at = Some(now);
         self.stats.frame(now);
-        self.local_shortcuts(&ctx);
+        let esc_free = self.local_shortcuts(&ctx);
         let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
         self.apply_appearance();
         self.sync_zen(frame);
@@ -3537,6 +3636,7 @@ impl eframe::App for GlassBoxApp {
         self.settings_window(&ctx);
         self.layout_changes(&ctx, now);
         self.clear_dialog(&ctx);
+        self.esc_leaves_fullscreen(&ctx, esc_free);
         // A dialog opened (or closed) this frame, or the replay changed what the HUD shows:
         // the HUD window takes its new size now (nothing is sent when it has it).
         self.sync_hud(&ctx);
@@ -3596,6 +3696,22 @@ impl GlassBoxApp {
     /// commands (recorded, see [`Self::test_viewport_commands`]).
     pub(crate) fn test_set_hud(&mut self, on: bool) {
         self.hud = on;
+    }
+
+    /// Test hook: as if the window had opened as the HUD (`--hud`, `hud.start_in_hud`).
+    pub(crate) fn test_start_as_hud(&mut self) {
+        self.hud = true;
+        self.hud_at_start = true;
+    }
+
+    /// Test hook: notes `w` as the main window's geometry for the next start.
+    pub(crate) fn test_note_main_window(&mut self, w: crate::ui_state::MainWindow) {
+        self.ui_state.set_main_window(Instant::now(), w);
+    }
+
+    /// Test hook: the main window's geometry noted for the next start.
+    pub(crate) fn test_noted_main_window(&self) -> Option<&crate::ui_state::MainWindow> {
+        self.ui_state.state().windows.main.as_ref()
     }
 
     /// Test hook: the HUD window commands sent so far.

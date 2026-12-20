@@ -645,6 +645,12 @@ pub fn view_ui(
                     );
                 } else {
                     activity.friendly_errors = cx.research.friendly_errors;
+                    // Its keys work wherever the pointer is when this view takes the window's
+                    // keys and nothing (a dialog, a menu) owns them.
+                    activity.keys_ok = cx.keys
+                        && !cx.dialog_open
+                        && !egui::Popup::is_any_open(&ctx)
+                        && ctx.memory(|m| m.top_modal_layer().is_none());
                     activity.ui(
                         ui,
                         content,

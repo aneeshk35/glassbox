@@ -641,6 +641,19 @@ fn clear_offers_undo_or_asks_first() {
     }
     assert!(!h.state().test_clear_dialog_open());
     assert_eq!(h.state().test_event_count(), before);
+    // Enter on a focused Cancel cancels: it never clears.
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Cancel").focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state().test_clear_dialog_open(), "Enter pressed Cancel");
+    assert_eq!(h.state().test_event_count(), before, "and cleared nothing");
     h.state_mut().test_apply(&ctx, UiAction::RequestClear);
     h.step();
     h.get_by_label("Clear").click();
@@ -652,6 +665,191 @@ fn clear_offers_undo_or_asks_first() {
     // The undo of the first clear is gone: a confirmed clear is final.
     h.state_mut().test_apply(&ctx, UiAction::UndoClear);
     assert_eq!(h.state().test_event_count(), 0);
+}
+
+/// Leaving HUD mode puts a maximized window back maximized and a fullscreen one back fullscreen,
+/// at the normal geometry noted for the next start (where un-maximizing finds it). A window that
+/// opened as the HUD goes where it was at the last run. The capsule is never noted as the main
+/// window. Runs without a graphics device.
+#[test]
+fn leaving_hud_restores_maximized_fullscreen_and_the_noted_window() {
+    use crate::ui_state::MainWindow;
+    use egui::ViewportCommand;
+    let noted = MainWindow {
+        pos_px: [200, 150],
+        size_pt: [1000.0, 700.0],
+        scale: 1.0,
+        maximized: false,
+    };
+    let set_view = |h: &mut Harness<'static, GlassBoxApp>, maximized: bool, fullscreen: bool| {
+        if let Some(v) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
+            v.maximized = Some(maximized);
+            v.fullscreen = Some(fullscreen);
+        }
+    };
+    let round_trip = |h: &mut Harness<'static, GlassBoxApp>| {
+        h.state_mut().test_set_hud(true);
+        for _ in 0..2 {
+            h.step();
+        }
+        h.state_mut().test_clear_commands();
+        h.state_mut().test_set_hud(false);
+        h.step();
+        h.state().test_viewport_commands().to_vec()
+    };
+    let size = ViewportCommand::InnerSize(vec2(1000.0, 700.0));
+    for (maximized, fullscreen) in [(true, false), (false, true), (true, true)] {
+        let data = tempfile::tempdir().expect("tempdir");
+        let mut h = make_harness_no_gpu(data.path());
+        h.state_mut().test_note_main_window(noted.clone());
+        set_view(&mut h, maximized, fullscreen);
+        h.step();
+        let commands = round_trip(&mut h);
+        let case = format!("maximized {maximized}, fullscreen {fullscreen}: {commands:?}");
+        assert!(commands.contains(&size), "the normal size: {case}");
+        assert_eq!(
+            commands.contains(&ViewportCommand::Maximized(true)),
+            maximized,
+            "{case}"
+        );
+        assert_eq!(
+            commands.contains(&ViewportCommand::Fullscreen(true)),
+            fullscreen,
+            "{case}"
+        );
+        assert_eq!(
+            h.state().test_noted_main_window().map(|w| w.size_pt),
+            Some(noted.size_pt),
+            "the capsule was not noted: {case}"
+        );
+    }
+
+    // Opened as the HUD: leaving goes where the window was at the last run, not the default.
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    h.state_mut().test_note_main_window(noted.clone());
+    h.state_mut().test_start_as_hud();
+    h.step();
+    h.state_mut().test_clear_commands();
+    h.state_mut().test_set_hud(false);
+    h.step();
+    let commands = h.state().test_viewport_commands().to_vec();
+    assert!(commands.contains(&size), "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::OuterPosition(_))),
+        "{commands:?}"
+    );
+    assert!(!commands.contains(&ViewportCommand::Maximized(true)));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_noted_main_window(), Some(&noted));
+}
+
+/// In fullscreen, Esc closes the topmost thing (the overview, the clear dialog) and only an Esc
+/// with nothing else to close leaves fullscreen. Runs without a graphics device.
+#[test]
+fn esc_in_fullscreen_closes_the_topmost_thing_first() {
+    use crate::actions::UiAction;
+    use egui::ViewportCommand;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    if let Some(v) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
+        v.fullscreen = Some(true);
+    }
+    let ctx = h.ctx.clone();
+    let left = |h: &Harness<'static, GlassBoxApp>| {
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::Fullscreen(false))
+    };
+    let esc = |h: &mut Harness<'static, GlassBoxApp>| {
+        h.key_press(egui::Key::Escape);
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+
+    h.state_mut().test_apply(&ctx, UiAction::SetOverview(true));
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut().test_clear_commands();
+    esc(&mut h);
+    assert!(!h.state().test_overview(), "Esc closed the overview");
+    assert!(!left(&h), "and stayed in fullscreen");
+
+    let events = h.state().test_event_count();
+    h.state_mut().test_set_undo_limit(0);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_clear_dialog_open());
+    esc(&mut h);
+    assert!(!h.state().test_clear_dialog_open(), "Esc closed the dialog");
+    assert_eq!(h.state().test_event_count(), events, "and cleared nothing");
+    assert!(!left(&h), "and stayed in fullscreen");
+
+    esc(&mut h);
+    assert!(left(&h), "an Esc with nothing open leaves fullscreen");
+}
+
+/// Keyboard paths: with several panels and the pointer off the feed, J still moves the feed's
+/// selection while no widget has the focus; a panel's title row takes the focus, Enter opens its
+/// menu, and its Pop out pops the panel out. Runs without a graphics device.
+#[test]
+fn feed_keys_and_panel_menus_work_from_the_keyboard() {
+    use glassbox_core::layout::PanelId;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    h.event(egui::Event::PointerGone);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None);
+    h.key_press(egui::Key::J);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(
+        h.state().test_selected().is_some(),
+        "j selected a call with the pointer away from the feed"
+    );
+    h.key_press(egui::Key::Escape);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None);
+
+    let popped = |h: &Harness<'static, GlassBoxApp>| {
+        crate::dock_ui::prefs_of(h.state().test_ui_state().state()).is_popped(PanelId::Code)
+    };
+    assert!(!popped(&h));
+    h.get_by_label(&crate::dock_ui::panel_menu_label(PanelId::Code))
+        .focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None, "Enter went to the menu");
+    let pop = format!(
+        "{}  {}",
+        crate::theme::icon::ARROW_SQUARE_OUT,
+        crate::dock_ui::POP_OUT
+    );
+    h.get_by_label(&pop).focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(popped(&h), "Pop out from the keyboard");
 }
 
 /// In a window small enough for a single tabbed slot, every panel is reachable by its tab, and
