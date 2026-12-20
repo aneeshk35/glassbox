@@ -80,7 +80,8 @@ fn main() -> ExitCode {
     forget_agent_secrets();
     let args = Args::parse(std::env::args().skip(1));
     if args.version {
-        println!("glassbox-app {}", env!("CARGO_PKG_VERSION"));
+        // Before any window, log or IPC code: `glassbox doctor` runs `glassbox-app --version`.
+        println!("glassbox-app {VERSION}");
         return ExitCode::SUCCESS;
     }
     if args.help {
@@ -121,8 +122,12 @@ fn main() -> ExitCode {
     };
     // Listening starts before the window: a producer that sees the endpoint (the hook that
     // started this app, say) is taken at once, and its envelopes wait for the UI.
+    let mut version_file = None;
     let ipc = match listen_or_hand_over(IpcServer::bind, is_app_running, hand_over) {
-        Listen::Bound(server) => EarlyIpc::start(server),
+        Listen::Bound(server) => {
+            version_file = write_version_file(&glassbox_core::paths::app_version_file());
+            EarlyIpc::start(server)
+        }
         // Another GlassBox started at the same moment won the endpoint: it is the one.
         Listen::HandedOver => return ExitCode::SUCCESS,
         Listen::Failed(e) => Err(format!(
@@ -163,6 +168,9 @@ fn main() -> ExitCode {
         options,
         Box::new(move |cc| Ok(Box::new(GlassBoxApp::new(cc, start)))),
     );
+    if let Some(path) = version_file {
+        let _ = std::fs::remove_file(path);
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -195,6 +203,24 @@ fn forget_agent_secrets() {
         // SAFETY: called first thing in `main`, before this process starts any thread of its
         // own or calls into code that could read the environment concurrently.
         unsafe { std::env::remove_var(name) };
+    }
+}
+
+/// The version this app reports in [`glassbox_core::paths::app_version_file`].
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Records this app's version for `glassbox doctor` (best effort: a doctor that finds no file
+/// only says it cannot tell). Returns the path to remove when the app quits.
+fn write_version_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(path, format!("{VERSION}\n")) {
+        Ok(()) => Some(path.to_path_buf()),
+        Err(e) => {
+            log::warn!("cannot write {}: {e}", path.display());
+            None
+        }
     }
 }
 
@@ -331,6 +357,26 @@ fn native_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_file_holds_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not yet").join("app-version");
+        assert_eq!(write_version_file(&path).as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), VERSION);
+        // A stale file from a crashed app is replaced.
+        std::fs::write(&path, "0.0.1\n").unwrap();
+        write_version_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), VERSION);
+    }
+
+    #[test]
+    fn version_flag_is_parsed_before_anything_else() {
+        // `main` returns on `version` before logging, IPC or eframe; doctor relies on it.
+        assert!(Args::parse(["--version"]).version);
+        assert!(Args::parse(["--hud", "-V"]).version);
+        assert!(!Args::parse(["--hud"]).version);
+    }
 
     #[test]
     fn a_second_app_hands_over_instead_of_opening() {
