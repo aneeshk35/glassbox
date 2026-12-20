@@ -39,9 +39,9 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 33 | [x] | 6fdede5 | Every event redraws UI, even hidden chats | only the ingest thread wakes the UI, once per batch with news |
 | 34 | [x] | 6fdede5 | Timeline replay O(n^2) | replay advances incrementally; rebuild only on backward seek |
 | 35 | [x] | 8c31842 | Memory caps exceed 160 MB; events stored twice | caps total 80 MiB (was ~250); file content shared, not copied; const assert |
-| 36 | [~] | 6fdede5 | History backfill rereads whole transcripts; Codex follow stalls | backfill reads a bounded tail of huge transcripts; Codex follow reads usage backwards |
+| 36 | [x] | 82e8185 | History backfill rereads whole transcripts; Codex follow stalls | Codex rollouts read from their end; log find off the ingest thread; head cache for re-reads |
 | 37 | [x] | 6fdede5 | Watch list fsync on UI thread every 60 s | watch list saved off the UI thread, only when changed |
-| 38 | [~] | 8c31842 | RAM never measured on default mac/Linux backends | measure-ram.sh (mac/Linux) + weekly ram.yml; never run yet (Actions blocked) |
+| 38 | [EXTERNAL] | 8c31842 | RAM never measured on default mac/Linux backends | measure-ram.sh + weekly ram.yml ready; needs a CI run (Actions billing) or a Mac/Linux machine to measure |
 | 39 | [x] | 37d422d | Wayland hotkeys/pin/placement silently fail; click-through trap | Wayland detected: no global hotkeys, no click-through, pin disabled with explanation |
 | 40 | [x] | ce80859 | macOS pinned/HUD not over full-screen apps | pinned/HUD join all Spaces + full-screen auxiliary (safe objc2; untested on a real Mac) |
 | 41 | [x] | ce80859 | Timestamps in UTC | unix local time via jiff (TZ or /etc/localtime) |
@@ -64,20 +64,20 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 58 | [x] | ed4d528 | claude run from relative PATH entry | relative PATH entries skipped |
 | 59 | [x] | 65913c0 | No Start menu entry / autostart | Start menu shortcut + opt-in autostart on all OSes (no Apps & Features entry) |
 | 60 | [x] | ed4d528 | Codex hooks silently untrusted after upgrade; Codex configured unasked | Codex set up only with --codex or on upgrade; re-trust notice |
-| 61 | [~] | ed4d528 | No update notice | doctor version-mismatch + opt-in update --check; app version not compared |
+| 61 | [x] | 035b940 | No update notice | doctor compares app version (--version + running app's app-version file) and offers update --check |
 | 62 | [x] | 0476f7f | /glassbox skill claims success on failure | hook reports the real outcome; skill relays it |
 | 63 | [x] | 0476f7f | No Codex in-app guidance; wrong Codex config advice | Codex replies fixed; in-app hints mention $glassbox on |
 | 64 | [x] | 51bc736 | Installer next steps skip the essential steps | installers end with /glassbox on, Codex trust + $glassbox on, full-path commands |
 | 65 | [x] | 51bc736 | Demo button only copies; errors say run cargo | onboarding copies full-path commands; release-aware missing-binary advice |
 | 66 | [x] | 51bc736 | Stale README facts | README numbers/panels/graphics fixed; config accepts gl/opengl |
-| 67 | [~] | 51bc736 | No screenshot, long README, empty first run, raw release notes | screenshot + 3-step quick start + release-notes.sh; README not shortened, no GIF |
+| 67 | [~] | b5b9a12 | No screenshot, long README, empty first run, raw release notes | 250-line landing README, reference moved to docs/, screenshot, quick start, notes from CHANGELOG; demo GIF needs a real-screen recording |
 | 68 | [EXTERNAL] | 51bc736 | Install links 404 while private | private-repo note + real releases link; going public is the owner's call |
 | 69 | [ ] | 51bc736 | HUD transparency fades whole window on Windows | wgpu limit (GL has no alpha; DX12 alpha only via DirectComposition); documented |
 | 70 | [x] | 2508ef5 | Release runs no tests / no CI wait / no tag-version check | release preflight tag==version, runs full CI via workflow_call |
 | 71 | [x] | 2508ef5 | Release permissions, mutable action tags, unsigned checksums | least-privilege perms, SHA-pinned actions, verify docs; provenance only once public |
 | 72 | [x] | 65027db | panic=abort disables crash guards | release unwinds; panic_guard::catch + abort-outside-guards hook |
 | 73 | [x] | 2508ef5 | CI JSON check passes on invalid JSON | manifest JSON check fails on invalid JSON |
-| 74 | [~] | 65027db | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | CI feature guard script; GPU-less tests still pass silently, no pixel compare |
-| 75 | [~] | 2508ef5 | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | CI runs install scripts + MSRV; MCP auto-launch e2e and RAM budget pending |
+| 74 | [x] | 0ff0c0b | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | GPU tests print 'skipped: no adapter' (fail with GLASSBOX_REQUIRE_GPU=1); blank-render, a11y-name and same-machine pixel checks |
+| 75 | [x] | 658d801 | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | CI covers install scripts, MSRV, MCP auto-launch e2e (new test) and RAM budgets (ram.yml); first CI run pending (Actions blocked) |
 | 76 | [x] | 5880236 | Flaky timing tests | timing tests bounded relative to machine load / event-based waits |
 | 77 | [x] | 51bc736 | API docs fail to build | rustdoc -D warnings passes |
