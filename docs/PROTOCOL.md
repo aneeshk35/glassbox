@@ -9,7 +9,7 @@ terminated by `\n`. The source of truth is `glassbox_core::protocol`.
 | Platform | Endpoint |
 |---|---|
 | Windows | Named pipe `\\.\pipe\glassbox-<SID>` (the current user's security identifier). Its security descriptor is owned by that user and grants access only to that user and SYSTEM; clients refuse a pipe owned by anyone else. |
-| macOS / Linux | Unix domain socket `glassbox-<user>.sock` in `$XDG_RUNTIME_DIR` (mode 0700) or, when that is unset, `glassbox.sock` in a private, owner-checked `glassbox-<uid>/` directory (mode 0700) under the temp dir. Both ends check that the peer has the same uid. Abstract-namespace sockets are not used. |
+| macOS / Linux | Unix domain socket `glassbox.sock` in a private, owner-checked directory (mode 0700) named after the effective uid only: `/run/user/<uid>/glassbox/` when `/run/user/<uid>` exists and is owned by the user (a systemd login session), otherwise `/tmp/glassbox-<uid>/`. No environment variable goes into the path (MCP clients such as Claude Desktop start servers without `TMPDIR` or `XDG_RUNTIME_DIR`), so every process of the user finds the same socket. Producers that find nothing there also try `/tmp/glassbox-<uid>/glassbox.sock` and the paths GlassBox 0.3.1 and earlier used (`$XDG_RUNTIME_DIR/glassbox-<user>.sock`, `$TMPDIR/glassbox-<uid>/glassbox.sock`), so they still reach an app started before an upgrade. Both ends check that the peer has the same uid. Abstract-namespace sockets are not used. |
 
 `GLASSBOX_SOCKET` overrides the endpoint (a pipe name on Windows, a socket path elsewhere), e.g.
 to run two instances side by side or in tests.

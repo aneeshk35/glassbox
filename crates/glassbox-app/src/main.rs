@@ -100,6 +100,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // The data folder (config, layout, watched chats, preview sandbox) is private on macOS and
+    // Linux; this also tightens one an older GlassBox created readable by others.
+    if let Err(e) = glassbox_core::paths::ensure_data_dir() {
+        log::warn!("data folder: {e}");
+    }
+
     // config.toml (on the first 0.3 run, migrated from settings.json).
     let settings_path = glassbox_core::paths::app_config_file();
     let settings =

@@ -739,14 +739,18 @@ impl Settings {
     }
 }
 
-/// Writes `bytes` to a temporary sibling of `path`, syncs it and renames it over `path`.
+/// Writes `bytes` to a temporary sibling of `path`, syncs it and renames it over `path`. On macOS
+/// and Linux the file gets mode 0600 and folders created for it 0700 (the data folder holds
+/// chat titles and project paths).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        glassbox_core::paths::create_private_dir_all(parent)?;
     }
     let tmp = temp_sibling(path);
+    // A temp file left by a crash is replaced (the private create never opens an existing one).
+    let _ = std::fs::remove_file(&tmp);
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = glassbox_core::paths::create_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);

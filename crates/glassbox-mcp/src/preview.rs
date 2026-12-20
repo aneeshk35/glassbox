@@ -121,7 +121,9 @@ pub fn write_all(root: &Path, files: &[PlannedFile]) -> Result<(), (Vec<String>,
 }
 
 fn prepare_root(root: &Path) -> Result<PathBuf, String> {
-    create_private_dir_all(root)
+    // Private on macOS and Linux (0700, and the data folder above it too): the pages Claude
+    // writes are nobody else's to read.
+    glassbox_core::paths::create_private_dir_all(root)
         .map_err(|e| format!("cannot create preview directory {}: {e}", root.display()))?;
     let meta = fs::symlink_metadata(root)
         .map_err(|e| format!("cannot inspect preview directory {}: {e}", root.display()))?;
@@ -135,23 +137,6 @@ fn prepare_root(root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot restrict preview directory {}: {e}", root.display()))?;
     fs::canonicalize(root)
         .map_err(|e| format!("cannot resolve preview directory {}: {e}", root.display()))
-}
-
-/// Creates `dir` and any missing parents; on Unix they are created owner-only (0700), so other
-/// local users cannot list or read the pages Claude wrote.
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
 }
 
 /// On Unix, sets the project folder and the sandbox above it (`<data dir>/preview`) to 0700 when

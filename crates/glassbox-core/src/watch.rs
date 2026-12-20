@@ -638,13 +638,16 @@ impl WatchList {
 }
 
 /// Writes `bytes` to `path` through a temp file in the same directory that is flushed to disk
-/// and renamed over `path`. The temp file is removed if anything fails.
+/// and renamed over `path`. The temp file is removed if anything fails. On macOS and Linux the
+/// file gets mode 0600 and directories created for it 0700 (see
+/// [`crate::paths::create_private_dir_all`]).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => std::path::PathBuf::from("."),
     };
-    std::fs::create_dir_all(&dir)?;
+    // The list names chats and project folders: private on macOS and Linux.
+    crate::paths::create_private_dir_all(&dir)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -655,10 +658,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or(0);
     let tmp = dir.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut f = crate::paths::create_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
