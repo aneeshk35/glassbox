@@ -223,6 +223,9 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Get-ChildItem -LiteralPath $InstallDir -Filter '*.old-*' -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 
+# Set when an earlier install's binaries are replaced: a running Claude Desktop keeps the old
+# glassbox-mcp until it restarts, so `glassbox install` lists that step even for an unchanged config.
+$Replaced = $false
 $SameDir = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\') -eq (Resolve-Path -LiteralPath $InstallDir).Path.TrimEnd('\')
 if (-not $SameDir) {
     # Close a running GlassBox app started from the install dir so it can be replaced.
@@ -239,6 +242,7 @@ if (-not $SameDir) {
         $src = Join-Path $SourceDir "$n.exe"
         $dst = Join-Path $InstallDir "$n.exe"
         if (Test-Path -LiteralPath $dst) {
+            $Replaced = $true
             try {
                 Remove-Item -LiteralPath $dst -Force
             }
@@ -350,6 +354,7 @@ if (-not $SkipConfigure) {
     }
     if ($NoHooks) { $InstallArgs += '--no-hooks' }
     if ($StreamText) { $InstallArgs += '--stream-text' }
+    if ($Replaced) { $InstallArgs += '--binaries-replaced' }
     & $Glassbox @InstallArgs
     if ($LASTEXITCODE -ne 0) {
         throw "glassbox install reported a problem (exit code $LASTEXITCODE). Run `"$Glassbox`" doctor for details."

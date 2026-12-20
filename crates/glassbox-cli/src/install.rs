@@ -82,6 +82,9 @@ pub struct InstallOptions {
     pub stream_text: Option<bool>,
     /// Codex is installed but not a target: say how to add it.
     pub codex_hint: bool,
+    /// The installer replaced the binaries of an earlier install: a running Claude Desktop
+    /// still runs the old ones, so the restart step is listed even when its config is unchanged.
+    pub binaries_replaced: bool,
 }
 
 /// Options of `glassbox uninstall`.
@@ -139,6 +142,8 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
     println!("GlassBox binaries: {}", bin_dir.dir().display());
     let mut failures: Vec<String> = Vec::new();
     let mut desktop_changed = false;
+    // A Claude Desktop config runs this install's binaries (its GlassBox server or a wrapped one).
+    let mut desktop_runs_ours = false;
     // Claude Code: the hooks (and so `/glassbox on`) were set up; skipped for the plugin.
     let mut code_hooks = false;
     let mut code_plugin = false;
@@ -201,10 +206,14 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                             .as_deref()
                             .map(|p| desktop::repoint_wrapped(v, p))
                             .unwrap_or_default();
-                        Ok((removed, kept, repointed))
+                        // Claude Desktop runs GlassBox binaries from this config.
+                        let runs_ours = desktop::glassbox_command(v).is_some()
+                            || !desktop::proxy_commands(v).is_empty();
+                        Ok((removed, kept, repointed, runs_ours))
                     };
                     match edit_json_file(t, opts.dry_run, edit) {
-                        Ok((outcome, (removed, kept, repointed))) => {
+                        Ok((outcome, (removed, kept, repointed, runs_ours))) => {
+                            desktop_runs_ours |= runs_ours;
                             let what = if removed {
                                 "second MCP server \"glassbox\""
                             } else if extension.is_some() {
@@ -311,6 +320,10 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
             if desktop_changed {
                 println!(
                     "  * Fully quit and restart Claude Desktop (tray / menu bar -> Quit) so it loads the GlassBox tools."
+                );
+            } else if opts.binaries_replaced && desktop_runs_ours {
+                println!(
+                    "  * Fully quit and restart Claude Desktop (tray / menu bar -> Quit) so it runs the new GlassBox version (until then it keeps the one it started)."
                 );
             }
             println!("  * Optional: `glassbox wrap --all` to watch your other MCP servers too.");

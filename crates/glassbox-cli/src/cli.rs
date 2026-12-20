@@ -104,6 +104,11 @@ pub struct InstallArgs {
     /// Connect Codewhale (formerly DeepSeek-TUI): adds hooks to ~/.codewhale/config.toml.
     #[arg(long)]
     pub codewhale: bool,
+    /// Set by the installers when they replaced the binaries of an earlier install. Claude
+    /// Desktop keeps running the glassbox-mcp it started until it restarts, so install then says
+    /// to restart it even when its config is unchanged.
+    #[arg(long, hide = true)]
+    pub binaries_replaced: bool,
 }
 
 /// `glassbox uninstall`.
@@ -250,6 +255,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     no_hooks: flag(a.no_hooks, a.hooks),
                     stream_text: flag(a.stream_text, a.no_stream_text),
                     codex_hint: false,
+                    binaries_replaced: a.binaries_replaced,
                 })?;
             }
             Ok(0)
@@ -277,6 +283,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 no_hooks: flag(a.no_hooks, a.hooks),
                 stream_text: flag(a.stream_text, a.no_stream_text),
                 codex_hint: !targets.codex && !(a.desktop || a.code) && install::codex_found(),
+                binaries_replaced: a.binaries_replaced,
             })?;
             Ok(0)
         }

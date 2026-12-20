@@ -115,6 +115,9 @@ fi
 # renames, so a failure at any point leaves the old app working. The temporary copy is removed
 # if the script stops early.
 NEW_APP=""
+# Set when an earlier install's binaries were replaced: a running Claude Desktop keeps the old
+# glassbox-mcp until it restarts, so `glassbox install` lists that step even for an unchanged config.
+REPLACED=0
 cleanup_new_app() {
   if [[ -n "$NEW_APP" && -e "$NEW_APP" ]]; then rm -rf "$NEW_APP"; fi
 }
@@ -125,8 +128,9 @@ trap cleanup_new_app EXIT
 swap_in_app() {
   local old="$APP_DIR/.GlassBox.app.old.$$"
   rm -rf "$old"
-  if [[ -e "$APP" || -L "$APP" ]] && ! mv "$APP" "$old"; then
-    die "cannot replace $APP; move it to the Trash and run this installer again"
+  if [[ -e "$APP" || -L "$APP" ]]; then
+    mv "$APP" "$old" || die "cannot replace $APP; move it to the Trash and run this installer again"
+    REPLACED=1
   fi
   if ! mv "$NEW_APP" "$APP"; then
     if [[ -e "$old" || -L "$old" ]] && ! mv "$old" "$APP"; then
@@ -241,6 +245,7 @@ else
   step "Installing binaries to $BIN_DIR"
   for n in "${NAMES[@]}"; do
     # Write to a temp name and rename, so a running glassbox-mcp/app keeps its (old) inode.
+    if [[ -e "$BIN_DIR/$n" ]]; then REPLACED=1; fi
     install -m 0755 "$SRC_BIN/$n" "$BIN_DIR/.$n.new"
     mv -f "$BIN_DIR/.$n.new" "$BIN_DIR/$n"
     echo "    $n"
@@ -327,6 +332,7 @@ fi
 # --- 3. Connect Claude ---------------------------------------------------------------------------
 if [[ "$SKIP_CONFIGURE" == 0 ]]; then
   step "Connecting Claude (glassbox install)"
+  if [[ "$REPLACED" == 1 ]]; then INSTALL_FLAGS+=(--binaries-replaced); fi
   if ! "$CONFIG_BIN_DIR/glassbox" install --bin-dir "$CONFIG_BIN_DIR" ${INSTALL_FLAGS[@]+"${INSTALL_FLAGS[@]}"}; then
     die "glassbox install reported a problem; run '$CONFIG_BIN_DIR/glassbox doctor' for details"
   fi

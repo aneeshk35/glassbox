@@ -269,10 +269,21 @@ fn install_fresh_creates_configs_and_is_idempotent() {
 
     let out = sb.run_ok(&["install", "--bin-dir", &bin]);
     assert!(out.contains("already up to date"), "{out}");
+    assert!(!out.contains("restart Claude Desktop"), "{out}");
     assert_eq!(fs::read_to_string(&sb.desktop).unwrap(), desk_text);
     assert_eq!(fs::read_to_string(sb.settings()).unwrap(), settings_text);
     assert_eq!(sb.backups(&sb.desktop), 0);
     assert_eq!(sb.backups(&sb.settings()), 0);
+
+    // An upgrade: the installer replaced the binaries but the config is unchanged. A running
+    // Claude Desktop keeps the old glassbox-mcp until it restarts, so that step is listed.
+    let out = sb.run_ok(&["install", "--bin-dir", &bin, "--binaries-replaced"]);
+    assert!(out.contains("already up to date"), "{out}");
+    assert!(
+        out.contains("restart Claude Desktop") && out.contains("runs the new GlassBox version"),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&sb.desktop).unwrap(), desk_text);
 }
 
 #[test]
@@ -598,6 +609,16 @@ fn doctor_accepts_desktop_extension() {
     assert!(!out.contains("lists two GlassBox servers"), "{out}");
     let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
     assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
+    // The extension runs its own copy of glassbox-mcp: replacing this install's binaries does
+    // not call for a restart.
+    let out = sb.run_ok(&[
+        "install",
+        "--desktop",
+        "--bin-dir",
+        &bin,
+        "--binaries-replaced",
+    ]);
+    assert!(!out.contains("restart Claude Desktop"), "{out}");
 
     // A disabled extension does not count.
     sb.run_ok(&["uninstall", "--desktop"]);
