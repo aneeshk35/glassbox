@@ -18,10 +18,10 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 12 | [ ] | | Needs-you never expires; redraws every second | |
 | 13 | [ ] | | Esc/interrupt shows Working then Quiet, never stopped | |
 | 14 | [ ] | | No-match grep/diff/test ends turn in red Error | |
-| 15 | [ ] | | Codex exit code read from command output | |
-| 16 | [ ] | | Late subagent event revives finished subagent | |
-| 17 | [ ] | | Codewhale calls without id show twice/spin | |
-| 18 | [ ] | | DeepSeek Harness edits: no diffstat, no revert | |
+| 15 | [x] | b3ffd78 | Codex exit code read from command output | exit code only from Codex's header |
+| 16 | [x] | b3ffd78 | Late subagent event revives finished subagent | stopped subagents remembered; late hooks don't restart them |
+| 17 | [x] | b3ffd78 | Codewhale calls without id show twice/spin | id-less calls paired via per-tool FIFO |
+| 18 | [x] | b3ffd78 | DeepSeek Harness edits: no diffstat, no revert | file target reads path/file_path/filePath |
 | 19 | [ ] | | Proxy can lose server-exited event after burst | |
 | 20 | [ ] | | Proxied calls with huge/dropped responses spin forever | |
 | 21 | [ ] | | Killed proxy never ends server session | |
