@@ -50,6 +50,14 @@
 //! [`CodexLogs::convert_line`] makes live payloads (marked [`crate::watch::LOG_KEY`], for a tail
 //! of a turned-on chat's log); [`CodexLogs::backfill`] makes history (marked `glassbox_replay`).
 //!
+//! A plain rollout longer than twice [`transcript::BACKFILL_TAIL_BYTES`] is backfilled from its
+//! end, as [`transcript::backfill`] reads a long transcript: its first line (who the chat is),
+//! then its last [`transcript::BACKFILL_TAIL_BYTES`] (four times more while those leave too few
+//! older events out), the token total before the tail taken as already counted; its first prompt
+//! comes from its first [`transcript::BACKFILL_HEAD_BYTES`], and its subagents' payloads older
+//! than the tail are left out. The tail and first prompt are remembered for the next backfill of
+//! the same rollout (a chat whose shard is rebuilt). A compressed rollout is read whole.
+//!
 //! # Subagents
 //!
 //! A thread a chat spawns (`spawn_agent`) writes a rollout of its own, in the day folder of when
@@ -644,7 +652,7 @@ impl CodexLogs {
         {
             self.convert_line(log, &buf, &mut out);
         }
-        if !log.extension().is_some_and(|e| e == "zst") {
+        if !is_zst(log) {
             let counted = last_usage_total(log, offset).unwrap_or(UNKNOWN_USAGE);
             self.tail(log).usage = counted;
         }
@@ -690,12 +698,46 @@ const UNKNOWN_USAGE: (u64, u64, u64) = (u64::MAX, u64::MAX, u64::MAX);
 /// after it; `None` when none was found in the last [`MAX_USAGE_SCAN_BYTES`] (the rest is not
 /// read).
 fn last_usage_total(path: &Path, upto: u64) -> Option<(u64, u64, u64)> {
+    newest_line(path, upto, usage_total_of).map(|t| t.unwrap_or((0, 0, 0)))
+}
+
+/// The model the complete lines of the plain rollout `path` before byte `upto` last named (a
+/// `turn_context` or `token_usage_record`), read as [`last_usage_total`] reads.
+fn last_model(path: &Path, upto: u64) -> Option<String> {
+    newest_line(path, upto, model_of).flatten()
+}
+
+/// The model a `turn_context` or `token_usage_record` line names.
+fn model_of(line: &[u8]) -> Option<String> {
+    let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+    if !has(b"turn_context") && !has(b"token_usage_record") {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    match v.get("type").and_then(Value::as_str)? {
+        "turn_context" | "token_usage_record" => {}
+        _ => return None,
+    }
+    let m = v.get("payload")?.get("model")?.as_str()?;
+    Some(m.to_string())
+}
+
+/// What `find` makes of the newest complete line of the plain rollout `path` before byte `upto`
+/// it makes something of (lines over [`MAX_LINE_BYTES`] are passed over); `Some(None)` when no
+/// line did (or the file cannot be read). Reads backwards from `upto` in pieces of
+/// [`USAGE_SCAN_BYTES`] and stops at that line; `None` when none was found in the last
+/// [`MAX_USAGE_SCAN_BYTES`] (the rest is not read).
+fn newest_line<T>(
+    path: &Path,
+    upto: u64,
+    mut find: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<Option<T>> {
     let Ok(mut f) = File::open(path) else {
-        return Some((0, 0, 0));
+        return Some(None);
     };
     let max_line = MAX_LINE_BYTES as u64;
     // The start of the line that begins at `pos` and runs to a `\n` already read (`ended`); its
-    // bytes are dropped (`long`) once it is too long to be a usage line.
+    // bytes are dropped (`long`) once it is longer than a line read.
     let mut carry: Vec<u8> = Vec::new();
     let (mut ended, mut long) = (false, false);
     let mut pos = upto;
@@ -710,7 +752,7 @@ fn last_usage_total(path: &Path, upto: u64) -> Option<(u64, u64, u64)> {
             || (&mut f).take(pos - start).read_to_end(&mut chunk).is_err()
             || chunk.len() as u64 != pos - start
         {
-            return Some((0, 0, 0));
+            return Some(None);
         }
         pos = start;
         let Some(first_nl) = chunk.iter().position(|b| *b == b'\n') else {
@@ -730,8 +772,8 @@ fn last_usage_total(path: &Path, upto: u64) -> Option<(u64, u64, u64)> {
         if ended && !long && (after.len() + carry.len()) as u64 <= max_line {
             let mut line = after.to_vec();
             line.extend_from_slice(&carry);
-            if let Some(t) = usage_total_of(&line) {
-                return Some(t);
+            if let Some(t) = find(&line) {
+                return Some(Some(t));
             }
         }
         // The lines whole inside the piece, newest first.
@@ -740,9 +782,9 @@ fn last_usage_total(path: &Path, upto: u64) -> Option<(u64, u64, u64)> {
             .unwrap_or_default()
             .rsplit(|b| *b == b'\n')
             .filter(|l| l.len() as u64 <= max_line)
-            .find_map(usage_total_of)
+            .find_map(&mut find)
         {
-            return Some(t);
+            return Some(Some(t));
         }
         carry.clear();
         long = first_nl as u64 > max_line;
@@ -754,11 +796,11 @@ fn last_usage_total(path: &Path, upto: u64) -> Option<(u64, u64, u64)> {
     // The first line of the file.
     if ended
         && !long
-        && let Some(t) = usage_total_of(&carry)
+        && let Some(t) = find(&carry)
     {
-        return Some(t);
+        return Some(Some(t));
     }
-    Some((0, 0, 0))
+    Some(None)
 }
 
 /// The cumulative token total a rollout line reports (a `token_count` event or a
@@ -907,71 +949,170 @@ impl LogAdapter for CodexLogs {
     }
 
     fn backfill(&self, log: &Path, max_events: usize) -> io::Result<Backfill> {
-        let mut main = Stream::open(log, MAX_LINE_BYTES)?;
-        // Its subagents' rollouts, merged in by time (see the module docs).
-        let children = child_rollouts(log, &mut HashSet::new(), false);
-        let cap = transcript::subagent_line_cap(MAX_LINE_BYTES, children.len());
-        let mut kids: Vec<Stream> = children
-            .iter()
-            .filter_map(|p| Stream::open(p, cap).ok())
-            .collect();
-        let mut kept: VecDeque<(Envelope, usize)> = VecDeque::new();
-        let mut bytes = 0usize;
-        let mut dropped = 0usize;
-        let mut stats = transcript::ReplayStats {
-            subagent_files: kids.len() as u64,
-            ..Default::default()
+        backfill_rollout(log, max_events, transcript::BACKFILL_TAIL_BYTES)
+    }
+}
+
+/// [`CodexLogs::backfill`] with the first tail `window` bytes long: a plain rollout longer than
+/// twice it is converted from its end, as [`transcript::backfill`] reads a long transcript (see
+/// the module docs).
+fn backfill_rollout(log: &Path, max_events: usize, window: u64) -> io::Result<Backfill> {
+    // A compressed rollout cannot be read from its end: it is read whole.
+    let len = if is_zst(log) {
+        0
+    } else {
+        std::fs::metadata(log)?.len()
+    };
+    // Its subagents' rollouts, merged in by time (see the module docs).
+    let children = child_rollouts(log, &mut HashSet::new(), false);
+    // Read from its end before (a shard rebuilt): the tail that was enough then, and the head.
+    let cached = if len > window.saturating_mul(2) {
+        transcript::cached_head(log, len)
+    } else {
+        None
+    };
+    let mut window = window.max(cached.as_ref().map_or(1, |c| c.window)).max(1);
+    let mut bf = loop {
+        // Skipping less than a window is not worth the second read of the head.
+        let start = if len > window.saturating_mul(2) {
+            len - window
+        } else {
+            0
         };
-        loop {
-            main.fill(&mut stats);
-            for k in &mut kids {
+        let (mut bf, capped) = backfill_rollout_from(log, &children, max_events, start)?;
+        if start == 0 {
+            break bf;
+        }
+        if bf.dropped >= transcript::BACKFILL_TAIL_MARGIN.min(max_events)
+            || (capped && bf.dropped > 0)
+        {
+            // The tail's first prompt is not the chat's.
+            let head = cached.unwrap_or_else(|| transcript::HeadInfo {
+                first_prompt: rollout_first_prompt(log, start),
+                ..Default::default()
+            });
+            bf.first_prompt.clone_from(&head.first_prompt);
+            bf.stats.first_prompt.clone_from(&head.first_prompt);
+            transcript::remember_head(log, len, transcript::HeadInfo { window, ..head });
+            break bf;
+        }
+        window = window.saturating_mul(4);
+    };
+    bf.title = bf
+        .session_id
+        .as_deref()
+        .and_then(|s| home_of(log).and_then(|h| session_title(&h, s)));
+    bf.stats.title.clone_from(&bf.title);
+    Ok(bf)
+}
+
+/// Whether `path` is a compressed (`.zst`) rollout.
+fn is_zst(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
+/// [`CodexLogs::backfill`] of the rollout `log` (and its subagents' `children`) from byte
+/// `offset` on; also whether the byte cap left events out. Read from the middle, the subagents'
+/// payloads older than the first the rollout's tail makes are left out.
+fn backfill_rollout_from(
+    log: &Path,
+    children: &[PathBuf],
+    max_events: usize,
+    offset: u64,
+) -> io::Result<(Backfill, bool)> {
+    let mut main = if offset > 0 {
+        Stream::open_tail(log, MAX_LINE_BYTES, offset)?
+    } else {
+        Stream::open(log, MAX_LINE_BYTES)?
+    };
+    let cap = transcript::subagent_line_cap(MAX_LINE_BYTES, children.len());
+    let mut kids: Vec<Stream> = children
+        .iter()
+        .filter_map(|p| Stream::open(p, cap).ok())
+        .collect();
+    let mut kept: VecDeque<(Envelope, usize)> = VecDeque::new();
+    let mut bytes = 0usize;
+    let mut dropped = 0usize;
+    let mut capped = false;
+    let mut stats = transcript::ReplayStats {
+        subagent_files: kids.len() as u64,
+        ..Default::default()
+    };
+    let mut floor: Option<u64> = (offset == 0).then_some(0);
+    loop {
+        main.fill(&mut stats);
+        let floor = *floor
+            .get_or_insert_with(|| main.pending.front().map_or(main.conv.last_ts, |e| e.ts_ms));
+        for k in &mut kids {
+            k.fill(&mut transcript::ReplayStats::default());
+            // What the subagent did before the part of the chat read is not read either.
+            while k.pending.front().is_some_and(|e| e.ts_ms < floor) {
+                k.pending.pop_front();
                 k.fill(&mut transcript::ReplayStats::default());
             }
-            // The earliest next payload; the chat's own first at the same time.
-            let mut next: Option<(u64, usize)> = main.pending.front().map(|e| (e.ts_ms, 0));
-            for (i, k) in kids.iter().enumerate() {
-                if let Some(e) = k.pending.front()
-                    && next.is_none_or(|(ts, _)| e.ts_ms < ts)
-                {
-                    next = Some((e.ts_ms, i + 1));
-                }
-            }
-            let Some((_, from)) = next else { break };
-            let stream = if from == 0 {
-                &mut main
-            } else {
-                &mut kids[from - 1]
-            };
-            let Some(env) = stream.pending.pop_front() else {
-                break;
-            };
-            let size = env.payload.to_string().len();
-            kept.push_back((env, size));
-            bytes = bytes.saturating_add(size);
-            while kept.len() > max_events
-                || (bytes > transcript::MAX_BACKFILL_BYTES && kept.len() > 1)
+        }
+        // The earliest next payload; the chat's own first at the same time.
+        let mut next: Option<(u64, usize)> = main.pending.front().map(|e| (e.ts_ms, 0));
+        for (i, k) in kids.iter().enumerate() {
+            if let Some(e) = k.pending.front()
+                && next.is_none_or(|(ts, _)| e.ts_ms < ts)
             {
-                if let Some((_, n)) = kept.pop_front() {
-                    bytes = bytes.saturating_sub(n);
-                    dropped += 1;
-                }
+                next = Some((e.ts_ms, i + 1));
             }
         }
-        let mut conv = main.conv;
-        stats.malformed = conv.malformed;
-        stats.first_prompt.clone_from(&conv.first_prompt);
-        let mut bf = Backfill::from_envelopes(kept.into_iter().map(|(e, _)| e).collect(), dropped);
-        bf.title = conv
-            .session
-            .as_deref()
-            .and_then(|s| home_of(log).and_then(|h| session_title(&h, s)));
-        stats.title.clone_from(&bf.title);
-        bf.first_prompt = conv.first_prompt.take();
-        bf.cwd = conv.cwd.take();
-        bf.session_id = conv.session.take();
-        bf.stats = stats;
-        Ok(bf)
+        let Some((_, from)) = next else { break };
+        let stream = if from == 0 {
+            &mut main
+        } else {
+            &mut kids[from - 1]
+        };
+        let Some(env) = stream.pending.pop_front() else {
+            break;
+        };
+        let size = env.payload.to_string().len();
+        kept.push_back((env, size));
+        bytes = bytes.saturating_add(size);
+        while kept.len() > max_events || (bytes > transcript::MAX_BACKFILL_BYTES && kept.len() > 1)
+        {
+            capped |= kept.len() <= max_events;
+            if let Some((_, n)) = kept.pop_front() {
+                bytes = bytes.saturating_sub(n);
+                dropped += 1;
+            }
+        }
     }
+    let mut conv = main.conv;
+    stats.malformed = conv.malformed;
+    stats.first_prompt.clone_from(&conv.first_prompt);
+    let mut bf = Backfill::from_envelopes(kept.into_iter().map(|(e, _)| e).collect(), dropped);
+    bf.first_prompt = conv.first_prompt.take();
+    bf.cwd = conv.cwd.take();
+    bf.session_id = conv.session.take();
+    bf.stats = stats;
+    Ok((bf, capped))
+}
+
+/// The first prompt of the rollout `log`, from its first [`transcript::BACKFILL_HEAD_BYTES`]
+/// (at most `upto`).
+fn rollout_first_prompt(log: &Path, upto: u64) -> Option<String> {
+    let file = File::open(log).ok()?;
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        file.take(upto.min(transcript::BACKFILL_HEAD_BYTES)),
+    );
+    let mut conv = Converter::new(log, Mode::History);
+    let (mut buf, mut sink) = (Vec::new(), Vec::new());
+    while conv.first_prompt.is_none() {
+        match read_line_capped(&mut reader, MAX_LINE_BYTES, &mut buf) {
+            Ok(Some(total)) if total <= buf.len() as u64 => {
+                conv.line(&buf, &mut sink);
+                sink.clear();
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    conv.first_prompt
 }
 
 /// One rollout read line by line for [`CodexLogs::backfill`], its payloads of the last line read
@@ -991,6 +1132,38 @@ impl Stream {
         Ok(Stream {
             reader: BufReader::with_capacity(64 * 1024, open_rollout(path)?),
             conv: Converter::new(path, Mode::History),
+            cap,
+            buf: Vec::new(),
+            pending: VecDeque::new(),
+            done: false,
+        })
+    }
+
+    /// [`Self::open`] of the plain rollout `path` from the first line that starts at or after
+    /// byte `offset` (above 0). Its first line (`session_meta`: who the chat is, its folder and
+    /// backend) is converted first, its payloads dropped (they are older than the tail), and the
+    /// token total the lines before `offset` last reported is taken as counted, as a live tail
+    /// does ([`CodexLogs::start_at`]), and so is the model the lines before it last named.
+    fn open_tail(path: &Path, cap: usize, offset: u64) -> io::Result<Stream> {
+        let mut f = File::open(path)?;
+        let mut conv = Converter::new(path, Mode::History);
+        let mut buf = Vec::new();
+        if let Some(total) =
+            read_line_capped(&mut BufReader::new(&mut f), MAX_LINE_BYTES, &mut buf)?
+            && total <= buf.len() as u64
+        {
+            conv.line(&buf, &mut Vec::new());
+        }
+        // From the byte before: a line that starts exactly at `offset` is kept.
+        io::Seek::seek(&mut f, io::SeekFrom::Start(offset.saturating_sub(1)))?;
+        let mut reader: BufReader<Box<dyn Read + Send>> =
+            BufReader::with_capacity(64 * 1024, Box::new(f));
+        read_line_capped(&mut reader, 0, &mut buf)?;
+        conv.usage = last_usage_total(path, offset).unwrap_or(UNKNOWN_USAGE);
+        conv.model = last_model(path, offset);
+        Ok(Stream {
+            reader,
+            conv,
             cap,
             buf: Vec::new(),
             pending: VecDeque::new(),

@@ -118,6 +118,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -217,14 +218,21 @@ pub const BACKFILL_TAIL_BYTES: u64 = 32 * 1024 * 1024;
 
 /// A tail [`backfill`] read is enough once it left out this many older events (so a call or
 /// turn cut by the start of the tail is not among those kept).
-const BACKFILL_TAIL_MARGIN: usize = 200;
+pub(crate) const BACKFILL_TAIL_MARGIN: usize = 200;
 
 /// The first prompt of a transcript [`backfill`] read from its end is looked for in its first
 /// this many bytes.
-const BACKFILL_HEAD_BYTES: u64 = 8 * 1024 * 1024;
+pub const BACKFILL_HEAD_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Longest line a tail [`backfill`] looks at for the chat's title before the tail.
 const TITLE_LINE_BYTES: usize = 64 * 1024;
+
+/// Most logs whose head a tail backfill remembers ([`cached_head`]): a few hundred bytes each.
+const MAX_HEAD_CACHE: usize = 32;
+
+/// Bytes at the start of a log hashed to tell it is the same file as when its head was
+/// remembered.
+const HEAD_GUARD_BYTES: u64 = 4096;
 
 /// Room left in a frame for the envelope around a payload.
 const ENVELOPE_OVERHEAD: usize = 1024;
@@ -591,9 +599,16 @@ fn tool_key(event: &str, id: &str) -> u64 {
 /// Of a transcript longer than twice [`BACKFILL_TAIL_BYTES`] only the end is converted: the last
 /// [`BACKFILL_TAIL_BYTES`], four times more each time those leave fewer than
 /// `BACKFILL_TAIL_MARGIN` older events out (the whole file at worst). Its first prompt is then
-/// read from its first `BACKFILL_HEAD_BYTES`, and its title, when the tail sets none, from
+/// read from its first [`BACKFILL_HEAD_BYTES`], and its title, when the tail sets none, from
 /// the lines before the tail without converting them. [`Backfill::dropped`] and
-/// [`Backfill::stats`] then count only what the tail held.
+/// [`Backfill::stats`] then count only what the tail held. What was learnt of the head (the
+/// first prompt, folder, session id, the title before the tail and how far that was looked
+/// for, and the tail that was enough) is remembered for the last 32 such transcripts, so
+/// reading one again (a chat whose shard was evicted and is shown again) reads only its tail:
+/// not its head, not the shorter tails, and for a title only the lines added before the tail
+/// since. The tail's events are not kept between reads: they cost what the evicted shard did
+/// (up to [`MAX_BACKFILL_BYTES`] a chat), and a shorter transcript, read whole, is not
+/// remembered at all.
 pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfill> {
     backfill_tail(transcript_path, max_events, BACKFILL_TAIL_BYTES)
 }
@@ -602,7 +617,13 @@ pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfil
 fn backfill_tail(transcript_path: &Path, max_events: usize, window: u64) -> io::Result<Backfill> {
     let opts = live_options(transcript_path);
     let len = std::fs::metadata(transcript_path)?.len();
-    let mut window = window.max(1);
+    // Read from its end before (a shard rebuilt): the tail that was enough then, and the head.
+    let cached = if len > window.saturating_mul(2) {
+        cached_head(transcript_path, len)
+    } else {
+        None
+    };
+    let mut window = window.max(cached.as_ref().map_or(1, |c| c.window)).max(1);
     loop {
         // Skipping less than a window is not worth the second read of the head.
         let start = if len > window.saturating_mul(2) {
@@ -615,7 +636,9 @@ fn backfill_tail(transcript_path: &Path, max_events: usize, window: u64) -> io::
             return Ok(out);
         }
         if out.dropped >= BACKFILL_TAIL_MARGIN.min(max_events) || (capped && out.dropped > 0) {
-            out.read_head(transcript_path, &opts, start);
+            let mut head = out.read_head(transcript_path, &opts, start, cached);
+            head.window = window;
+            remember_head(transcript_path, len, head);
             return Ok(out);
         }
         window = window.saturating_mul(4);
@@ -666,44 +689,86 @@ impl Backfill {
     /// Of a backfill read from byte `tail` of `path` on: the first prompt from the head of the
     /// transcript (the tail's first is not the chat's), the title from the lines before the
     /// tail when the tail set none, and the folder and session id when the tail named none.
-    fn read_head(&mut self, path: &Path, opts: &ReplayOptions, tail: u64) {
-        self.first_prompt = None;
-        self.stats.first_prompt = None;
-        let Ok(file) = std::fs::File::open(path) else {
-            return;
-        };
-        let head = io::Read::take(file, tail.min(BACKFILL_HEAD_BYTES));
-        let mut replay = Replay::new(BufReader::with_capacity(64 * 1024, head), opts);
-        while replay.stats().first_prompt.is_none() && replay.next().is_some() {}
-        self.first_prompt.clone_from(&replay.stats().first_prompt);
-        self.stats.first_prompt.clone_from(&self.first_prompt);
+    /// What `cached` (the head as read before) holds is not read again, and the lines before the
+    /// tail are looked through for a title only past where they were before. Returns the head
+    /// to remember.
+    fn read_head(
+        &mut self,
+        path: &Path,
+        opts: &ReplayOptions,
+        tail: u64,
+        cached: Option<HeadInfo>,
+    ) -> HeadInfo {
+        let mut head = cached.unwrap_or_else(|| read_head_info(path, opts, tail));
+        self.first_prompt.clone_from(&head.first_prompt);
+        self.stats.first_prompt.clone_from(&head.first_prompt);
         if self.cwd.is_none() {
-            self.cwd = replay.cwd().map(str::to_string);
+            self.cwd.clone_from(&head.cwd);
         }
         if self.session_id.is_none() {
-            self.session_id = replay.session_id().map(str::to_string);
+            self.session_id.clone_from(&head.session_id);
         }
-        drop(replay);
-        if self.title.is_none()
-            && let Some(t) = last_title(path, tail)
-        {
-            self.title = Some(t.clone());
-            self.stats.title = Some(t);
+        if self.title.is_none() {
+            if head.title_upto > tail {
+                head.title = None;
+                head.title_upto = 0;
+            }
+            let (title, upto) = last_title(path, head.title_upto, tail);
+            if title.is_some() {
+                head.title = title;
+            }
+            head.title_upto = upto;
+            if let Some(t) = &head.title {
+                self.title = Some(t.clone());
+                self.stats.title = Some(t.clone());
+            }
         }
+        head
     }
 }
 
-/// The latest title (`custom-title` / `agent-name` line) of the transcript `path` before byte
-/// `upto`, found without converting the lines: only short lines that name one are parsed.
-fn last_title(path: &Path, upto: u64) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, io::Read::take(file, upto));
+/// The first prompt, folder and session id of the transcript `path`, from its first
+/// [`BACKFILL_HEAD_BYTES`] (at most `upto`).
+fn read_head_info(path: &Path, opts: &ReplayOptions, upto: u64) -> HeadInfo {
+    let Ok(file) = std::fs::File::open(path) else {
+        return HeadInfo::default();
+    };
+    let head = io::Read::take(file, upto.min(BACKFILL_HEAD_BYTES));
+    let mut replay = Replay::new(BufReader::with_capacity(64 * 1024, head), opts);
+    while replay.stats().first_prompt.is_none() && replay.next().is_some() {}
+    HeadInfo {
+        first_prompt: replay.stats().first_prompt.clone(),
+        cwd: replay.cwd().map(str::to_string),
+        session_id: replay.session_id().map(str::to_string),
+        ..HeadInfo::default()
+    }
+}
+
+/// The latest title (`custom-title` / `agent-name` line) of the transcript `path` in its lines
+/// from byte `from` (a line start) to byte `upto`, found without converting them: only short
+/// lines that name one are parsed. Also where the last whole line read ends (where to go on
+/// from).
+fn last_title(path: &Path, from: u64, upto: u64) -> (Option<String>, u64) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (None, from);
+    };
+    if from >= upto || io::Seek::seek(&mut file, io::SeekFrom::Start(from)).is_err() {
+        return (None, from);
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, io::Read::take(file, upto - from));
     let mut buf = Vec::new();
     let mut title = None;
+    let mut pos = from;
     loop {
         buf.clear();
         match read_line_capped(&mut reader, TITLE_LINE_BYTES, &mut buf) {
             Ok(Some(total)) => {
+                // A line cut by `upto` (no `\n` read) is read again next time.
+                let end = pos.saturating_add(total).saturating_add(1);
+                if end > upto {
+                    return (title, pos);
+                }
+                pos = end;
                 if total > buf.len() as u64
                     || !(contains(&buf, b"custom-title") || contains(&buf, b"agent-name"))
                 {
@@ -715,9 +780,83 @@ fn last_title(path: &Path, upto: u64) -> Option<String> {
                     title = Some(t);
                 }
             }
-            Ok(None) | Err(_) => return title,
+            Ok(None) | Err(_) => return (title, pos),
         }
     }
+}
+
+/// What reading a long log from its end learnt of what lies before its tail, remembered per log
+/// ([`cached_head`], [`remember_head`]) so a chat whose shard is rebuilt reads only its tail
+/// again: not its head, not the lines before the tail it already looked through for a title,
+/// and not the shorter tails that were too short. The tail's events are not kept: they cost
+/// what the shard did, which is what evicting it freed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeadInfo {
+    /// The chat's first prompt.
+    pub(crate) first_prompt: Option<String>,
+    /// The folder and session id the head names.
+    pub(crate) cwd: Option<String>,
+    pub(crate) session_id: Option<String>,
+    /// The latest title of the lines before `title_upto` (a line start).
+    pub(crate) title: Option<String>,
+    pub(crate) title_upto: u64,
+    /// The tail that held enough events.
+    pub(crate) window: u64,
+}
+
+struct HeadEntry {
+    path: PathBuf,
+    /// The log's length then: a log now shorter is another.
+    len: u64,
+    /// Hash of its first [`HEAD_GUARD_BYTES`].
+    guard: u64,
+    info: HeadInfo,
+}
+
+/// The heads remembered, least recently remembered first (at most [`MAX_HEAD_CACHE`]).
+static HEAD_CACHE: Mutex<VecDeque<HeadEntry>> = Mutex::new(VecDeque::new());
+
+fn head_cache() -> std::sync::MutexGuard<'static, VecDeque<HeadEntry>> {
+    HEAD_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Hash of the first [`HEAD_GUARD_BYTES`] of the file at `path`.
+fn head_guard(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, HEAD_GUARD_BYTES), &mut bytes).ok()?;
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(h.finish())
+}
+
+/// The head remembered of the log `path`, now `len` bytes long, if it is still the same log
+/// (grown since, its start unchanged).
+pub(crate) fn cached_head(path: &Path, len: u64) -> Option<HeadInfo> {
+    let guard = head_guard(path)?;
+    head_cache()
+        .iter()
+        .find(|e| e.path == path && e.len <= len && e.guard == guard)
+        .map(|e| e.info.clone())
+}
+
+/// Remembers the head of the log `path`, `len` bytes long (the oldest entry goes past
+/// [`MAX_HEAD_CACHE`]).
+pub(crate) fn remember_head(path: &Path, len: u64, info: HeadInfo) {
+    let Some(guard) = head_guard(path) else {
+        return;
+    };
+    let mut cache = head_cache();
+    cache.retain(|e| e.path != path);
+    while cache.len() >= MAX_HEAD_CACHE {
+        cache.pop_front();
+    }
+    cache.push_back(HeadEntry {
+        path: path.to_path_buf(),
+        len,
+        guard,
+        info,
+    });
 }
 
 /// The title a `custom-title` or `agent-name` line sets, at most [`MAX_TITLE_CHARS`] characters.
@@ -3148,6 +3287,96 @@ mod tests {
         let mut buf = Vec::new();
         files.read_line(usize::MAX, &mut buf).unwrap();
         assert!(String::from_utf8_lossy(&buf).contains("custom-title"));
+    }
+
+    /// A long transcript read from its end again (its shard rebuilt) takes its head, and the
+    /// title of the lines before its tail, from what was remembered, and looks only past it; a
+    /// replaced transcript is read afresh.
+    #[test]
+    fn a_long_transcript_read_again_reuses_its_head() {
+        let call = |i: u32| {
+            at_time(
+                tool_use(
+                    0,
+                    &format!("m{i}"),
+                    &format!("toolu_{i}"),
+                    "Bash",
+                    json!({"command": format!("echo {i} {}", "y".repeat(300))}),
+                ),
+                10 + i,
+            )
+        };
+        let mut main = vec![
+            at_time(prompt(0, "First ask"), 0),
+            at_time(
+                json!({"type": "custom-title", "customTitle": "Early", "sessionId": SESSION}),
+                1,
+            ),
+        ];
+        main.extend((0..300).map(call));
+        let (_dir, path) = session_dir(&main, &[]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let window = 16 * 1024;
+        assert!(len > 4 * window, "long enough to read from its end");
+        let payloads = |b: &Backfill| {
+            b.envelopes
+                .iter()
+                .map(|e| e.payload.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(first.first_prompt.as_deref(), Some("First ask"));
+        assert_eq!(first.title.as_deref(), Some("Early"));
+        let head = cached_head(&path, len).expect("remembered");
+        assert_eq!(head.first_prompt.as_deref(), Some("First ask"));
+        assert_eq!(head.title.as_deref(), Some("Early"));
+        assert!(head.window >= window);
+        assert!(head.title_upto > 0 && head.title_upto <= len - head.window);
+
+        // What is remembered is not read again: a head remembered otherwise shows.
+        remember_head(
+            &path,
+            len,
+            HeadInfo {
+                first_prompt: Some("Remembered".into()),
+                title: Some("Kept".into()),
+                ..head.clone()
+            },
+        );
+        let again = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(again.first_prompt.as_deref(), Some("Remembered"));
+        assert_eq!(again.title.as_deref(), Some("Kept"));
+        assert_eq!(payloads(&again), payloads(&first), "the same tail");
+
+        // Grown since: the lines between the old and the new tail are looked through.
+        let mut more = vec![at_time(
+            json!({"type": "custom-title", "customTitle": "Later", "sessionId": SESSION}),
+            400,
+        )];
+        more.extend((400..600).map(call));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        io::Write::write_all(&mut f, jsonl(&more).as_bytes()).unwrap();
+        drop(f);
+        let grown = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(grown.first_prompt.as_deref(), Some("Remembered"));
+        assert_eq!(grown.title.as_deref(), Some("Later"));
+        assert_eq!(
+            grown.envelopes.last().unwrap().payload["tool_use_id"],
+            "toolu_599"
+        );
+
+        // Replaced by another transcript: nothing remembered of the old one is used.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replacen("First ask", "Other ask", 1)).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(cached_head(&path, len), None);
+        let fresh = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(fresh.first_prompt.as_deref(), Some("Other ask"));
+        assert_eq!(fresh.title.as_deref(), Some("Later"));
     }
 
     #[test]
