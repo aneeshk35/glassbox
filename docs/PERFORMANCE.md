@@ -212,7 +212,11 @@ OpenGL loads only the driver of the GPU that drives the window, so `Auto` uses O
 
 The cost of OpenGL on Windows is HUD transparency: the swapchain is opaque, so HUD mode fades the
 whole window with a Win32 layered window (`SetLayeredWindowAttributes`, one alpha for the whole
-window, floored at 35%) instead of per-pixel transparency. `--graphics native` (or the
+window, floored at 35%) instead of per-pixel transparency. This is a wgpu limit, not a setting:
+wgpu 30's OpenGL backend reports only an opaque composite alpha mode (its WGL pixel format has no
+alpha channel), and on Windows only Direct3D 12 presenting through DirectComposition
+(`DxgiFromVisual`, which GlassBox selects for `native`) offers a premultiplied one. Vulkan on
+Windows costs as much memory as Direct3D 12 (see the table above). `--graphics native` (or the
 **Graphics (next start)** setting) switches back to Direct3D 12 with per-pixel transparency. On
 macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling back to OpenGL).
 `WGPU_BACKEND` and `WGPU_POWER_PREF` override the setting.
@@ -225,13 +229,13 @@ macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling
 | 3D viewport with 100,000 boxes | one ~12 ms frame to upload the instances, then ~0.1 ms CPU and ~1 ms GPU per frame |
 | Idle CPU (app) | ~0 |
 
-| Release binary | Size |
-|---|---|
-| `glassbox-app` | 12.43 MB |
-| `glassbox` (CLI) | 1.53 MB |
-| `glassbox-mcp` | 763 KB |
-| `glassbox-proxy` | 448 KB |
-| `glassbox-hook` | 288 KB |
+| Release binary (Windows x64) | 0.3.1 | 0.1.0 |
+|---|---|---|
+| `glassbox-app` | 18.3 MB | 12.43 MB |
+| `glassbox` (CLI) | 2.2 MB | 1.53 MB |
+| `glassbox-mcp` | 797 KB | 763 KB |
+| `glassbox-proxy` | 459 KB | 448 KB |
+| `glassbox-hook` | 527 KB | 288 KB |
 
 ### Not measured yet
 
