@@ -276,23 +276,36 @@ if (-not $SkipConfigure) {
 }
 
 # --- 5. Next steps -------------------------------------------------------------------------------
+# The steps that make something appear: a chat shows in GlassBox only once it is turned on.
+$Cmd = if ($OnPath) { 'glassbox' } else { "& `"$Glassbox`"" }
+$CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$Steps = [System.Collections.Generic.List[string]]::new()
+if ($SkipConfigure) {
+    $Steps.Add("Connect your agents:  $Cmd install")
+}
+else {
+    if (-not $CodeOnly) {
+        $Steps.Add('Claude Desktop: fully quit it (right-click the tray icon -> Quit) and start it again.')
+    }
+    if (-not $DesktopOnly -and -not $NoHooks) {
+        $Steps.Add('Claude Code: start a new session and type /glassbox on to show it in GlassBox.')
+        if (-not $CodeOnly -and (Test-Path -LiteralPath $CodexHome -PathType Container)) {
+            $Steps.Add('Codex: trust GlassBox''s hooks once (Settings -> Hooks, or /hooks), then type $glassbox on in a chat.')
+        }
+    }
+}
+$Steps.Add("See it work:  $Cmd demo")
+$Steps.Add("Check the setup:  $Cmd doctor")
 Write-Host ''
 Write-Host 'GlassBox is installed.' -ForegroundColor Green
 Write-Host ''
 Write-Host 'Next steps:'
-if (-not $CodeOnly) {
-    Write-Host '  1. Fully quit Claude Desktop (right-click the tray icon -> Quit) and start it again.'
+for ($i = 0; $i -lt $Steps.Count; $i++) {
+    Write-Host "  $($i + 1). $($Steps[$i])"
 }
-if (-not $DesktopOnly) {
-    Write-Host '  2. Start a new Claude Code session; the hooks apply to new sessions.'
+if ($AddToPath) {
+    Write-Host '     (open a new terminal first if PATH was just changed)'
 }
-if ($OnPath) {
-    Write-Host '  3. Try it:   glassbox demo        (open a new terminal first if PATH was just changed)'
-    Write-Host '     Check it: glassbox doctor'
+elseif (-not $OnPath) {
+    Write-Host '     (re-run with -AddToPath to type plain "glassbox" in any terminal)'
 }
-else {
-    Write-Host "  3. Try it:   & `"$Glassbox`" demo"
-    Write-Host "     Check it: & `"$Glassbox`" doctor"
-    Write-Host '     (re-run with -AddToPath to use plain "glassbox" in any terminal)'
-}
-Write-Host '  Optional: glassbox wrap --all   (watch your other Claude Desktop MCP servers too)'
