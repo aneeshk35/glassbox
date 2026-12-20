@@ -5,8 +5,8 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | # | Status | Commit | Item | Note |
 |---|---|---|---|---|
 | 1 | [x] | 9598afe | MCP server steers every Claude session | neutral MCP instructions; no auto-launch unless GLASSBOX_AUTOLAUNCH=1 |
-| 2 | [ ] | | Copy buttons never reach system clipboard | |
-| 3 | [ ] | | Links in Research panel/feed do nothing | |
+| 2 | [x] | 65027db | Copy buttons never reach system clipboard | eframe clipboard feature enabled |
+| 3 | [x] | 65027db | Links in Research panel/feed do nothing | eframe links feature enabled (http/https only) |
 | 4 | [x] | 9888ebd | Secrets shown unredacted | core redact module at normalize choke point; [privacy] redact_secrets on by default |
 | 5 | [ ] | | macOS/Linux socket path mismatch for Claude Desktop | |
 | 6 | [x] | 891958c | Preview pages share one origin | one loopback port + token per preview root |
@@ -28,7 +28,7 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 22 | [x] | 9598afe | Scene not resent after app restart; resync wipes other chat's scene | scene resent after app restart; resync scoped to the chat's own objects |
 | 23 | [x] | 0476f7f | /glassbox on cold-start timeout; busy-app wrong replies | UserPromptSubmit waits (10 s) for /glassbox on; chat commands get 3 s deadline |
 | 24 | [x] | 0476f7f | chat off with app closed leaves chat saved | chat off with app closed removes the chat from the saved list |
-| 25 | [ ] | | Screen readers get nothing | |
+| 25 | [x] | 65027db | Screen readers get nothing | AccessKit enabled; idle until an AT connects |
 | 26 | [x] | 43c299b | Clear dialog: Enter on Cancel clears everything | Enter on focused Cancel no longer clears |
 | 27 | [ ] | | Ctrl+Alt hotkeys block AltGr, can't be turned off | |
 | 28 | [x] | 43c299b | Leaving HUD loses maximized; start_in_hud overwrites size | HUD restores maximized/fullscreen; start_in_hud keeps saved geometry |
@@ -75,9 +75,9 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 69 | [ ] | 51bc736 | HUD transparency fades whole window on Windows | wgpu limit (GL has no alpha; DX12 alpha only via DirectComposition); documented |
 | 70 | [x] | 2508ef5 | Release runs no tests / no CI wait / no tag-version check | release preflight tag==version, runs full CI via workflow_call |
 | 71 | [x] | 2508ef5 | Release permissions, mutable action tags, unsigned checksums | least-privilege perms, SHA-pinned actions, verify docs; provenance only once public |
-| 72 | [ ] | | panic=abort disables crash guards | |
+| 72 | [x] | 65027db | panic=abort disables crash guards | release unwinds; panic_guard::catch + abort-outside-guards hook |
 | 73 | [x] | 2508ef5 | CI JSON check passes on invalid JSON | manifest JSON check fails on invalid JSON |
-| 74 | [ ] | | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | |
+| 74 | [~] | 65027db | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | CI feature guard script; GPU-less tests still pass silently, no pixel compare |
 | 75 | [~] | 2508ef5 | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | CI runs install scripts + MSRV; MCP auto-launch e2e and RAM budget pending |
 | 76 | [x] | 5880236 | Flaky timing tests | timing tests bounded relative to machine load / event-based waits |
 | 77 | [x] | 51bc736 | API docs fail to build | rustdoc -D warnings passes |
