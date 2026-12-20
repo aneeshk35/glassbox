@@ -110,6 +110,38 @@ fn path_exists(cmd: &str) -> bool {
     Path::new(cmd).is_file()
 }
 
+/// What the running app reported in [`glassbox_core::paths::app_version_file`] (`None`: no
+/// file), compared with this CLI's `version`; true when it is from another release.
+fn running_app_version(reported: Option<&str>, version: &str) -> (Check, bool) {
+    use crate::update::parse_version;
+    let reported = reported
+        .and_then(|t| t.lines().next())
+        .map(str::trim)
+        .filter(|v| parse_version(v).is_some());
+    match reported {
+        Some(v) if parse_version(v) == parse_version(version) => (
+            check(Level::Ok, format!("running app is version {v}")),
+            false,
+        ),
+        Some(v) => (
+            check(
+                Level::Warn,
+                format!(
+                    "the running app is version {v}, this glassbox is {version}: it is still running from another release"
+                ),
+            ),
+            true,
+        ),
+        None => (
+            check(
+                Level::Info,
+                "the running app did not report its version (apps from GlassBox 0.3.1 and earlier do not)",
+            ),
+            false,
+        ),
+    }
+}
+
 /// Runs every check. `run_claude` controls whether `claude mcp get` is executed.
 pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
     let mut r = Report::default();
@@ -137,11 +169,12 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
             bin_dir.missing_advice()
         ));
     }
-    // Versions, offline: the binaries that answer `--version` at once must match this CLI.
+    // Versions, offline: the binaries that answer `--version` at once must match this CLI. The
+    // app does too: `glassbox-app --version` prints and exits before any window or IPC code.
     {
         let mut mixed = false;
         let mut checks = Vec::new();
-        for name in [bins::CLI, bins::HOOK, bins::PROXY] {
+        for name in [bins::CLI, bins::APP, bins::HOOK, bins::PROXY] {
             let p = bin_dir.path(name);
             if !p.is_file() {
                 continue;
@@ -183,6 +216,15 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         s.push(check(Level::Info, format!("endpoint: {endpoint}")));
         if running {
             s.push(check(Level::Ok, "app is running and accepting events"));
+            let file = glassbox_core::paths::app_version_file();
+            let reported = std::fs::read_to_string(file).ok();
+            let (c, stale) = running_app_version(reported.as_deref(), crate::update::VERSION);
+            s.push(c);
+            if stale {
+                r.advise(
+                    "Quit the running GlassBox app and start it again (`glassbox launch`) so the app in use is the installed release.",
+                );
+            }
         } else {
             s.push(check(
                 Level::Warn,
@@ -885,6 +927,27 @@ mod tests {
             stale,
             disabled,
             untrusted,
+        }
+    }
+
+    #[test]
+    fn running_app_version_is_compared() {
+        let (c, stale) = running_app_version(Some("0.3.2\n"), "0.3.2");
+        assert_eq!((c.level, stale), (Level::Ok, false));
+        assert!(c.message.contains("0.3.2"), "{}", c.message);
+
+        let (c, stale) = running_app_version(Some("0.3.1\n"), "0.3.2");
+        assert_eq!((c.level, stale), (Level::Warn, true));
+        assert!(
+            c.message.contains("0.3.1") && c.message.contains("0.3.2"),
+            "{}",
+            c.message
+        );
+
+        // Missing or unreadable: unknown, never a false alarm.
+        for reported in [None, Some(""), Some("garbage\n")] {
+            let (c, stale) = running_app_version(reported, "0.3.2");
+            assert_eq!((c.level, stale), (Level::Info, false), "{reported:?}");
         }
     }
 

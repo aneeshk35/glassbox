@@ -62,6 +62,14 @@ pub fn app_state_file() -> PathBuf {
     data_dir().join("state.json")
 }
 
+/// The version of the app that is running (`app-version`): the app writes its version there
+/// once it listens on the IPC endpoint and removes the file when it quits, so `glassbox doctor`
+/// can tell when the running app is from another release than the installed binaries. A crash
+/// leaves it behind until the next app starts, so it only means something while an app runs.
+pub fn app_version_file() -> PathBuf {
+    data_dir().join("app-version")
+}
+
 /// The AppUserModelID GlassBox's Windows notifications are attributed to (registered under
 /// `HKCU\Software\Classes\AppUserModelId\<id>` the first time one is shown).
 pub const NOTIFICATIONS_AUMID: &str = "GlassBox.App";

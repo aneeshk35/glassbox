@@ -159,6 +159,7 @@ registry key on Windows:
 | `config.toml` | Your preferences ([docs/CONFIG.md](CONFIG.md)); a 0.2 `settings.json` is migrated and kept as `settings.json.v2-backup` |
 | `state.json` | The remembered layout and window positions |
 | `watched-chats.json` | The chats turned on (id, folder, title, provider, nickname, pin) |
+| `app-version` | The running app's version, written when it starts and removed when it quits, so `glassbox doctor` can tell an app started before an update |
 | `favicons/` | Site icons, only when `[research] site_icons` is on (at most 200) |
 | `preview/` | `preview_write` projects (see above) |
 | `usage-receiver.key` | The usage receiver's secret (see "Optional OTLP receiver"), created the first time the receiver or its setup is shown |

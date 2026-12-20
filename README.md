@@ -810,7 +810,8 @@ Start with `glassbox doctor`. It checks the binaries, whether the app is reachab
 Desktop config location, the Claude Code hooks and MCP registration, and prints what to do next.
 It exits with status 1 when something is broken. `--skip-claude` skips the
 `claude mcp get glassbox` check (which starts the MCP server to test it). Doctor also warns when
-the installed binaries come from different releases. GlassBox never checks for updates by
+the installed binaries (the app included) come from different releases, or when the running app
+was started before an update. GlassBox never checks for updates by
 itself; `glassbox update --check` asks GitHub's releases API for the latest release when you run
 it (its only update check) and tells you whether to download a newer one.
 
