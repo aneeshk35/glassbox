@@ -150,11 +150,57 @@ const TITLE: &str = "Watch Claude work";
 const SUBTITLE: &str = "Every tool call, edit and command Claude runs, live as it happens.";
 const PLAY: &str = "Play the demo";
 const PLAY_COPIED: &str = "Copied \u{b7} run it in a terminal";
-const PLAY_TIP: &str = "Copies `glassbox demo` to the clipboard. Run it in a terminal to stream \
-                        a scripted session into GlassBox.";
+const PLAY_TIP: &str = "Copies the demo command (`glassbox demo`, with its full path when it is \
+                        not on PATH). Paste it into a terminal to stream a scripted session into \
+                        GlassBox.";
 const LATER: &str = "I'll do it later";
 const LATER_TIP: &str = "Hide this. GlassBox opens straight to the panels from now on.";
 const TIP: &str = "Tip: hover any icon to see its shortcut";
+
+// ---------------------------------------------------------------------------------------------
+// Copied commands
+
+/// `cmd` (a `glassbox ...` command line) as the user can paste it into a terminal (looked up on
+/// click, never per frame): see [`cli_command_for`].
+fn cli_command(cmd: &str) -> String {
+    let path = std::env::var_os("PATH");
+    cli_command_for(
+        cmd,
+        glassbox_core::paths::exe_dir().as_deref(),
+        path.as_deref(),
+    )
+}
+
+/// `cmd` as is when a `glassbox` executable is on `path_var` (or none sits next to the app, as
+/// in a development run); otherwise with the full path of the `glassbox` next to the app in
+/// `exe_dir`, since the installers do not always put it on `PATH`. A path with spaces is quoted
+/// for PowerShell on Windows and for a POSIX shell elsewhere.
+fn cli_command_for(
+    cmd: &str,
+    exe_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> String {
+    let exe = format!("glassbox{}", std::env::consts::EXE_SUFFIX);
+    let Some(args) = cmd.strip_prefix("glassbox ") else {
+        return cmd.to_owned();
+    };
+    let on_path =
+        path_var.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(&exe).is_file()));
+    let Some(cli) = exe_dir
+        .map(|d| d.join(&exe))
+        .filter(|c| !on_path && c.is_file())
+    else {
+        return cmd.to_owned();
+    };
+    let shown = cli.display().to_string();
+    if !shown.contains(' ') {
+        format!("{shown} {args}")
+    } else if cfg!(windows) {
+        format!("& \"{shown}\" {args}")
+    } else {
+        format!("'{}' {args}", shown.replace('\'', "'\\''"))
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Hook detection
@@ -1320,7 +1366,7 @@ fn draw_buttons(cx: &mut Cx, at: Pos2, width: f32, buttons: &Buttons) -> f32 {
         *theme::BG,
     );
     if resp.on_hover_text(PLAY_TIP).clicked() {
-        cx.actions.push(UiAction::CopyText(DEMO_CMD.to_owned()));
+        cx.actions.push(UiAction::CopyText(cli_command(DEMO_CMD)));
         cx.mem.demo_copied = true;
     }
 
@@ -1462,7 +1508,8 @@ fn draw_fix(cx: &mut Cx, rect: Rect, fix: Fix) {
                 ink,
             );
             if resp.on_hover_text(tip).clicked() {
-                cx.actions.push(UiAction::CopyText(INSTALL_CMD.to_owned()));
+                cx.actions
+                    .push(UiAction::CopyText(cli_command(INSTALL_CMD)));
                 cx.mem.install_copied = true;
                 // The user is about to run it: look again shortly (focus coming back to the
                 // window looks again too).
@@ -1539,6 +1586,46 @@ fn skeleton(painter: &Painter, rect: Rect, card: Rect, opacity: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The copied commands work when the installer left `glassbox` off `PATH`.
+    #[test]
+    fn copied_commands_use_the_full_path_off_path() {
+        let exe = format!("glassbox{}", std::env::consts::EXE_SUFFIX);
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("my bin");
+        let elsewhere = root.path().join("elsewhere");
+        let on = root.path().join("on-path");
+        for d in [&bin, &elsewhere, &on] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(bin.join(&exe), b"").unwrap();
+        std::fs::write(on.join(&exe), b"").unwrap();
+        let cli = bin.join(&exe).display().to_string();
+        let off = std::env::join_paths([&elsewhere]).unwrap();
+        let quoted = if cfg!(windows) {
+            format!("& \"{cli}\" demo")
+        } else {
+            format!("'{cli}' demo")
+        };
+        assert_eq!(cli_command_for(DEMO_CMD, Some(&bin), Some(&off)), quoted);
+        assert_eq!(cli_command_for(DEMO_CMD, Some(&bin), None), quoted);
+        // Without spaces the path needs no quotes in any shell.
+        let plain = root.path().join("bin");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join(&exe), b"").unwrap();
+        assert_eq!(
+            cli_command_for(INSTALL_CMD, Some(&plain), Some(&off)),
+            format!("{} install", plain.join(&exe).display())
+        );
+        // On PATH, or no CLI next to the app (a development run): the bare command.
+        let with = std::env::join_paths([&elsewhere, &on]).unwrap();
+        assert_eq!(cli_command_for(DEMO_CMD, Some(&bin), Some(&with)), DEMO_CMD);
+        assert_eq!(
+            cli_command_for(DEMO_CMD, Some(&elsewhere), Some(&off)),
+            DEMO_CMD
+        );
+        assert_eq!(cli_command_for(DEMO_CMD, None, Some(&off)), DEMO_CMD);
+    }
 
     fn inputs() -> OnboardingInputs {
         OnboardingInputs {

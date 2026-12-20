@@ -1,6 +1,6 @@
 //! App notices: warnings, errors and actionable hints as toasts in the top-right corner of the
 //! central area, and a Diagnostics ring of recent notices (plain info notices only go there,
-//! unless they answer a click: see [`Toasts::reply`]).
+//! unless they answer a click: see [`Toasts::reply_at`]).
 //!
 //! A toast slides in over [`motion::BASE`]. A warning (or an actionable hint) runs a timer of
 //! [`motion::NOTICE_TTL`], drawn as a progress line along its bottom; hovering it pauses the
@@ -54,7 +54,7 @@ const BUTTON_H: f32 = 24.0;
 const CLOSE_SIDE: f32 = 20.0;
 /// Height of the "+N more" chip.
 const MORE_CHIP_H: f32 = theme::CHIP_H + 2.0;
-/// Timer of a reply to a click (see [`Toasts::reply`]).
+/// Timer of a reply to a click (see [`Toasts::reply_at`]).
 const REPLY_TTL: Duration = Duration::from_secs(3);
 /// A toast the pointer reaches while it fades out comes back with this much time left.
 const HOVER_REVIVE: Duration = Duration::from_millis(1500);

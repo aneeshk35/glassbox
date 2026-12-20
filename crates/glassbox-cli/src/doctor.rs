@@ -132,9 +132,10 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         }
     }
     if missing_bins {
-        r.advise(
-            "Reinstall GlassBox (scripts/install.ps1 or scripts/install.sh) so all five binaries sit in one directory, or pass --bin-dir.",
-        );
+        r.advise(format!(
+            "All five binaries must sit in one directory. {}",
+            bin_dir.missing_advice()
+        ));
     }
     // Versions, offline: the binaries that answer `--version` at once must match this CLI.
     {

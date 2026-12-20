@@ -1737,7 +1737,7 @@ fn zen_keys(os: Os) -> Vec<&'static str> {
     zen_key(os).split('+').collect()
 }
 
-/// The toolbar: [Pin][HUD][Zen] | [Preview] [⋯], right-aligned.
+/// The toolbar: `[Pin][HUD][Zen] | [Preview] [⋯]`, right-aligned.
 fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
     let pin = theme::icon_button(ui, icon::PUSH_PIN, info.pinned, true, "Keep on top")
         .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(HotkeyAction::TogglePin)));

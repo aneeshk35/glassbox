@@ -556,7 +556,7 @@ mod sys {
     }
 
     /// Raises `w` if it is still a visible window of the same process (a block recorded before
-    /// [`console_root`] skipped hidden windows may name one).
+    /// `console_root` skipped hidden windows may name one).
     pub fn raise_window(w: &WindowRef) -> Raised {
         let Ok(raw) = usize::try_from(w.handle) else {
             return Raised::No;

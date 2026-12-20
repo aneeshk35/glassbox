@@ -265,24 +265,47 @@ if [[ "$SKIP_CONFIGURE" == 0 ]]; then
 fi
 
 # --- 4. Next steps -------------------------------------------------------------------------------
+# The steps that make something appear: a chat shows in GlassBox only once it is turned on.
+NEXT_HOOKS=1
+for f in ${INSTALL_FLAGS[@]+"${INSTALL_FLAGS[@]}"}; do
+  if [[ "$f" == --no-hooks ]]; then NEXT_HOOKS=0; fi
+done
+case ":$PATH:" in
+  *":$BIN_DIR:"*) GB="glassbox" ;;
+  *) GB="$BIN_DIR/glassbox"
+     if [[ "$GB" == *" "* ]]; then GB="'$GB'"; fi ;;
+esac
+N=0
+next() { N=$((N + 1)); echo "  $N. $*"; }
 echo
 printf '\033[32mGlassBox is installed.\033[0m\n\n'
 echo "Next steps:"
-if [[ "$OS" == Darwin ]]; then
-  echo "  1. Quit Claude Desktop completely (Claude menu -> Quit, or Cmd+Q) and open it again."
+if [[ "$SKIP_CONFIGURE" == 1 ]]; then
+  next "Connect your agents: $GB install"
 else
-  echo "  1. If you use Claude Desktop, restart it."
+  if [[ "$CODE_ONLY" == 0 ]]; then
+    if [[ "$OS" == Darwin ]]; then
+      next "Claude Desktop: quit it completely (Claude menu -> Quit, or Cmd+Q) and open it again."
+    else
+      next "Claude Desktop (if you use it): restart it."
+    fi
+  fi
+  if [[ "$DESKTOP_ONLY" == 0 && "$NEXT_HOOKS" == 1 ]]; then
+    next "Claude Code: start a new session and type /glassbox on to show it in GlassBox."
+    if [[ "$CODEX" == 1 ]]; then
+      next "Codex: trust GlassBox's hooks once (Settings -> Hooks, or /hooks), then type \$glassbox on in a chat."
+    elif [[ "$CODE_ONLY" == 0 && -d "${CODEX_HOME:-$HOME/.codex}" ]]; then
+      next "Codex: to watch Codex chats too, re-run this installer with --codex."
+    fi
+  fi
 fi
-echo "  2. Start a new Claude Code session; the hooks apply to new sessions."
+next "See it work: $GB demo"
+next "Check the setup: $GB doctor"
 case ":$PATH:" in
-  *":$BIN_DIR:"*)
-    echo "  3. Try it:   glassbox demo"
-    echo "     Check it: glassbox doctor"
-    ;;
+  *":$BIN_DIR:"*) ;;
   *)
-    echo "  3. $BIN_DIR is not on your PATH. Add this to your shell profile:"
-    echo "       export PATH=\"$BIN_DIR:\$PATH\""
-    echo "     then try: glassbox demo"
+    echo "     ($BIN_DIR is not on your PATH. To type plain 'glassbox', add this to your shell profile:"
+    echo "        export PATH=\"$BIN_DIR:\$PATH\")"
     ;;
 esac
 echo "  Optional: glassbox wrap --all   (watch your other Claude Desktop MCP servers too)"

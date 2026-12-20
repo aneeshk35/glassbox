@@ -1,11 +1,35 @@
 # GlassBox
 
-**Watch Claude work, live.** GlassBox is a small native app that shows what Claude is doing while
-it does it: every tool call, the code it writes (replayed with a typing animation), the commands
-it runs and their output, its subagents, the files it touches, and 3D scenes it builds block by
-block. It works with **Claude Code** (through hooks), **Claude Desktop** (through a GlassBox
-MCP server and an optional MCP proxy) and, since 0.3, **Codex** and DeepSeek's agents (see
-[docs/AGENTS.md](docs/AGENTS.md)).
+**Watch Claude work, live.** GlassBox is a small native desktop app that sits beside your coding
+agent and shows what it is doing while it does it: every tool call, the code it writes (typed
+out as it lands), the commands it runs and their output, the web pages it searches and reads,
+its subagents, and 3D scenes it builds block by block. It works with **Claude Code**, **Claude
+Desktop** and **Codex** (DeepSeek's agents too, see [docs/AGENTS.md](docs/AGENTS.md)), runs
+entirely on your machine, and never slows the agent down.
+
+![GlassBox showing a few demo chats: the Activity feed on the left, the Research panel with a web search and a page read on the right](docs/images/glassbox-window.png)
+
+<!-- Rendered offscreen by the UI tests (no window opens): GLASSBOX_UI_SNAPSHOT_DIR=<dir>
+     cargo test -p glassbox-app renders_every_window_shape, then desktop_1440x900.png.
+     TODO(#67): a short GIF of the demo playing. -->
+
+## Quick start in 3 steps
+
+1. **Install.** Download the build for your system from the
+   [releases page](https://github.com/aneeshk35/glassbox/releases) and run its installer (details
+   in [Install](#install)). It connects GlassBox to Claude Code, Claude Desktop and, if you have
+   it, Codex.
+2. **See it work.** Run `glassbox demo`: the app opens and plays a scripted session. If
+   `glassbox` is not on your `PATH`, use the full path the installer printed.
+3. **Watch your own chat.** Start a new Claude Code session and type `/glassbox on`. GlassBox
+   shows only the chats you turn on. In Codex, trust GlassBox's hooks once (Settings > Hooks, or
+   `/hooks`), then type `$glassbox on`.
+
+> **The GitHub repository is private for now.** Until it is public, the releases page, the
+> `git clone` command and the Claude Code plugin marketplace below work only for accounts that
+> have been given access; ask the maintainer for access or for a build.
+
+## At a glance
 
 - Native Rust + egui + wgpu. No Electron, no web view inside the app, small memory footprint.
 - Everything stays on your machine. No accounts, no telemetry, no LLM or API calls.
@@ -18,6 +42,7 @@ What the window shows:
 - **Code panel**: the file Claude is writing or editing, syntax-highlighted and replayed with a
   typing animation; after an `Edit` the whole file is shown.
 - **Terminal panel**: `Bash` commands with their stdout and stderr.
+- **Research panel**: web searches and page reads, with their sources grouped by site.
 - **Files panel**: the files a session touched; pick one to show it in the code panel.
 - **3D viewport**: scenes built with the `scene_apply` tool, rising block by block, with orbit,
   zoom and click-to-select.
@@ -25,23 +50,24 @@ What the window shows:
 - **HUD mode**: a translucent, click-through overlay you can keep on top of your editor.
 
 The layout adapts to whatever window you give it: full screen, windowed, landscape or portrait,
-large or small. (The panel arrangement is being redesigned, so this README describes features,
-not exact positions.)
+large or small.
 
 ## Contents
 
-- [What's new in 0.3](#whats-new-in-03)
+- [Quick start in 3 steps](#quick-start-in-3-steps)
+- [At a glance](#at-a-glance)
 - [What you can see](#what-you-can-see)
 - [The window](#the-window)
 - [Honest limitations](#honest-limitations)
 - [Platform status](#platform-status)
 - [Install](#install)
-- [Quick start](#quick-start)
+- [The demo](#the-demo)
 - [Replaying a recorded session](#replaying-a-recorded-session)
 - [Using with Claude Code](#using-with-claude-code)
 - [Watching a chat: /glassbox on](#watching-a-chat-glassbox-on)
 - [Using with Claude Desktop](#using-with-claude-desktop)
 - [Wrapping other MCP servers](#wrapping-other-mcp-servers)
+- [What's new in 0.3](#whats-new-in-03)
 - [Hotkeys](#hotkeys)
 - [Settings and graphics backend](#settings-and-graphics-backend)
 - [Live preview security model](#live-preview-security-model)
@@ -52,56 +78,6 @@ not exact positions.)
 - [Building from source](#building-from-source)
 - [Project layout](#project-layout)
 - [License](#license)
-
-## What's new in 0.3
-
-- **Codex.** `glassbox install --codex` adds hooks to Codex (CLI and desktop app) and a
-  `$glassbox` skill. Trust the hooks once in Codex (Settings > Hooks, or `/hooks`), then type
-  `$glassbox on` in a chat, or pick it from the recent Codex chats in the strip's **+** menu.
-  History and web research come from Codex's session log, read only for chats you turned on;
-  the subagents a chat spawns show under it. See [docs/AGENTS.md](docs/AGENTS.md#codex).
-- **DeepSeek.** Claude Code on DeepSeek's API needs no setup: its chats are badged
-  "Claude · DeepSeek" and their cost figures are hidden (GlassBox's prices are Anthropic's).
-  DeepSeek Harness (`install --dsh`) is experimental and Codewhale (`install --codewhale`) is
-  behind a flag; both are off in `[providers]` (Settings > Providers) until you turn them on.
-- **Agent badges.** Every chip, tile and pop-out names its agent ("Claude", "Codex", "DeepSeek
-  Harness", "Codewhale").
-- **Widgets and layout.** Overview tiles come in three sizes (Small 1×1, Medium 2×1, Large
-  2×2 cells): drag a tile to move it, drag its corner grip or use its right-click menu to
-  resize. Panels get the same sizes (right-click a panel's title row; Small folds it to a
-  header bar with its live line) and can be dragged by the title row to dock left, right, at
-  the bottom or as a tab next to another panel; Esc cancels a drag. A panel with nothing to show joins a neighbour as a
-  tab until it has content. **Pop out** in the same menu gives a panel (Activity, Code, Scene,
-  Research, Terminal, Files) a window of its own that follows the main window's chat; closing
-  that window, or its **Dock back in** button, puts the panel back where it was. The Scene in
-  its own window is the same 3D view (one scene, one renderer), and the main window always
-  keeps one panel. The layout (panels popped out included), the chip order and window positions are kept in
-  `state.json` and restored on start (`[layout] restore_last`); Settings > Layout > Reset
-  layout goes back to the automatic layout.
-- **Customization.** A light theme and a System setting that follows the OS; accent and state
-  colours; UI zoom; reduce motion; compact density. Chips can be pinned, renamed and dragged
-  into order. Zen mode (Ctrl+Shift+Z; Cmd+Shift+Z on macOS) drops the 3D scene entirely.
-- **Settings in `config.toml`.** A commented file you can edit by hand while GlassBox runs; the
-  0.2 `settings.json` is migrated on the first start. Every key is listed in
-  [docs/CONFIG.md](docs/CONFIG.md).
-- **Turned-off chats clear at once** from the title, taskbar badge, status bar, header cost
-  and alerts.
-- **Research panel.** Failed searches and page reads say what happened in plain English
-  ("Not found", "Blocked", "Timed out", "Rate limited", "Site error", "Couldn't reach",
-  "Redirected"); the exact error is in the card's hover and its details (click the card). The
-  Activity feed's chips for those calls use the same names, with the raw error on hover.
-  Sites show as the same pill (letter badge and domain) on cards, in the sources list and on
-  the HUD's research line, and sources are grouped by site (`github.com/owner` on code hosts).
-  Site icons are opt-in (`[research] site_icons`, Windows only): see [Privacy](#privacy).
-- **Tray and notifications.** Alerts can raise an OS notification (Windows toast, Linux D-Bus;
-  none on macOS yet) and play a short chime; the tray icon offers Auto-watch new chats, Show
-  GlassBox, Zen mode and Quit. A **Jump** button on a chat that needs you brings its terminal,
-  editor or app to the front. Platform limits in 0.3: the system's Do Not Disturb is respected
-  on Windows only; on macOS the chime is the system's "Tink" (or "Glass") sound; on Linux the
-  only sound is the notification's own (so none with `native = false`), and Jump opens Codex
-  and VS Code chats through their links but cannot raise other windows (those chats are shown
-  in GlassBox instead). The keys are under `[notifications]` and `[chats]` in `config.toml`
-  (see [docs/CONFIG.md](docs/CONFIG.md#notifications)).
 
 ## What you can see
 
@@ -123,16 +99,16 @@ GlassBox has three ways in. Which one applies decides what is visible:
 
 ## The window
 
-Five panels: **Activity** (prompts, replies and every tool call, newest first), **Code** (the file
-being written, typed out live, with its edits highlighted), **Scene** (the 3D view), **Terminal**
-(shell commands and their output) and **Files** (everything touched, with line counts and the last
-diff). A timeline along the bottom scrubs back through the session; drag it to replay, or click
+Six panels: **Activity** (prompts, replies and every tool call, newest first), **Code** (the file
+being written, typed out live, with its edits highlighted), **Scene** (the 3D view), **Research**
+(web searches and page reads, and their sources), **Terminal** (shell commands and their output)
+and **Files** (everything touched, with line counts and the last diff). A timeline along the bottom scrubs back through the session; drag it to replay, or click
 the right end to go back to live.
 
 The layout adapts to the window's shape and size, so any window works: fullscreen, a tall strip at
 the side of the screen, a wide band along the bottom, a small corner window or a 4K monitor at
 200%. Wide windows show the panels side by side, tall ones stack them, and when there is no room
-for all five, panels share a slot as tabs. Every panel stays reachable at every size. A tab you
+for all six, panels share a slot as tabs. Every panel stays reachable at every size. A tab you
 pick stays put; otherwise a slot follows whichever of its panels changed last, and a dot marks a
 tab with news you have not seen. The header folds its buttons into a menu (**⋯**) on narrow
 windows, and the status bar drops items as the window narrows. Warnings and errors also show as
@@ -195,7 +171,8 @@ Claude Code. Every config file it edits is backed up first, next to the original
 
 ### Windows
 
-Download `GlassBox-<version>-windows-x64.zip` from the releases page, extract it, and run:
+Download `GlassBox-<version>-windows-x64.zip` from the
+[releases page](https://github.com/aneeshk35/glassbox/releases), extract it, and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddToPath
@@ -349,7 +326,7 @@ Claude Code names plugin skills after their plugin, so with the plugin the comma
 `/glassbox:glassbox on` instead of `/glassbox on` (see
 [Watching a chat](#watching-a-chat-glassbox-on)).
 
-## Quick start
+## The demo
 
 ```bash
 glassbox demo
@@ -588,6 +565,56 @@ turn mirroring off without unwrapping. All of `install`, `uninstall`, `wrap` and
 also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are not next to
 `glassbox` itself.
 
+## What's new in 0.3
+
+- **Codex.** `glassbox install --codex` adds hooks to Codex (CLI and desktop app) and a
+  `$glassbox` skill. Trust the hooks once in Codex (Settings > Hooks, or `/hooks`), then type
+  `$glassbox on` in a chat, or pick it from the recent Codex chats in the strip's **+** menu.
+  History and web research come from Codex's session log, read only for chats you turned on;
+  the subagents a chat spawns show under it. See [docs/AGENTS.md](docs/AGENTS.md#codex).
+- **DeepSeek.** Claude Code on DeepSeek's API needs no setup: its chats are badged
+  "Claude · DeepSeek" and their cost figures are hidden (GlassBox's prices are Anthropic's).
+  DeepSeek Harness (`install --dsh`) is experimental and Codewhale (`install --codewhale`) is
+  behind a flag; both are off in `[providers]` (Settings > Providers) until you turn them on.
+- **Agent badges.** Every chip, tile and pop-out names its agent ("Claude", "Codex", "DeepSeek
+  Harness", "Codewhale").
+- **Widgets and layout.** Overview tiles come in three sizes (Small 1×1, Medium 2×1, Large
+  2×2 cells): drag a tile to move it, drag its corner grip or use its right-click menu to
+  resize. Panels get the same sizes (right-click a panel's title row; Small folds it to a
+  header bar with its live line) and can be dragged by the title row to dock left, right, at
+  the bottom or as a tab next to another panel; Esc cancels a drag. A panel with nothing to show joins a neighbour as a
+  tab until it has content. **Pop out** in the same menu gives a panel (Activity, Code, Scene,
+  Research, Terminal, Files) a window of its own that follows the main window's chat; closing
+  that window, or its **Dock back in** button, puts the panel back where it was. The Scene in
+  its own window is the same 3D view (one scene, one renderer), and the main window always
+  keeps one panel. The layout (panels popped out included), the chip order and window positions are kept in
+  `state.json` and restored on start (`[layout] restore_last`); Settings > Layout > Reset
+  layout goes back to the automatic layout.
+- **Customization.** A light theme and a System setting that follows the OS; accent and state
+  colours; UI zoom; reduce motion; compact density. Chips can be pinned, renamed and dragged
+  into order. Zen mode (Ctrl+Shift+Z; Cmd+Shift+Z on macOS) drops the 3D scene entirely.
+- **Settings in `config.toml`.** A commented file you can edit by hand while GlassBox runs; the
+  0.2 `settings.json` is migrated on the first start. Every key is listed in
+  [docs/CONFIG.md](docs/CONFIG.md).
+- **Turned-off chats clear at once** from the title, taskbar badge, status bar, header cost
+  and alerts.
+- **Research panel.** Failed searches and page reads say what happened in plain English
+  ("Not found", "Blocked", "Timed out", "Rate limited", "Site error", "Couldn't reach",
+  "Redirected"); the exact error is in the card's hover and its details (click the card). The
+  Activity feed's chips for those calls use the same names, with the raw error on hover.
+  Sites show as the same pill (letter badge and domain) on cards, in the sources list and on
+  the HUD's research line, and sources are grouped by site (`github.com/owner` on code hosts).
+  Site icons are opt-in (`[research] site_icons`, Windows only): see [Privacy](#privacy).
+- **Tray and notifications.** Alerts can raise an OS notification (Windows toast, Linux D-Bus;
+  none on macOS yet) and play a short chime; the tray icon offers Auto-watch new chats, Show
+  GlassBox, Zen mode and Quit. A **Jump** button on a chat that needs you brings its terminal,
+  editor or app to the front. Platform limits in 0.3: the system's Do Not Disturb is respected
+  on Windows only; on macOS the chime is the system's "Tink" (or "Glass") sound; on Linux the
+  only sound is the notification's own (so none with `native = false`), and Jump opens Codex
+  and VS Code chats through their links but cannot raise other windows (those chats are shown
+  in GlassBox instead). The keys are under `[notifications]` and `[chats]` in `config.toml`
+  (see [docs/CONFIG.md](docs/CONFIG.md#notifications)).
+
 ## Hotkeys
 
 | Keys | Action |
@@ -623,10 +650,13 @@ remembered layout goes to `state.json` next to it.
 `glassbox-app` also accepts command-line flags, which override the saved settings for that run:
 `--hud`, `--pinned`, `--quality low|medium|high` and `--graphics auto|gl|native`.
 
+In `config.toml` the setting is `graphics = "auto"`, `"open_gl"` or `"native"` (`"gl"` is read
+as `"open_gl"` too).
+
 | Graphics setting | Windows | macOS | Linux |
 |---|---|---|---|
 | **Auto** (default) | OpenGL | Metal | wgpu's default choice (Vulkan, falling back to OpenGL) |
-| **OpenGL** (`gl`) | OpenGL | Metal (wgpu has no OpenGL on macOS) | OpenGL |
+| **OpenGL** (`open_gl`) | OpenGL | Metal (wgpu has no OpenGL on macOS) | OpenGL |
 | **Native** (`native`) | Direct3D 12 | Metal | wgpu's default choice (Vulkan, falling back to OpenGL) |
 
 Why OpenGL is the Windows default: with Direct3D 12 (and Vulkan), enumerating GPUs loads the
@@ -689,25 +719,24 @@ and only OTLP/HTTP **JSON** is accepted (not protobuf).
 GlassBox is built to stay out of the way: bounded event buffers, a render loop that sleeps when
 nothing changes, and producers that drop events instead of blocking Claude.
 
-**Measured** on Windows 11 with an Intel iGPU + NVIDIA RTX 5060 Ti, release build, current UI,
-default 1280×760 window. "RAM" is Task Manager's "Memory" column, i.e. the private working set; the
-full working set, private bytes and other backends are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md),
-with the methodology.
+**Measured** on Windows 11 with an Intel iGPU + NVIDIA RTX 5060 Ti, GlassBox 0.3.1 release build,
+default settings and window. "RAM" is Task Manager's "Memory" column, i.e. the private working
+set; the full working set, private bytes, older versions and other backends are in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md), with the methodology.
 
-| Scenario (default OpenGL backend) | RAM (private working set) | CPU (one core) |
+| Scenario (0.3.1, default OpenGL backend) | RAM (private working set) | CPU (one core) |
 |---|---|---|
-| Idle (60 s after start) | 44.5 MB | ~0 (the render loop sleeps) |
-| While the full demo plays (`glassbox demo`) | 56.8 MB (peak 57.1 MB) | ~3% |
-| After the full demo | 56.8 MB | ~0 |
-| After 20 full demo sessions back to back (`--speed 50`) | 64.6 MB | ~0 |
-| HUD mode, after the city demo | 44.0 MB | ~0 |
-| Direct3D 12 backend (`--graphics native`), idle | 314.8 MB | ~0 |
+| Idle (60 s after start) | 47.8 MB | ~0 (the render loop sleeps) |
+| Three chats playing, two panels popped out | 51.0 MB (peak 51.8 MB) | ~8% |
+| While every demo plays (`glassbox demo`) | 59.0 MB (peak 59.2 MB) | ~6% |
+| After every demo | 57.7 MB | ~0 |
+| Direct3D 12 backend (`--graphics native`), idle (measured on 0.1) | 314.8 MB | ~0 |
 
 | Other measurements | |
 |---|---|
 | Hook (`glassbox-hook`), per invocation | ~10 ms wall time, including process start |
 | 3D viewport, 100,000 boxes | one 12 ms frame to upload, then ~0.1 ms CPU / ~1 ms GPU per frame |
-| Release binaries | `glassbox-app` 12.43 MB, `glassbox` 1.53 MB, `glassbox-mcp` 763 KB, `glassbox-proxy` 448 KB, `glassbox-hook` 288 KB |
+| Release binaries (0.3.1, Windows x64) | `glassbox-app` 18.3 MB, `glassbox` 2.2 MB, `glassbox-mcp` 797 KB, `glassbox-proxy` 459 KB, `glassbox-hook` 527 KB |
 
 The figures include the system-font fallback's font index (about 2 MB). The 3D view's render
 targets are capped at 64 MB, so a fullscreen 4K window renders the scene at a lower resolution

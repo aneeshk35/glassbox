@@ -12,7 +12,7 @@
 //! Windows and macOS need no extra thread (the icon lives on the UI thread's event loop);
 //! Linux uses a StatusNotifierItem over D-Bus (no GTK) and is best-effort (stock GNOME shows
 //! such icons only with its AppIndicator extension). Tests and headless renders use
-//! [`Tray::disabled`] (or [`Tray::fake`]): no icon is ever created there.
+//! [`Tray::disabled`] (or `Tray::fake` in tests): no icon is ever created there.
 
 use crossbeam_channel::{Receiver, bounded};
 use glassbox_core::model::RunKind;
