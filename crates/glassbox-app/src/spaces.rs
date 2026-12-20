@@ -23,6 +23,14 @@ pub fn joins_all_spaces(on_top: bool, fullscreen: bool) -> bool {
     on_top && !fullscreen
 }
 
+/// Whether a window kept on top (pinned, or the HUD: `on_top`) must be raised to the top level
+/// again: it read as full-screen last time (`was_fullscreen`) and no longer does. winit puts a
+/// macOS window at the normal level on its way into and out of native full-screen and does not
+/// put the level back, so the app sends it again (macOS only, where the app calls this).
+pub fn relevel_after_fullscreen(was_fullscreen: bool, fullscreen: bool, on_top: bool) -> bool {
+    on_top && was_fullscreen && !fullscreen
+}
+
 /// Tracks what was last applied, so AppKit is asked only on changes.
 #[derive(Debug, Default)]
 pub struct Spaces {
@@ -151,6 +159,19 @@ mod tests {
             applied: Some(false),
         };
         assert!(!apart.holds_fullscreen_back());
+    }
+
+    #[test]
+    fn leaving_full_screen_on_top_raises_the_window_again() {
+        // Pinned or the HUD, out of full-screen: raised again.
+        assert!(relevel_after_fullscreen(true, false, true));
+        // Not kept on top: the normal level is right.
+        assert!(!relevel_after_fullscreen(true, false, false));
+        // Entering or staying in full-screen, or never in it: nothing to do (and nothing at
+        // idle).
+        assert!(!relevel_after_fullscreen(false, true, true));
+        assert!(!relevel_after_fullscreen(true, true, true));
+        assert!(!relevel_after_fullscreen(false, false, true));
     }
 }
 
