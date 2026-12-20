@@ -17,6 +17,12 @@ zero CPU when idle, and no effect on Claude's speed.
   cached per shape and re-uploaded only when an object's revision changes.
 - **Quality tiers.** Low (flat shading), Medium (lighting, fog, outline), High (light shafts,
   glow) so integrated GPUs stay cool.
+- **Few idle threads per preview root.** Each served folder has its own port (a browser origin of
+  its own, see [SECURITY.md](SECURITY.md)), and each port costs six idle threads: `tiny_http`'s
+  accept thread and the four connection threads it keeps, plus GlassBox's acceptor that hands
+  requests to four shared workers. So at most 8 roots are open (52 threads at most, measured at 6
+  per root on Windows), and adding a root closes those unused for 30 minutes. The usage receiver,
+  when on, is one more such server (six threads).
 - **Tiny producers.** The hook is size-optimised and exits within its deadline; the MCP server and
   proxy forward without parsing more than they must.
 

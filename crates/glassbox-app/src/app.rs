@@ -316,6 +316,9 @@ pub struct GlassBoxApp {
     window_alpha: crate::window_alpha::WindowAlpha,
     /// macOS: the window on every Space while pinned or in HUD mode.
     spaces: crate::spaces::Spaces,
+    /// A `Fullscreen(true)` held back until the window left every Space (macOS, see
+    /// [`Self::send`]).
+    fullscreen_pending: bool,
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
@@ -337,6 +340,8 @@ pub struct GlassBoxApp {
     otel: Option<OtelReceiver>,
     /// Why the usage receiver could not start.
     otel_error: Option<String>,
+    /// The notice about telemetry sent without this install's key was raised (once a run).
+    otel_keyless_noticed: bool,
     /// The usage receiver's per-install secret, loaded on first use (see [`crate::otel`]).
     usage_key: Option<String>,
     /// The main window's view: its panels and all they remember.
@@ -655,6 +660,7 @@ impl GlassBoxApp {
             headless: opts.headless,
             window_alpha: crate::window_alpha::WindowAlpha::default(),
             spaces: crate::spaces::Spaces::default(),
+            fullscreen_pending: false,
             viewport,
             gpu_name,
             hotkeys,
@@ -669,6 +675,7 @@ impl GlassBoxApp {
             last_preview_gen: 0,
             otel: None,
             otel_error: None,
+            otel_keyless_noticed: false,
             usage_key: None,
             stats: FrameStats::new(),
             toasts,
@@ -878,6 +885,13 @@ impl GlassBoxApp {
 
     /// Sends a window command (recorded in tests, which have no window).
     fn send(&mut self, ctx: &egui::Context, cmd: ViewportCommand) {
+        // macOS: a window on every Space (pinned, or the HUD) cannot go full-screen; hold the
+        // command until the next logic pass has taken the flags off (see `crate::spaces`).
+        if matches!(cmd, ViewportCommand::Fullscreen(true)) && self.spaces.holds_fullscreen_back() {
+            self.fullscreen_pending = true;
+            ctx.request_repaint();
+            return;
+        }
         #[cfg(test)]
         self.test_commands.push(cmd.clone());
         ctx.send_viewport_cmd(cmd);
@@ -1293,6 +1307,25 @@ impl GlassBoxApp {
         });
         self.usage_key = Some(key.clone());
         key
+    }
+
+    /// Raises, once a run, a notice that telemetry reaches the usage receiver without this
+    /// install's key (an exporter set up before the key existed), pointing at Settings > Usage
+    /// where the new setup is. The receiver wakes the UI only for the first such request.
+    fn note_keyless_usage(&mut self) {
+        let keyless = self
+            .otel
+            .as_ref()
+            .map_or(0, |o| o.stats().unauthorized.load(Ordering::Relaxed));
+        if keyless_notice_due(self.otel_keyless_noticed, keyless) {
+            self.otel_keyless_noticed = true;
+            self.notice(
+                "usage receiver: Claude Code's telemetry arrives without this install's key and \
+                 is ignored; copy the new setup from Settings > Usage",
+                Level::Warning,
+                Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
+            );
+        }
     }
 
     fn set_usage_receiver(&mut self, on: bool) {
@@ -1951,7 +1984,7 @@ impl GlassBoxApp {
         match action {
             UiAction::ToggleFullscreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+                self.send(ctx, ViewportCommand::Fullscreen(!on));
             }
             UiAction::Hotkey(a) => self.apply_action(ctx, a),
             UiAction::CycleQuality => self.set_quality(self.quality.next()),
@@ -2603,6 +2636,8 @@ impl GlassBoxApp {
         // Replay cache.
         self.main.sync_replay(self.chats.main_model(&self.model));
 
+        self.note_keyless_usage();
+
         if let Some(t) = self.settings_dirty {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
                 if let Some(merged) = self.save_settings_now() {
@@ -2671,8 +2706,18 @@ impl GlassBoxApp {
         }
         self.pump(ctx);
         if let Some(frame) = frame {
-            // After `pump`, which may pin, unpin or enter HUD mode.
-            self.spaces.apply(frame, self.pinned || self.hud);
+            // After `pump`, which may pin, unpin or enter HUD mode. Not while full-screen, or
+            // about to be: an auxiliary window cannot go full-screen.
+            let fullscreen =
+                self.fullscreen_pending || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            self.spaces
+                .apply(frame, self.pinned || self.hud, fullscreen);
+        }
+        if std::mem::take(&mut self.fullscreen_pending) {
+            // The flags are off now (or could not be changed, where waiting would not help).
+            #[cfg(test)]
+            self.test_commands.push(ViewportCommand::Fullscreen(true));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
         }
         self.update_live_state(ctx, frame);
         let (now, now_ms) = self.now();
@@ -3035,6 +3080,7 @@ impl GlassBoxApp {
             usage: match &self.otel {
                 Some(o) => UsageReceiver::Listening {
                     batches: o.stats().accepted.load(Ordering::Relaxed),
+                    keyless: o.stats().unauthorized.load(Ordering::Relaxed),
                 },
                 None if self.settings.usage_receiver_enabled => UsageReceiver::Failed {
                     error: self.otel_error.as_deref(),
@@ -3130,6 +3176,12 @@ fn platform_button_down() -> Option<bool> {
 /// must take clicks.
 fn wants_passthrough(hud: bool, click_through: bool, escape: bool, dialog: bool) -> bool {
     hud && click_through && escape && !dialog
+}
+
+/// True when the notice about keyless telemetry should be raised now: `keyless` requests were
+/// turned away and it was not raised yet this run.
+fn keyless_notice_due(noticed: bool, keyless: u64) -> bool {
+    !noticed && keyless > 0
 }
 
 /// True when a screen `logical_width` points wide at `ui_scale` deserves the zoom hint.
@@ -4182,6 +4234,14 @@ mod tests {
         assert_eq!(tier(900.0, MIN_INNER_SIZE.y), Tier::Ticker);
         // Leaving HUD mode never restores a window too small for the full app.
         assert_eq!(tier(RESTORE_MIN_SIZE.x, RESTORE_MIN_SIZE.y), Tier::Full);
+    }
+
+    #[test]
+    fn keyless_telemetry_is_noticed_once() {
+        assert!(!keyless_notice_due(false, 0));
+        assert!(keyless_notice_due(false, 1));
+        assert!(!keyless_notice_due(true, 1));
+        assert!(!keyless_notice_due(true, 50));
     }
 
     #[test]

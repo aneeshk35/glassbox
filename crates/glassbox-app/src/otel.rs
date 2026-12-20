@@ -104,8 +104,12 @@ pub fn bind_error_text(e: &io::Error) -> String {
 pub struct OtelStats {
     /// Log batches forwarded to the ingest queue.
     pub accepted: AtomicU64,
-    /// Requests rejected (bad path, type, size, JSON, or queue full).
+    /// Requests rejected (bad path, type, size, JSON, missing key, or queue full).
     pub rejected: AtomicU64,
+    /// Of those, requests turned away with `401` for a missing or wrong [`KEY_HEADER`]: an
+    /// exporter set up before the key existed (or with another install's key). Settings shows
+    /// the count so such a setup is not mistaken for "no data yet".
+    pub unauthorized: AtomicU64,
 }
 
 /// A running receiver; dropping it stops the server thread.
@@ -118,7 +122,9 @@ pub struct OtelReceiver {
 
 impl OtelReceiver {
     /// Binds `addr` (normally [`DEFAULT_ADDR`]) and forwards accepted bodies that carry `key`
-    /// into `tx`.
+    /// into `tx`. `wake` is called for each forwarded batch and once for the first request
+    /// turned away for want of the key (later ones only count, so a misconfigured exporter
+    /// retrying in the background never keeps the UI redrawing).
     pub fn start(
         addr: &str,
         key: String,
@@ -287,7 +293,8 @@ fn reply(req: Request, code: u16, body: &str) {
     let _ = req.respond(resp);
 }
 
-/// Handles one request; returns true if an envelope was forwarded.
+/// Handles one request; returns true if the UI should wake: an envelope was forwarded, or this
+/// was the first request turned away for want of the key.
 fn handle(
     mut req: Request,
     port: u16,
@@ -313,8 +320,10 @@ fn handle(
     match verdict {
         Verdict::Reject(code) => {
             stats.rejected.fetch_add(1, Ordering::Relaxed);
+            let first_keyless =
+                code == 401 && stats.unauthorized.fetch_add(1, Ordering::Relaxed) == 0;
             reply(req, code, "{}");
-            false
+            first_keyless
         }
         Verdict::Discard => {
             reply(req, 200, "{}");
@@ -486,10 +495,25 @@ mod tests {
         out
     }
 
+    /// `n`'s value once it reached `want` (or after 5 s).
+    fn settled(n: &AtomicU64, want: u64) -> u64 {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while n.load(Ordering::SeqCst) < want && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        n.load(Ordering::SeqCst)
+    }
+
     #[test]
     fn forwards_logs_end_to_end() {
         let (tx, rx) = crossbeam_channel::bounded(4);
-        let r = OtelReceiver::start("127.0.0.1:0", KEY.into(), tx, Arc::new(|| {})).unwrap();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let w = Arc::clone(&wakes);
+        let wake = Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        let r = OtelReceiver::start("127.0.0.1:0", KEY.into(), tx, wake).unwrap();
         let port = r.port();
         let body = r#"{"resourceLogs":[]}"#;
 
@@ -498,7 +522,11 @@ mod tests {
         let out = post(port, Some("ffffffffffffffffffffffffffffffff"), body);
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
         assert_eq!(r.stats().rejected.load(Ordering::Relaxed), 2);
+        assert_eq!(r.stats().unauthorized.load(Ordering::Relaxed), 2);
         assert!(rx.try_recv().is_err(), "nothing forwarded without the key");
+        // Only the first keyless request wakes the UI (for its one-time notice). The wake comes
+        // just after the reply, so wait for it.
+        assert_eq!(settled(&wakes, 1), 1);
 
         let out = post(port, Some(KEY), body);
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
@@ -506,5 +534,7 @@ mod tests {
         assert_eq!(env.src, Source::Otel);
         assert_eq!(env.payload, serde_json::json!({"resourceLogs":[]}));
         assert_eq!(r.stats().accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(settled(&wakes, 2), 2);
+        assert_eq!(r.stats().unauthorized.load(Ordering::Relaxed), 2);
     }
 }

@@ -12,10 +12,14 @@
 //! Not Ctrl+Alt+letter: Windows delivers AltGr as Ctrl+Alt, so a system-wide Ctrl+Alt+G would
 //! swallow AltGr+G, which types `]` on Czech, Slovak, Croatian and Hungarian layouts.
 //!
-//! A shortcut that is not registered system-wide (turned off, taken by another app, Wayland)
-//! still works while GlassBox has focus. Registration failures are non-fatal; they are reported
-//! in the status bar. Events are forwarded through a handler that wakes the UI thread, so no
-//! polling is needed while idle.
+//! A shortcut that is not registered system-wide because system-wide shortcuts are turned off
+//! (or on Wayland) still works while GlassBox has focus, except one with Win/Super: egui reports
+//! the logo key only on macOS (as Cmd), so elsewhere such a shortcut works system-wide or not at
+//! all ([`Status::SystemWideOnly`]). A shortcut another app already owns never reaches GlassBox,
+//! focused or not ([`Status::Taken`]), and a second action on the same keys does nothing
+//! ([`Status::Duplicate`]). Registration failures are non-fatal; they are reported in the status
+//! bar. Events are forwarded through a handler that wakes the UI thread, so no polling is needed
+//! while idle.
 //!
 //! Wayland has no global hotkeys: the X11 backend of `global-hotkey` reports success there but
 //! never fires while a Wayland window has focus, so on a Wayland session nothing is registered
@@ -397,8 +401,47 @@ pub enum Status {
     /// The action has no shortcut (`"off"` in `config.toml`).
     Off,
     /// Works only while GlassBox has focus; why (system-wide shortcuts turned off, Wayland, the
-    /// registration failed).
+    /// registration failed for a reason other than another app owning the keys).
     InWindow(String),
+    /// Uses Win/Super, which egui does not report outside macOS, and is not registered
+    /// system-wide (why): it does nothing.
+    SystemWideOnly(String),
+    /// Another app owns these keys (the registration error): they never reach GlassBox, focused
+    /// or not, so the shortcut does nothing.
+    Taken(String),
+    /// The same keys as this earlier action's, which gets them: this one does nothing.
+    Duplicate(HotkeyAction),
+}
+
+impl Status {
+    /// True if pressing the keys does something somewhere (system-wide or in the window).
+    pub fn works(&self) -> bool {
+        matches!(self, Self::Global | Self::InWindow(_))
+    }
+}
+
+/// How a shortcut stands that the OS refused to register system-wide with `err`.
+fn refused(chord: Chord, os: Os, err: &global_hotkey::Error) -> Status {
+    let label = chord.label(os);
+    match err {
+        // Another app holds these keys: on every platform `global-hotkey` maps the OS's "already
+        // registered" to this (the app never registers a chord twice), and the OS then hands
+        // the keys to that app even while GlassBox has focus.
+        global_hotkey::Error::AlreadyRegistered(_) => {
+            Status::Taken(format!("{label}: taken by another app, so it does nothing"))
+        }
+        e => not_global(chord, os, format!("{label}: {e}")),
+    }
+}
+
+/// How a shortcut that is not registered system-wide (for `why`) stands on `os`: it works in the
+/// window, unless it needs the logo key, which egui reports only on macOS.
+fn not_global(chord: Chord, os: Os, why: impl Into<String>) -> Status {
+    if chord.logo && os != Os::Mac {
+        Status::SystemWideOnly(why.into())
+    } else {
+        Status::InWindow(why.into())
+    }
 }
 
 /// The shortcuts and their system-wide registrations.
@@ -517,15 +560,18 @@ impl Hotkeys {
                 .iter()
                 .find(|o| o.chord_in(settings) == Some(chord))
             {
-                let e = format!("{label}: also set for {}", other.config_key());
-                errors.push(e.clone());
-                self.status[i] = Status::InWindow(e);
+                errors.push(format!(
+                    "{label}: duplicate of {}, so {} does nothing",
+                    other.config_key(),
+                    action.config_key()
+                ));
+                self.status[i] = Status::Duplicate(*other);
                 continue;
             }
             self.status[i] = if !self.system || !settings.hotkeys_enabled {
-                Status::InWindow("system-wide shortcuts are off".into())
+                not_global(chord, Os::CURRENT, "system-wide shortcuts are off")
             } else if self.wayland {
-                Status::InWindow("unavailable on Wayland".into())
+                not_global(chord, Os::CURRENT, "unavailable on Wayland")
             } else if let Some(m) = &self.manager {
                 let hk = chord.global();
                 match m.register(hk) {
@@ -534,13 +580,22 @@ impl Hotkeys {
                         Status::Global
                     }
                     Err(e) => {
-                        let e = format!("{label}: {e}");
-                        errors.push(e.clone());
-                        Status::InWindow(e)
+                        let status = refused(chord, Os::CURRENT, &e);
+                        if let Status::Taken(why)
+                        | Status::InWindow(why)
+                        | Status::SystemWideOnly(why) = &status
+                        {
+                            errors.push(why.clone());
+                        }
+                        status
                     }
                 }
             } else {
-                Status::InWindow(self.manager_error.clone().unwrap_or_default())
+                not_global(
+                    chord,
+                    Os::CURRENT,
+                    self.manager_error.clone().unwrap_or_default(),
+                )
             };
         }
         self.errors = errors.clone();
@@ -587,10 +642,12 @@ impl Hotkeys {
 
     /// The actions whose shortcut was pressed in the window this frame and is not registered
     /// system-wide (a registered one arrives through [`Self::poll`]; this avoids double toggles).
+    /// A duplicate's keys belong to the earlier action only.
     pub fn pressed_in_window(&self, i: &egui::InputState) -> Vec<HotkeyAction> {
         HotkeyAction::ALL
             .into_iter()
             .filter(|a| !self.is_registered(*a))
+            .filter(|a| !matches!(self.status(*a), Status::Duplicate(_)))
             .filter(|a| self.chord(*a).is_some_and(|c| c.pressed(i, Os::CURRENT)))
             .collect()
     }
@@ -736,11 +793,98 @@ mod tests {
         assert_eq!(h.status(HotkeyAction::Reset), &Status::Off);
         assert!(h.keys(HotkeyAction::Reset).is_empty());
         assert!(
-            errors.iter().any(|e| e.contains("also set for toggle_hud")),
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate of toggle_hud, so toggle_pin does nothing")),
             "{errors:?}"
         );
+        assert_eq!(
+            h.status(HotkeyAction::TogglePin),
+            &Status::Duplicate(HotkeyAction::ToggleHud)
+        );
+        assert!(!h.status(HotkeyAction::TogglePin).works());
+        assert!(h.status(HotkeyAction::ToggleHud).works());
         // The same settings again change nothing.
         assert!(h.apply(&s).is_empty());
+    }
+
+    #[test]
+    fn logo_shortcuts_work_system_wide_only_off_macos() {
+        let win = chord("Win+Shift+G");
+        let why = "system-wide shortcuts are off";
+        // egui reports the logo key only on macOS (as Cmd).
+        assert_eq!(not_global(win, Os::Mac, why), Status::InWindow(why.into()));
+        for os in [Os::Windows, Os::Linux] {
+            assert_eq!(
+                not_global(win, os, why),
+                Status::SystemWideOnly(why.into()),
+                "{os:?}"
+            );
+            assert_eq!(
+                not_global(chord("Ctrl+Alt+Shift+G"), os, why),
+                Status::InWindow(why.into())
+            );
+        }
+        // The headless set (nothing system-wide) on this OS.
+        let mut h = Hotkeys::disabled();
+        let s = Settings {
+            hotkey_toggle_pin: Binding(Some(win)),
+            ..Settings::default()
+        };
+        h.apply(&s);
+        let status = h.status(HotkeyAction::TogglePin);
+        assert_eq!(status.works(), Os::CURRENT == Os::Mac, "{status:?}");
+    }
+
+    #[test]
+    fn keys_another_app_owns_are_taken() {
+        let c = HotkeyAction::ToggleHud.default_chord();
+        let taken = refused(
+            c,
+            Os::Windows,
+            &global_hotkey::Error::AlreadyRegistered(c.global()),
+        );
+        assert!(
+            matches!(&taken, Status::Taken(e) if e.contains("taken by another app")),
+            "{taken:?}"
+        );
+        assert!(!taken.works());
+        // Another failure: the keys may still reach the window.
+        let other = refused(
+            c,
+            Os::Windows,
+            &global_hotkey::Error::FailedToRegister("no key code".into()),
+        );
+        assert!(matches!(other, Status::InWindow(_)), "{other:?}");
+    }
+
+    #[test]
+    fn a_duplicate_does_not_fire_in_the_window() {
+        let mut h = Hotkeys::disabled();
+        let s = Settings {
+            hotkey_toggle_pin: Binding(Some(HotkeyAction::ToggleHud.default_chord())),
+            ..Settings::default()
+        };
+        h.apply(&s);
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key: egui::Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut hit = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| hit = ui.input(|i| h.pressed_in_window(i)));
+        out.textures_delta.clear();
+        assert_eq!(hit, [HotkeyAction::ToggleHud]);
     }
 
     #[test]
