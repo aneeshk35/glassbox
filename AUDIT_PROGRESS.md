@@ -67,12 +67,12 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 61 | [~] | ed4d528 | No update notice | doctor version-mismatch + opt-in update --check; app version not compared |
 | 62 | [ ] | | /glassbox skill claims success on failure | |
 | 63 | [ ] | | No Codex in-app guidance; wrong Codex config advice | |
-| 64 | [ ] | | Installer next steps skip the essential steps | |
-| 65 | [ ] | | Demo button only copies; errors say run cargo | |
-| 66 | [ ] | | Stale README facts | |
-| 67 | [ ] | | No screenshot, long README, empty first run, raw release notes | |
-| 68 | [ ] | | Install links 404 while private | |
-| 69 | [ ] | | HUD transparency fades whole window on Windows | |
+| 64 | [x] | 51bc736 | Installer next steps skip the essential steps | installers end with /glassbox on, Codex trust + $glassbox on, full-path commands |
+| 65 | [x] | 51bc736 | Demo button only copies; errors say run cargo | onboarding copies full-path commands; release-aware missing-binary advice |
+| 66 | [x] | 51bc736 | Stale README facts | README numbers/panels/graphics fixed; config accepts gl/opengl |
+| 67 | [~] | 51bc736 | No screenshot, long README, empty first run, raw release notes | screenshot + 3-step quick start + release-notes.sh; README not shortened, no GIF |
+| 68 | [EXTERNAL] | 51bc736 | Install links 404 while private | private-repo note + real releases link; going public is the owner's call |
+| 69 | [ ] | 51bc736 | HUD transparency fades whole window on Windows | wgpu limit (GL has no alpha; DX12 alpha only via DirectComposition); documented |
 | 70 | [x] | 2508ef5 | Release runs no tests / no CI wait / no tag-version check | release preflight tag==version, runs full CI via workflow_call |
 | 71 | [x] | 2508ef5 | Release permissions, mutable action tags, unsigned checksums | least-privilege perms, SHA-pinned actions, verify docs; provenance only once public |
 | 72 | [ ] | | panic=abort disables crash guards | |
@@ -80,4 +80,4 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 74 | [ ] | | GPU tests pass without GPU; no pixel compare; feature unification hides #2/#3/#25 | |
 | 75 | [~] | 2508ef5 | Untested: install scripts, MCP auto-launch, MSRV, RAM budgets | CI runs install scripts + MSRV; MCP auto-launch e2e and RAM budget pending |
 | 76 | [x] | 5880236 | Flaky timing tests | timing tests bounded relative to machine load / event-based waits |
-| 77 | [ ] | | API docs fail to build | |
+| 77 | [x] | 51bc736 | API docs fail to build | rustdoc -D warnings passes |
