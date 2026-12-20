@@ -43,7 +43,7 @@
 //!   process for the server is live.
 //! * Claude Code `Stop` always emits `TurnEnd` (after the final `AssistantText` when no
 //!   `MessageDisplay` streamed it). `Notification`s of type `permission_prompt` / `idle_prompt`
-//!   and `PermissionRequest` become `Attention` (the latter "Allow <tool>: <summary>"); other
+//!   and `PermissionRequest` become `Attention` (the latter `Allow <tool>: <summary>`); other
 //!   notifications stay `Status` lines.
 //! * Failed `Write`/`Edit`/`MultiEdit` calls (`PostToolUseFailure`) re-read the file like
 //!   successful ones, so an edit shown at `PreToolUse` that never happened is undone.

@@ -270,7 +270,7 @@ impl StripState {
         t < self.hold_until
     }
 
-    /// Works out the order to draw `rows` in (see [`Self::drawn`]): by `mode`, pinned chats
+    /// Works out the order to draw `rows` in (see `drawn`): by `mode`, pinned chats
     /// first; or the one held while the pointer is over the strip (`hold`), chats new since
     /// appended and chats gone dropped. Allocates only when a chat comes or goes.
     pub fn arrange(&mut self, rows: &[ChatRow], hold: bool, mode: ChatOrder) {

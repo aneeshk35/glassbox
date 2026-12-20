@@ -4844,8 +4844,8 @@ struct BannerOut {
     dismiss: bool,
 }
 
-/// The pinned doom-loop banner: amber wash, a triangle, the message and [Show failures]
-/// [Dismiss] buttons (an × when narrow).
+/// The pinned doom-loop banner: amber wash, a triangle, the message and `[Show failures]`
+/// `[Dismiss]` buttons (an × when narrow).
 fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: bool) -> BannerOut {
     let p = ui.painter_at(rect);
     p.rect_filled(

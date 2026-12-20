@@ -3,7 +3,7 @@
 //!
 //! Everything goes through [`Desktop`]. The app uses [`system`]; headless renders and every test
 //! use [`disabled`] (nothing reaches the OS: no sound, no toast, no registry, no window) or a
-//! recording fake ([`fake`]).
+//! recording fake (`fake`, tests only).
 //!
 //! - **Notifications.** Windows: a WinRT toast attributed to "GlassBox". That needs an
 //!   AppUserModelID registered under `HKCU\Software\Classes\AppUserModelId\<id>` (a display name

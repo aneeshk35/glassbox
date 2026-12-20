@@ -6,8 +6,8 @@
 //! * `WebSearch`: the query, up to [`MAX_SEARCH_LINKS`] result links and the summary
 //!   ([`MAX_SEARCH_SUMMARY_BYTES`]). Read from the live hook's `tool_response` object
 //!   (`{query, results: [{tool_use_id, content: [{title, url}]}, "<summary>"], durationSeconds}`)
-//!   or from the transcript's text (`Web search results for query: "<q>"\n\nLinks: [...]\n\n
-//!   <summary>`).
+//!   or from the transcript's text
+//!   (`Web search results for query: "<q>"\n\nLinks: [...]\n\n<summary>`).
 //! * `WebFetch`: URL, question, status code, size, duration and the answer
 //!   ([`MAX_FETCH_ANSWER_BYTES`]), from `{url, code, codeText, bytes, durationMs, result}` or a
 //!   plain string (the answer, or an error). A cross-host redirect ("REDIRECT DETECTED") keeps

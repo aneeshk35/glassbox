@@ -747,7 +747,7 @@ impl Model {
     ///
     /// The transcript and terminal text derived from the events is bounded in proportion:
     /// a model keeping a quarter of the default event log keeps at most a quarter of the default
-    /// [`MAX_TRANSCRIPT_TOTAL_BYTES`] and [`MAX_TERMINAL_TOTAL_BYTES`] (never less than one
+    /// `MAX_TRANSCRIPT_TOTAL_BYTES` and `MAX_TERMINAL_TOTAL_BYTES` (never less than one
     /// whole entry's worth).
     pub fn with_limits(capacity: usize, max_event_bytes: usize, max_file_bytes: usize) -> Self {
         let max_event_bytes = max_event_bytes.clamp(1, MAX_RETAINED_EVENT_BYTES);
