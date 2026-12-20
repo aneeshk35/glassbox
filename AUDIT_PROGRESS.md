@@ -4,7 +4,7 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 
 | # | Status | Commit | Item | Note |
 |---|---|---|---|---|
-| 1 | [ ] | | MCP server steers every Claude session | |
+| 1 | [x] | 9598afe | MCP server steers every Claude session | neutral MCP instructions; no auto-launch unless GLASSBOX_AUTOLAUNCH=1 |
 | 2 | [ ] | | Copy buttons never reach system clipboard | |
 | 3 | [ ] | | Links in Research panel/feed do nothing | |
 | 4 | [ ] | | Secrets shown unredacted | |
@@ -25,7 +25,7 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 19 | [ ] | | Proxy can lose server-exited event after burst | |
 | 20 | [ ] | | Proxied calls with huge/dropped responses spin forever | |
 | 21 | [ ] | | Killed proxy never ends server session | |
-| 22 | [ ] | | Scene not resent after app restart; resync wipes other chat's scene | |
+| 22 | [x] | 9598afe | Scene not resent after app restart; resync wipes other chat's scene | scene resent after app restart; resync scoped to the chat's own objects |
 | 23 | [ ] | | /glassbox on cold-start timeout; busy-app wrong replies | |
 | 24 | [ ] | | chat off with app closed leaves chat saved | |
 | 25 | [ ] | | Screen readers get nothing | |
