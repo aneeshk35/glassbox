@@ -214,6 +214,10 @@ pub enum EventKind {
         /// earlier stop.
         #[serde(default)]
         stop_hook_active: bool,
+        /// The user interrupted the turn (Esc in Claude Code, an aborted Codex turn): it ended
+        /// stopped, not done or failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
     },
     /// The session waits on the user (a permission prompt, an idle prompt).
     Attention { kind: AttentionKind, text: String },
@@ -555,7 +559,8 @@ mod tests {
         assert_eq!(
             t,
             EventKind::TurnEnd {
-                stop_hook_active: false
+                stop_hook_active: false,
+                interrupted: false,
             }
         );
     }

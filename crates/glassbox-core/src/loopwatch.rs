@@ -105,6 +105,27 @@ fn marker_line<'a>(text: &'a str, markers: &[&str]) -> Option<&'a str> {
     Some(line)
 }
 
+/// Whether a failed call is no error: the user interrupted it, or its command's non-zero exit is
+/// expected ([`expected_nonzero`]). `term` is the call's terminal entry, if any; without one the
+/// exit code comes from the top of the call's output preview (Claude Code puts it there). The
+/// Problems view skips such failures, and the run state does not end a turn on them in an error.
+pub fn quiet_failure(call: &ToolCall, term: Option<&TerminalEntry>) -> bool {
+    if term.is_some_and(|t| t.interrupted) {
+        return true;
+    }
+    // The terminal ring is shorter than the call list: for older shell calls, fall back to the
+    // exit code Claude Code puts at the top of the error text.
+    let exit = term.map_or_else(|| preview_exit_code(&call.output_preview), |t| t.exit_code);
+    call_command(call, term).is_some_and(|c| expected_nonzero(c, exit))
+}
+
+/// A call's command line: its terminal entry's, else its input's `command`.
+fn call_command<'a>(call: &'a ToolCall, term: Option<&'a TerminalEntry>) -> Option<&'a str> {
+    term.map(|t| t.command.as_str())
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| call.input.get("command").and_then(Value::as_str))
+}
+
 /// Whether a non-zero exit is the command's normal "no" answer rather than a failure: exit 1 of
 /// `grep`, `rg`, `egrep`, `fgrep`, `diff`, `cmp`, `test`, `[` or `git diff --exit-code` (or
 /// `--quiet`) as the command whose status the shell returns: the last command of the last
@@ -596,18 +617,9 @@ fn classify<'a>(call: &'a ToolCall, term: Option<&'a TerminalEntry>) -> Option<C
     } else {
         Outcome::Failure
     };
-    let command = term
-        .map(|t| t.command.as_str())
-        .filter(|c| !c.trim().is_empty())
-        .or_else(|| call.input.get("command").and_then(Value::as_str));
-    if outcome == Outcome::Failure {
-        // The terminal ring is shorter than the call list: for older shell calls, fall back to
-        // the exit code Claude Code puts at the top of the error text.
-        let exit = term.map_or_else(|| preview_exit_code(&call.output_preview), |t| t.exit_code);
-        let interrupted = term.is_some_and(|t| t.interrupted);
-        if interrupted || command.is_some_and(|c| expected_nonzero(c, exit)) {
-            return None;
-        }
+    let command = call_command(call, term);
+    if outcome == Outcome::Failure && quiet_failure(call, term) {
+        return None;
     }
     let mut h = DefaultHasher::new();
     call.session.hash(&mut h);

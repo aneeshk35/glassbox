@@ -41,7 +41,8 @@
 //!   `item_completed` `WebSearch` and `Extension` `web.search`): a finished `web_search` call per
 //!   query, `open_page` and `find_in_page` calls for page reads (the research trail's search and
 //!   fetch steps), each once per call id (and per action within a turn when there is no id).
-//! * `turn_complete`, `turn_aborted`: `Stop` with the turn's last message.
+//! * `turn_complete`, `turn_aborted`: `Stop` with the turn's last message (an aborted turn's
+//!   marked [`crate::normalize::INTERRUPTED_KEY`]).
 //! * token counts (`token_count`, `token_usage_record`): [`crate::normalize::USAGE_EVENT`]
 //!   payloads of the tokens used since the last one, without a cost (Codex reports none).
 //! * every other line or type: nothing.
@@ -87,7 +88,7 @@ use serde_json::{Map, Value, json};
 
 use crate::apply_patch;
 use crate::logs::{LogAdapter, MAX_DISCOVER_ENTRIES, MAX_TAILED_LOGS, SessionLog};
-use crate::normalize::USAGE_EVENT;
+use crate::normalize::{INTERRUPTED_KEY, USAGE_EVENT};
 use crate::protocol::{Envelope, Source, WIRE_VERSION};
 use crate::provider::{BACKEND_KEY, PROVIDER_KEY, Provider, ToolKind};
 use crate::transcript::{self, Backfill};
@@ -1289,9 +1290,9 @@ impl Converter {
             }
             "turn_complete" | "task_complete" => {
                 let last = str_of(&p, "last_agent_message").map(str::to_string);
-                self.stop(last, out);
+                self.stop(last, false, out);
             }
-            "turn_aborted" => self.stop(None, out),
+            "turn_aborted" => self.stop(None, true, out),
             "token_count" => {
                 let total = p.get("info").and_then(|i| i.get("total_token_usage"));
                 self.usage(total, out);
@@ -1514,13 +1515,16 @@ impl Converter {
         self.emit("MessageDisplay", extra, out);
     }
 
-    fn stop(&mut self, last: Option<String>, out: &mut Vec<Envelope>) {
+    fn stop(&mut self, last: Option<String>, aborted: bool, out: &mut Vec<Envelope>) {
         let text = last
             .map(|l| clip(l.trim(), MAX_TEXT_BYTES))
             .filter(|l| !l.is_empty())
             .or_else(|| self.last_text.take());
         let mut extra = Map::new();
         extra.insert("stop_hook_active".into(), json!(false));
+        if aborted {
+            extra.insert(INTERRUPTED_KEY.into(), json!(true));
+        }
         if let Some(t) = text {
             extra.insert("last_assistant_message".into(), json!(t));
         }

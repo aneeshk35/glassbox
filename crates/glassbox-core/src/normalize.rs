@@ -112,6 +112,10 @@ pub const USAGE_EVENT: &str = "GlassboxUsage";
 /// Tool-name prefix GlassBox uses for its own MCP tools on [`Source::Mcp`] events.
 pub const GLASSBOX_TOOL_PREFIX: &str = "mcp__glassbox__";
 
+/// Set (`true`) on a `Stop` payload GlassBox makes for a turn the user interrupted (an aborted
+/// Codex turn): its `TurnEnd` says `interrupted`.
+pub const INTERRUPTED_KEY: &str = "glassbox_interrupted";
+
 /// Sessions remembered for "first sight" detection.
 const MAX_TRACKED_SESSIONS: usize = 1024;
 /// (session, agent) pairs remembered for "first sight" detection.
@@ -425,6 +429,8 @@ impl Normalizer {
                         .get("stop_hook_active")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    // An aborted Codex turn (see `crate::codex`).
+                    interrupted: obj.get(INTERRUPTED_KEY).and_then(Value::as_bool) == Some(true),
                 });
             }
             "UserPromptSubmit" => {
@@ -823,6 +829,15 @@ impl Normalizer {
             duration_ms: u64_field(obj, "duration_ms"),
             detail,
         });
+        // Claude Code runs no `Stop` when the user interrupts (Esc): the main agent's
+        // interrupted call is the only sign that its turn is over. A subagent's interrupted
+        // call is followed by the main agent's (its `Task` call).
+        if interrupted && str_field(obj, "agent_id").is_none_or(str::is_empty) {
+            out.push(EventKind::TurnEnd {
+                stop_hook_active: false,
+                interrupted: true,
+            });
+        }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -3123,7 +3138,8 @@ mod tests {
             [
                 EventKind::AssistantText { final_: true, .. },
                 EventKind::TurnEnd {
-                    stop_hook_active: false
+                    stop_hook_active: false,
+                    interrupted: false,
                 }
             ]
         ));
@@ -3135,6 +3151,63 @@ mod tests {
         ));
         let ev = n.normalize(&env(Source::Hook, stop));
         assert!(matches!(kinds(&ev)[..], [EventKind::TurnEnd { .. }]));
+    }
+
+    /// Claude Code runs no `Stop` when the user interrupts: the main agent's interrupted call
+    /// ends the turn (stopped); a subagent's does not, nor does a plain failure.
+    #[test]
+    fn an_interrupted_call_ends_the_turn() {
+        let mut n = Normalizer::new();
+        let fail = |extra: Value| {
+            let mut v = json!({"session_id":"s","hook_event_name":"PostToolUseFailure",
+                "tool_name":"Bash","tool_use_id":"b","tool_input":{"command":"sleep 60"},
+                "error":"Interrupted by user"});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        // (After the session's first-sight start.)
+        let ev = n.normalize(&env(Source::Hook, fail(json!({"is_interrupt": true}))));
+        assert!(matches!(
+            kinds(&ev)[1..],
+            [
+                EventKind::CommandOutput {
+                    interrupted: true,
+                    ..
+                },
+                EventKind::ToolEnd { ok: false, .. },
+                EventKind::TurnEnd {
+                    stop_hook_active: false,
+                    interrupted: true,
+                },
+            ]
+        ));
+        let ev = n.normalize(&env(
+            Source::Hook,
+            fail(json!({"is_interrupt": true, "agent_id": "a1"})),
+        ));
+        assert!(
+            !kinds(&ev)
+                .iter()
+                .any(|k| matches!(k, EventKind::TurnEnd { .. }))
+        );
+        let ev = n.normalize(&env(Source::Hook, fail(json!({}))));
+        assert!(
+            !kinds(&ev)
+                .iter()
+                .any(|k| matches!(k, EventKind::TurnEnd { .. }))
+        );
+        // A `Stop` GlassBox marks interrupted (an aborted Codex turn) says so.
+        let stop = json!({"session_id":"s","hook_event_name":"Stop", INTERRUPTED_KEY: true});
+        let ev = n.normalize(&env(Source::Hook, stop));
+        assert!(matches!(
+            kinds(&ev)[..],
+            [EventKind::TurnEnd {
+                interrupted: true,
+                ..
+            }]
+        ));
     }
 
     #[test]

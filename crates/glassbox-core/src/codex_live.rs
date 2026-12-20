@@ -14,7 +14,7 @@
 //! * at idle nothing is polled, and no file watcher runs.
 //!
 //! Of the rollout's payloads only tool calls, messages and usage go on: prompts, turn ends and
-//! session starts come from the hooks. A tool call both report is shown once ([`Merger`]): by
+//! session starts come from the hooks (but for an aborted turn's end, which no hook reports). A tool call both report is shown once ([`Merger`]): by
 //! its call id (Codex's hooks pass the call id as `tool_use_id`), and for a shell command named
 //! differently by each (`Bash` / `exec_command`) by its command within [`PAIR_MS`].
 //!
@@ -38,7 +38,7 @@ use serde_json::Value;
 
 use crate::codex::{self, CodexLogs};
 use crate::logs::{LogAdapter, MAX_TAILED_LOGS};
-use crate::normalize::USAGE_EVENT;
+use crate::normalize::{INTERRUPTED_KEY, USAGE_EVENT};
 use crate::protocol::Envelope;
 use crate::provider::{self, Provider, ToolKind};
 use crate::watch::LOG_KEY;
@@ -452,12 +452,15 @@ fn read_from(path: &Path, offset: &mut u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Whether a rollout payload goes on live (tool calls, messages, usage, a subagent's turn end;
-/// see the module docs).
+/// Whether a rollout payload goes on live (tool calls, messages, usage, a subagent's turn end,
+/// an aborted turn's end; see the module docs).
 fn forwarded(payload: &Value) -> bool {
     match payload.get("hook_event_name").and_then(Value::as_str) {
         Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "MessageDisplay") => true,
         Some("SubagentStop") => payload.get("agent_id").is_some_and(Value::is_string),
+        // A turn the user interrupted gets no `Stop` hook: the rollout's is its only end (were a
+        // hook's to come too, the turn would just end twice, still stopped).
+        Some("Stop") => payload.get(INTERRUPTED_KEY).and_then(Value::as_bool) == Some(true),
         Some(e) => e == USAGE_EVENT,
         None => false,
     }
@@ -865,6 +868,38 @@ mod tests {
         assert_eq!(m.before[1].payload["input_tokens"], 60);
         assert_eq!(m.before[1].payload["cache_read_tokens"], 40);
         assert!(!m.drop_hook);
+    }
+
+    /// An aborted turn gets no `Stop` hook: the rollout's end goes on, marked interrupted, and
+    /// ends the turn stopped.
+    #[test]
+    fn an_aborted_turns_end_comes_from_the_rollout() {
+        let dir = home();
+        let p = rollout(dir.path());
+        let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", Some(&p), json!({"prompt":"x"})),
+            1,
+        );
+        append(
+            &p,
+            &json!({"timestamp":"2026-12-17T10:00:02.000Z","type":"event_msg",
+                "payload":{"type":"turn_aborted","reason":"interrupted"}}),
+        );
+        let out = live.poll(2);
+        assert_eq!(events(&out), ["Stop:"]);
+        assert_eq!(out[0].payload[INTERRUPTED_KEY], true);
+        assert_eq!(out[0].payload["session_id"], ID);
+        let mut n = crate::normalize::Normalizer::new();
+        let evs = n.normalize(&out[0]);
+        assert!(evs.iter().any(|e| matches!(
+            e.kind,
+            crate::event::EventKind::TurnEnd {
+                interrupted: true,
+                ..
+            }
+        )));
     }
 
     fn usage_line(input: u64, output: u64) -> Value {
