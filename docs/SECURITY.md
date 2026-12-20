@@ -79,8 +79,10 @@ machine.
 
 ## App auto-launch
 
-`glassbox-mcp` starts `glassbox-app` at most once per server process, and only when the app is
-not reachable (`GLASSBOX_AUTOLAUNCH=0` turns this off). It starts the sibling binary when there is
+`glassbox-mcp` does not start `glassbox-app` unless you opt in with `GLASSBOX_AUTOLAUNCH=1` in
+the server's environment; without it, a tool call while the app is closed only reports that
+GlassBox is not running. With the opt-in it starts the app at most once per server process, and
+only when the app is not reachable. It starts the sibling binary when there is
 one; otherwise (a `.mcpb` install) it tries `GLASSBOX_APP`, then the **absolute** entries of
 `PATH`, then the installers' default locations. Relative `PATH` entries are skipped, because they
 would resolve against Claude's working directory, which may be a repository you just opened.

@@ -112,7 +112,7 @@ GlassBox must never slow Claude down. Every stage prefers dropping to waiting:
 | Model | Ring buffer of 5,000 events; at most 2,000 tool calls, 200 terminal entries, 400 transcript entries, 500 files (2 MiB of content each). Oldest entries are evicted. |
 | Scene | At most 100,000 objects, 20,000 instances per `array`, 8 lights, 256 extrusion points, 2,000 ops per call; coordinates clamped to +/-100,000. |
 | CLI demo | One connection, writes in script order; fails fast if the app goes away. |
-| MCP scene | `glassbox-mcp` keeps a shadow `SceneState`; when the app was unreachable or envelopes were dropped, it resends the whole scene (chunked `scene_apply` batches starting with `clear`) on the next tool call. |
+| MCP scene | `glassbox-mcp` keeps a shadow `SceneState`; when the app was unreachable, envelopes were dropped or the connection was re-opened (app restart), it resends its whole scene (chunked `scene_apply` batches of `remove` for its own missed removals and `add` for its objects, no `clear`, so other chats' objects stay) on the next tool call. |
 
 The app's status bar shows how many envelopes were received and rejected or dropped.
 

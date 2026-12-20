@@ -19,7 +19,7 @@ use crate::link::{AppLink, LinkStatus, Sent};
 use crate::preview::{self, PlannedFile};
 use crate::rpc::RpcError;
 use crate::server::Server;
-use crate::snapshot::snapshot_chunks;
+use crate::snapshot::{Resync, snapshot_chunks};
 
 /// Longest status note forwarded, in characters (matches the tool schema's `maxLength`).
 const MAX_NOTE_CHARS: usize = 200;
@@ -35,12 +35,21 @@ const NOT_RUNNING: &str = "The GlassBox app is not running";
 /// What happened to a forwarded envelope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Delivery {
-    /// Written to the app, or still being written (never resent: it may yet arrive).
-    Delivered,
+    /// Written to the app.
+    Written,
+    /// Still being written when the wait ended (never resent: it may yet arrive).
+    Pending,
     /// Dropped (queue full, write failed).
     Lost,
     /// Larger than the app accepts; not sent.
     TooLarge,
+}
+
+impl Delivery {
+    /// Written, or still being written.
+    fn delivered(self) -> bool {
+        matches!(self, Self::Written | Self::Pending)
+    }
 }
 
 fn text_result(text: impl Into<String>, is_error: bool) -> Value {
@@ -87,7 +96,9 @@ impl<L: AppLink> Server<L> {
             Err(e) => return invalid(TOOL_SCENE_APPLY, describe_scene_error(&args, &e)),
         };
         let status = self.prepare_link();
+        let probe = Resync::probe(&self.shadow, &parsed.ops);
         let summary = self.shadow.apply_all(&parsed.ops, glassbox_core::now_ms());
+        probe.finish(&self.shadow, &mut self.resync);
         self.scene_touched = true;
 
         let shown = if !status.connected {
@@ -99,10 +110,22 @@ impl<L: AppLink> Server<L> {
             self.send_snapshot()
         } else {
             match self.deliver(self.envelope(TOOL_SCENE_APPLY, args)) {
-                Delivery::Delivered => true,
                 Delivery::Lost | Delivery::TooLarge => {
                     self.scene_dirty = true;
                     self.send_snapshot()
+                }
+                delivery => {
+                    if self.note_link_events() {
+                        // The batch went over a new connection (the app restarted, with an empty
+                        // scene) or an earlier batch was lost: on its own it is a partial scene.
+                        self.send_snapshot()
+                    } else {
+                        if delivery == Delivery::Written {
+                            // The app applied this batch's removals itself.
+                            self.resync.reset();
+                        }
+                        true
+                    }
                 }
             }
         };
@@ -139,8 +162,10 @@ impl<L: AppLink> Server<L> {
         let path = clip(&parsed.path);
         let status = self.prepare_link();
         let mut text = if status.connected {
-            match self.deliver_with_retry(self.envelope(TOOL_CODE_SHOW, args)) {
-                Delivery::Delivered => {
+            let delivery = self.deliver_with_retry(self.envelope(TOOL_CODE_SHOW, args));
+            self.resync_after_reconnect();
+            match delivery {
+                Delivery::Written | Delivery::Pending => {
                     format!("Showing {path} ({lines} lines) in GlassBox.")
                 }
                 Delivery::TooLarge => format!(
@@ -151,7 +176,10 @@ impl<L: AppLink> Server<L> {
                 }
             }
         } else {
-            format!("{NOT_RUNNING}, so {path} ({lines} lines) was not displayed.")
+            format!(
+                "{NOT_RUNNING}, so {path} ({lines} lines) was not displayed (the user can start it \
+                 with `glassbox launch`)."
+            )
         };
         push_note(&mut text, &status);
         text_result(text, false)
@@ -210,14 +238,16 @@ impl<L: AppLink> Server<L> {
             for (i, group) in groups.into_iter().enumerate() {
                 let opens = open && i == last;
                 let forwarded = preview_arguments(&args, group, &plan.entry, &root_str, opens);
-                if self.deliver_with_retry(self.envelope(TOOL_PREVIEW_WRITE, forwarded))
-                    == Delivery::Delivered
+                if self
+                    .deliver_with_retry(self.envelope(TOOL_PREVIEW_WRITE, forwarded))
+                    .delivered()
                 {
                     open_sent |= opens;
                 } else {
                     delivered = false;
                 }
             }
+            self.resync_after_reconnect();
         }
         // Remember the project only once the app actually got the request to open it; otherwise
         // the next call (default `open`) must still open the browser.
@@ -285,12 +315,16 @@ impl<L: AppLink> Server<L> {
         let status = self.prepare_link();
         let mut text = if !status.connected {
             format!("ok ({NOT_RUNNING}, so the note was not shown.)")
-        } else if self.deliver_with_retry(self.envelope(TOOL_STATUS_NOTE, forwarded))
-            == Delivery::Delivered
-        {
-            "ok".to_string()
         } else {
-            "ok (the GlassBox app did not accept the note.)".to_string()
+            let delivered = self
+                .deliver_with_retry(self.envelope(TOOL_STATUS_NOTE, forwarded))
+                .delivered();
+            self.resync_after_reconnect();
+            if delivered {
+                "ok".to_string()
+            } else {
+                "ok (the GlassBox app did not accept the note.)".to_string()
+            }
         };
         if truncated {
             text.push_str(&format!(" Note truncated to {MAX_NOTE_CHARS} characters."));
@@ -306,17 +340,11 @@ impl<L: AppLink> Server<L> {
     }
 
     /// Checks the app and settles scene bookkeeping before a tool forwards anything: records
-    /// drops seen since the last call (the app may have restarted with an empty scene) and, when
-    /// the app is reachable and the scene is out of sync, sends a snapshot first.
+    /// drops and reconnects seen since the last call (the app may have restarted with an empty
+    /// scene) and, when the app is reachable and the scene is out of sync, sends a snapshot first.
     fn prepare_link(&mut self) -> LinkStatus {
         let status = self.link.status();
-        let dropped = self.link.dropped();
-        if dropped > self.dropped_seen {
-            self.dropped_seen = dropped;
-            if self.scene_touched {
-                self.scene_dirty = true;
-            }
-        }
+        self.note_link_events();
         if !status.connected {
             if self.scene_touched {
                 self.scene_dirty = true;
@@ -325,6 +353,37 @@ impl<L: AppLink> Server<L> {
             self.send_snapshot();
         }
         status
+    }
+
+    /// Records drops nobody handled yet and reconnects (a new connection after the first one:
+    /// the app may have restarted with an empty scene, although nothing was dropped). Marks the
+    /// scene out of sync and returns `true` when either happened after scene work.
+    fn note_link_events(&mut self) -> bool {
+        let mut lost = false;
+        let dropped = self.link.dropped();
+        if dropped > self.dropped_seen {
+            self.dropped_seen = dropped;
+            lost = true;
+        }
+        let connections = self.link.connections();
+        if connections > self.connections_seen {
+            // The first connection is not a restart; any later one may be.
+            lost |= connections > 1;
+            self.connections_seen = connections;
+        }
+        let resync = lost && self.scene_touched;
+        if resync {
+            self.scene_dirty = true;
+        }
+        resync
+    }
+
+    /// After a non-scene tool forwarded something: if that reconnected to a restarted app,
+    /// rebuild the scene now instead of waiting for the next `scene_apply`.
+    fn resync_after_reconnect(&mut self) {
+        if self.note_link_events() {
+            self.send_snapshot();
+        }
     }
 
     /// Sends one envelope and reports whether it was written.
@@ -341,28 +400,39 @@ impl<L: AppLink> Server<L> {
         }
     }
 
-    /// Rebuilds the app's scene from the shadow scene. Returns `true` if every chunk was
-    /// delivered (and clears the dirty flag).
+    /// Rebuilds this server's part of the app's scene from the shadow scene, leaving other
+    /// chats' objects alone. Returns `true` if every chunk was delivered (and clears the dirty
+    /// flag).
     fn send_snapshot(&mut self) -> bool {
         let Self {
             link,
             client_name,
             shadow,
             dropped_seen,
+            connections_seen,
+            resync,
             ..
         } = self;
         let mut ok = true;
         // Chunks are built and delivered one at a time, so at most one chunk's JSON is held.
-        for chunk in snapshot_chunks(shadow) {
+        for (i, chunk) in snapshot_chunks(shadow, resync).enumerate() {
             let env = make_envelope(
                 client_name.as_deref(),
                 TOOL_SCENE_APPLY,
                 snapshot_arguments(chunk),
             );
-            if deliver_via(link, dropped_seen, env) != Delivery::Delivered {
+            if !deliver_via(link, dropped_seen, env).delivered() {
                 ok = false;
                 break;
             }
+            if i == 0 {
+                // A reconnect up to here only means the whole snapshot went to the new app; a
+                // later one (mid-snapshot restart) is still noticed by the next call.
+                *connections_seen = (*connections_seen).max(link.connections());
+            }
+        }
+        if ok {
+            self.resync.reset();
         }
         self.scene_dirty = !ok;
         ok
@@ -389,11 +459,11 @@ fn deliver_via<L: AppLink>(link: &mut L, dropped_seen: &mut u64, env: Envelope) 
         return Delivery::TooLarge;
     }
     match link.send(env) {
-        Sent::Written => Delivery::Delivered,
+        Sent::Written => Delivery::Written,
         // Its fate is unknown, so it is not resent (that could duplicate side effects such as a
         // second browser tab). If it fails later, the drop counter grows past `dropped_seen` and
         // the next call resyncs the scene.
-        Sent::Pending => Delivery::Delivered,
+        Sent::Pending => Delivery::Pending,
         Sent::Dropped => {
             // This drop is handled by the caller; only drops nobody handled trigger a resync.
             *dropped_seen += 1;
@@ -646,7 +716,10 @@ mod tests {
         let p = payloads(&s);
         assert_eq!(p.len(), 2, "snapshot then the new batch");
         let snap: SceneApplyArgs = serde_json::from_value(p[0].arguments.clone()).unwrap();
-        assert_eq!(snap.ops[0], SceneOp::Clear);
+        assert!(
+            !snap.ops.contains(&SceneOp::Clear),
+            "never wipes other chats"
+        );
         let added: Vec<&str> = snap
             .ops
             .iter()
@@ -670,7 +743,7 @@ mod tests {
         let p = payloads(&s);
         assert_eq!(p.len(), 2);
         let snap: SceneApplyArgs = serde_json::from_value(p[1].arguments.clone()).unwrap();
-        assert_eq!(snap.ops[0], SceneOp::Clear);
+        assert!(!snap.ops.contains(&SceneOp::Clear));
         assert_eq!(
             snap.ops
                 .iter()
@@ -678,6 +751,108 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    fn app_ids(s: &Server<FakeLink>) -> Vec<String> {
+        let mut ids: Vec<String> = s
+            .link
+            .app_scene
+            .objects()
+            .iter()
+            .map(|o| o.id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn app_restart_between_calls_resends_the_scene() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        call(
+            &mut s,
+            "scene_apply",
+            json!({"ops":[box_op("a"), box_op("b")]}),
+        );
+        call(&mut s, "scene_apply", json!({"ops":[box_op("c")]}));
+        assert_eq!(app_ids(&s), ["a", "b", "c"]);
+        assert_eq!(s.link.connections, 1);
+
+        // The app restarts (empty scene). The next batch is written over a new connection
+        // without any drop; it updates an object the new app does not have.
+        s.link.restart_before_next_send = true;
+        let (text, _) = call(
+            &mut s,
+            "scene_apply",
+            json!({"ops":[{"op":"update","id":"a","color":"red"}, box_op("d")]}),
+        );
+        assert!(text.contains("Shown live"), "{text}");
+        assert_eq!(s.link.dropped, 0);
+        assert_eq!(app_ids(&s), ["a", "b", "c", "d"], "whole scene resent");
+        assert_eq!(
+            s.link.app_scene.get("a").unwrap().material.color,
+            s.shadow.get("a").unwrap().material.color,
+            "the update is in the resent scene"
+        );
+        assert!(!s.scene_dirty);
+
+        // No further reconnect: the next batch is sent alone.
+        let before = s.link.sent.len();
+        call(&mut s, "scene_apply", json!({"ops":[box_op("e")]}));
+        assert_eq!(s.link.sent.len(), before + 1);
+    }
+
+    #[test]
+    fn app_restart_noticed_by_another_tool_resends_the_scene() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        call(&mut s, "scene_apply", json!({"ops":[box_op("a")]}));
+        s.link.restart_before_next_send = true;
+        call(&mut s, "status_note", json!({"text":"working"}));
+        assert_eq!(
+            app_ids(&s),
+            ["a"],
+            "rebuilt without waiting for scene_apply"
+        );
+        // Nothing to resend for a server that never built a scene.
+        let mut quiet = server(tmp.path());
+        call(&mut quiet, "status_note", json!({"text":"1"}));
+        quiet.link.restart_before_next_send = true;
+        call(&mut quiet, "status_note", json!({"text":"2"}));
+        assert_eq!(quiet.link.sent.len(), 2);
+    }
+
+    #[test]
+    fn one_chats_resync_keeps_another_chats_scene() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Two chats, two glassbox-mcp processes, one app scene.
+        let mut a = server(tmp.path());
+        let mut b = server(tmp.path());
+        call(
+            &mut a,
+            "scene_apply",
+            json!({"ops":[box_op("a1"), box_op("a2")]}),
+        );
+        call(
+            &mut b,
+            "scene_apply",
+            json!({"ops":[box_op("b1"), box_op("b2")]}),
+        );
+        b.link.lose_next = 1;
+        call(
+            &mut b,
+            "scene_apply",
+            json!({"ops":[{"op":"remove","ids":["b2"]}, box_op("b3")]}),
+        );
+
+        let mut app = glassbox_core::scene::SceneState::new();
+        for p in payloads(&a).into_iter().chain(payloads(&b)) {
+            let args: SceneApplyArgs = serde_json::from_value(p.arguments).unwrap();
+            app.apply_all(&args.ops, 0);
+        }
+        let mut ids: Vec<&str> = app.objects().iter().map(|o| o.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a1", "a2", "b1", "b3"]);
     }
 
     #[test]
@@ -916,7 +1091,7 @@ mod tests {
         let p = payloads(&s);
         assert_eq!(p.len(), 3, "snapshot, then the new batch");
         let snap: SceneApplyArgs = serde_json::from_value(p[1].arguments.clone()).unwrap();
-        assert_eq!(snap.ops[0], SceneOp::Clear);
+        assert!(matches!(&snap.ops[0], SceneOp::Add(a) if a.id == "a"));
     }
 
     #[test]

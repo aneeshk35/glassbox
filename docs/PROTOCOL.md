@@ -104,9 +104,13 @@ MCP client's `clientInfo.name`, e.g. `claude-ai`) or `MCP client` when unknown. 
 end-of-session envelope: the session simply stops receiving calls when the server exits. Tool
 calls are reported as `mcp__glassbox__<tool>`.
 
-After the app was unreachable or envelopes were dropped, `glassbox-mcp` resends its whole scene
-as one or more ordinary `scene_apply` envelopes (starting with a `clear` op), so the app needs no
-special snapshot message.
+After the app was unreachable, envelopes were dropped, or the server's connection to the app was
+re-opened (the app restarted, even with no envelope lost), `glassbox-mcp` resends its whole scene
+as one or more ordinary `scene_apply` envelopes, so the app needs no special snapshot message.
+The app keeps one scene for all chats, so the snapshot only touches this server's objects:
+`remove` for ids it removed in batches the app may have missed, then `add` (which replaces an
+existing id) for every object it has, its lights, and its camera and selection if it set them.
+It starts with `clear` only when one of those missed batches itself contained `clear`.
 
 ### 4. No double application of GlassBox tool calls
 
@@ -128,8 +132,8 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 |---|---|---|
 | `GLASSBOX_SOCKET` | all | IPC endpoint override |
 | `GLASSBOX_DATA_DIR` | all | Data directory override (preview sandbox, settings) |
-| `GLASSBOX_AUTOLAUNCH` | `glassbox-mcp` | `"0"` disables starting the app on demand |
-| `GLASSBOX_APP` | `glassbox-mcp` | The `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
+| `GLASSBOX_AUTOLAUNCH` | `glassbox-mcp` | `"1"` (or `true`/`yes`/`on`) starts the app on the first tool call when it is not running; off by default |
+| `GLASSBOX_APP` | `glassbox-mcp` | With `GLASSBOX_AUTOLAUNCH=1`: the `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
 | `GLASSBOX_HOOK_TIMEOUT_MS` | `glassbox-hook` | Hook deadline in ms (default 150, clamped to 10..2000) |
 | `GLASSBOX_HOOK_DEBUG` | `glassbox-hook` | `"1"` prints one diagnostic line to stderr |
 | `GLASSBOX_HOOK_NO_LAUNCH` | `glassbox-hook` | `"1"`: `/glassbox on` does not start the app when it is not running |
@@ -142,7 +146,7 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 All binaries (`glassbox`, `glassbox-app`, `glassbox-mcp`, `glassbox-proxy`, `glassbox-hook`) are
 siblings in one directory; each finds the others with `glassbox_core::paths::sibling_binary`.
 The one exception is a Claude Desktop extension (`.mcpb`), which installs `glassbox-mcp` alone:
-to start the app it then falls back to `GLASSBOX_APP`, the absolute entries of `PATH` and the
+to start the app (only with `GLASSBOX_AUTOLAUNCH=1`) it then falls back to `GLASSBOX_APP`, the absolute entries of `PATH` and the
 installers' default locations, in that order.
 
 ### 8. Oversized hook input

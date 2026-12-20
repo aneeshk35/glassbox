@@ -2028,7 +2028,7 @@ fn search_links(results: Option<&Value>) -> Option<Value> {
         })
         .take(crate::tool_detail::MAX_SEARCH_LINKS)
         .collect();
-    (!links.is_empty()).then(|| Value::Array(links))
+    (!links.is_empty()).then_some(Value::Array(links))
 }
 
 fn json_len(v: &Value) -> usize {
