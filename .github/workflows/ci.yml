@@ -65,7 +65,12 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # A missing adapter fails the rendering tests rather than skipping them where one is known
+      # to exist: WARP on Windows, lavapipe (mesa-vulkan-drivers, above) on Linux. macOS runners
+      # are left out: their Metal device is not guaranteed, so there the tests may skip.
       - name: cargo test
+        env:
+          GLASSBOX_REQUIRE_GPU: ${{ runner.os != 'macOS' && '1' || '' }}
         run: cargo test --workspace
 
   packaging:

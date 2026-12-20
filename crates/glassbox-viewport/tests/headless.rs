@@ -1,14 +1,45 @@
 //! Headless GPU smoke test: renders small scenes offscreen and checks pixels.
 //!
-//! Skips (passes with a message) when no GPU adapter is available, e.g. on CI without a GPU.
+//! Without a GPU adapter (no GPU, no software rasterizer such as WARP or lavapipe) the test
+//! skips itself and prints `skipped: no adapter` past cargo's output capture. With
+//! `GLASSBOX_REQUIRE_GPU=1` it fails instead; CI sets that where an adapter is known to exist.
 
 use eframe::wgpu;
 use glassbox_core::scene::{SceneOp, SceneState};
 use glassbox_viewport::camera::fit_bounds;
 use glassbox_viewport::{CameraPose, Quality, RenderRequest, SceneRenderer, ViewportOptions};
 
+/// A device, or `None` (after [`no_adapter`]) when there is no adapter.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let found = try_device();
+    if found.is_none() {
+        no_adapter();
+    }
+    found
+}
+
+/// Fails the test under `GLASSBOX_REQUIRE_GPU=1`; otherwise prints a `skipped` line for it.
+///
+/// The line goes straight to stderr: cargo test shows `eprintln!` output only for failing tests,
+/// so a skip would look exactly like a pass.
+fn no_adapter() {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("headless");
+    let required = std::env::var_os("GLASSBOX_REQUIRE_GPU").is_some_and(|v| v == "1");
+    assert!(
+        !required,
+        "{test}: no wgpu adapter, and GLASSBOX_REQUIRE_GPU=1 requires one"
+    );
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{test}: skipped: no adapter (GPU rendering not tested; GLASSBOX_REQUIRE_GPU=1 makes this fail)"
+    );
+}
+
+fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: false,
@@ -40,7 +71,6 @@ fn px(data: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn renders_scene_tiers_selection_and_hud() {
     let Some((device, queue)) = device() else {
-        eprintln!("no GPU adapter available; skipping headless render test");
         return;
     };
     let s = scene(
