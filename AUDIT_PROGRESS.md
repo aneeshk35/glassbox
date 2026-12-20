@@ -98,3 +98,9 @@ to refute each finding. 36 findings survived (1 high, 10 medium, 25 low). All we
 - Low: redaction false positives in ordinary code, forgeable proxy control events, false scene
   resync errors, hotkey statuses, preview-server threads, installer and packaging edge cases, an
   unpinned workflow, and doc inaccuracies.
+
+A second review round read the review fixes themselves; a skeptic verified 10 findings (no high),
+all fixed in the `fix(review2)` commits: redaction had stopped masking tight upper-case
+`KEY=value` pairs outside line starts and diffs, multi-line `.env` values leaked, permission waits
+could still attach to the wrong call, a macOS pinned window lost "on top" after full-screen, and
+three installer edge cases.

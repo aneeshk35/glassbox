@@ -56,9 +56,11 @@ This release fixes the issues found in a full audit of 0.3.1 (77 items; see
   printing them. Windows packaging no longer passes a PFX signing password on signtool's command
   line.
 - Secrets are also masked in the Research panel (URLs, queries, answers, link titles, browser
-  steps), in chat titles and first prompts (also as saved in the watch list), and in `.env` edits
-  that change only a value. Ordinary code such as `const API_KEY = process.env.API_KEY;` and
-  `TokenKind::Ident` is no longer masked.
+  steps), in chat titles and first prompts (also as saved in the watch list), in `.env` edits that
+  change only a value, and in multi-line quoted `.env` values such as private keys. An upper-case
+  `KEY=value` written with a tight `=` is masked wherever it appears (diff lines, a second env
+  prefix, `--from-literal=KEY=...`), while ordinary code such as `const API_KEY =
+  process.env.API_KEY;`, `cfg.API_KEY=x` and `TokenKind::Ident` is left alone.
 
 ### Fixed
 
@@ -122,8 +124,9 @@ This release fixes the issues found in a full audit of 0.3.1 (77 items; see
   `install`, `uninstall` and `doctor` also look in `~/.local/bin`, where Claude's native installer
   puts it without always adding it to `PATH`, so the GlassBox tools get registered with Claude
   Code instead of only printing the command to run.
-- Needs-you clears when you answer the main agent's permission prompt while a subagent is also
-  running a tool call; before, the wait could attach to the subagent's call and keep alerting.
+- Needs-you clears when you answer a permission prompt while the main agent and subagents run
+  tools in parallel: the wait attaches to the call the prompt names, and a subagent's prompt no
+  longer waits for the whole subagent to finish.
 - Replayed transcripts: a failed command whose output only mentions "interrupted by user" (a grep
   match, say) no longer ends the turn as stopped, and a long chat read from its end no longer
   pulls in each subagent's whole transcript when the tail starts on an undated line.
@@ -131,19 +134,20 @@ This release fixes the issues found in a full audit of 0.3.1 (77 items; see
 - Settings > Usage says how many usage requests arrived without this install's key (a setup copied
   before 0.3.2) instead of "no data yet", and the first one raises a one-time notice.
 - macOS: a pinned window or the HUD can go full-screen again (F11, the toolbar, or leaving the HUD
-  into a full-screen window).
+  into a full-screen window), and stays on top after it leaves full-screen.
 - Settings > Shortcuts tells apart shortcuts that never reach GlassBox: "taken by another app",
   "duplicate of <action>: does nothing", and Win/Super shortcuts on Windows and Linux that work
   only system-wide. A duplicate shortcut no longer fires both actions.
 - `glassbox install --desktop` removes a leftover `mcpServers.glassbox` entry when the GlassBox
-  `.mcpb` extension is enabled (the config is backed up first), and replaces an outdated
+  `.mcpb` extension is confirmed enabled (the config is backed up first), and replaces an outdated
   user-scope Claude Code registration even when the current folder has its own `glassbox` entry.
   On macOS, wrapped servers no longer flip between the `~/.local/bin` proxy link and the
   app-bundle proxy.
 - macOS `install.sh`: updating GlassBox.app swaps the new app in by renames, so a failed update
   keeps the old app working; `--from-source` installs to `~/Applications` (or `--app-dir`) and no
   longer overwrites a release app in `/Applications`. The installers' closing steps point to the
-  ones `glassbox install` printed, so they no longer contradict it.
+  ones `glassbox install` printed, so they no longer contradict it, and an upgrade says to restart
+  Claude Desktop when it runs GlassBox's server.
 
 ### Changed
 
