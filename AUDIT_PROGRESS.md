@@ -47,22 +47,22 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 41 | [ ] | | Timestamps in UTC | |
 | 42 | [ ] | | No app icon | |
 | 43 | [ ] | | Linux build needs newest glibc | |
-| 44 | [ ] | | macOS DMG install leaves two copies | |
+| 44 | [x] | 65913c0 | macOS DMG install leaves two copies | one canonical macOS app location, in-place upgrade, exact DMG volume path |
 | 45 | [ ] | | Never-run builds publish as normal releases; macOS Intel not in CI | |
-| 46 | [ ] | | Unsigned Windows exes; no SmartScreen guidance; Zone.Identifier kept | |
-| 47 | [ ] | | macOS Gatekeeper instructions outdated | |
+| 46 | [EXTERNAL] | 65913c0 | Unsigned Windows exes; no SmartScreen guidance; Zone.Identifier kept | Unblock-File + SmartScreen/SAC docs + optional signtool step; needs a code-signing certificate |
+| 47 | [EXTERNAL] | 65913c0 | macOS Gatekeeper instructions outdated | Open Anyway / xattr docs, install.sh clears quarantine; notarization needs Apple Developer account |
 | 48 | [ ] | | Needs VC++ runtime | |
-| 49 | [ ] | | Uninstall leaves dangling hooks; uninstaller not kept | |
-| 50 | [ ] | | Uninstaller kills Claude Desktop's MCP servers | |
+| 49 | [x] | 65913c0 | Uninstall leaves dangling hooks; uninstaller not kept | uninstall stops if config cleanup fails; uninstaller kept with the binaries |
+| 50 | [x] | 65913c0 | Uninstaller kills Claude Desktop's MCP servers | uninstaller never kills proxies; asks to quit Claude Desktop |
 | 51 | [ ] | | Uninstall removes hooks loosely; SECURITY.md DeepSeek wrong | |
 | 52 | [ ] | | Wrapped Desktop servers never repointed | |
 | 53 | [ ] | | Upgrade resets --stream-text / --no-hooks | |
 | 54 | [ ] | | Failed reinstall leaves no Claude Code tools | |
 | 55 | [ ] | | Plugin + installer double hooks; .mcpb + --desktop two servers | |
-| 56 | [ ] | | Relative install dir in PATH | |
+| 56 | [x] | 65913c0 | Relative install dir in PATH | -InstallDir resolved to absolute path |
 | 57 | [ ] | | Hook commands break on ( ) & ^ @ paths | |
 | 58 | [ ] | | claude run from relative PATH entry | |
-| 59 | [ ] | | No Start menu entry / autostart | |
+| 59 | [x] | 65913c0 | No Start menu entry / autostart | Start menu shortcut + opt-in autostart on all OSes (no Apps & Features entry) |
 | 60 | [ ] | | Codex hooks silently untrusted after upgrade; Codex configured unasked | |
 | 61 | [ ] | | No update notice | |
 | 62 | [ ] | | /glassbox skill claims success on failure | |
