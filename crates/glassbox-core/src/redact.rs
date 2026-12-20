@@ -77,10 +77,16 @@ pub fn redact_event(kind: &mut EventKind, env_context: bool) {
         }
         EventKind::ToolEnd { output_preview, .. } => redact_output(output_preview, env_context),
         EventKind::FileWrite { path, content, .. } => {
+            // The content is shared (one copy for every model that keeps it): mask a copy and
+            // swap it in only when something was masked.
+            let mut text = content.to_string();
             if is_env_file(path) {
-                redact_env_string(content);
+                redact_env_string(&mut text);
             } else {
-                redact_string(content);
+                redact_string(&mut text);
+            }
+            if text != content.as_str() {
+                *content = text.into();
             }
         }
         EventKind::FileEdit { path, edits, .. } => {
