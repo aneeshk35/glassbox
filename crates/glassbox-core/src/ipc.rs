@@ -432,8 +432,9 @@ impl IpcServer {
 
     /// Runs the accept loop on a new thread. Each connection gets its own reader thread. Decoded
     /// envelopes go to `tx` with `try_send`, so a slow consumer causes drops, never back-pressure on
-    /// producers. `on_envelope` is called after each successful delivery (the app uses it to wake
-    /// the UI thread). Connections from other users are closed unread.
+    /// producers. `on_envelope` is called after each successful delivery (the app passes a no-op:
+    /// its ingest thread wakes the UI only for envelopes that change what is shown). Connections
+    /// from other users are closed unread.
     pub fn spawn(
         self,
         tx: Sender<Envelope>,

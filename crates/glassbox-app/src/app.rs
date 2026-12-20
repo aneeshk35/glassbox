@@ -149,7 +149,11 @@ pub struct StartOptions {
 
 /// The IPC server started by `main` before the window exists, so a producer that saw the
 /// endpoint (the hook that started the app, a second app handing over) is taken at once: its
-/// envelopes wait in the queue until the app drains it, and the UI is woken from when it is up.
+/// envelopes wait in the queue until the ingest thread drains it.
+///
+/// The server never wakes the UI itself: the ingest thread does, once per batch and only when
+/// the batch changed something shown (an event of a chat turned on, a chat seen for the first
+/// time, a focus request). Hook traffic from chats that are not shown costs the UI no frames.
 pub struct EarlyIpc {
     endpoint: String,
     stats: Arc<ServerStats>,
@@ -157,7 +161,6 @@ pub struct EarlyIpc {
         crossbeam_channel::Sender<glassbox_core::protocol::Envelope>,
         crossbeam_channel::Receiver<glassbox_core::protocol::Envelope>,
     ),
-    wake: Arc<std::sync::OnceLock<Waker>>,
 }
 
 impl EarlyIpc {
@@ -166,20 +169,13 @@ impl EarlyIpc {
         let endpoint = server.endpoint().to_string();
         let stats = server.stats();
         let queue = crate::ingest::envelope_queue();
-        let wake: Arc<std::sync::OnceLock<Waker>> = Arc::default();
-        let slot = Arc::clone(&wake);
         server
-            .spawn(queue.0.clone(), move || {
-                if let Some(w) = slot.get() {
-                    w();
-                }
-            })
+            .spawn(queue.0.clone(), || {})
             .map_err(|e| format!("IPC thread failed: {e}"))?;
         Ok(EarlyIpc {
             endpoint,
             stats,
             queue,
-            wake,
         })
     }
 }
@@ -482,8 +478,8 @@ impl GlassBoxApp {
         gate.set_auto_watch(opts.settings.auto_watch_new);
         let (early_queue, ipc) = match opts.ipc {
             Ok(early) => {
-                // Envelopes that came before the UI are drained with the first frame.
-                let _ = early.wake.set(Arc::clone(&wake));
+                // Envelopes that came before the UI are handled by the ingest thread, which
+                // wakes the UI for what they show.
                 (
                     Some(early.queue),
                     IpcStatus {

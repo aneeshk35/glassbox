@@ -297,6 +297,11 @@ fn run_ingest(
         let mut sent = 0usize;
         let mut send = |msgs: Vec<UiMsg>| -> bool {
             for msg in msgs {
+                // The UI is woken only after a batch; one that fills the queue would otherwise
+                // wait for a frame nothing asked for.
+                if msg_tx.is_full() {
+                    wake();
+                }
                 if msg_tx.send(msg).is_err() {
                     return false; // UI gone: shut down.
                 }
@@ -2053,6 +2058,70 @@ mod tests {
         // A new prompt is news (the empty state lists it).
         p.handle(&prompt("alpha", "Now the signup page"));
         assert!(g.revision() > rev);
+    }
+
+    /// The whole thread, as the app runs it: hook traffic of a chat that is not shown wakes the
+    /// UI only for news, never once per envelope (the IPC server itself never wakes it).
+    #[test]
+    fn the_ingest_thread_wakes_the_ui_only_for_news() {
+        use std::sync::atomic::AtomicUsize;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let ingest = Ingest::spawn(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            gate(ChatsSetting::TurnedOn),
+            None,
+        );
+        let settle = |want: usize| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while wakes.load(Ordering::SeqCst) < want && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Nothing more comes after it.
+            std::thread::sleep(Duration::from_millis(50));
+            wakes.load(Ordering::SeqCst)
+        };
+        // A chat seen for the first time is news (the empty state lists it).
+        ingest
+            .envelopes
+            .send(prompt("alpha", "Fix the login page"))
+            .unwrap();
+        let after_prompt = settle(1);
+        assert_eq!(after_prompt, 1);
+        // Its tool loop is not: 40 envelopes, then a focus request (which is) to know they were
+        // all handled.
+        for i in 0..20 {
+            let id = format!("t{i}");
+            ingest
+                .envelopes
+                .send(tool("alpha", "PreToolUse", &id))
+                .unwrap();
+            ingest
+                .envelopes
+                .send(tool("alpha", "PostToolUse", &id))
+                .unwrap();
+        }
+        ingest
+            .envelopes
+            .send(Envelope::control(&ControlPayload::Focus))
+            .unwrap();
+        let mut got = Vec::new();
+        while let Ok(msg) = ingest.messages.recv_timeout(Duration::from_secs(5)) {
+            let focus = msg == UiMsg::Focus;
+            got.push(msg);
+            if focus {
+                break;
+            }
+        }
+        assert_eq!(got.last(), Some(&UiMsg::Focus), "{got:?}");
+        assert_eq!(
+            settle(after_prompt + 1),
+            after_prompt + 1,
+            "one wake for the focus"
+        );
     }
 
     #[test]
