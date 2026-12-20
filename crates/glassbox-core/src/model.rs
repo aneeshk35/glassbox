@@ -2437,18 +2437,24 @@ impl Model {
     }
 
     /// What a wait `ev` begins (its text `text`) is about, in order: the newest running call of
-    /// the tool the request names ("Allow Bash: ..."), the event's agent's first, then any
-    /// agent's; else the event's agent's newest running call; else any agent's; else nothing in
-    /// particular of the event's agent. Any agent's calls are only looked at for a wait that
+    /// the tool and input the request names ("Allow Bash: npm install"), the event's agent's
+    /// first, then any agent's; else the event's agent's newest running call of that tool; else
+    /// another agent's, when it is the only running call of that tool; else the event's agent's
+    /// newest running call; else another agent's, when it is the only one running; else nothing
+    /// in particular of the event's agent. Any agent's calls are only looked at for a wait that
     /// names no agent (the main agent's): a subagent's call running beside it is only taken when
     /// the main agent has no call of its own running. The main agent's `Agent`/`Task` call that
     /// started a subagent does not count as its own while a subagent's call runs: the prompt is
-    /// the subagent's then.
+    /// the subagent's then, unless several subagents' calls could be it. Another agent's call is
+    /// never a guess among several: the wrong one's end would end the wait while the dialog is
+    /// still up, where the spawning call keeps it until the main agent moves on.
     fn waiting_for(&self, ev: &Event, text: &str) -> Waiting {
         let named = text
             .strip_prefix("Allow ")
-            .and_then(|r| r.split(':').next())
-            .map(str::trim);
+            .map(|r| match r.split_once(':') {
+                Some((tool, summary)) => (tool.trim(), Some(summary.trim())),
+                None => (r.trim(), None),
+            });
         let running = |t: &&ToolCall| t.session == ev.session && t.is_running(ev.ts_ms);
         let subagent_busy = self
             .tool_calls
@@ -2461,14 +2467,28 @@ impl Model {
         // Unnamed fallbacks leave out a spawning call whose subagent is at work.
         let unnamed = |t: &&ToolCall| !(subagent_busy && t.kind == ToolKind::Agent);
         let newest = |open: &dyn Fn(&&ToolCall) -> bool| self.tool_calls.iter().rev().find(open);
+        // The one call `open` takes, if exactly one.
+        let only = |open: &dyn Fn(&&ToolCall) -> bool| {
+            let mut calls = self.tool_calls.iter().filter(|t| open(t));
+            match (calls.next(), calls.next()) {
+                (Some(t), None) => Some(t),
+                _ => None,
+            }
+        };
         let call = named
-            .and_then(|n| {
-                newest(&|t| own(t) && t.tool == n).or_else(|| newest(&|t| any(t) && t.tool == n))
+            .and_then(|(n, summary)| {
+                let same = |t: &&ToolCall| {
+                    t.tool == n && summary.is_some_and(|s| shows_summary(s, &t.summary))
+                };
+                newest(&|t| own(t) && same(t))
+                    .or_else(|| newest(&|t| any(t) && same(t)))
+                    .or_else(|| newest(&|t| own(t) && t.tool == n))
+                    .or_else(|| only(&|t| any(t) && t.tool == n))
             })
             .or_else(|| newest(&|t| own(t) && unnamed(t)))
-            .or_else(|| newest(&|t| any(t) && unnamed(t)))
+            .or_else(|| only(&|t| any(t) && unnamed(t)))
             .or_else(|| newest(&own))
-            .or_else(|| newest(&any));
+            .or_else(|| only(&any));
         match call {
             Some(t) => Waiting {
                 call: Some(t.id.clone()),
@@ -3288,6 +3308,20 @@ fn agent_types_agree(wants: Option<&str>, is: Option<&str>) -> bool {
     };
     let bare = |s: &str| s.rsplit(':').next().unwrap_or(s).to_ascii_lowercase();
     w.eq_ignore_ascii_case(i) || bare(w) == bare(i)
+}
+
+/// Whether `shown`, the input a permission request shows ("npm install" of "Allow Bash: npm
+/// install", clipped with an ellipsis when long), is a call's `summary`. An empty one names
+/// nothing.
+fn shows_summary(shown: &str, summary: &str) -> bool {
+    let summary = summary.trim();
+    if shown.is_empty() || summary.is_empty() {
+        return false;
+    }
+    match shown.strip_suffix('…').map(str::trim_end) {
+        Some(head) if shown != summary => !head.is_empty() && summary.starts_with(head),
+        _ => shown == summary,
+    }
 }
 
 fn clip_chars(s: &str, max: usize) -> String {
@@ -5710,6 +5744,148 @@ mod tests {
         // The named call's end answers it, while the Task call still runs.
         m.push(of("x", ev(1_500, "s", end_of("x1", "Bash", true))));
         assert_eq!(kind_at(&m, "s", 1_500), RunKind::Working);
+    }
+
+    /// Two subagents run Bash beside each other and the request names no agent: the call whose
+    /// input the request shows waits, so the other subagent's auto-allowed call ending beside
+    /// the dialog leaves it open.
+    #[test]
+    fn named_wait_matches_the_shown_input_across_subagents() {
+        let of = |agent: &str, mut e: Event| {
+            e.agent = Some(agent.into());
+            e
+        };
+        let bash = |id: &str, cmd: &str| EventKind::ToolStart {
+            id: id.into(),
+            tool: "Bash".into(),
+            summary: cmd.into(),
+            input: json!({ "command": cmd }),
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("go")));
+        m.push(ev(
+            1_050,
+            "s",
+            tool_call("tx", "Task", json!({"description": "x"})),
+        ));
+        m.push(ev(
+            1_060,
+            "s",
+            tool_call("ty", "Task", json!({"description": "y"})),
+        ));
+        m.push(of("y", ev(1_100, "s", bash("y1", "npm install"))));
+        // The other subagent's auto-allowed call starts after it.
+        m.push(of("x", ev(1_150, "s", bash("x1", "ls"))));
+        m.push(ev(
+            1_200,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash: npm install".into(),
+            },
+        ));
+        m.push(of("x", ev(1_250, "s", end_of("x1", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 1_250), RunKind::NeedsYou);
+        // The waiting call's end answers it.
+        m.push(of("y", ev(1_300, "s", end_of("y1", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 1_300), RunKind::Working);
+
+        // A long input the request clips still finds its call.
+        let long = format!("cargo build {}", "x".repeat(200));
+        m.push(of("y", ev(2_000, "s", bash("y2", &long))));
+        m.push(of("x", ev(2_050, "s", bash("x2", "ls"))));
+        m.push(ev(
+            2_100,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: format!("Allow Bash: {}…", &long[..140]),
+            },
+        ));
+        m.push(of("x", ev(2_150, "s", end_of("x2", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 2_150), RunKind::NeedsYou);
+        m.push(of("y", ev(2_200, "s", end_of("y2", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 2_200), RunKind::Working);
+    }
+
+    /// When several subagents' calls could be the one a request naming no agent is about (the
+    /// tool's runs show no matching input, or the notification names no tool), the wait stays
+    /// on the main agent's spawning call: no subagent call's end clears it while the dialog may
+    /// still be up; the main agent moving on does.
+    #[test]
+    fn ambiguous_subagent_wait_keeps_the_spawning_call() {
+        let of = |agent: &str, mut e: Event| {
+            e.agent = Some(agent.into());
+            e
+        };
+        let mut m = Model::default();
+        m.push(ev(1_000, "s", prompt("go")));
+        m.push(ev(
+            1_050,
+            "s",
+            tool_call("t", "Task", json!({"description": "both"})),
+        ));
+        // Both Bash calls show no input the request could match.
+        m.push(of(
+            "y",
+            ev(1_100, "s", tool_call("y1", "Bash", json!({"command": "a"}))),
+        ));
+        m.push(of(
+            "x",
+            ev(1_150, "s", tool_call("x1", "Bash", json!({"command": "b"}))),
+        ));
+        m.push(ev(
+            1_200,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Bash: a".into(),
+            },
+        ));
+        m.push(of("x", ev(1_250, "s", end_of("x1", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 1_250), RunKind::NeedsYou);
+        m.push(of("y", ev(1_300, "s", end_of("y1", "Bash", true))));
+        assert_eq!(kind_at(&m, "s", 1_300), RunKind::NeedsYou);
+        m.push(ev(1_400, "s", end_of("t", "Task", true)));
+        assert_eq!(kind_at(&m, "s", 1_400), RunKind::Working);
+
+        // A generic notification while two subagents' calls run.
+        m.push(ev(
+            2_000,
+            "s",
+            tool_call("t2", "Task", json!({"description": "both"})),
+        ));
+        m.push(of("y", ev(2_100, "s", tool_start("y2"))));
+        m.push(of("x", ev(2_150, "s", tool_start("x2"))));
+        m.push(ev(
+            2_200,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Claude needs your permission to use Bash".into(),
+            },
+        ));
+        m.push(of("x", ev(2_250, "s", tool_end("x2", true))));
+        assert_eq!(kind_at(&m, "s", 2_250), RunKind::NeedsYou);
+        m.push(of("y", ev(2_300, "s", tool_end("y2", true))));
+        assert_eq!(kind_at(&m, "s", 2_300), RunKind::NeedsYou);
+        m.push(ev(2_400, "s", end_of("t2", "Task", true)));
+        assert_eq!(kind_at(&m, "s", 2_400), RunKind::Working);
+    }
+
+    #[test]
+    fn shows_summary_matches_whole_or_clipped_input() {
+        assert!(shows_summary("npm install", "npm install"));
+        assert!(shows_summary("npm install", " npm install "));
+        assert!(!shows_summary("npm install", "ls"));
+        assert!(!shows_summary("npm", "npm install"));
+        assert!(shows_summary("cargo b…", "cargo build"));
+        assert!(!shows_summary("cargo t…", "cargo build"));
+        // An input that itself ends in an ellipsis.
+        assert!(shows_summary("wait…", "wait…"));
+        assert!(!shows_summary("", ""));
+        assert!(!shows_summary("…", "anything"));
+        assert!(!shows_summary("ls", ""));
     }
 
     /// A wait with nothing heard for the spin limit lost its answer (the agent was closed
