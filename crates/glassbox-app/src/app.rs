@@ -318,6 +318,8 @@ pub struct GlassBoxApp {
     otel: Option<OtelReceiver>,
     /// Why the usage receiver could not start.
     otel_error: Option<String>,
+    /// The usage receiver's per-install secret, loaded on first use (see [`crate::otel`]).
+    usage_key: Option<String>,
     /// The main window's view: its panels and all they remember.
     main: ViewState,
     /// Chats in windows of their own.
@@ -639,6 +641,7 @@ impl GlassBoxApp {
             last_preview_gen: 0,
             otel: None,
             otel_error: None,
+            usage_key: None,
             stats: FrameStats::new(),
             toasts,
             settings_ui: SettingsUiState::default(),
@@ -1205,11 +1208,33 @@ impl GlassBoxApp {
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
     }
 
+    /// The usage receiver's per-install secret: `usage-receiver.key` next to the config file,
+    /// created on first use. If it cannot be stored, a key for this run only.
+    fn usage_key(&mut self) -> String {
+        if let Some(k) = &self.usage_key {
+            return k.clone();
+        }
+        let dir = self
+            .config
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(glassbox_core::paths::data_dir, Path::to_path_buf);
+        let key = crate::otel::load_or_create_key(&dir).unwrap_or_else(|e| {
+            log::warn!("usage receiver key not stored ({e}); using one for this run");
+            crate::preview::random_token()
+        });
+        self.usage_key = Some(key.clone());
+        key
+    }
+
     fn set_usage_receiver(&mut self, on: bool) {
         if on && self.otel.is_none() {
             let w = Arc::clone(&self.wake);
+            let key = self.usage_key();
             match OtelReceiver::start(
                 crate::otel::DEFAULT_ADDR,
+                key,
                 self.ingest.envelopes.clone(),
                 Arc::new(move || w()),
             ) {
@@ -1219,12 +1244,13 @@ impl GlassBoxApp {
                     self.reply("usage receiver listening on 127.0.0.1:4318");
                 }
                 Err(e) => {
-                    self.otel_error = Some(e.to_string());
+                    let text = crate::otel::bind_error_text(&e);
                     self.notice(
-                        format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
+                        format!("usage receiver: cannot listen on 127.0.0.1:4318: {text}"),
                         Level::Error,
                         Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
                     );
+                    self.otel_error = Some(text);
                 }
             }
         } else if !on {
@@ -1745,7 +1771,7 @@ impl GlassBoxApp {
             return None;
         }
         let server = self.ensure_preview()?;
-        match server.shared().add_root(Path::new(root)) {
+        match server.add_root(Path::new(root)) {
             Ok(id) => {
                 if reload {
                     server.shared().notify(&id);
@@ -1785,7 +1811,11 @@ impl GlassBoxApp {
         if let Some(p) = self.model.preview().cloned() {
             if let Some(id) = self.register_preview_root(&p.root, false) {
                 let entry = p.entry.unwrap_or_else(|| "index.html".into());
-                if let Some(url) = self.preview.as_ref().map(|s| s.shared().url(&id, &entry)) {
+                if let Some(url) = self
+                    .preview
+                    .as_ref()
+                    .and_then(|s| s.browser_url(&id, &entry))
+                {
                     self.open_url(url);
                 }
             }
@@ -1804,10 +1834,11 @@ impl GlassBoxApp {
         let Some(server) = self.ensure_preview() else {
             return;
         };
-        match server.shared().add_root(&dir) {
+        match server.add_root(&dir) {
             Ok(id) => {
-                let url = server.shared().url(&id, &entry);
-                self.open_url(url);
+                if let Some(url) = server.browser_url(&id, &entry) {
+                    self.open_url(url);
+                }
             }
             Err(e) => self.notice(
                 format!("cannot serve {}: {e}", truncate_chars(&cwd, 120)),
@@ -2493,7 +2524,11 @@ impl GlassBoxApp {
             && let Some(id) = self.register_preview_root(&req.root, false)
         {
             let entry = req.entry.unwrap_or_else(|| "index.html".into());
-            if let Some(url) = self.preview.as_ref().map(|s| s.shared().url(&id, &entry)) {
+            if let Some(url) = self
+                .preview
+                .as_ref()
+                .and_then(|s| s.browser_url(&id, &entry))
+            {
                 self.open_url(url);
             }
         }
@@ -2826,7 +2861,7 @@ impl GlassBoxApp {
                 .otel
                 .as_ref()
                 .map(|o| (o.port(), o.stats().accepted.load(Ordering::Relaxed))),
-            preview_port: self.preview.as_ref().map(PreviewServer::port),
+            preview_port: self.preview.as_ref().and_then(PreviewServer::port),
             notice: self.toasts.status_line(),
             opacity: self.panel_opacity(),
         }
@@ -2929,7 +2964,14 @@ impl GlassBoxApp {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
+        // Only an open window shows the setup snippet (and so needs the key).
+        let usage_key = if self.settings_ui.open {
+            self.usage_key()
+        } else {
+            String::new()
+        };
         let cx = SettingsCx {
+            usage_key: &usage_key,
             follow: self.main.code.follow,
             hotkeys: &self.hotkeys,
             endpoint: &self.ipc.endpoint,
@@ -3320,7 +3362,7 @@ impl eframe::App for GlassBoxApp {
                 replaying: replay_seq.is_some(),
                 preview_available: self.model.preview().is_some()
                     || session_cwd(live, self.main.session.as_ref()).is_some(),
-                preview_port: self.preview.as_ref().map(PreviewServer::port),
+                preview_port: self.preview.as_ref().and_then(PreviewServer::port),
                 now_ms,
                 opacity,
                 fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
