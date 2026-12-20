@@ -301,10 +301,11 @@ fn redact_value_as(v: &mut Value, mode: Mode) {
                 } else {
                     // Under a content key, an object is a content block or a patch hunk
                     // (`{"type": "text", "text": ...}`, `{"oldStart": 1, "lines": [...]}`): its
-                    // own content (and a block's `text`) is file content, its other fields are
-                    // not.
+                    // own content (a block's `text`, an embedded resource's `text` or base64
+                    // `blob`) is file content, its other fields are not.
                     let content = CONTENT_KEYS.contains(&k.as_str())
-                        || (matches!(mode, Mode::EnvContent) && k == "text");
+                        || (matches!(mode, Mode::EnvContent)
+                            && matches!(k.as_str(), "text" | "blob" | "resource"));
                     let inner = match mode {
                         Mode::Text => Mode::Text,
                         Mode::Env | Mode::EnvContent if content => Mode::EnvContent,
@@ -362,7 +363,8 @@ pub fn redact(text: &str) -> Cow<'_, str> {
 
 /// `text` as the content of a `.env` file: every `KEY=VALUE` line's value is masked (comments
 /// and blank lines stay), then the rest as [`redact`] does. A quoted value left open on its line
-/// (a multi-line private key) is masked line by line up to its closing quote. Line-number
+/// (a multi-line private key) is masked line by line up to its closing quote, the next
+/// `KEY=VALUE` line or 32 lines, whichever comes first. Line-number
 /// gutters (`cat -n`, an agent's file read) and diff markers before the key are allowed.
 pub fn redact_env_file(text: &str) -> Cow<'_, str> {
     mask_env_lines(text, false)
@@ -381,20 +383,28 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
     let mut p = Patch::new(text);
     let mut start = 0;
     // The quote of a quoted value left open at the end of a line (`KEY="-----BEGIN ...`): the
-    // lines up to the one that closes it are the value's, masked whole.
+    // lines up to the one that closes it are the value's, masked whole. A stray quote does not
+    // hide what follows: the value ends at the next `KEY=VALUE` line, or after
+    // `MAX_OPEN_LINES` lines.
     let mut open: Option<u8> = None;
+    let mut open_lines = 0;
     for line in text.split_inclusive('\n') {
         let end = start + line.len();
         if let Some(q) = open {
-            let (s, e) = line_body(b, start, end);
-            if closing_quote(&b[s..e], q).is_some() {
+            if open_lines >= MAX_OPEN_LINES || env_assignment_line(b, start, end) {
                 open = None;
+            } else {
+                open_lines += 1;
+                let (s, e) = line_body(b, start, end);
+                if closing_quote(&b[s..e], q).is_some() {
+                    open = None;
+                }
+                if s < e && !text[s..e].contains(MASK_CHAR) {
+                    p.mask(s, e, 0);
+                }
+                start = end;
+                continue;
             }
-            if s < e && !text[s..e].contains(MASK_CHAR) {
-                p.mask(s, e, 0);
-            }
-            start = end;
-            continue;
         }
         match env_line(b, start, end) {
             EnvLine::Pair(Some((vs, ve))) => {
@@ -402,6 +412,7 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
                     && closing_quote(&b[vs + 1..ve], q).is_none()
                 {
                     open = Some(q);
+                    open_lines = 0;
                 }
                 p.mask(vs, ve, 0);
             }
@@ -416,11 +427,16 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
     }
 }
 
-/// Where the quote `q` closes in `s` (a `\"` inside double quotes is escaped).
+/// Most lines after a quoted `.env` value left open that are taken for the rest of it.
+const MAX_OPEN_LINES: usize = 32;
+
+/// Where the quote `q` closes in `s`, a line's text (a `\"` inside double quotes is escaped,
+/// except as the line's last two bytes: `"C:\data\"` closes, as dotenv reads it).
 fn closing_quote(s: &[u8], q: u8) -> Option<usize> {
     let mut i = 0;
     while i < s.len() {
         match s[i] {
+            b'\\' if q == b'"' && i + 2 == s.len() && s[i + 1] == q => return Some(i + 1),
             b'\\' if q == b'"' => i += 2,
             c if c == q => return Some(i),
             _ => i += 1,
@@ -1253,6 +1269,26 @@ fn line_body(b: &[u8], start: usize, end: usize) -> (usize, usize) {
     (j, e)
 }
 
+/// Whether the line `start..end` sets a variable as an env file does: `NAME=value` or
+/// `export NAME=value`, `NAME` a word, the value not empty and not starting with `=`, so a
+/// base64 line's padding inside a multi-line value is not taken for one.
+fn env_assignment_line(b: &[u8], start: usize, end: usize) -> bool {
+    let (mut j, e) = line_body(b, start, end);
+    if b[j..e].starts_with(b"export ") {
+        j += "export ".len();
+        while j < e && matches!(b[j], b' ' | b'\t') {
+            j += 1;
+        }
+    }
+    if j >= e || !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
+        return false;
+    }
+    while j < e && is_word(b[j]) {
+        j += 1;
+    }
+    j + 1 < e && b[j] == b'=' && b[j + 1] != b'='
+}
+
 /// Reads the env-file line `start..end` (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after
 /// an optional line-number gutter or diff marker (see [`EnvLine`]).
 fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
@@ -1674,6 +1710,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stray_quote_does_not_mask_what_follows() {
+        // A Windows path's trailing backslash before the closing quote closes it, as in dotenv.
+        let env = "DATA_DIR=\"C:\\data\\\"\nPORT=3000\n# comment\nDEBUG=true\nbuild ok\n";
+        assert_eq!(
+            redact_env_file(env),
+            "DATA_DIR=•••\nPORT=•••\n# comment\nDEBUG=•••\nbuild ok\n"
+        );
+        // A quote left open ends at the next `KEY=VALUE` line...
+        assert_eq!(
+            redact_env_file("A=\"one\ntwo\nB=2\n# kept\nplain\n"),
+            "A=•••\n•••\nB=•••\n# kept\nplain\n"
+        );
+        // ... or after 32 lines, so the command output after it stays.
+        let mut out = String::from("key: \"unclosed\n");
+        for n in 0..40 {
+            out.push_str(&format!("Compiling crate{n} v1.0\n"));
+        }
+        let masked = redact_env_file(&out);
+        let lines: Vec<&str> = masked.lines().collect();
+        assert_eq!(lines[0], "key: •••");
+        assert!(lines[1..=32].iter().all(|l| *l == MASK), "{masked}");
+        assert_eq!(lines[33], "Compiling crate32 v1.0");
+        assert_eq!(lines[40], "Compiling crate39 v1.0");
+        // A multi-line value whose base64 ends in `=` padding is still masked to its quote.
+        assert_eq!(
+            redact_env_file("K=\"abc\nZm9vYmE=\nZm9v==\"\nN=1\n"),
+            "K=•••\n•••\n•••\nN=•••\n"
+        );
+    }
+
+    #[test]
     fn env_file_names_and_mentions() {
         for p in [
             ".env",
@@ -1806,6 +1873,21 @@ mod tests {
         assert_eq!(blocks["content"][0]["text"], "A=•••\n•••");
         assert_eq!(blocks["content"][1]["type"], "resource");
         assert_eq!(blocks["content"][1]["resource"]["text"], "B=•••");
+        // An embedded resource's bare lines and base64 blob are the file's content too.
+        let mut resource = serde_json::json!({
+            "content": [{"type": "resource", "resource": {
+                "uri": "file:///w/.env",
+                "mimeType": "text/plain",
+                "text": "B=2\nbare-value",
+                "blob": "QVBJX0tFWT1zZWNyZXQK",
+            }}],
+        });
+        redact_value(&mut resource, true);
+        let res = &resource["content"][0]["resource"];
+        assert_eq!(resource["content"][0]["type"], "resource");
+        assert_eq!(res["text"], "B=•••\n•••");
+        assert_eq!(res["blob"], "•••");
+        assert_eq!(res["mimeType"], "text/plain");
         // Not a `.env` file: a bare word is left alone.
         let mut plain = EventKind::FileEdit {
             path: "/w/notes.md".into(),
