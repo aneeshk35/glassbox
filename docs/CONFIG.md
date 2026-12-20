@@ -165,7 +165,7 @@ Turned on, GlassBox asks each site the agent opened (a page it read or visited) 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, replays and the HUD. Settings > General > Display has the same switch. |
+| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, the Research panel, replays and the HUD. Settings > General > Display has the same switch. |
 
 **What is masked.** API keys and tokens of well-known shapes (Anthropic `sk-ant-`, OpenAI `sk-`,
 GitHub `ghp_`/`gho_`/`github_pat_`, GitLab `glpat-`, AWS `AKIA`, Slack `xox.-`, Google `AIza`,
@@ -180,7 +180,7 @@ Masking happens once, as each event arrives (on the ingest thread, never per fra
 secrets are not kept in memory either. Turning the setting off applies to new activity only:
 what was masked stays masked. It is a heuristic: a secret with no telling shape or key (a bare
 password typed into a prompt) is not found, and code that only names a secret
-(`token = next_token()`, `password: &str`) is left as it is.
+(`token = next_token()`, `password: &str`, `API_KEY = settings.API_KEY`) is left as it is.
 
 ### `[layout]`
 
