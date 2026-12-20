@@ -351,8 +351,9 @@ pub fn redact(text: &str) -> Cow<'_, str> {
 }
 
 /// `text` as the content of a `.env` file: every `KEY=VALUE` line's value is masked (comments
-/// and blank lines stay), then the rest as [`redact`] does. Line-number gutters (`cat -n`, an
-/// agent's file read) and diff markers before the key are allowed.
+/// and blank lines stay), then the rest as [`redact`] does. A quoted value left open on its line
+/// (a multi-line private key) is masked line by line up to its closing quote. Line-number
+/// gutters (`cat -n`, an agent's file read) and diff markers before the key are allowed.
 pub fn redact_env_file(text: &str) -> Cow<'_, str> {
     mask_env_lines(text, false)
 }
@@ -369,10 +370,31 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
     let b = text.as_bytes();
     let mut p = Patch::new(text);
     let mut start = 0;
+    // The quote of a quoted value left open at the end of a line (`KEY="-----BEGIN ...`): the
+    // lines up to the one that closes it are the value's, masked whole.
+    let mut open: Option<u8> = None;
     for line in text.split_inclusive('\n') {
         let end = start + line.len();
+        if let Some(q) = open {
+            let (s, e) = line_body(b, start, end);
+            if closing_quote(&b[s..e], q).is_some() {
+                open = None;
+            }
+            if s < e && !text[s..e].contains(MASK_CHAR) {
+                p.mask(s, e, 0);
+            }
+            start = end;
+            continue;
+        }
         match env_line(b, start, end) {
-            EnvLine::Pair(Some((vs, ve))) => p.mask(vs, ve, 0),
+            EnvLine::Pair(Some((vs, ve))) => {
+                if let q @ (b'"' | b'\'') = b[vs]
+                    && closing_quote(&b[vs + 1..ve], q).is_none()
+                {
+                    open = Some(q);
+                }
+                p.mask(vs, ve, 0);
+            }
             EnvLine::Other(s, e) if bare && !text[s..e].contains(MASK_CHAR) => p.mask(s, e, 0),
             EnvLine::Pair(None) | EnvLine::Other(..) | EnvLine::Blank => {}
         }
@@ -382,6 +404,19 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
         Cow::Borrowed(t) => redact(t),
         Cow::Owned(s) => Cow::Owned(redact(&s).into_owned()),
     }
+}
+
+/// Where the quote `q` closes in `s` (a `\"` inside double quotes is escaped).
+fn closing_quote(s: &[u8], q: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'\\' if q == b'"' => i += 2,
+            c if c == q => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Whether `path` names an env file: `.env`, `.env.<anything>` (`.env.local`), or `<name>.env`.
@@ -1106,9 +1141,10 @@ enum EnvLine {
     Other(usize, usize),
 }
 
-/// Reads the env-file line `start..end` (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after
-/// an optional line-number gutter or diff marker (see [`EnvLine`]).
-fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
+/// The line `start..end` without its trailing whitespace, and where its text starts: after
+/// indentation, a line-number gutter (`  12\t`, `12→`, `12:`, `12|`) and a diff marker (`+`, or
+/// a `-` not followed by another, so `-----END` keeps its dashes). `(text start, text end)`.
+fn line_body(b: &[u8], start: usize, end: usize) -> (usize, usize) {
     let mut e = end;
     while e > start && b[e - 1].is_ascii_whitespace() {
         e -= 1;
@@ -1120,7 +1156,6 @@ fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
     };
     let mut j = start;
     skip_ws(&mut j);
-    // A line-number gutter: `  12\t`, `12→`, `12:` or `12|`.
     let digits = j;
     while j < e && b[j].is_ascii_digit() {
         j += 1;
@@ -1135,10 +1170,22 @@ fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
         }
         skip_ws(&mut j);
     }
-    if j < e && matches!(b[j], b'+' | b'-') {
+    if j < e && (b[j] == b'+' || (b[j] == b'-' && b.get(j + 1) != Some(&b'-'))) {
         j += 1;
         skip_ws(&mut j);
     }
+    (j, e)
+}
+
+/// Reads the env-file line `start..end` (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after
+/// an optional line-number gutter or diff marker (see [`EnvLine`]).
+fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
+    let (mut j, e) = line_body(b, start, end);
+    let skip_ws = |j: &mut usize| {
+        while *j < e && matches!(b[*j], b' ' | b'\t') {
+            *j += 1;
+        }
+    };
     if j >= e || b[j] == b'#' {
         return EnvLine::Blank;
     }
@@ -1164,6 +1211,10 @@ fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
     };
     if value.is_empty() || value.contains(MASK_CHAR) || value == "\"\"" || value == "''" {
         return EnvLine::Pair(None);
+    }
+    // `Zm9vYmFy==`: a base64 line's padding, not a key and its value.
+    if value.bytes().all(|c| c == b'=') {
+        return EnvLine::Other(body, e);
     }
     EnvLine::Pair(Some((j, e)))
 }
@@ -1469,6 +1520,28 @@ mod tests {
     }
 
     #[test]
+    fn multi_line_quoted_env_values_are_masked_to_their_closing_quote() {
+        let pem = "A=1\nFIREBASE_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\nkqhkiG9w0BAQ\n\nZm9vYmFyYmF6MTIz==\n-----END PRIVATE KEY-----\"\nB=2\n# done\n";
+        let want = "A=•••\nFIREBASE_PRIVATE_KEY=•••\n•••\n•••\n\n•••\n•••\nB=•••\n# done\n";
+        // `cat .env` output, and what a write puts in a `.env` file.
+        assert_eq!(redact_env_file(pem), want);
+        assert_eq!(redact_env_snippet(pem), want);
+        // Numbered (an agent's file read), single-quoted, and already masked.
+        assert_eq!(
+            redact_env_file("     1\tK='one\n     2\ttwo'\n     3\tN=x\n"),
+            "     1\tK=•••\n     2\t•••\n     3\tN=•••\n"
+        );
+        assert_eq!(redact_env_file(want), want);
+        // A quoted value closed on its line, an escaped quote inside it.
+        assert_eq!(
+            redact_env_file("Q=\"a \\\" b\"\nplain line\n"),
+            "Q=•••\nplain line\n"
+        );
+        // A base64 line's `==` padding is no `KEY=VALUE` entry: a snippet masks it whole.
+        assert_eq!(redact_env_snippet("Zm9vYmFyYmF6MTIz==\n"), "•••\n");
+    }
+
+    #[test]
     fn env_file_names_and_mentions() {
         for p in [
             ".env",
@@ -1770,6 +1843,7 @@ mod tests {
             "x://".repeat(150_000),
             "  12\t- export TOKEN=a.b ".repeat(50_000),
             "abc123old\n".repeat(100_000),
+            "K=\"-----BEGIN PRIVATE KEY-----\nab==\n\"\n".repeat(50_000),
         ];
         let t = std::time::Instant::now();
         for w in &worst {
