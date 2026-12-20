@@ -748,6 +748,56 @@ fn leaving_hud_restores_maximized_fullscreen_and_the_noted_window() {
     assert_eq!(h.state().test_noted_main_window(), Some(&noted));
 }
 
+/// In fullscreen, Esc closes the topmost thing (the overview, the clear dialog) and only an Esc
+/// with nothing else to close leaves fullscreen. Runs without a graphics device.
+#[test]
+fn esc_in_fullscreen_closes_the_topmost_thing_first() {
+    use crate::actions::UiAction;
+    use egui::ViewportCommand;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    if let Some(v) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
+        v.fullscreen = Some(true);
+    }
+    let ctx = h.ctx.clone();
+    let left = |h: &Harness<'static, GlassBoxApp>| {
+        h.state()
+            .test_viewport_commands()
+            .contains(&ViewportCommand::Fullscreen(false))
+    };
+    let esc = |h: &mut Harness<'static, GlassBoxApp>| {
+        h.key_press(egui::Key::Escape);
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+
+    h.state_mut().test_apply(&ctx, UiAction::SetOverview(true));
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut().test_clear_commands();
+    esc(&mut h);
+    assert!(!h.state().test_overview(), "Esc closed the overview");
+    assert!(!left(&h), "and stayed in fullscreen");
+
+    let events = h.state().test_event_count();
+    h.state_mut().test_set_undo_limit(0);
+    h.state_mut().test_apply(&ctx, UiAction::RequestClear);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().test_clear_dialog_open());
+    esc(&mut h);
+    assert!(!h.state().test_clear_dialog_open(), "Esc closed the dialog");
+    assert_eq!(h.state().test_event_count(), events, "and cleared nothing");
+    assert!(!left(&h), "and stayed in fullscreen");
+
+    esc(&mut h);
+    assert!(left(&h), "an Esc with nothing open leaves fullscreen");
+}
+
 /// In a window small enough for a single tabbed slot, every panel is reachable by its tab, and
 /// the folded toolbar menu opens.
 #[test]

@@ -2574,7 +2574,9 @@ impl GlassBoxApp {
         self.clock.flush(ctx);
     }
 
-    fn local_shortcuts(&mut self, ctx: &egui::Context) {
+    /// The window's own shortcuts. Returns whether an Esc pressed this frame may leave
+    /// fullscreen (see [`Self::esc_leaves_fullscreen`]).
+    fn local_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         use egui::gui_zoom::kb_shortcuts;
         let (f11, esc, fullscreen) = ctx.input(|i| {
             (
@@ -2583,12 +2585,23 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        // Esc cancels a tile's or a panel's drag first (see `overview` and `dock_ui`), or a chip's
-        // drag or rename, then clears a selection (the feed's keys); only then does it leave
+        // Esc closes the topmost thing first: it cancels a tile's or a panel's drag (see
+        // `overview` and `dock_ui`) or a chip's drag or rename, closes a menu, a dialog or the
+        // overview, leaves a text field, clears a selection (the feed's keys). Only an Esc
+        // nothing was open for (as of the last frame), and that nothing took this frame, leaves
         // fullscreen.
         let esc = esc && !self.strip.owns_escape();
         let dragging = self.overview_state.busy() || self.main.docking.dragging();
-        if f11 || (esc && fullscreen && !dragging && self.main.selected.is_none()) {
+        let esc_free = esc
+            && fullscreen
+            && !dragging
+            && self.main.selected.is_none()
+            && !self.overview
+            && !self.dialog_open()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && !ctx.text_edit_focused();
+        if f11 {
             self.send(ctx, ViewportCommand::Fullscreen(!fullscreen));
         }
         // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
@@ -2647,6 +2660,15 @@ impl GlassBoxApp {
             if !self.hotkeys.is_registered(a) {
                 self.apply_action(ctx, a);
             }
+        }
+        esc_free && !f11
+    }
+
+    /// At the end of the frame: an Esc that `esc_free` (from [`Self::local_shortcuts`]) let
+    /// through, and that nothing consumed since, leaves fullscreen.
+    fn esc_leaves_fullscreen(&mut self, ctx: &egui::Context, esc_free: bool) {
+        if esc_free && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.send(ctx, ViewportCommand::Fullscreen(false));
         }
     }
 
@@ -3077,7 +3099,7 @@ impl eframe::App for GlassBoxApp {
             .min(0.25);
         self.last_frame_at = Some(now);
         self.stats.frame(now);
-        self.local_shortcuts(&ctx);
+        let esc_free = self.local_shortcuts(&ctx);
         let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
         self.apply_appearance();
         self.sync_zen(frame);
@@ -3609,6 +3631,7 @@ impl eframe::App for GlassBoxApp {
         self.settings_window(&ctx);
         self.layout_changes(&ctx, now);
         self.clear_dialog(&ctx);
+        self.esc_leaves_fullscreen(&ctx, esc_free);
         // A dialog opened (or closed) this frame, or the replay changed what the HUD shows:
         // the HUD window takes its new size now (nothing is sent when it has it).
         self.sync_hud(&ctx);
