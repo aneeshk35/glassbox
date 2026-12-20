@@ -95,6 +95,11 @@ When a proxy's connection to the app closes without an exit event (the proxy was
 outright), the app's IPC server delivers one in its place, from the same `server` and `pid`:
 `{"glassbox_proxy_event": "exit", "code": null, "lost": true}`.
 
+Only the proxy itself makes these events: a mirrored line (from the wrapped server or its
+client) that has a top-level `glassbox_proxy_event` key is forwarded with that key renamed to
+`glassbox_proxy_event_forwarded`, so a server cannot end its own session, fail calls in flight or
+turn off the lost-proxy exit by printing one.
+
 ### 2. `preview_write` augmentation
 
 `glassbox-mcp` writes preview files itself (into
