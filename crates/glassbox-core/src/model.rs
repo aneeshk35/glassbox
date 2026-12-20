@@ -3140,7 +3140,15 @@ fn file_tool_target(tool: &str, input: &Value, cwd: Option<&str>) -> Option<Stri
         let path = crate::apply_patch::resolve(cwd, &path);
         return (!path.is_empty() && path.len() <= MAX_TARGET_PATH_BYTES).then(|| file_key(&path));
     }
-    let path = input.get("file_path").and_then(Value::as_str)?;
+    // Named as the normaliser reads it: `file_path`, or DeepSeek Harness's `path`; and only
+    // for a call that changes the file (not `str_replace_editor view`).
+    let input = input.as_object()?;
+    if !crate::normalize::input_kind(tool, input).changes_files() {
+        return None;
+    }
+    let path = crate::normalize::PATH_KEYS
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))?;
     (!path.is_empty() && path.len() <= MAX_TARGET_PATH_BYTES).then(|| file_key(path))
 }
 
@@ -5751,6 +5759,57 @@ mod tests {
         assert_eq!(m.current_turn(&key("s")).unwrap().files.len(), 2);
         assert_eq!(m.files()["/w/r.rs"].total_added, 0);
         assert_eq!(m.tool("all").unwrap().diffstat, Some((3, 3)));
+    }
+
+    /// DeepSeek Harness's file tools name the file `path`: their changes get a diffstat, and a
+    /// failed one is taken back, as for `file_path`.
+    #[test]
+    fn harness_file_tools_name_their_target_path() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1, "s", write("/w/a.rs", "one\ntwo\n")));
+        m.push(ev(
+            2,
+            "s",
+            tool_call(
+                "e1",
+                "edit",
+                json!({"path": "/w/a.rs", "old_str": "two", "new_str": "2"}),
+            ),
+        ));
+        m.push(ev(2, "s", edit("/w/a.rs", "two", "2", false)));
+        assert_eq!(m.tool("e1").unwrap().diffstat, Some((1, 1)));
+        assert_eq!(m.current_turn(&key("s")).unwrap().files.len(), 1);
+        m.push(ev(3, "s", end_of("e1", "edit", false)));
+        assert_eq!(m.files()["/w/a.rs"].content, "one\ntwo\n");
+        assert_eq!(m.files()["/w/a.rs"].total_added, 0);
+        m.push(ev(
+            4,
+            "s",
+            tool_call("w1", "write", json!({"path": "/w/n.rs", "content": "a\n"})),
+        ));
+        m.push(ev(4, "s", write("/w/n.rs", "a\n")));
+        assert_eq!(m.tool("w1").unwrap().diffstat, Some((1, 0)));
+        let target = |tool, input| file_tool_target(tool, &input, None);
+        assert_eq!(
+            target(
+                "str_replace_editor",
+                json!({"command": "str_replace", "path": "/w/a.rs"})
+            ),
+            Some(file_key("/w/a.rs"))
+        );
+        assert_eq!(
+            target(
+                "str_replace_editor",
+                json!({"command": "view", "path": "/w/a.rs"})
+            ),
+            None,
+            "viewing a file does not change it"
+        );
+        assert_eq!(
+            target("Edit", json!({"file_path": "/w/b.rs", "path": "/w/x"})),
+            Some(file_key("/w/b.rs"))
+        );
     }
 
     /// A failed file tool call takes back the change it showed when it started, unless something
