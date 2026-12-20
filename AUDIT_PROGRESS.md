@@ -54,17 +54,17 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 48 | [x] | 2508ef5 | Needs VC++ runtime | crt-static Windows release + import-table check |
 | 49 | [x] | 65913c0 | Uninstall leaves dangling hooks; uninstaller not kept | uninstall stops if config cleanup fails; uninstaller kept with the binaries |
 | 50 | [x] | 65913c0 | Uninstaller kills Claude Desktop's MCP servers | uninstaller never kills proxies; asks to quit Claude Desktop |
-| 51 | [ ] | | Uninstall removes hooks loosely; SECURITY.md DeepSeek wrong | |
-| 52 | [ ] | | Wrapped Desktop servers never repointed | |
-| 53 | [ ] | | Upgrade resets --stream-text / --no-hooks | |
-| 54 | [ ] | | Failed reinstall leaves no Claude Code tools | |
-| 55 | [ ] | | Plugin + installer double hooks; .mcpb + --desktop two servers | |
+| 51 | [x] | ed4d528 | Uninstall removes hooks loosely; SECURITY.md DeepSeek wrong | exact hook-command matching; SECURITY.md corrected |
+| 52 | [x] | ed4d528 | Wrapped Desktop servers never repointed | wrap/install repoint wrappers at a moved proxy |
+| 53 | [x] | ed4d528 | Upgrade resets --stream-text / --no-hooks | upgrade keeps --stream-text/--no-hooks (new --hooks/--no-stream-text) |
+| 54 | [x] | ed4d528 | Failed reinstall leaves no Claude Code tools | checks claude mcp get first, restores on failure, warning not fatal |
+| 55 | [x] | ed4d528 | Plugin + installer double hooks; .mcpb + --desktop two servers | skips Claude Code setup when plugin enabled; skips server when .mcpb present |
 | 56 | [x] | 65913c0 | Relative install dir in PATH | -InstallDir resolved to absolute path |
-| 57 | [ ] | | Hook commands break on ( ) & ^ @ paths | |
-| 58 | [ ] | | claude run from relative PATH entry | |
+| 57 | [x] | ed4d528 | Hook commands break on ( ) & ^ @ paths | Codewhale cmd /C quoting for odd paths (Codex already fine) |
+| 58 | [x] | ed4d528 | claude run from relative PATH entry | relative PATH entries skipped |
 | 59 | [x] | 65913c0 | No Start menu entry / autostart | Start menu shortcut + opt-in autostart on all OSes (no Apps & Features entry) |
-| 60 | [ ] | | Codex hooks silently untrusted after upgrade; Codex configured unasked | |
-| 61 | [ ] | | No update notice | |
+| 60 | [x] | ed4d528 | Codex hooks silently untrusted after upgrade; Codex configured unasked | Codex set up only with --codex or on upgrade; re-trust notice |
+| 61 | [~] | ed4d528 | No update notice | doctor version-mismatch + opt-in update --check; app version not compared |
 | 62 | [ ] | | /glassbox skill claims success on failure | |
 | 63 | [ ] | | No Codex in-app guidance; wrong Codex config advice | |
 | 64 | [ ] | | Installer next steps skip the essential steps | |
