@@ -34,14 +34,15 @@ every byte cap is full at once and counts every copy, as if nothing were shared:
 | A clear's undo copy (kept for at most 60 s) | `UNDO_CLEAR_MAX_BYTES` (glassbox-app `app.rs`) | 12 MiB |
 | **Total** (`PAYLOAD_CEILING_BYTES`) | | **80 MiB (83.9 MB)** |
 
-The app uses about 60 MB with every demo played (see the results below), when it holds little
-payload. 60 MB + 83.9 MB = about 144 MB, which leaves 16 MB of the 160 MB active budget for
+GlassBox 0.3.1 used about 60 MB with every demo played (see the results below), when it held
+little payload; the 0.3.2 baseline has not been re-measured yet, so the margin below is an
+estimate until it is. 60 MB + 83.9 MB = about 144 MB, which leaves 16 MB of the 160 MB active budget for
 allocator slack and for the smaller derived state that is bounded by counts rather than bytes
 (tool calls with inputs of at most 4 KiB each, diffs of at most 400 lines per file, turns, plans,
 the scene). A compile-time check in `app.rs` fails the build if the caps ever add up to more than
 80 MiB. Shards that a view draws are never evicted, so the shards' shared budget
 (`SHARDS_EVENT_BUDGET`, 12 MiB) does not lower the worst case; the table counts each live shard at
-its own caps. Until 0.3.1 the same sum was about 250 MiB (64 MiB of event log and 64 MiB of files
+its own caps. In 0.3.1 and earlier the same sum was about 250 MiB (64 MiB of event log and 64 MiB of files
 in the global model alone).
 
 **Shared, not copied.** The largest payload, a written file's content (`FileWrite`, up to 2 MiB),

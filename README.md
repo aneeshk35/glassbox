@@ -17,13 +17,14 @@ entirely on your machine, and never slows the agent down.
 
 1. **Install.** Download the build for your system from the
    [releases page](https://github.com/aneeshk35/glassbox/releases) and run its installer (details
-   in [Install](#install)). It connects GlassBox to Claude Code, Claude Desktop and, if you have
-   it, Codex.
+   in [Install](#install)). It connects GlassBox to Claude Code and Claude Desktop; add `-Codex`
+   (Windows) or `--codex` (macOS, Linux) to connect Codex too.
 2. **See it work.** Run `glassbox demo`: the app opens and plays a scripted session. If
    `glassbox` is not on your `PATH`, use the full path the installer printed.
 3. **Watch your own chat.** Start a new Claude Code session and type `/glassbox on`. GlassBox
-   shows only the chats you turn on. In Codex, trust GlassBox's hooks once (Settings > Hooks, or
-   `/hooks`), then type `$glassbox on`.
+   shows only the chats you turn on. In Codex (installed with `-Codex` / `--codex`, or later
+   with `glassbox install --codex`), trust GlassBox's hooks once (Settings > Hooks, or `/hooks`),
+   then type `$glassbox on`.
 
 > **The GitHub repository is private for now.** Until it is public, the releases page, the
 > `git clone` command and the Claude Code plugin marketplace work only for accounts that

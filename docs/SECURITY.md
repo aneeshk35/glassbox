@@ -238,7 +238,9 @@ installed binaries offline (`glassbox --version`, `glassbox-hook --version`,
 The app re-reads a file after an agent edits it (`read_files_from_disk`). The path comes from the
 agent's tool call, possibly one its sandbox refused, so the app never opens a UNC, `\\?\` or
 `\\.\` path, an NT `\??\` path or a DOS device name (Windows would connect to the named host
-over SMB or WebDAV and offer your NTLM credentials), or a path under the `/net` automounter.
+over SMB or WebDAV and offer your NTLM credentials), or a path under the `/net` automounter. A drive letter mapped to a network share (`Z:`) cannot
+be told apart from a local drive and is still read; turn off "Read edited files from disk"
+(`read_files_from_disk = false`) if that matters.
 
 ## Reporting a vulnerability
 
