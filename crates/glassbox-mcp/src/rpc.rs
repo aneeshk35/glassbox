@@ -2,7 +2,9 @@
 //! handling and error objects. Method semantics live in [`crate::server`].
 
 use std::io::{self, BufRead};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
+
+use glassbox_core::panic_guard::catch;
 
 use serde_json::{Map, Value, json};
 
@@ -173,7 +175,7 @@ pub fn handle_message<H: Handler>(h: &mut H, msg: Value) -> Option<Value> {
     }
     let Some(id) = id else {
         // Notification: never answered, even when it fails.
-        let outcome = catch_unwind(AssertUnwindSafe(|| h.notify(&method, params.as_ref())));
+        let outcome = catch(AssertUnwindSafe(|| h.notify(&method, params.as_ref())));
         if outcome.is_err() {
             crate::diag(&format!(
                 "internal error while handling notification {method}"
@@ -181,7 +183,7 @@ pub fn handle_message<H: Handler>(h: &mut H, msg: Value) -> Option<Value> {
         }
         return None;
     };
-    let outcome = catch_unwind(AssertUnwindSafe(|| h.call(&method, params.as_ref())));
+    let outcome = catch(AssertUnwindSafe(|| h.call(&method, params.as_ref())));
     Some(match outcome {
         Ok(Ok(result)) => success_response(id, result),
         Ok(Err(err)) => error_response(id, &err),

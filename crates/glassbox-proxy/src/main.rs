@@ -65,6 +65,9 @@ const EXIT_SPAWN_FAILED: i32 = 127;
 const EXIT_USAGE: i32 = 2;
 
 fn main() {
+    // No panic is recoverable here: a forwarding thread that died would leave the client
+    // connected to a proxy that never answers, so any panic ends the process.
+    glassbox_core::panic_guard::abort_outside_guards();
     let code = match args::parse(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(run_args)) => run(run_args),
         Ok(Parsed::Version) => {
