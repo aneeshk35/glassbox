@@ -169,6 +169,8 @@ pub struct BackgroundSender {
     dropped: Arc<AtomicU64>,
     /// Envelopes accepted by the queue whose write (or drop) has not finished yet.
     in_flight: Arc<AtomicUsize>,
+    /// Connections the worker has opened so far.
+    connections: Arc<AtomicU64>,
 }
 
 /// One queued envelope and, for [`BackgroundSender::send_tracked`], where to report its fate.
@@ -221,9 +223,11 @@ impl BackgroundSender {
         let (tx, rx) = bounded::<Queued>(capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicU64::new(0));
         let worker = Worker {
             dropped: Arc::clone(&dropped),
             in_flight: Arc::clone(&in_flight),
+            connections: Arc::clone(&connections),
         };
         let _ = std::thread::Builder::new()
             .name("glassbox-bg-send".into())
@@ -232,6 +236,7 @@ impl BackgroundSender {
             tx,
             dropped,
             in_flight,
+            connections,
         }
     }
 
@@ -273,6 +278,15 @@ impl BackgroundSender {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Number of connections the worker has opened so far. A count above 1 means the worker
+    /// reconnected, typically because the app restarted, and a restarted app has lost whatever
+    /// state earlier envelopes built (e.g. a scene), even though no envelope was dropped. The count
+    /// is updated before the outcome of the envelope that needed the connection is reported on
+    /// its [`Ticket`].
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
+    }
+
     /// Waits up to `timeout` until every envelope accepted so far has been written to the app (or
     /// given up on), not merely taken off the queue. Used right before a producer exits, so its
     /// last envelopes are not lost. Returns `true` if everything was handled in time.
@@ -294,6 +308,7 @@ impl BackgroundSender {
 struct Worker {
     dropped: Arc<AtomicU64>,
     in_flight: Arc<AtomicUsize>,
+    connections: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -306,7 +321,11 @@ impl Worker {
                 return None;
             }
             *last_attempt = Some(Instant::now());
-            connector().ok()
+            let conn = connector().ok();
+            if conn.is_some() {
+                self.connections.fetch_add(1, Ordering::SeqCst);
+            }
+            conn
         };
         while let Ok(Queued { env, done }) = rx.recv() {
             let line = env.encode_line();
@@ -735,6 +754,7 @@ mod tests {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::new(AtomicU64::new(0)),
         };
         let first = bg
             .send_tracked(Envelope::new(Source::Mcp, json!(1)))
@@ -843,6 +863,37 @@ mod tests {
         assert!(bg.flush(Duration::from_secs(5)));
         assert_eq!(lines(&buf), 1, "the envelope survives the reconnect");
         assert_eq!(bg.dropped(), 0);
+        // No drop, but the reconnect is visible, so a producer can tell the app may have
+        // restarted (and lost its state).
+        assert_eq!(bg.connections(), 2);
+    }
+
+    #[test]
+    fn connections_count_only_successful_connects() {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let good = MemWriter {
+            buf: Arc::clone(&buf),
+            delay: Duration::ZERO,
+            fail: false,
+        };
+        let bg = BackgroundSender::spawn_with(8, move || Ok(good.clone()));
+        assert_eq!(bg.connections(), 0, "connects lazily");
+        for k in 0..3 {
+            let t = bg
+                .send_tracked(Envelope::new(Source::Mcp, json!(k)))
+                .expect("queued");
+            assert_eq!(t.wait(Duration::from_secs(5)), Some(true));
+        }
+        assert_eq!(bg.connections(), 1, "one connection is reused");
+
+        let refused = BackgroundSender::spawn_with(8, || -> io::Result<MemWriter> {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        let t = refused
+            .send_tracked(Envelope::new(Source::Mcp, json!(1)))
+            .expect("queued");
+        assert_eq!(t.wait(Duration::from_secs(5)), Some(false));
+        assert_eq!(refused.connections(), 0);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::link::AppLink;
 use crate::rpc::{Handler, RpcError};
+use crate::snapshot::Resync;
 
 /// `serverInfo.name`.
 pub const SERVER_NAME: &str = "glassbox";
@@ -74,6 +75,10 @@ pub struct Server<L: AppLink> {
     pub(crate) scene_dirty: bool,
     /// Drop counter value already accounted for.
     pub(crate) dropped_seen: u64,
+    /// Connection counter value already accounted for (a reconnect may mean an app restart).
+    pub(crate) connections_seen: u64,
+    /// This server's removals the app may not have applied, undone by the next snapshot.
+    pub(crate) resync: Resync,
     /// Preview projects (lowercased) whose browser tab the app was asked to open in this
     /// process; drives the default of `open`.
     pub(crate) previewed: HashSet<String>,
@@ -90,6 +95,8 @@ impl<L: AppLink> Server<L> {
             scene_touched: false,
             scene_dirty: false,
             dropped_seen: 0,
+            connections_seen: 0,
+            resync: Resync::default(),
             previewed: HashSet::new(),
         }
     }

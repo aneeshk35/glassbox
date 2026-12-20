@@ -75,6 +75,9 @@ pub trait AppLink {
     fn send(&mut self, env: Envelope) -> Sent;
     /// Total envelopes dropped so far (queue full, app unreachable, write failure).
     fn dropped(&self) -> u64;
+    /// Connections opened to the app so far. Growing past 1 means the link reconnected, usually
+    /// because the app restarted and lost its scene, even when no envelope was dropped.
+    fn connections(&self) -> u64;
     /// Waits up to `timeout` for queued envelopes to be written. Called before exiting.
     fn shutdown(&mut self, timeout: Duration);
 }
@@ -196,6 +199,10 @@ impl AppLink for IpcLink {
 
     fn dropped(&self) -> u64 {
         self.sender.dropped()
+    }
+
+    fn connections(&self) -> u64 {
+        self.sender.connections()
     }
 
     fn shutdown(&mut self, timeout: Duration) {
@@ -574,7 +581,9 @@ mod tests {
 #[cfg(test)]
 pub mod fake {
     use super::{AppLink, LinkStatus, Sent};
-    use glassbox_core::protocol::Envelope;
+    use glassbox_core::mcp_tools::{SceneApplyArgs, TOOL_SCENE_APPLY};
+    use glassbox_core::protocol::{Envelope, McpToolPayload};
+    use glassbox_core::scene::SceneState;
     use std::time::Duration;
 
     /// Test double for the app connection.
@@ -592,6 +601,28 @@ pub mod fake {
         pub dropped: u64,
         /// Number of status calls.
         pub status_calls: usize,
+        /// Connections opened (the first send opens one).
+        pub connections: u64,
+        /// The app restarts before the next send: that send goes over a new connection and the
+        /// app's scene starts empty.
+        pub restart_before_next_send: bool,
+        /// The app's view of the scene, built from the `scene_apply` envelopes it received.
+        pub app_scene: SceneState,
+    }
+
+    impl FakeLink {
+        /// Simulates the app's own scene receiving one envelope.
+        fn apply_to_app(&mut self, env: &Envelope) {
+            let Ok(payload) = serde_json::from_value::<McpToolPayload>(env.payload.clone()) else {
+                return;
+            };
+            if payload.tool != TOOL_SCENE_APPLY {
+                return;
+            }
+            if let Ok(args) = serde_json::from_value::<SceneApplyArgs>(payload.arguments) {
+                self.app_scene.apply_all(&args.ops, 0);
+            }
+        }
     }
 
     impl AppLink for FakeLink {
@@ -608,6 +639,15 @@ pub mod fake {
                 self.dropped += 1;
                 Sent::Dropped
             } else {
+                if self.restart_before_next_send {
+                    self.restart_before_next_send = false;
+                    self.connections += 1;
+                    self.app_scene = SceneState::new();
+                }
+                if self.connections == 0 {
+                    self.connections = 1;
+                }
+                self.apply_to_app(&env);
                 self.sent.push(env);
                 if self.pending_next > 0 {
                     self.pending_next -= 1;
@@ -619,6 +659,9 @@ pub mod fake {
         }
         fn dropped(&self) -> u64 {
             self.dropped
+        }
+        fn connections(&self) -> u64 {
+            self.connections
         }
         fn shutdown(&mut self, _timeout: Duration) {}
     }

@@ -104,9 +104,13 @@ MCP client's `clientInfo.name`, e.g. `claude-ai`) or `MCP client` when unknown. 
 end-of-session envelope: the session simply stops receiving calls when the server exits. Tool
 calls are reported as `mcp__glassbox__<tool>`.
 
-After the app was unreachable or envelopes were dropped, `glassbox-mcp` resends its whole scene
-as one or more ordinary `scene_apply` envelopes (starting with a `clear` op), so the app needs no
-special snapshot message.
+After the app was unreachable, envelopes were dropped, or the server's connection to the app was
+re-opened (the app restarted, even with no envelope lost), `glassbox-mcp` resends its whole scene
+as one or more ordinary `scene_apply` envelopes, so the app needs no special snapshot message.
+The app keeps one scene for all chats, so the snapshot only touches this server's objects:
+`remove` for ids it removed in batches the app may have missed, then `add` (which replaces an
+existing id) for every object it has, its lights, and its camera and selection if it set them.
+It starts with `clear` only when one of those missed batches itself contained `clear`.
 
 ### 4. No double application of GlassBox tool calls
 
