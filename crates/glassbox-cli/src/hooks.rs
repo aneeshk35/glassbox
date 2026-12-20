@@ -13,8 +13,14 @@
 //!   on any platform. Without `args` (shell form) Claude Code would run the string through Git
 //!   Bash on Windows (or PowerShell when Git Bash is missing) and `sh -c` elsewhere, where a
 //!   backslashed, space-containing Windows path needs different quoting for each shell.
-//! * **async.** Every hook runs in the background so Claude is never held up, even if the app is
-//!   absent; `glassbox-hook` also enforces its own short deadline.
+//! * **async.** Every hook but `UserPromptSubmit` runs in the background so Claude is never held
+//!   up, even if the app is absent; `glassbox-hook` also enforces its own short deadline.
+//! * **`UserPromptSubmit` runs in the foreground**, with [`PROMPT_TIMEOUT_SECS`]. It carries the
+//!   `/glassbox on|off` command: the hook may start the app and wait for it, then writes what
+//!   happened as `additionalContext`, which Claude Code adds to the prompt only for a hook it
+//!   waited for. The `glassbox` skill tells Claude to relay that line, so its answer says what
+//!   really happened. Any other prompt costs the hook's usual few milliseconds (at most its
+//!   150 ms send deadline), once per prompt, never per tool call.
 //! * **matcher.** Only set for events whose hooks support matchers; Claude Code ignores it on the
 //!   others, and omitting it keeps the config honest.
 //!
@@ -40,6 +46,14 @@ pub const HOOK_MARKER: &str = "glassbox-hook";
 
 /// Per-hook timeout in seconds (the hook itself gives up after ~150 ms).
 pub const HOOK_TIMEOUT_SECS: u64 = 5;
+
+/// The event that carries the `/glassbox on|off` command.
+pub const PROMPT_EVENT: &str = "UserPromptSubmit";
+
+/// The `UserPromptSubmit` timeout in seconds. For `/glassbox on` the hook may start a missing
+/// app, wait up to [`glassbox_core::launch::APP_START_TIMEOUT`] for it to listen and as long
+/// again for it to take the command: Claude Code must not kill it before then.
+pub const PROMPT_TIMEOUT_SECS: u64 = 10;
 
 /// A Claude Code hook event GlassBox listens to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,8 +145,17 @@ pub fn wanted_count(stream_text: bool) -> usize {
     wanted_events(stream_text).count()
 }
 
-/// The hook handler object for `hook_path`.
-pub fn hook_handler(hook_path: &str) -> Value {
+/// The hook handler object of `event` for `hook_path`: in the background with a short timeout,
+/// except [`PROMPT_EVENT`] (see the module docs).
+pub fn hook_handler(event: &HookEvent, hook_path: &str) -> Value {
+    if event.name == PROMPT_EVENT {
+        return json!({
+            "type": "command",
+            "command": hook_path,
+            "args": [],
+            "timeout": PROMPT_TIMEOUT_SECS
+        });
+    }
     json!({
         "type": "command",
         "command": hook_path,
@@ -148,7 +171,7 @@ pub fn hook_group(event: &HookEvent, hook_path: &str) -> Value {
     if event.matcher {
         group.insert("matcher".into(), json!("*"));
     }
-    group.insert("hooks".into(), json!([hook_handler(hook_path)]));
+    group.insert("hooks".into(), json!([hook_handler(event, hook_path)]));
     Value::Object(group)
 }
 
@@ -467,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn every_event_is_registered_async() {
+    fn every_event_but_the_prompt_is_registered_async() {
         assert_eq!(HOOK_EVENTS.len(), 12);
         assert!(
             HOOK_EVENTS
@@ -479,8 +502,26 @@ mod tests {
         for event in &HOOK_EVENTS {
             let groups = s["hooks"][event.name].as_array().unwrap();
             assert_eq!(groups.len(), 1, "{}", event.name);
-            assert_eq!(groups[0]["hooks"][0]["async"], true, "{}", event.name);
+            let handler = &groups[0]["hooks"][0];
+            if event.name == PROMPT_EVENT {
+                // Waited for, so its note reaches the `glassbox` skill, and long enough for the
+                // hook to start the app and hand it the command.
+                assert_eq!(handler.get("async"), None);
+                assert_eq!(handler["timeout"], PROMPT_TIMEOUT_SECS);
+            } else {
+                assert_eq!(handler["async"], true, "{}", event.name);
+                assert_eq!(handler["timeout"], HOOK_TIMEOUT_SECS, "{}", event.name);
+            }
         }
+    }
+
+    #[test]
+    fn the_prompt_hook_outlasts_the_hooks_longest_wait() {
+        // Starting the app, waiting for it, then handing it the command, plus the hook's own
+        // start-up.
+        let longest =
+            glassbox_core::launch::APP_START_TIMEOUT * 2 + std::time::Duration::from_secs(2);
+        assert!(std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS) >= longest);
     }
 
     #[test]

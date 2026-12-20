@@ -8,9 +8,9 @@
 //! * it exits with status 0 for Claude Code and Codex (any other code could be read as a hook
 //!   failure, and 2 would block the action),
 //! * it never writes to stdout for Claude Code (Claude Code parses hook stdout and some events
-//!   feed it to Claude; the exceptions are the replies to Codex's and Codewhale's chat command,
-//!   see below),
-//! * it gives up on the app after `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms),
+//!   feed it to Claude) except for the chat command, see below,
+//! * it gives up on the app after `GLASSBOX_HOOK_TIMEOUT_MS` (default 150 ms); only the chat
+//!   command, which the user typed and waits for, gets longer (see [`CHAT_COMMAND_DEADLINE`]),
 //! * it starts fast: no argument parser, no logging framework, one read of stdin.
 //!
 //! One event starts the app: a `UserPromptSubmit` whose prompt is `/glassbox on` (see
@@ -19,8 +19,14 @@
 //! sends the event (waiting up to as long again for the new app to take it), so typing
 //! `/glassbox on` opens GlassBox on that chat. Every other event (and `/glassbox off`) costs one
 //! string comparison more than before and never starts anything. `GLASSBOX_HOOK_NO_LAUNCH=1`
-//! turns launching off. A `/glassbox off` the app cannot be reached for takes the chat off the
-//! watch list the app saved, so it does not come back when the app next starts.
+//! turns launching off. A `/glassbox off` when the app is not running takes the chat off the
+//! watch list the app saved, so it does not come back when the app next starts (a running app
+//! that is only slow to answer keeps its list: it would write it back).
+//!
+//! What became of the command is written to stdout as `additionalContext` (Claude Code's
+//! `UserPromptSubmit` hook output, which it adds to the prompt): the `glassbox` skill tells
+//! Claude to relay that line, so the answer says what really happened. Claude Code runs this
+//! one event in the foreground for that (see `glassbox install`).
 //!
 //! Manual use: `glassbox-hook --version` and `glassbox-hook --check` (the latter prints whether
 //! the app is reachable to stdout and exits 0 if it is, 1 otherwise; it is meant for `glassbox
@@ -32,9 +38,9 @@
 //! stdin. The hook stamps them `glassbox_provider: "codex"` (so the app knows the chat's agent)
 //! and reads Codex's chat command, `$glassbox on` / `$glassbox off` (also `/glassbox …` and a bare
 //! `glassbox on|off`, see [`glassbox_core::chat_cmd::parse_codex`]). For that one prompt it does
-//! write to stdout: `{"decision":"block","reason":"GlassBox: watching this chat (…)"}` (or
-//! `stopped watching`; the `on` reason adds that Codex must be turned on under `[providers]` if
-//! the chat does not appear), which Codex shows instead of sending the prompt to the model.
+//! write to stdout: `{"decision":"block","reason":"GlassBox: watching this chat"}` (or
+//! `stopped watching`, or what went wrong), which Codex shows instead of sending the prompt to
+//! the model.
 //! Launching follows the rules above.
 //!
 //! # Other agents
@@ -56,7 +62,7 @@ use glassbox_core::ipc;
 use glassbox_core::protocol::{Envelope, Source};
 use glassbox_core::provider::{ENV_ANTHROPIC_BASE_URL, Provider};
 
-use crate::client::Client;
+use crate::client::{Client, CmdResult};
 
 /// Environment variable with the send deadline in milliseconds.
 const ENV_TIMEOUT: &str = "GLASSBOX_HOOK_TIMEOUT_MS";
@@ -64,6 +70,11 @@ const ENV_TIMEOUT: &str = "GLASSBOX_HOOK_TIMEOUT_MS";
 const ENV_DEBUG: &str = "GLASSBOX_HOOK_DEBUG";
 /// Environment variable that stops `/glassbox on` from starting the app when set to `1`.
 const ENV_NO_LAUNCH: &str = "GLASSBOX_HOOK_NO_LAUNCH";
+
+/// How long a running app is given to take a chat command. The user typed it and the agent waits
+/// for the hook (up to 10 s), so a busy app gets more than the 150 ms of every other event; an
+/// app that is not running fails at once, whatever the deadline.
+const CHAT_COMMAND_DEADLINE: Duration = glassbox_core::launch::APP_START_TIMEOUT;
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -98,10 +109,7 @@ fn main() {
 
     let deadline = payload::deadline_from(std::env::var(ENV_TIMEOUT).ok().as_deref());
     let want = launch_wanted(&env, std::env::var(ENV_NO_LAUNCH).ok().as_deref());
-    let command = client
-        .blocks_commands()
-        .then(|| glassbox_core::watch::chat_command(&env).map(|(c, _)| c))
-        .flatten();
+    let command = glassbox_core::watch::chat_command(&env).map(|(c, _)| c);
     let (sent, launch) = deliver(env, deadline, want, &mut RealSystem);
 
     if std::env::var_os(ENV_DEBUG).is_some_and(|v| v == "1") {
@@ -114,8 +122,9 @@ fn main() {
         );
     }
     if let Some(cmd) = command {
-        // The chat command was for GlassBox, not the model: the agent drops the prompt.
-        let reply = client.command_reply(cmd, sent || launch == LaunchOutcome::OffSaved);
+        // The chat command was for GlassBox, not the model: the agent drops the prompt (Claude
+        // Code instead hands it to the `glassbox` skill, with this reply as context).
+        let reply = client.command_reply(cmd, launch.result(sent));
         if client.replies_on_stdout() {
             print_stdout(&format!("{reply}\n"));
         } else {
@@ -219,8 +228,10 @@ enum LaunchOutcome {
     StartFailed,
     /// Launching is turned off (`GLASSBOX_HOOK_NO_LAUNCH=1`) and the app was not running.
     Disabled,
-    /// `/glassbox off` with the app not reachable: the chat was taken off the saved watch list.
+    /// `/glassbox off` with the app not running: the chat was taken off the saved watch list.
     OffSaved,
+    /// A chat command the app was running for but did not take in time.
+    NoAnswer,
 }
 
 impl LaunchOutcome {
@@ -233,6 +244,22 @@ impl LaunchOutcome {
             LaunchOutcome::StartFailed => " (could not start the app)",
             LaunchOutcome::Disabled => " (not starting the app: GLASSBOX_HOOK_NO_LAUNCH=1)",
             LaunchOutcome::OffSaved => " (took the chat off the saved watch list)",
+            LaunchOutcome::NoAnswer => " (the app is running but did not take it in time)",
+        }
+    }
+
+    /// What became of a chat command, given whether it was `sent`.
+    fn result(self, sent: bool) -> CmdResult {
+        if sent {
+            return CmdResult::Done;
+        }
+        match self {
+            LaunchOutcome::None => CmdResult::NotRunning,
+            LaunchOutcome::Started | LaunchOutcome::StartedNotReady => CmdResult::Starting,
+            LaunchOutcome::StartFailed => CmdResult::StartFailed,
+            LaunchOutcome::Disabled => CmdResult::LaunchDisabled,
+            LaunchOutcome::OffSaved => CmdResult::OffSaved,
+            LaunchOutcome::NoAnswer => CmdResult::NoAnswer,
         }
     }
 }
@@ -313,8 +340,10 @@ impl System for RealSystem {
 ///
 /// An app just started is given [`glassbox_core::launch::APP_START_TIMEOUT`] to take the event,
 /// not the usual `deadline`: it listens before its window is up, but the probe that saw it
-/// listening may have taken the one connection it offers until its accept loop runs. A
-/// `/glassbox off` that cannot be sent takes the chat off the saved watch list instead.
+/// listening may have taken the one connection it offers until its accept loop runs. Any other
+/// chat command gets [`CHAT_COMMAND_DEADLINE`], so a busy app still takes it. A `/glassbox off`
+/// that cannot be sent takes the chat off the saved watch list instead, but only when the app is
+/// not running: a running app keeps the chat and would write its own list back over the edit.
 fn deliver(
     env: Envelope,
     deadline: Duration,
@@ -335,19 +364,30 @@ fn deliver(
         LaunchOutcome::Started | LaunchOutcome::StartedNotReady => {
             deadline.max(glassbox_core::launch::APP_START_TIMEOUT)
         }
+        _ if want != LaunchWant::No => deadline.max(CHAT_COMMAND_DEADLINE),
         _ => deadline,
     };
     let off = (want == LaunchWant::Off)
         .then(|| glassbox_core::watch::chat_command(&env).map(|(_, s)| s.to_string()))
         .flatten();
     let sent = sys.send(env, deadline);
-    if !sent
-        && let Some(session) = off
-        && sys.forget_watch(&session)
-    {
-        return (false, LaunchOutcome::OffSaved);
+    if sent {
+        return (true, launch);
     }
-    (sent, launch)
+    if let Some(session) = off {
+        if sys.app_running() {
+            return (false, LaunchOutcome::NoAnswer);
+        }
+        if sys.forget_watch(&session) {
+            return (false, LaunchOutcome::OffSaved);
+        }
+    } else if launch == LaunchOutcome::None
+        && matches!(want, LaunchWant::Yes | LaunchWant::Disabled)
+    {
+        // `on` found the app running (else it would have started it or said why not).
+        return (false, LaunchOutcome::NoAnswer);
+    }
+    (false, launch)
 }
 
 fn usage() {
@@ -463,24 +503,65 @@ mod tests {
 
     #[test]
     fn codex_commands_are_blocked_with_a_reason() {
-        let block_reply = |cmd, done| format!("{}\n", Client::Codex.command_reply(cmd, done));
-        let v: Value = serde_json::from_str(&block_reply(ChatCmd::On, true)).unwrap();
+        let block_reply = |cmd, launch: LaunchOutcome, sent| {
+            format!(
+                "{}\n",
+                Client::Codex.command_reply(cmd, launch.result(sent))
+            )
+        };
+        let v: Value =
+            serde_json::from_str(&block_reply(ChatCmd::On, LaunchOutcome::None, true)).unwrap();
         assert_eq!(
             v,
-            json!({"decision": "block", "reason": "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"})
+            json!({"decision": "block", "reason": "GlassBox: watching this chat"})
         );
-        let v: Value = serde_json::from_str(&block_reply(ChatCmd::Off, false)).unwrap();
-        assert_eq!(v["reason"], "GlassBox: stopped watching this chat");
-        let v: Value = serde_json::from_str(&block_reply(ChatCmd::On, false)).unwrap();
+        let v: Value =
+            serde_json::from_str(&block_reply(ChatCmd::Off, LaunchOutcome::OffSaved, false))
+                .unwrap();
+        assert!(v["reason"].as_str().unwrap().contains("stopped showing"));
+        let v: Value =
+            serde_json::from_str(&block_reply(ChatCmd::On, LaunchOutcome::StartFailed, false))
+                .unwrap();
         assert_eq!(v["decision"], "block");
-        assert!(v["reason"].as_str().unwrap().contains("not running"));
-        assert!(block_reply(ChatCmd::On, true).ends_with('\n'));
+        assert!(v["reason"].as_str().unwrap().contains("could not start"));
+        // Started but slow: starting, not "not running".
+        let v: Value = serde_json::from_str(&block_reply(
+            ChatCmd::On,
+            LaunchOutcome::StartedNotReady,
+            false,
+        ))
+        .unwrap();
+        assert!(v["reason"].as_str().unwrap().contains("is starting"));
+        assert!(block_reply(ChatCmd::On, LaunchOutcome::None, true).ends_with('\n'));
+    }
+
+    #[test]
+    fn outcomes_map_to_what_the_user_is_told() {
+        assert_eq!(LaunchOutcome::StartedNotReady.result(true), CmdResult::Done);
+        assert_eq!(LaunchOutcome::None.result(false), CmdResult::NotRunning);
+        assert_eq!(LaunchOutcome::Started.result(false), CmdResult::Starting);
+        assert_eq!(
+            LaunchOutcome::StartedNotReady.result(false),
+            CmdResult::Starting
+        );
+        assert_eq!(
+            LaunchOutcome::StartFailed.result(false),
+            CmdResult::StartFailed
+        );
+        assert_eq!(
+            LaunchOutcome::Disabled.result(false),
+            CmdResult::LaunchDisabled
+        );
+        assert_eq!(LaunchOutcome::OffSaved.result(false), CmdResult::OffSaved);
+        assert_eq!(LaunchOutcome::NoAnswer.result(false), CmdResult::NoAnswer);
     }
 
     /// A scripted stand-in for the IPC endpoint and the app binary.
     #[derive(Default)]
     struct Fake {
         running: bool,
+        /// Running, but never takes a connection in time.
+        busy: bool,
         can_start: bool,
         comes_up: bool,
         started: u32,
@@ -505,7 +586,7 @@ mod tests {
         }
         fn send(&mut self, env: Envelope, deadline: Duration) -> bool {
             self.deadlines.push(deadline);
-            let ok = self.running;
+            let ok = self.running && !self.busy;
             if ok {
                 self.sent.push(env);
             }
@@ -551,7 +632,8 @@ mod tests {
         assert_eq!(launch, LaunchOutcome::OffSaved);
         assert_eq!(sys.started, 0, "off never starts the app");
         assert_eq!(sys.on_list, ["other"]);
-        assert_eq!(sys.deadlines, [DEADLINE]);
+        // A chat command gets longer than other events (an absent app fails at once anyway).
+        assert_eq!(sys.deadlines, [CHAT_COMMAND_DEADLINE]);
         // The app takes it itself when it runs: the list is left alone.
         let mut sys = Fake {
             running: true,
@@ -566,6 +648,43 @@ mod tests {
         let mut sys = Fake::default();
         let (_, launch) = deliver(prompt("/glassbox off"), DEADLINE, LaunchWant::Off, &mut sys);
         assert_eq!(launch, LaunchOutcome::None);
+    }
+
+    #[test]
+    fn a_busy_app_gets_longer_for_a_chat_command_and_keeps_its_list() {
+        // `off` to a running app that does not take it in time: the saved list is the app's,
+        // and it would write it back, so it is left alone and the user is told.
+        let mut sys = Fake {
+            running: true,
+            busy: true,
+            on_list: vec!["s".into()],
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox off"), DEADLINE, LaunchWant::Off, &mut sys);
+        assert!(!sent);
+        assert_eq!(launch, LaunchOutcome::NoAnswer);
+        assert_eq!(sys.on_list, ["s"]);
+        assert_eq!(sys.deadlines, [CHAT_COMMAND_DEADLINE]);
+        // `on` to a running, busy app: not "not running".
+        let mut sys = Fake {
+            running: true,
+            busy: true,
+            can_start: true,
+            ..Fake::default()
+        };
+        let (sent, launch) = deliver(prompt("/glassbox on"), DEADLINE, LaunchWant::Yes, &mut sys);
+        assert!(!sent);
+        assert_eq!(launch, LaunchOutcome::NoAnswer);
+        assert_eq!(sys.started, 0);
+        assert_eq!(sys.deadlines, [CHAT_COMMAND_DEADLINE]);
+        // Every other event keeps the short deadline.
+        let mut sys = Fake {
+            running: true,
+            ..Fake::default()
+        };
+        let (sent, _) = deliver(prompt("hello"), DEADLINE, LaunchWant::No, &mut sys);
+        assert!(sent);
+        assert_eq!(sys.deadlines, [DEADLINE]);
     }
 
     #[test]

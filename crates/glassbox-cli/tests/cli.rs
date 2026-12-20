@@ -252,7 +252,13 @@ fn install_fresh_creates_configs_and_is_idempotent() {
         assert_eq!(groups.len(), 1, "{event}");
         let h = &groups[0]["hooks"][0];
         assert_eq!(h["command"], sb.hook_path());
-        assert_eq!(h["async"], true);
+        // Claude Code waits for the prompt hook only: it reports what `/glassbox on` did.
+        if event == "UserPromptSubmit" {
+            assert_eq!(h.get("async"), None);
+            assert_eq!(h["timeout"], 10);
+        } else {
+            assert_eq!(h["async"], true);
+        }
         assert_eq!(h["type"], "command");
     }
     // MessageDisplay sits on Claude Code's text-render path: opt-in only.

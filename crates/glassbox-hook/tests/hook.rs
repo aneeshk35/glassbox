@@ -269,7 +269,13 @@ fn glassbox_on_is_forwarded_to_a_running_app() {
     let raw = serde_json::to_vec(&payload).expect("encode");
     let (pid, out, _) = run_hook(raw, &[], &[]);
     assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
+    // Claude Code gets what happened as context for the `glassbox` skill's answer.
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("context reply");
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                      "additionalContext": "GlassBox: showing this chat"}})
+    );
     let got = wait_for(pid, 1, Duration::from_secs(5));
     assert_eq!(got.len(), 1);
     // `/glassbox on` also says where the chat runs (for "Jump to chat").
@@ -303,7 +309,12 @@ fn glassbox_on_without_app_and_launch_off_returns_fast() {
         &[],
     );
     assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
+    // The skill relays the real reason, not a success.
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("context reply");
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("context");
+    assert!(context.contains("GLASSBOX_HOOK_NO_LAUNCH=1"), "{context}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("app not reachable"), "{err}");
     // The debug line proves the hook took the no-launch path, which neither starts the app nor
@@ -353,6 +364,13 @@ fn glassbox_off_with_no_app_takes_the_chat_off_the_saved_list() {
         &[],
     );
     assert_eq!(out.status.code(), Some(0));
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("context reply");
+    assert!(
+        reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|c| c.contains("stays off")),
+        "{reply}"
+    );
     let left = glassbox_core::watch::WatchList::load(&file, glassbox_core::now_ms());
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!left.contains("chat-off"), "the chat turned off is gone");
@@ -394,7 +412,7 @@ fn codex_events_are_stamped_and_its_command_is_blocked() {
     let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
     assert_eq!(
         reply,
-        json!({"decision": "block", "reason": "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"})
+        json!({"decision": "block", "reason": "GlassBox: watching this chat"})
     );
     let got = wait_for(pid, 1, Duration::from_secs(5));
     assert_eq!(got.len(), 1);
@@ -424,7 +442,11 @@ fn codex_events_are_stamped_and_its_command_is_blocked() {
     );
     assert_eq!(out.status.code(), Some(0));
     let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
-    assert_eq!(reply["reason"], "GlassBox: stopped watching this chat");
+    // Remembered as off in the (temporary) saved list, so it stays off at the next start.
+    assert_eq!(
+        reply["reason"],
+        "GlassBox: stopped showing this chat (the app is not running; the chat stays off when it starts)"
+    );
     assert!(took < Duration::from_secs(30), "hung: {took:?}");
 
     // Claude Code's hook (no `--client`) never writes stdout, even for a Codex-looking prompt.

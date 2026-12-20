@@ -351,7 +351,9 @@ still waiting for their result), and it is only read; nothing in it leaves your 
    text arrives with `Stop` at the end of each turn. To stream it as it displays, add
    `--stream-text`, which also registers `MessageDisplay`. That is opt-in because Claude Code holds
    each displayed batch until that hook returns. Each hook is `async` (Claude never waits for it), has a 5 s timeout, and
-   `glassbox-hook` itself gives up after 150 ms (`GLASSBOX_HOOK_TIMEOUT_MS`). Existing hooks from
+   `glassbox-hook` itself gives up after 150 ms (`GLASSBOX_HOOK_TIMEOUT_MS`). The one exception
+   is `UserPromptSubmit`: Claude Code waits for it (10 s timeout) so `/glassbox on` can start the
+   app and report back; any other prompt costs a few milliseconds. Existing hooks from
    other tools are left untouched. The hooks use Claude Code's *exec form* (`"args": []`), so
    the absolute path to `glassbox-hook` is run directly, with no shell and no quoting issues,
    even when it contains spaces.
@@ -378,9 +380,11 @@ Code chat (the terminal or the desktop app's Code tab), type:
 /glassbox on
 ```
 
-GlassBox opens (if it is not running yet) and shows that chat. Claude answers with one line
-("GlassBox is now showing this chat.") and does nothing else: the command is handled outside the
-conversation, by `glassbox-hook` and the app. `/glassbox off` stops showing the chat; a bare
+GlassBox opens (if it is not running yet) and shows that chat. The command is handled outside
+the conversation, by `glassbox-hook` and the app; Claude only answers with the one line the hook
+reports ("GlassBox: showing this chat", or what went wrong, such as the app not starting in
+time). Claude Code waits for GlassBox's `UserPromptSubmit` hook so that line can reach Claude;
+every other GlassBox hook runs in the background. `/glassbox off` stops showing the chat; a bare
 `/glassbox` means on. With the Claude Code plugin the command is `/glassbox:glassbox on`.
 
 - **Starting the app.** When `glassbox-hook` sees `/glassbox on` and the app is not running, it

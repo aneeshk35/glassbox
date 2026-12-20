@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{DemoOptions, FakeSession, Script};
 
-/// The reply the `glassbox` skill asks Claude for.
-const ON_REPLY: &str = "GlassBox is now showing this chat.";
+/// The reply the `glassbox` skill asks Claude for: the note `glassbox-hook` adds.
+const ON_REPLY: &str = "GlassBox: showing this chat";
 
 const ORDERS_RS_OLD: &str = "    let orders = repo.list_orders().await?;";
 const ORDERS_RS_NEW: &str =
