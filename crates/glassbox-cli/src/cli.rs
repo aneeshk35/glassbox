@@ -333,8 +333,11 @@ fn chat_control(a: &ChatArgs) -> Result<glassbox_core::protocol::ControlPayload>
 /// What `glassbox chat` does, given whether the app runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatPlan {
-    /// `off` with the app closed: nothing is shown, nothing to do.
+    /// `off` without `--session` with the app closed: nothing is shown, and no chat to name.
     NothingToStop,
+    /// `off --session <id>` with the app closed: take the chat off the watch list the app
+    /// saved, so it does not come back when the app next starts (as `/glassbox off` does).
+    ForgetSaved,
     /// `on` without `--session` with the app closed: start it, but send nothing. A freshly
     /// started app has seen no chat yet, so it could only guess (an older chat from its saved
     /// list, or none).
@@ -346,7 +349,8 @@ enum ChatPlan {
 fn chat_plan(a: &ChatArgs, running: bool) -> ChatPlan {
     match (a.state, a.session.is_some(), running) {
         (_, _, true) => ChatPlan::Send,
-        (OnOff::Off, _, false) => ChatPlan::NothingToStop,
+        (OnOff::Off, true, false) => ChatPlan::ForgetSaved,
+        (OnOff::Off, false, false) => ChatPlan::NothingToStop,
         (OnOff::On, false, false) => ChatPlan::StartOnly,
         (OnOff::On, true, false) => ChatPlan::Send,
     }
@@ -367,6 +371,18 @@ fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
     match chat_plan(a, glassbox_core::ipc::is_app_running()) {
         ChatPlan::NothingToStop => {
             println!("GlassBox is not running; nothing to stop showing.");
+            return Ok(());
+        }
+        ChatPlan::ForgetSaved => {
+            let session = a.session.as_deref().map(str::trim).unwrap_or_default();
+            let file = glassbox_core::paths::watch_list_file();
+            glassbox_core::watch::WatchList::unwatch_in_file(
+                &file,
+                session,
+                glassbox_core::now_ms(),
+            )
+            .with_context(|| format!("could not update {}", file.display()))?;
+            println!("GlassBox is not running; {which} stays off when it next starts.");
             return Ok(());
         }
         ChatPlan::StartOnly => {
@@ -834,8 +850,13 @@ mod tests {
             chat_plan(&args(OnOff::On, Some("abc")), false),
             ChatPlan::Send
         );
+        // `off` for a named chat edits the list the app saved; without a name there is none.
         assert_eq!(
             chat_plan(&args(OnOff::Off, Some("abc")), false),
+            ChatPlan::ForgetSaved
+        );
+        assert_eq!(
+            chat_plan(&args(OnOff::Off, None), false),
             ChatPlan::NothingToStop
         );
         assert!(CHAT_TARGET_UNKNOWN.contains("--session"));

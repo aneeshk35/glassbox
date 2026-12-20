@@ -399,7 +399,8 @@ every other GlassBox hook runs in the background. `/glassbox off` stops showing 
   it in place of the old one (same folder, within a few seconds), with no new `/glassbox on`.
 - **From a terminal.** `glassbox chat on` shows the most recently active Claude Code chat, and
   `glassbox chat on --session <id>` a specific one. `glassbox chat off` stops showing the most
-  recently active chat GlassBox shows (or the one given with `--session <id>`). `chat on` starts
+  recently active chat GlassBox shows (or the one given with `--session <id>`; with the app
+  closed, that chat is taken off its saved list so it stays off at the next start). `chat on` starts
   the app if needed (`--no-launch` to fail instead); an app it had to start has not seen any
   chat yet, so without `--session` it only starts it and says so. An app older than this CLI
   ignores the request; if nothing changes, update the app.

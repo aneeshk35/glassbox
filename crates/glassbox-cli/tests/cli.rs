@@ -838,6 +838,31 @@ fn chat_on_off_without_app() {
     assert!(!o.status.success());
 }
 
+/// `chat off --session` with the app closed takes the chat off the list the app saved (in the
+/// sandbox's data dir), as `/glassbox off` does, so it does not come back at the next start.
+#[test]
+fn chat_off_with_the_app_closed_updates_the_saved_list() {
+    use glassbox_core::watch::WatchList;
+    let sb = Sandbox::new();
+    let file = sb.root.join("data").join("watched-chats.json");
+    let now = glassbox_core::now_ms();
+    let mut list = WatchList::new();
+    list.watch("chat-gone", now);
+    list.watch("chat-kept", now);
+    list.save(&file).unwrap();
+    let out = sb.run_ok(&["chat", "off", "--session", "chat-gone"]);
+    assert!(
+        out.contains("chat chat-gone stays off when it next starts"),
+        "{out}"
+    );
+    let left = WatchList::load(&file, glassbox_core::now_ms());
+    assert!(!left.contains("chat-gone"));
+    assert!(left.is_off("chat-gone"));
+    assert!(left.contains("chat-kept"));
+    // Never started the app for it, and a second time is not an error.
+    sb.run_ok(&["chat", "off", "--session", "chat-gone"]);
+}
+
 #[test]
 fn chat_sends_a_watch_request() {
     use glassbox_core::paths::Endpoint;
