@@ -109,3 +109,12 @@ A third round read only those fixes; 12 findings survived (5 medium, no high), a
 `fix(review3)` commits: dotted tokens, YAML maps and `setx` now masked, a stray `.env` quote no
 longer masks later output, waits bind the call whose input the prompt shows, and Claude Desktop
 always ends with exactly one working GlassBox server (install and doctor agree).
+
+A fourth round (medium-or-worse only) found one: the open-quote line limit let the tail of a
+3072/4096-bit PEM key in a `.env` file show. Fixed in cbf97f7; nothing else was reported.
+
+## Final state
+
+Final checks on this branch: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`
+(Windows, plus Linux and macOS cross targets), `RUSTDOCFLAGS=-D warnings cargo doc --workspace
+--no-deps` and `cargo test --workspace`: all pass.
