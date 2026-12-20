@@ -104,3 +104,8 @@ all fixed in the `fix(review2)` commits: redaction had stopped masking tight upp
 `KEY=value` pairs outside line starts and diffs, multi-line `.env` values leaked, permission waits
 could still attach to the wrong call, a macOS pinned window lost "on top" after full-screen, and
 three installer edge cases.
+
+A third round read only those fixes; 12 findings survived (5 medium, no high), all fixed in the
+`fix(review3)` commits: dotted tokens, YAML maps and `setx` now masked, a stray `.env` quote no
+longer masks later output, waits bind the call whose input the prompt shows, and Claude Desktop
+always ends with exactly one working GlassBox server (install and doctor agree).

@@ -59,8 +59,11 @@ This release fixes the issues found in a full audit of 0.3.1 (77 items; see
   steps), in chat titles and first prompts (also as saved in the watch list), in `.env` edits that
   change only a value, and in multi-line quoted `.env` values such as private keys. An upper-case
   `KEY=value` written with a tight `=` is masked wherever it appears (diff lines, a second env
-  prefix, `--from-literal=KEY=...`), while ordinary code such as `const API_KEY =
-  process.env.API_KEY;`, `cfg.API_KEY=x` and `TokenKind::Ident` is left alone.
+  prefix, `--from-literal=KEY=...`, dotted tokens such as SendGrid keys), as are upper-case secret
+  keys in YAML maps (`POSTGRES_PASSWORD: ...`) and `setx` / `SetEnvironmentVariable`. Ordinary
+  code such as `const API_KEY = process.env.API_KEY;`, `cfg.API_KEY=x`, `f(SECRET_KEY=secret_key)`
+  and `TokenKind::Ident` is left alone, and a stray quote in a `.env` file no longer masks the
+  output after it.
 
 ### Fixed
 
@@ -125,8 +128,8 @@ This release fixes the issues found in a full audit of 0.3.1 (77 items; see
   puts it without always adding it to `PATH`, so the GlassBox tools get registered with Claude
   Code instead of only printing the command to run.
 - Needs-you clears when you answer a permission prompt while the main agent and subagents run
-  tools in parallel: the wait attaches to the call the prompt names, and a subagent's prompt no
-  longer waits for the whole subagent to finish.
+  tools in parallel: the wait attaches to the call whose tool and input the prompt shows, and a
+  subagent's prompt no longer waits for the whole subagent to finish.
 - Replayed transcripts: a failed command whose output only mentions "interrupted by user" (a grep
   match, say) no longer ends the turn as stopped, and a long chat read from its end no longer
   pulls in each subagent's whole transcript when the tail starts on an undated line.
@@ -138,11 +141,12 @@ This release fixes the issues found in a full audit of 0.3.1 (77 items; see
 - Settings > Shortcuts tells apart shortcuts that never reach GlassBox: "taken by another app",
   "duplicate of <action>: does nothing", and Win/Super shortcuts on Windows and Linux that work
   only system-wide. A duplicate shortcut no longer fires both actions.
-- `glassbox install --desktop` removes a leftover `mcpServers.glassbox` entry when the GlassBox
-  `.mcpb` extension is confirmed enabled (the config is backed up first), and replaces an outdated
-  user-scope Claude Code registration even when the current folder has its own `glassbox` entry.
-  On macOS, wrapped servers no longer flip between the `~/.local/bin` proxy link and the
-  app-bundle proxy.
+- `glassbox install --desktop` leaves Claude Desktop with exactly one working GlassBox server: it
+  removes `mcpServers.glassbox` when the `.mcpb` extension is confirmed enabled (the config is
+  backed up first) and otherwise adds or repoints it, and `glassbox doctor` gives the same
+  verdict. It also replaces an outdated user-scope Claude Code registration even when the current
+  folder has its own `glassbox` entry. On macOS, wrapped servers no longer flip between the
+  `~/.local/bin` proxy link and the app-bundle proxy.
 - macOS `install.sh`: updating GlassBox.app swaps the new app in by renames, so a failed update
   keeps the old app working; `--from-source` installs to `~/Applications` (or `--app-dir`) and no
   longer overwrites a release app in `/Applications`. The installers' closing steps point to the
