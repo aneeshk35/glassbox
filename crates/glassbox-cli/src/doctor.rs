@@ -256,11 +256,20 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
             }
         }
         for e in &extensions {
-            if e.enabled {
+            if e.confirmed {
                 desktop_extension = true;
                 s.push(check(
                     Level::Ok,
                     format!("GlassBox extension (.mcpb) installed: {}", e.dir.display()),
+                ));
+            } else if e.enabled {
+                // A folder Claude Desktop left behind looks the same: it may not run at all.
+                s.push(check(
+                    Level::Info,
+                    format!(
+                        "GlassBox extension (.mcpb) folder found, but Claude Desktop's settings do not confirm it is enabled and complete: {}",
+                        e.dir.display()
+                    ),
                 ));
             } else {
                 s.push(check(
@@ -301,21 +310,33 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                 }
                 Ok(doc) => {
                     s.push(check(Level::Info, format!("{}", c.display())));
+                    // The same choice `glassbox install` makes for this config: only an
+                    // extension Claude Desktop confirms it runs replaces mcpServers.glassbox.
+                    let serving = desktop::serving_extension(c);
+                    let confirmed_ext = serving.as_ref().is_some_and(|e| e.confirmed);
+                    let unconfirmed_ext = serving.as_ref().is_some_and(|e| !e.confirmed);
                     match desktop::glassbox_command(&doc.value) {
-                        None if desktop_extension => {
+                        None if confirmed_ext => {
                             s.push(check(
                                 Level::Info,
                                 "  no mcpServers.glassbox entry (the GlassBox extension provides the server)",
                             ));
                         }
                         None => {
-                            s.push(check(Level::Warn, "  GlassBox MCP server not registered"));
+                            s.push(check(
+                                Level::Warn,
+                                if unconfirmed_ext {
+                                    "  GlassBox MCP server not registered (the GlassBox extension folder is not confirmed to run, so it may provide none)"
+                                } else {
+                                    "  GlassBox MCP server not registered"
+                                },
+                            ));
                             desktop_advice.push(
                                 "Run `glassbox install --desktop`, then restart Claude Desktop."
                                     .into(),
                             );
                         }
-                        Some(cmd) if desktop_extension => {
+                        Some(cmd) if confirmed_ext => {
                             desktop_registered |= path_exists(&cmd);
                             s.push(check(
                                 Level::Warn,
@@ -331,6 +352,12 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                         Some(cmd) if path_exists(&cmd) => {
                             desktop_registered = true;
                             s.push(check(Level::Ok, format!("  glassbox -> {cmd}")));
+                            if unconfirmed_ext {
+                                s.push(check(
+                                    Level::Info,
+                                    "  kept as the GlassBox server: the GlassBox extension folder is not confirmed to run (if every tool call shows twice, remove the extension in Claude Desktop -> Settings -> Extensions)",
+                                ));
+                            }
                         }
                         Some(cmd) => {
                             s.push(check(

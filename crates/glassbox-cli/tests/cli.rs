@@ -523,58 +523,80 @@ fn doctor_accepts_desktop_extension() {
         pretty(&json!({"manifest_version": "0.3", "name": "glassbox", "version": "0.1.0"})),
     )
     .unwrap();
+    let entry = |cfg: &Value| {
+        cfg["mcpServers"]
+            .get("glassbox")
+            .map(|g| g["command"].as_str().unwrap().to_owned())
+    };
+
+    // Claude Desktop has written no settings for the extension and its server binary is not
+    // there (a folder left behind by a removed extension, say): it may provide no server, so
+    // doctor does not count it and install adds mcpServers.glassbox.
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("do not confirm it is enabled and complete"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("GlassBox extension (.mcpb) installed"),
+        "{out}"
+    );
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("added mcpServers.glassbox"), "{out}");
+    assert!(!out.contains("is installed and provides it"), "{out}");
+    assert!(out.contains("restart Claude Desktop"), "{out}");
+    assert_eq!(entry(&read_json(&sb.desktop)), Some(sb.mcp_path()), "{out}");
+    // doctor agrees: that entry is the server, not a second one to remove.
     let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(0), "{out}");
-    assert!(
-        out.contains("GlassBox extension (.mcpb) installed"),
-        "{out}"
-    );
-    assert!(!out.contains("install --desktop"), "{out}");
+    assert!(out.contains("kept as the GlassBox server"), "{out}");
+    assert!(!out.contains("lists two GlassBox servers"), "{out}");
+    assert!(!out.contains("glassbox uninstall --desktop"), "{out}");
     assert!(!out.contains("not connected to any Claude app"), "{out}");
 
-    // Install leaves the server to the extension rather than add a second one.
-    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
-    assert!(
-        out.contains("the GlassBox extension (.mcpb) is installed"),
-        "{out}"
-    );
-    assert!(
-        !sb.desktop.exists()
-            || read_json(&sb.desktop)["mcpServers"]
-                .get("glassbox")
-                .is_none(),
-        "no second server"
-    );
-
-    // The extension plus mcpServers.glassbox (added by hand, or before the extension): two
-    // GlassBox servers in Claude Desktop.
+    // The kept entry runs a glassbox-mcp that is gone (the install folder moved): install
+    // points it at this install's binary, and asks for a restart.
     fs::write(
         &sb.desktop,
-        pretty(&json!({"mcpServers": {"glassbox": {"command": sb.mcp_path(), "args": []}}})),
+        pretty(&json!({"mcpServers": {"glassbox": {"command": "/gone/glassbox-mcp", "args": []}}})),
     )
     .unwrap();
-    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
-    assert!(out.contains("lists two GlassBox servers"), "{out}");
-    assert!(out.contains("glassbox uninstall --desktop"), "{out}");
-    assert!(!out.contains("Run `glassbox install --desktop`"), "{out}");
-
-    // Claude Desktop has written no settings for the extension and its server binary is not
-    // there (a folder left behind, say): that entry may be the only GlassBox server, so install
-    // keeps it and says why.
-    let before = fs::read(&sb.desktop).unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("(file does not exist)"), "{out}");
+    assert!(out.contains("Re-run `glassbox install --desktop`"), "{out}");
     let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
     assert!(out.contains("kept mcpServers.glassbox"), "{out}");
-    assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
-    assert_eq!(fs::read(&sb.desktop).unwrap(), before, "{out}");
+    assert!(out.contains("restart Claude Desktop"), "{out}");
+    assert_eq!(entry(&read_json(&sb.desktop)), Some(sb.mcp_path()), "{out}");
+
+    // An earlier release removed the entry because of that folder: doctor flags the missing
+    // server, and install adds it back.
+    fs::write(&sb.desktop, pretty(&json!({"mcpServers": {}}))).unwrap();
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("GlassBox MCP server not registered"), "{out}");
+    assert!(out.contains("Run `glassbox install --desktop`"), "{out}");
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("added mcpServers.glassbox"), "{out}");
+    assert_eq!(entry(&read_json(&sb.desktop)), Some(sb.mcp_path()), "{out}");
+
+    // Enabled in Claude Desktop's settings, but its server binary is missing: still not
+    // confirmed, and the (current) entry is left as it is.
     let settings_dir = config_dir.join("Claude Extensions Settings");
     let ext_settings = settings_dir.join("local.mcpb.glassbox-contributors.glassbox.json");
     fs::create_dir_all(&settings_dir).unwrap();
     fs::write(&ext_settings, "{\"isEnabled\": true}").unwrap();
+    let before = fs::read(&sb.desktop).unwrap();
     let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
     assert!(out.contains("kept mcpServers.glassbox"), "{out}");
+    assert!(!out.contains("restart Claude Desktop"), "{out}");
     assert_eq!(fs::read(&sb.desktop).unwrap(), before, "{out}");
-    // With the server binary the manifest names, the extension is known to run.
+
+    // With the server binary the manifest names, the extension is known to run, and the
+    // entry is a second GlassBox server.
     fs::write(
         ext.join("manifest.json"),
         pretty(&json!({
@@ -587,26 +609,38 @@ fn doctor_accepts_desktop_extension() {
     .unwrap();
     fs::create_dir_all(ext.join("server")).unwrap();
     fs::write(ext.join("server").join(exe("glassbox-mcp")), "").unwrap();
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(
+        out.contains("GlassBox extension (.mcpb) installed"),
+        "{out}"
+    );
+    assert!(out.contains("lists two GlassBox servers"), "{out}");
+    assert!(out.contains("glassbox uninstall --desktop"), "{out}");
+    assert!(!out.contains("Run `glassbox install --desktop`"), "{out}");
 
     // Install removes that second server (the file is backed up first), and says so.
     let out = sb.run_ok(&["install", "--desktop", "--dry-run", "--bin-dir", &bin]);
     assert!(out.contains("would remove mcpServers.glassbox"), "{out}");
-    assert!(
-        read_json(&sb.desktop)["mcpServers"]
-            .get("glassbox")
-            .is_some()
-    );
+    assert!(entry(&read_json(&sb.desktop)).is_some());
+    let backups = sb.backups(&sb.desktop);
     let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
     assert!(out.contains("removed mcpServers.glassbox"), "{out}");
     assert!(
-        read_json(&sb.desktop)["mcpServers"]
-            .get("glassbox")
-            .is_none(),
+        out.contains("the GlassBox extension (.mcpb) is installed"),
         "{out}"
     );
-    assert_eq!(sb.backups(&sb.desktop), 1, "{out}");
-    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert_eq!(entry(&read_json(&sb.desktop)), None, "{out}");
+    assert_eq!(sb.backups(&sb.desktop), backups + 1, "{out}");
+    let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(!out.contains("lists two GlassBox servers"), "{out}");
+    assert!(
+        out.contains("the GlassBox extension provides the server"),
+        "{out}"
+    );
+    assert!(!out.contains("install --desktop"), "{out}");
+    assert!(!out.contains("not connected to any Claude app"), "{out}");
     let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
     assert!(!out.contains("removed mcpServers.glassbox"), "{out}");
     // The extension runs its own copy of glassbox-mcp: replacing this install's binaries does
@@ -619,6 +653,27 @@ fn doctor_accepts_desktop_extension() {
         "--binaries-replaced",
     ]);
     assert!(!out.contains("restart Claude Desktop"), "{out}");
+
+    // A folder left behind by an older extension id that sorts first does not outvote the
+    // confirmed extension: no server is added back.
+    let old = config_dir.join("Claude Extensions").join("a.old.glassbox");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(
+        old.join("manifest.json"),
+        pretty(&json!({"manifest_version": "0.3", "name": "glassbox", "version": "0.0.1"})),
+    )
+    .unwrap();
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(out.contains("is installed and provides it"), "{out}");
+    assert!(!out.contains("added mcpServers.glassbox"), "{out}");
+    assert_eq!(entry(&read_json(&sb.desktop)), None, "{out}");
+    let out = sb.run_ok(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    assert!(
+        out.contains("the GlassBox extension provides the server"),
+        "{out}"
+    );
+    assert!(!out.contains("install --desktop"), "{out}");
+    fs::remove_dir_all(&old).unwrap();
 
     // A disabled extension does not count.
     sb.run_ok(&["uninstall", "--desktop"]);

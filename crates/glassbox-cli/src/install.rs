@@ -174,12 +174,13 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                     .or_else(|| opts.dry_run.then(|| bin_dir.path(bins::PROXY)))
                     .map(|p| path_string(&p));
                 for t in &targets {
-                    // The GlassBox `.mcpb` extension already gives Claude Desktop the server:
-                    // a second one would show every tool call twice.
-                    let extension = desktop::glassbox_extensions(t)
-                        .into_iter()
-                        .find(|e| e.enabled);
-                    if let Some(e) = &extension {
+                    // A GlassBox `.mcpb` extension Claude Desktop confirms it runs gives Claude
+                    // Desktop the server: a second one would show every tool call twice. One it
+                    // does not confirm (perhaps a folder left behind) may not run at all, so
+                    // `mcpServers.glassbox` stays the server.
+                    let extension = desktop::serving_extension(t);
+                    let confirmed = extension.as_ref().is_some_and(|e| e.confirmed);
+                    if let Some(e) = extension.as_ref().filter(|e| e.confirmed) {
                         println!(
                             "  - MCP server \"glassbox\": skipped, the GlassBox extension (.mcpb) is installed and provides it ({})",
                             e.dir.display()
@@ -189,18 +190,16 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                         );
                     }
                     let edit = |v: &mut serde_json::Value| {
-                        // With the extension, an `mcpServers.glassbox` left from before it (or
-                        // added by hand) is a second server, perhaps running a binary that is
-                        // gone: it is removed (the edit keeps a backup of the file), but only
-                        // when the extension is known to run. A folder Claude Desktop left
-                        // behind may be all there is, and then that entry is the only server.
-                        let (removed, kept) = match &extension {
-                            Some(e) if e.confirmed => (desktop::remove_glassbox_server(v), false),
-                            Some(_) => (false, desktop::glassbox_command(v).is_some()),
-                            None => {
-                                desktop::set_glassbox_server(v, &mcp)?;
-                                (false, false)
-                            }
+                        // With a confirmed extension, an `mcpServers.glassbox` left from before
+                        // it (or added by hand) is a second server, perhaps running a binary that
+                        // is gone: it is removed (the edit keeps a backup of the file). Otherwise
+                        // the entry is added, or repointed at this install's glassbox-mcp.
+                        let had_entry = desktop::glassbox_command(v).is_some();
+                        let removed = if confirmed {
+                            desktop::remove_glassbox_server(v)
+                        } else {
+                            desktop::set_glassbox_server(v, &mcp)?;
+                            false
                         };
                         let repointed = proxy
                             .as_deref()
@@ -209,14 +208,14 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                         // Claude Desktop runs GlassBox binaries from this config.
                         let runs_ours = desktop::glassbox_command(v).is_some()
                             || !desktop::proxy_commands(v).is_empty();
-                        Ok((removed, kept, repointed, runs_ours))
+                        Ok((removed, had_entry, repointed, runs_ours))
                     };
                     match edit_json_file(t, opts.dry_run, edit) {
-                        Ok((outcome, (removed, kept, repointed, runs_ours))) => {
+                        Ok((outcome, (removed, had_entry, repointed, runs_ours))) => {
                             desktop_runs_ours |= runs_ours;
                             let what = if removed {
                                 "second MCP server \"glassbox\""
-                            } else if extension.is_some() {
+                            } else if confirmed {
                                 "wrapped servers"
                             } else {
                                 "MCP server \"glassbox\""
@@ -232,12 +231,18 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                                     }
                                 );
                             }
-                            if kept {
+                            if let Some(e) = extension.as_ref().filter(|e| !e.confirmed) {
                                 println!(
-                                    "  ! kept mcpServers.glassbox: Claude Desktop's settings do not confirm the extension is enabled and complete, so this entry may be the only GlassBox server"
+                                    "  ! {} mcpServers.glassbox (this install's glassbox-mcp): a GlassBox extension folder is there ({}), but Claude Desktop's settings do not confirm the extension is enabled and complete, so this entry may be the only GlassBox server",
+                                    match (had_entry, opts.dry_run) {
+                                        (true, _) => "kept",
+                                        (false, false) => "added",
+                                        (false, true) => "would add",
+                                    },
+                                    e.dir.display()
                                 );
                                 println!(
-                                    "    If Claude Desktop shows every GlassBox tool call twice, delete \"glassbox\" under mcpServers in this file (`glassbox uninstall --desktop` does that, and also unwraps wrapped servers)."
+                                    "    If Claude Desktop shows every GlassBox tool call twice, remove the GlassBox extension in Claude Desktop -> Settings -> Extensions."
                                 );
                             }
                             for name in &repointed {
