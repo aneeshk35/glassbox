@@ -2,8 +2,15 @@
 //!
 //! The app is driven by `egui_kittest` with an offscreen wgpu renderer, fed the scripted demo
 //! through the real ingest thread, and rendered at many window shapes and DPI scales. Every
-//! render must succeed without panicking; PNGs are written to `GLASSBOX_UI_SNAPSHOT_DIR` when it
-//! is set, for visual review.
+//! render must succeed without panicking and must not come out blank; PNGs are written to
+//! `GLASSBOX_UI_SNAPSHOT_DIR` when it is set, for visual review. No render is compared with a
+//! stored image (rasterizers differ between machines); `pixels` instead compares renders made on
+//! the same machine and checks the accessibility tree of the main window.
+//!
+//! Without a wgpu adapter (no GPU, no WARP or lavapipe) the rendering tests skip themselves and
+//! each prints `skipped: no adapter` past cargo's output capture. With `GLASSBOX_REQUIRE_GPU=1`
+//! they fail instead: CI sets it on the runners known to have a software rasterizer, so losing it
+//! cannot turn every rendering test silently green.
 
 use crate::app::{GlassBoxApp, StartOptions};
 use crate::settings::{QualitySetting, Settings};
@@ -17,6 +24,7 @@ use std::time::{Duration, Instant};
 mod chips;
 mod layout;
 mod light;
+mod pixels;
 mod research_cards;
 
 /// One window shape to render: `w`×`h` physical pixels at `ppp` pixels per point.
@@ -188,25 +196,53 @@ pub(crate) fn gpu_lock() -> GpuGuard {
 }
 
 /// True when wgpu finds an adapter (a GPU or a software rasterizer such as WARP or lavapipe).
-/// Without one the rendering tests skip themselves instead of failing on GPU-less machines.
+///
+/// Without one the rendering tests skip themselves instead of failing on GPU-less machines, and
+/// each call prints a `skipped: no adapter` line naming the test (see [`report_no_adapter`]).
+/// With `GLASSBOX_REQUIRE_GPU=1` a missing adapter fails the calling test instead.
 pub(crate) fn gpu_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let ok = std::panic::catch_unwind(|| {
+    let ok = *AVAILABLE.get_or_init(|| {
+        std::panic::catch_unwind(|| {
             egui_kittest::wgpu::create_render_state(
                 egui_kittest::wgpu::default_wgpu_setup(),
                 eframe::egui_wgpu::RendererOptions::default(),
             )
         })
-        .is_ok();
-        if !ok {
-            eprintln!("no wgpu adapter: skipping offscreen UI rendering tests");
-        }
-        ok
-    })
+        .is_ok()
+    });
+    if !ok {
+        report_no_adapter("offscreen UI rendering");
+    }
+    ok
 }
 
-/// Skips the calling test (returns early) when there is no wgpu adapter.
+/// True when `GLASSBOX_REQUIRE_GPU` is `1`: a rendering test without an adapter fails.
+pub(crate) fn gpu_required() -> bool {
+    std::env::var_os("GLASSBOX_REQUIRE_GPU").is_some_and(|v| v == "1")
+}
+
+/// A rendering test found no adapter: fails it under `GLASSBOX_REQUIRE_GPU=1`, otherwise prints
+/// a `skipped` line for it.
+///
+/// The line goes straight to the process's stderr: cargo test captures `eprintln!` and shows it
+/// only for failing tests, which is how a skip used to look exactly like a pass.
+pub(crate) fn report_no_adapter(what: &str) {
+    // libtest names each test's thread after the test.
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("?");
+    assert!(
+        !gpu_required(),
+        "{test}: no wgpu adapter for {what}, and GLASSBOX_REQUIRE_GPU=1 requires one"
+    );
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{test}: skipped: no adapter ({what} not tested; GLASSBOX_REQUIRE_GPU=1 makes this fail)"
+    );
+}
+
+/// Skips the calling test (returns early) when there is no wgpu adapter; see [`gpu_available`].
 macro_rules! require_gpu {
     () => {
         if !gpu_available() {
@@ -375,7 +411,9 @@ fn gpu_flag_follows_the_guard() {
     assert!(!HOLDS_GPU.get());
 }
 
-fn save<S>(h: &mut Harness<'_, S>, name: &str) {
+/// Renders the frame (failing the test on a render error or a blank picture), writes it to
+/// `GLASSBOX_UI_SNAPSHOT_DIR` when that is set, and returns its RGBA bytes.
+fn save<S>(h: &mut Harness<'_, S>, name: &str) -> Vec<u8> {
     assert_holds_gpu();
     let img = match h.render() {
         Ok(img) => img,
@@ -390,10 +428,29 @@ fn save<S>(h: &mut Harness<'_, S>, name: &str) {
         Err(e) => panic!("render: {e}"),
     };
     assert!(img.width() > 0 && img.height() > 0);
+    assert_not_blank(img.as_raw(), name);
     if let Some(dir) = out_dir() {
         std::fs::create_dir_all(&dir).expect("snapshot dir");
         img.save(dir.join(format!("{name}.png"))).expect("save png");
     }
+    img.into_raw()
+}
+
+/// The RGBA pixels hold at least a few colours: every frame of the app has text or edges, so a
+/// picture of one flat colour (or nearly) is a renderer that drew nothing. Stops at the first few
+/// colours, so it costs little on a big frame.
+fn assert_not_blank(rgba: &[u8], name: &str) {
+    const ENOUGH: usize = 8;
+    let mut seen: Vec<&[u8; 4]> = Vec::with_capacity(ENOUGH);
+    for px in rgba.as_chunks::<4>().0 {
+        if !seen.contains(&px) {
+            seen.push(px);
+            if seen.len() == ENOUGH {
+                return;
+            }
+        }
+    }
+    panic!("{name}: the render is blank ({} colours)", seen.len());
 }
 
 /// [`save`] where the harness has a GPU: for tests whose checks also run without one.

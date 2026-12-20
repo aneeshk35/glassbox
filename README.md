@@ -891,6 +891,17 @@ folder to save each render as a PNG for review:
 GLASSBOX_UI_SNAPSHOT_DIR=/tmp/glassbox-ui cargo test -p glassbox-app
 ```
 
+No render is compared with a stored image, since rasterizers differ between machines. The tests
+check what holds on any machine instead: no render is blank, the 3D view draws the scene, the
+light theme renders brighter than the dark one, an idle app draws the same pixels in a further
+frame, and the accessibility tree names the main window's controls, on screen and apart, at
+several window shapes.
+
+The rendering tests need a wgpu adapter: a GPU, or a software rasterizer (WARP on Windows,
+lavapipe from `mesa-vulkan-drivers` on Linux). Without one they skip and print
+`skipped: no adapter` for each test. Set `GLASSBOX_REQUIRE_GPU=1` to make them fail instead; CI
+sets it on its Windows and Linux test runners, where a software rasterizer is known to exist.
+
 An ignored test replays your own Claude Code transcripts through the app (no pauses, in chunks of
 50 events), saves renders at 25/50/75/100% and at small shapes and in the HUD, checks that the
 app goes idle afterwards and prints the event count, the slowest frame and the events kept
