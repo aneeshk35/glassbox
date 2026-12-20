@@ -229,10 +229,31 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 ./GlassBox-<version>-linux-x64/install.sh
 ```
 
+The x64 build needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later); on older
+systems install from source.
 Binaries go to `~/.local/bin` and a desktop entry is added (same options as on macOS; uninstall
 with `uninstall.sh`). Global hotkeys need an X11 session
 (they are unavailable under pure Wayland). Claude Desktop has no official Linux build; the
 Claude Code integration works fully.
+
+### Verifying a download
+
+Each release has a `SHA256SUMS.txt` listing the SHA-256 of every asset. Check the files you
+downloaded against it, in the folder that holds them:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing        # Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing    # macOS
+```
+
+```powershell
+Get-FileHash .\GlassBox-<version>-windows-x64.zip   # compare with its line in SHA256SUMS.txt
+```
+
+The checksums catch corrupted or swapped files only if `SHA256SUMS.txt` itself is genuine. When the
+repository is public, releases also carry a GitHub build provenance attestation, which proves an
+asset was built by this repository's release workflow:
+`gh attestation verify <file> --repo aneeshk35/glassbox`.
 
 ### From source
 
