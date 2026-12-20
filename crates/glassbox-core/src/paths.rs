@@ -180,13 +180,18 @@ impl std::fmt::Display for Endpoint {
 ///   security descriptor that is owned by that user and grants access only to that user and
 ///   SYSTEM, and producers refuse to talk to a pipe owned by anyone else, so another local user
 ///   can neither inject events nor squat the name to receive them.
-/// * Unix: a socket file in `$XDG_RUNTIME_DIR` (mode 0700 per user) or, failing that, in a
-///   private `glassbox-<uid>` directory (mode 0700, owner-checked) under the temp dir. The socket
-///   is never placed directly in a shared directory such as `/tmp`, and both ends check that the
-///   peer runs as the same uid. Abstract-namespace sockets are not used on Linux because any local
-///   user could connect to them.
+/// * macOS / Linux: `glassbox.sock` in a private directory (mode 0700, owner-checked) whose path
+///   depends only on the effective uid, never on the environment, because MCP clients such as
+///   Claude Desktop start servers with a reduced one (no `TMPDIR`, no `XDG_RUNTIME_DIR`):
+///   `/run/user/<uid>/glassbox/` when `/run/user/<uid>` is a directory owned by this user (a
+///   systemd login session), otherwise `/tmp/glassbox-<uid>/`. At most 43 bytes, well under
+///   macOS's 104-byte socket path limit. The socket is never placed directly in a shared
+///   directory such as `/tmp`, and both ends check that the peer runs as the same uid.
+///   Abstract-namespace sockets are not used on Linux because any local user could connect to
+///   them.
 ///
-/// [`ENV_SOCKET`] overrides the endpoint (the peer identity checks still apply).
+/// [`ENV_SOCKET`] overrides the endpoint (the peer identity checks still apply). Producers also
+/// try the places older GlassBox apps listened on (see [`ipc_endpoint_candidates`]).
 pub fn ipc_endpoint() -> Endpoint {
     if let Some(over) = socket_override() {
         let s = over.to_string_lossy().into_owned();
@@ -197,6 +202,20 @@ pub fn ipc_endpoint() -> Endpoint {
         };
     }
     default_endpoint()
+}
+
+/// Every endpoint a producer tries, in order. The first is always [`ipc_endpoint`], the one the
+/// app binds. On macOS and Linux (unless [`ENV_SOCKET`] is set) the rest are where an app may
+/// still listen: the other fixed per-uid directory (`/tmp/glassbox-<uid>/` when `/run/user/<uid>`
+/// is used, should the login session have appeared after the app started) and the paths GlassBox
+/// 0.3.1 and earlier derived from `XDG_RUNTIME_DIR`, the user name and `TMPDIR`, so a new hook or
+/// MCP server still reaches an app that was started before an upgrade. Connecting to a missing
+/// socket fails at once, so the extra candidates cost nothing when the first one answers.
+pub fn ipc_endpoint_candidates() -> Vec<Endpoint> {
+    if socket_override().is_some() {
+        return vec![ipc_endpoint()];
+    }
+    default_endpoint_candidates()
 }
 
 /// True when [`ENV_SOCKET`] chooses the endpoint (the caller then owns its directory).
@@ -221,28 +240,98 @@ fn default_endpoint() -> Endpoint {
     }
 }
 
-#[cfg(unix)]
-fn default_endpoint() -> Endpoint {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => {
-            let user = sanitize_component(&current_user(), "user");
-            Endpoint::File(PathBuf::from(dir).join(format!("glassbox-{user}.sock")))
-        }
-        None => {
-            let uid = crate::ipc_auth::current_uid();
-            Endpoint::File(
-                std::env::temp_dir()
-                    .join(format!("glassbox-{uid}"))
-                    .join("glassbox.sock"),
-            )
-        }
-    }
-}
-
 #[cfg(not(any(windows, unix)))]
 fn default_endpoint() -> Endpoint {
     let user = sanitize_component(&current_user(), "user");
     Endpoint::File(std::env::temp_dir().join(format!("glassbox-{user}.sock")))
+}
+
+#[cfg(not(unix))]
+fn default_endpoint_candidates() -> Vec<Endpoint> {
+    vec![default_endpoint()]
+}
+
+#[cfg(unix)]
+fn default_endpoint() -> Endpoint {
+    let uid = crate::ipc_auth::current_uid();
+    Endpoint::File(unix_socket_path(uid, run_user_dir_is_ours(uid)))
+}
+
+#[cfg(unix)]
+fn default_endpoint_candidates() -> Vec<Endpoint> {
+    let uid = crate::ipc_auth::current_uid();
+    let legacy_xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    unix_socket_candidates(
+        uid,
+        run_user_dir_is_ours(uid),
+        legacy_xdg.as_deref(),
+        &current_user(),
+        &std::env::temp_dir(),
+    )
+    .into_iter()
+    .map(Endpoint::File)
+    .collect()
+}
+
+/// Whether `/run/user/<uid>` (the systemd login session's runtime directory, the same for every
+/// process of the user whatever its environment) exists and belongs to `uid`.
+#[cfg(unix)]
+fn run_user_dir_is_ours(uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(format!("/run/user/{uid}"))
+        .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid)
+}
+
+/// The socket the app binds on macOS and Linux: `/run/user/<uid>/glassbox/glassbox.sock` when
+/// that runtime directory is the user's (`run_user_ok`), else `/tmp/glassbox-<uid>/glassbox.sock`.
+/// Only the uid goes into it, so every process of the user agrees on it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_socket_path(uid: u32, run_user_ok: bool) -> PathBuf {
+    if run_user_ok {
+        PathBuf::from(format!("/run/user/{uid}/glassbox/glassbox.sock"))
+    } else {
+        PathBuf::from(format!("/tmp/glassbox-{uid}/glassbox.sock"))
+    }
+}
+
+/// [`unix_socket_path`] followed by the other places an app of this user may listen (see
+/// [`ipc_endpoint_candidates`]), without duplicates. `legacy_xdg`, `legacy_user` and
+/// `legacy_tmp` are the `XDG_RUNTIME_DIR`, user name and temp dir GlassBox 0.3.1 built its path
+/// from.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_socket_candidates(
+    uid: u32,
+    run_user_ok: bool,
+    legacy_xdg: Option<&Path>,
+    legacy_user: &str,
+    legacy_tmp: &Path,
+) -> Vec<PathBuf> {
+    let mut out = vec![unix_socket_path(uid, run_user_ok)];
+    out.push(unix_socket_path(uid, false));
+    // Which of these an older app used depended on its own environment, not this process's:
+    // try both.
+    if let Some(dir) = legacy_xdg {
+        out.push(dir.join(format!(
+            "glassbox-{}.sock",
+            sanitize_component(legacy_user, "user")
+        )));
+    }
+    out.push(
+        legacy_tmp
+            .join(format!("glassbox-{uid}"))
+            .join("glassbox.sock"),
+    );
+    let mut seen = Vec::with_capacity(out.len());
+    out.retain(|p| {
+        let new = !seen.contains(p);
+        if new {
+            seen.push(p.clone());
+        }
+        new
+    });
+    out
 }
 
 fn current_user() -> String {
@@ -415,6 +504,54 @@ mod tests {
     fn sandbox_cannot_escape() {
         let p = preview_sandbox_for("..\\..\\Windows");
         assert!(p.starts_with(preview_sandbox_dir()));
+    }
+
+    #[test]
+    fn unix_socket_path_depends_only_on_the_uid() {
+        let p = |v: &[PathBuf]| {
+            v.iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect::<Vec<_>>()
+        };
+        // The bound path ignores the environment entirely.
+        assert_eq!(
+            unix_socket_path(501, false),
+            PathBuf::from("/tmp/glassbox-501/glassbox.sock")
+        );
+        assert_eq!(
+            unix_socket_path(1000, true),
+            PathBuf::from("/run/user/1000/glassbox/glassbox.sock")
+        );
+        // Well under macOS's 104-byte sun_path (including the NUL) for the largest uid.
+        for run in [false, true] {
+            let longest = unix_socket_path(u32::MAX, run);
+            assert!(longest.as_os_str().len() < 100, "{longest:?}");
+        }
+        // Producers fall back to the other fixed directory and to the 0.3.1 paths.
+        let c = unix_socket_candidates(
+            1000,
+            true,
+            Some(Path::new("/run/user/1000")),
+            "ann",
+            Path::new("/tmp"),
+        );
+        assert_eq!(
+            p(&c),
+            [
+                "/run/user/1000/glassbox/glassbox.sock",
+                "/tmp/glassbox-1000/glassbox.sock",
+                "/run/user/1000/glassbox-ann.sock",
+            ]
+        );
+        // macOS without the reduced environment: the old app's TMPDIR path is tried second.
+        let c = unix_socket_candidates(501, false, None, "", Path::new("/var/folders/x/T"));
+        assert_eq!(
+            p(&c),
+            [
+                "/tmp/glassbox-501/glassbox.sock",
+                "/var/folders/x/T/glassbox-501/glassbox.sock",
+            ]
+        );
     }
 
     #[test]

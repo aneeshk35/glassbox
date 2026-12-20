@@ -30,10 +30,12 @@ machine.
   Before sending anything, producers check that the pipe's owner is their own account and refuse
   it otherwise. If another user creates a pipe with that name while the app is not running, the
   producers will not talk to it and the app reports the endpoint as taken.
-- **macOS / Linux:** a Unix domain socket in `$XDG_RUNTIME_DIR` (a 0700 per-user directory) or,
-  when that is unset, in a private `glassbox-<uid>` directory under the temp directory. That
-  directory is created with mode 0700, its owner is checked, and a symlink in its place is
-  refused. The socket is never placed directly in a shared directory such as `/tmp`. Both ends
+- **macOS / Linux:** a Unix domain socket in a private directory named after your uid only:
+  `/run/user/<uid>/glassbox/` when your login session has `/run/user/<uid>`, otherwise
+  `/tmp/glassbox-<uid>/` (see [PROTOCOL.md](PROTOCOL.md)). That directory is created with mode
+  0700, its owner is checked, and a symlink in its place is refused. Another local user who
+  creates `/tmp/glassbox-<uid>` first can stop the app from starting there (it reports the
+  endpoint as taken; set `GLASSBOX_SOCKET`), but cannot read or inject events. The socket is never placed directly in a shared directory such as `/tmp`. Both ends
   check the peer's user id (`SO_PEERCRED` / `getpeereid`) and drop connections from other users
   unread. Abstract-namespace sockets are deliberately not used, since any local user could
   connect to them. A lock file next to the socket stops a second app from replacing a live

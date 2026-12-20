@@ -20,7 +20,7 @@ use interprocess::local_socket::{
     ConnectOptions, GenericFilePath, GenericNamespaced, ListenerOptions, Name, Stream, prelude::*,
 };
 
-use crate::paths::{Endpoint, ipc_endpoint, ipc_endpoint_overridden};
+use crate::paths::{Endpoint, ipc_endpoint, ipc_endpoint_candidates, ipc_endpoint_overridden};
 use crate::protocol::{Envelope, MAX_FRAME_BYTES};
 
 /// Most simultaneous producer connections the app serves; extra connections are closed at once.
@@ -38,8 +38,28 @@ fn name_for(ep: &Endpoint) -> io::Result<Name<'_>> {
 /// The connection is only returned once the server is known to run as the current user (Windows:
 /// the pipe is owned by the current user's SID; Unix: the peer's effective uid matches). A pipe or
 /// socket held by anyone else fails with [`io::ErrorKind::PermissionDenied`] and nothing is sent.
+///
+/// Every endpoint of [`ipc_endpoint_candidates`] is tried in order (each with `timeout`), so a
+/// producer also reaches an app that an older GlassBox started elsewhere. On failure the error is
+/// the first endpoint's: only the one the app binds can make [`app_status`] report
+/// [`AppStatus::Foreign`].
 pub fn connect(timeout: Duration) -> io::Result<Stream> {
-    connect_to(&ipc_endpoint(), timeout)
+    connect_any(&ipc_endpoint_candidates(), timeout)
+}
+
+/// [`connect_to`] the first of `endpoints` that answers, or the first one's error.
+fn connect_any(endpoints: &[Endpoint], timeout: Duration) -> io::Result<Stream> {
+    let mut first_err = None;
+    for ep in endpoints {
+        match connect_to(ep, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPC endpoint to try")))
 }
 
 /// [`connect`] to an explicit endpoint.
@@ -856,6 +876,35 @@ mod tests {
         assert_eq!(ticket.wait(Duration::from_secs(5)), Some(false));
         assert!(bg.flush(Duration::from_secs(5)));
         assert_eq!(bg.dropped(), 1);
+    }
+
+    /// A producer reaches an app listening on a later candidate (an older app's endpoint) when
+    /// the first one has nothing behind it; with nothing anywhere it gets the first one's error.
+    #[test]
+    fn connect_falls_back_to_later_endpoints() {
+        let unique = format!(
+            "glassbox-test-any-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| {
+            if cfg!(windows) {
+                Endpoint::Namespaced(format!("{unique}-{name}"))
+            } else {
+                Endpoint::File(dir.path().join(format!("{name}.sock")))
+            }
+        };
+        let (missing, old) = (ep("new"), ep("old"));
+        let listener = listener_options(&old)
+            .expect("options")
+            .create_sync()
+            .expect("listen");
+        let accept = std::thread::spawn(move || listener.accept().map(|_| ()));
+        connect_any(&[missing.clone(), old], Duration::from_secs(2)).expect("fallback");
+        let _ = accept.join();
+        assert!(connect_any(&[missing.clone(), ep("none")], Duration::from_millis(200)).is_err());
+        assert!(connect_any(&[], Duration::from_millis(200)).is_err());
     }
 
     #[test]

@@ -26,7 +26,7 @@ hooks do not carry (web searches, messages, token use).
         |                            |                    |
         +-------------+--------------+--------------------+     glassbox demo -> Envelope{src:demo}
                       |  local IPC: named pipe \\.\pipe\glassbox-<SID> (Windows)
-                      |             Unix socket in $XDG_RUNTIME_DIR or $TMPDIR/glassbox-<uid>/
+                      |             Unix socket in /run/user/<uid>/glassbox/ or /tmp/glassbox-<uid>/
                       |  newline-delimited JSON, one Envelope per line
                       v
  +------------------------------------------------------------------------------------+
