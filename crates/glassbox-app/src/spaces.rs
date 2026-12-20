@@ -4,11 +4,24 @@
 //! belongs to the Space it opened on, so switching desktops or watching an agent in a full-screen
 //! app leaves it behind. While the app keeps the window on top, [`Spaces::apply`] adds
 //! `CanJoinAllSpaces` and `FullScreenAuxiliary` to its collection behaviour, and takes them off
-//! again when it does not. All in safe Rust: the window is found among the app's windows by its
+//! again when it does not (putting back `FullScreenPrimary`, so the green button and F11 make it
+//! full-screen again). All in safe Rust: the window is found among the app's windows by its
 //! content view, the one winit's handle names.
+//!
+//! An auxiliary window cannot itself go full-screen, so the flags are also left off while the
+//! window is (or is about to be) full-screen: see [`joins_all_spaces`]. The app holds a
+//! `Fullscreen(true)` back while they are on ([`Spaces::holds_fullscreen_back`]) and sends it
+//! once [`Spaces::apply`] took them off.
 //!
 //! Elsewhere a no-op: Windows has no Spaces, and on Linux "on all desktops" is the window
 //! manager's choice.
+
+/// Whether the window should be on every Space and beside full-screen apps: while it is kept
+/// on top (pinned, or the HUD), except while it is full-screen itself or about to be, which an
+/// auxiliary window cannot be.
+pub fn joins_all_spaces(on_top: bool, fullscreen: bool) -> bool {
+    on_top && !fullscreen
+}
 
 /// Tracks what was last applied, so AppKit is asked only on changes.
 #[derive(Debug, Default)]
@@ -17,11 +30,19 @@ pub struct Spaces {
 }
 
 impl Spaces {
-    /// Puts the window on every Space (`on_top`) or back on its own.
-    pub fn apply(&mut self, frame: &eframe::Frame, on_top: bool) {
-        if self.applied != Some(on_top) && imp::set(frame, on_top) {
-            self.applied = Some(on_top);
+    /// Puts the window on every Space or back on its own, as [`joins_all_spaces`] decides for a
+    /// window kept `on_top` that is (or is about to be) `fullscreen`.
+    pub fn apply(&mut self, frame: &eframe::Frame, on_top: bool, fullscreen: bool) {
+        let on = joins_all_spaces(on_top, fullscreen);
+        if self.applied != Some(on) && imp::set(frame, on) {
+            self.applied = Some(on);
         }
+    }
+
+    /// True while the window carries the flags that keep it out of native full-screen (macOS
+    /// only): a `Fullscreen(true)` must wait for [`Self::apply`] to take them off.
+    pub fn holds_fullscreen_back(&self) -> bool {
+        cfg!(target_os = "macos") && self.applied == Some(true)
     }
 }
 
@@ -57,9 +78,10 @@ mod imp {
     }
 
     /// `current` with the window on every Space and allowed beside full-screen windows (`on`), or
-    /// without those. AppKit allows at most one of each group: `CanJoinAllSpaces` or
-    /// `MoveToActiveSpace`, and one of `FullScreenPrimary`, `FullScreenAuxiliary` or
-    /// `FullScreenNone`.
+    /// without those and able to go full-screen itself again (`FullScreenPrimary`, which pinning
+    /// took away, unless it says `FullScreenNone`). AppKit allows at most one of each group:
+    /// `CanJoinAllSpaces` or `MoveToActiveSpace`, and one of `FullScreenPrimary`,
+    /// `FullScreenAuxiliary` or `FullScreenNone`.
     pub(super) fn behaviour(
         current: NSWindowCollectionBehavior,
         on: bool,
@@ -69,7 +91,12 @@ mod imp {
         if on {
             (current - (B::MoveToActiveSpace | B::FullScreenPrimary | B::FullScreenNone)) | ours
         } else {
-            current - ours
+            let off = current - ours;
+            if off.intersects(B::FullScreenNone) {
+                off
+            } else {
+                off | B::FullScreenPrimary
+            }
         }
     }
 
@@ -88,10 +115,42 @@ mod imp {
                 behaviour(mixed, true),
                 B::CanJoinAllSpaces | B::FullScreenAuxiliary | B::IgnoresCycle
             );
-            // Unpinning takes back only what pinning added.
-            assert_eq!(behaviour(on | B::IgnoresCycle, false), B::IgnoresCycle);
-            assert_eq!(behaviour(B::Default, false), B::Default);
+            // Unpinning takes back what pinning added and makes the window able to go
+            // full-screen again; a window that must never be full-screen stays so.
+            assert_eq!(
+                behaviour(on | B::IgnoresCycle, false),
+                B::IgnoresCycle | B::FullScreenPrimary
+            );
+            assert_eq!(behaviour(B::Default, false), B::FullScreenPrimary);
+            assert_eq!(behaviour(B::FullScreenNone, false), B::FullScreenNone);
+            // A pinned window that goes full-screen sheds the auxiliary flag first.
+            assert!(!behaviour(on, false).contains(B::FullScreenAuxiliary));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_screen_wins_over_every_space() {
+        assert!(joins_all_spaces(true, false));
+        // Pinned or the HUD, but full-screen (or about to be): an auxiliary window could not go
+        // full-screen, so the flags stay off.
+        assert!(!joins_all_spaces(true, true));
+        assert!(!joins_all_spaces(false, false));
+        assert!(!joins_all_spaces(false, true));
+        // Nothing applied yet: nothing to hold back.
+        assert!(!Spaces::default().holds_fullscreen_back());
+        let joined = Spaces {
+            applied: Some(true),
+        };
+        assert_eq!(joined.holds_fullscreen_back(), cfg!(target_os = "macos"));
+        let apart = Spaces {
+            applied: Some(false),
+        };
+        assert!(!apart.holds_fullscreen_back());
     }
 }
 

@@ -110,7 +110,9 @@ remove, run `~/.local/bin/glassbox-uninstall` (the installed copy of `uninstall.
 untouched. If the config cleanup fails, it deletes nothing and stops (`--force` overrides).
 
 A pinned window or the HUD shows on every Space (desktop) and may sit beside full-screen apps,
-so it follows you when you switch; this has not yet been checked on a real Mac (see
+so it follows you when you switch. While GlassBox itself is full-screen it stays on its own
+Space (a window beside full-screen apps cannot go full-screen itself), and unpinning makes the
+green button full-screen again. This has not yet been checked on a real Mac (see
 [Platform status](#platform-status)).
 
 ## Linux

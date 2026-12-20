@@ -316,6 +316,9 @@ pub struct GlassBoxApp {
     window_alpha: crate::window_alpha::WindowAlpha,
     /// macOS: the window on every Space while pinned or in HUD mode.
     spaces: crate::spaces::Spaces,
+    /// A `Fullscreen(true)` held back until the window left every Space (macOS, see
+    /// [`Self::send`]).
+    fullscreen_pending: bool,
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
@@ -657,6 +660,7 @@ impl GlassBoxApp {
             headless: opts.headless,
             window_alpha: crate::window_alpha::WindowAlpha::default(),
             spaces: crate::spaces::Spaces::default(),
+            fullscreen_pending: false,
             viewport,
             gpu_name,
             hotkeys,
@@ -881,6 +885,13 @@ impl GlassBoxApp {
 
     /// Sends a window command (recorded in tests, which have no window).
     fn send(&mut self, ctx: &egui::Context, cmd: ViewportCommand) {
+        // macOS: a window on every Space (pinned, or the HUD) cannot go full-screen; hold the
+        // command until the next logic pass has taken the flags off (see `crate::spaces`).
+        if matches!(cmd, ViewportCommand::Fullscreen(true)) && self.spaces.holds_fullscreen_back() {
+            self.fullscreen_pending = true;
+            ctx.request_repaint();
+            return;
+        }
         #[cfg(test)]
         self.test_commands.push(cmd.clone());
         ctx.send_viewport_cmd(cmd);
@@ -1973,7 +1984,7 @@ impl GlassBoxApp {
         match action {
             UiAction::ToggleFullscreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+                self.send(ctx, ViewportCommand::Fullscreen(!on));
             }
             UiAction::Hotkey(a) => self.apply_action(ctx, a),
             UiAction::CycleQuality => self.set_quality(self.quality.next()),
@@ -2695,8 +2706,18 @@ impl GlassBoxApp {
         }
         self.pump(ctx);
         if let Some(frame) = frame {
-            // After `pump`, which may pin, unpin or enter HUD mode.
-            self.spaces.apply(frame, self.pinned || self.hud);
+            // After `pump`, which may pin, unpin or enter HUD mode. Not while full-screen, or
+            // about to be: an auxiliary window cannot go full-screen.
+            let fullscreen =
+                self.fullscreen_pending || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            self.spaces
+                .apply(frame, self.pinned || self.hud, fullscreen);
+        }
+        if std::mem::take(&mut self.fullscreen_pending) {
+            // The flags are off now (or could not be changed, where waiting would not help).
+            #[cfg(test)]
+            self.test_commands.push(ViewportCommand::Fullscreen(true));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
         }
         self.update_live_state(ctx, frame);
         let (now, now_ms) = self.now();
