@@ -111,6 +111,10 @@ pub const GLASSBOX_TOOL_PREFIX: &str = "mcp__glassbox__";
 const MAX_TRACKED_SESSIONS: usize = 1024;
 /// (session, agent) pairs remembered for "first sight" detection.
 const MAX_TRACKED_AGENTS: usize = 4096;
+/// (session, agent, tool) queues of open tool calls without a call id.
+const MAX_TRACKED_IDLESS: usize = 1024;
+/// Most open id-less calls remembered per (session, agent, tool).
+const MAX_IDLESS_PER_TOOL: usize = 64;
 /// Most messages processed from one JSON-RPC batch.
 const MAX_BATCH_ITEMS: usize = 1024;
 /// Most `Usage` events produced from one OTLP request.
@@ -132,8 +136,13 @@ pub struct Normalizer {
     /// Sessions already announced with `SessionStart`, with the agent announced for a hook
     /// session.
     sessions: BoundedMap<String, Option<SessionAgent>>,
-    /// (session, agent id) pairs already announced with `SubagentStart`.
-    agents: BoundedMap<(String, String), ()>,
+    /// (session, agent id) pairs already announced with `SubagentStart`, kept after their
+    /// `SubagentStop` so a late hook does not start them again.
+    agents: BoundedMap<(String, String), AgentSeen>,
+    /// Synthesised ids of started tool calls whose hooks carry no `tool_use_id`, oldest first,
+    /// per (session, agent id or "", tool name): the call's end takes the oldest, so its start
+    /// and end pair up (Codewhale without `DEEPSEEK_TOOL_CALL_ID`).
+    idless_calls: BoundedMap<(String, String, String), VecDeque<String>>,
     /// Sessions in which a `MessageDisplay` hook was seen (so `Stop` must not repeat the text).
     message_display: BoundedMap<String, ()>,
     /// In-flight proxied JSON-RPC requests, keyed by (server, proxy pid, request direction,
@@ -147,6 +156,16 @@ pub struct Normalizer {
 
 /// A hook session's agent and backend, as announced.
 type SessionAgent = (Provider, Option<String>);
+
+/// What the hooks have said about one subagent. Hooks run async, so one can arrive after
+/// the agent's `SubagentStop`: that one must not announce the agent again.
+#[derive(Clone, Copy, Debug, Default)]
+struct AgentSeen {
+    /// Its `SubagentStop` was seen.
+    stopped: bool,
+    /// Its own `SubagentStart` hook was seen (not just a hook carrying its id).
+    start_hook: bool,
+}
 
 /// (server, proxy pid, request direction, JSON-RPC id as compact JSON).
 type PendingKey = (String, u32, Direction, String);
@@ -181,6 +200,7 @@ impl Normalizer {
             file_reader: None,
             sessions: BoundedMap::new(MAX_TRACKED_SESSIONS),
             agents: BoundedMap::new(MAX_TRACKED_AGENTS),
+            idless_calls: BoundedMap::new(MAX_TRACKED_IDLESS),
             message_display: BoundedMap::new(MAX_TRACKED_SESSIONS),
             pending: BoundedMap::new(MAX_PENDING_RPC),
             proxy_pids: HashMap::new(),
@@ -232,6 +252,7 @@ impl Normalizer {
     fn reset_state(&mut self) {
         self.sessions.clear();
         self.agents.clear();
+        self.idless_calls.clear();
         self.message_display.clear();
         self.pending.clear();
         self.proxy_pids.clear();
@@ -287,15 +308,46 @@ impl Normalizer {
 
         if let Some(agent_id) = str_field(obj, "agent_id").filter(|s| !s.is_empty()) {
             out.agent = Some(agent_id.to_string());
-            if self
-                .agents
-                .insert((session_id.clone(), agent_id.to_string()), ())
-            {
+            let key = (session_id.clone(), agent_id.to_string());
+            let start_hook = event_name == "SubagentStart";
+            let announce = match self.agents.get(&key).copied() {
+                None => true,
+                // A stopped agent starts again only on a second `SubagentStart` of its own (a
+                // resumed agent). A late tool hook, or a first `SubagentStart` delivered after
+                // the stop, belongs to the run that already ended.
+                Some(seen) => seen.stopped && seen.start_hook && start_hook,
+            };
+            if announce {
+                self.agents.insert(
+                    key,
+                    AgentSeen {
+                        stopped: false,
+                        start_hook,
+                    },
+                );
                 out.push(EventKind::SubagentStart {
                     agent_id: agent_id.to_string(),
                     agent_type: str_field(obj, "agent_type").map(str::to_string),
                 });
+            } else if start_hook
+                && let Some(seen) = self.agents.get(&key).copied()
+                && !seen.start_hook
+            {
+                self.agents.insert(
+                    key,
+                    AgentSeen {
+                        start_hook: true,
+                        ..seen
+                    },
+                );
             }
+        }
+
+        if matches!(event_name, "Stop" | "UserPromptSubmit") {
+            // A turn's id-less calls end with it: one whose end hook never came must not take
+            // the end of a later call.
+            self.idless_calls
+                .remove_where(|(s, _, _), _| *s == session_id);
         }
 
         match event_name {
@@ -394,8 +446,15 @@ impl Normalizer {
                     out.push(EventKind::SubagentStop {
                         agent_id: agent_id.to_string(),
                     });
-                    self.agents
-                        .remove(&(session_id.clone(), agent_id.to_string()));
+                    let key = (session_id.clone(), agent_id.to_string());
+                    let seen = self.agents.get(&key).copied().unwrap_or_default();
+                    self.agents.insert(
+                        key,
+                        AgentSeen {
+                            stopped: true,
+                            ..seen
+                        },
+                    );
                 }
             }
             USAGE_EVENT => out.push(EventKind::Usage {
@@ -420,19 +479,49 @@ impl Normalizer {
         self.sessions.remove(&session_id.to_string());
         self.message_display.remove(&session_id.to_string());
         self.agents.remove_where(|(s, _), _| s == session_id);
+        self.idless_calls
+            .remove_where(|(s, _, _), _| s == session_id);
     }
 
-    fn tool_use_id(&mut self, obj: &Map<String, Value>) -> String {
-        match str_field(obj, "tool_use_id").filter(|s| !s.is_empty()) {
-            Some(id) => id.to_string(),
-            None => self.synth_id("tool"),
+    /// The hook's `tool_use_id`. Without one, a start gets a new id and an end takes the id of
+    /// the oldest open id-less call of the same tool (in the same session and agent), so the
+    /// two pair up; an end with no such call gets a new id.
+    fn tool_use_id(&mut self, obj: &Map<String, Value>, start: bool) -> String {
+        if let Some(id) = str_field(obj, "tool_use_id").filter(|s| !s.is_empty()) {
+            return id.to_string();
         }
+        let key = (
+            str_field(obj, "session_id")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string(),
+            str_field(obj, "agent_id").unwrap_or("").to_string(),
+            str_field(obj, "tool_name").unwrap_or("unknown").to_string(),
+        );
+        let mut open = self.idless_calls.remove(&key).unwrap_or_default();
+        let id = if start {
+            let id = self.synth_id("tool");
+            if open.len() >= MAX_IDLESS_PER_TOOL {
+                open.pop_front();
+            }
+            open.push_back(id.clone());
+            id
+        } else {
+            match open.pop_front() {
+                Some(id) => id,
+                None => self.synth_id("tool"),
+            }
+        };
+        if !open.is_empty() {
+            self.idless_calls.insert(key, open);
+        }
+        id
     }
 
     fn hook_pre_tool(&mut self, obj: &Map<String, Value>, out: &mut Out) {
         let tool = str_field(obj, "tool_name").unwrap_or("unknown").to_string();
         let input = obj.get("tool_input").unwrap_or(&Value::Null);
-        let id = self.tool_use_id(obj);
+        let id = self.tool_use_id(obj, true);
         out.push(EventKind::ToolStart {
             id: id.clone(),
             tool: tool.clone(),
@@ -513,7 +602,7 @@ impl Normalizer {
 
     fn hook_post_tool(&mut self, obj: &Map<String, Value>, out: &mut Out) {
         let tool = str_field(obj, "tool_name").unwrap_or("unknown").to_string();
-        let id = self.tool_use_id(obj);
+        let id = self.tool_use_id(obj, false);
         let response = obj.get("tool_response").unwrap_or(&Value::Null);
         let duration_ms = u64_field(obj, "duration_ms");
         let own = is_glassbox_tool(&tool);
@@ -655,7 +744,7 @@ impl Normalizer {
 
     fn hook_post_tool_failure(&mut self, obj: &Map<String, Value>, out: &mut Out) {
         let tool = str_field(obj, "tool_name").unwrap_or("unknown").to_string();
-        let id = self.tool_use_id(obj);
+        let id = self.tool_use_id(obj, false);
         if !is_glassbox_tool(&tool) {
             self.reread_edited_file(&tool, obj, &Value::Null, out);
         }
@@ -1329,7 +1418,7 @@ fn is_shell_tool(tool: &str) -> bool {
 
 /// Input fields naming the file a tool reads or changes: Claude Code's `file_path`, then the
 /// `path` of DeepSeek Harness's file tools and of `str_replace_editor`.
-const PATH_KEYS: [&str; 3] = ["file_path", "path", "filePath"];
+pub(crate) const PATH_KEYS: [&str; 3] = ["file_path", "path", "filePath"];
 /// Input fields holding a whole file's new content (`file_text`: `str_replace_editor create`).
 const CONTENT_KEYS: [&str; 2] = ["content", "file_text"];
 /// Input fields holding the text an edit replaces.
@@ -1348,7 +1437,7 @@ fn first_str<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
 /// The kind of one call of `tool` with `input`: the tool's [`ToolKind`], except for
 /// `str_replace_editor`, whose `command` says what it does (`create` writes a file,
 /// `str_replace` edits one; viewing, inserting and undoing are not file changes GlassBox shows).
-fn input_kind(tool: &str, input: &Map<String, Value>) -> ToolKind {
+pub(crate) fn input_kind(tool: &str, input: &Map<String, Value>) -> ToolKind {
     if tool != "str_replace_editor" {
         return ToolKind::of(tool);
     }
@@ -2802,6 +2891,51 @@ mod tests {
             kinds(&ev)[..],
             [EventKind::SessionStart { .. }, EventKind::Status { .. }]
         ));
+    }
+
+    #[test]
+    fn a_late_hook_does_not_restart_a_stopped_subagent() {
+        let mut n = Normalizer::new();
+        let hook = |n: &mut Normalizer, p: Value| n.normalize(&env(Source::Hook, p));
+        let starts = |ev: &[Event]| {
+            ev.iter()
+                .filter(|e| matches!(e.kind, EventKind::SubagentStart { .. }))
+                .count()
+        };
+        let start = json!({"session_id":"s1","hook_event_name":"SubagentStart","agent_id":"a1"});
+        let post = json!({"session_id":"s1","hook_event_name":"PostToolUse","agent_id":"a1",
+            "tool_name":"Read","tool_input":{"file_path":"/x"},"tool_use_id":"t1","tool_response":"ok"});
+        let stop = json!({"session_id":"s1","hook_event_name":"SubagentStop","agent_id":"a1"});
+        hook(
+            &mut n,
+            json!({"session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"hi"}),
+        );
+        assert_eq!(starts(&hook(&mut n, start.clone())), 1);
+        assert_eq!(starts(&hook(&mut n, stop.clone())), 0);
+        // The subagent's last PostToolUse, delivered after its SubagentStop.
+        let ev = hook(&mut n, post.clone());
+        assert_eq!(starts(&ev), 0, "a late hook does not start the agent again");
+        assert!(ev.iter().all(|e| e.agent.as_deref() == Some("a1")));
+        // A resumed agent's own SubagentStart is a new run.
+        assert_eq!(starts(&hook(&mut n, start.clone())), 1);
+        assert_eq!(starts(&hook(&mut n, post.clone())), 0);
+        // A new agent id is announced as before.
+        let other = json!({"session_id":"s1","hook_event_name":"PreToolUse","agent_id":"a2",
+            "tool_name":"Read","tool_input":{"file_path":"/y"},"tool_use_id":"t2"});
+        assert_eq!(starts(&hook(&mut n, other)), 1);
+
+        // Without a SubagentStart hook: first sight by a tool hook, then stop, then the late
+        // hooks (including the agent's own SubagentStart, delivered last) start nothing.
+        let mut n = Normalizer::new();
+        let b = |p: &Value| {
+            let mut p = p.clone();
+            p["agent_id"] = json!("b1");
+            p
+        };
+        assert_eq!(starts(&hook(&mut n, b(&post))), 1);
+        assert_eq!(starts(&hook(&mut n, b(&stop))), 0);
+        assert_eq!(starts(&hook(&mut n, b(&post))), 0);
+        assert_eq!(starts(&hook(&mut n, b(&start))), 0);
     }
 
     #[test]
