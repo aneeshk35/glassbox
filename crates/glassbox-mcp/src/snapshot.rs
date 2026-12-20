@@ -3,7 +3,7 @@
 //! When `scene_apply` calls happened while the app was unreachable, a forwarded batch was lost,
 //! or the app restarted (with an empty scene), the app's viewport no longer matches what Claude
 //! believes it built. The fix is a snapshot rebuilt from resolved state: `remove` for this
-//! server's objects that are gone, then `grid`, `light`, `add` for every object (an `add` of an
+//! server's objects that are gone (with `missing_ok`, as the app may never have had them), then `grid`, `light`, `add` for every object (an `add` of an
 //! existing id replaces it), `camera` and `select`.
 //!
 //! The app keeps one scene for every producer, and each chat runs its own `glassbox-mcp`, so a
@@ -54,7 +54,7 @@ impl Resync {
         let mut tags: HashSet<&str> = HashSet::new();
         for op in ops {
             match op {
-                SceneOp::Remove { ids, tag } => {
+                SceneOp::Remove { ids, tag, .. } => {
                     for id in ids {
                         exact.insert(id.trim());
                         parents.insert(id.trim());
@@ -134,6 +134,9 @@ pub fn snapshot_ops<'a>(
         .map(|ids| SceneOp::Remove {
             ids: ids.iter().map(|id| (*id).clone()).collect(),
             tag: None,
+            // The app may never have had them (the batch removing them was lost before it
+            // added them, or the app restarted empty): no error for those.
+            missing_ok: true,
         })
         .collect();
     // The grid is shared by every chat: only restate it if this server changed it.
@@ -422,6 +425,41 @@ mod tests {
         assert_eq!(all.len(), 2);
         resync.reset();
         assert_eq!(resync, Resync::default());
+    }
+
+    /// A snapshot into an app that never had the removed objects (it restarted empty, or the
+    /// batch adding them was lost too) removes nothing and shows no error.
+    #[test]
+    fn snapshot_removals_of_unknown_ids_are_silent() {
+        let mut shadow = SceneState::new();
+        let mut resync = Resync::default();
+        apply_tracked(
+            &mut shadow,
+            &mut resync,
+            json!([
+                {"op":"add","id":"x","shape":{"kind":"box","size":[1,1,1]}},
+                {"op":"add","id":"y","shape":{"kind":"box","size":[1,1,1]}}
+            ]),
+        );
+        apply_tracked(
+            &mut shadow,
+            &mut resync,
+            json!([{"op":"remove","ids":["x"]}]),
+        );
+        let all: Vec<SceneOp> = snapshot_ops(&shadow, &resync).collect();
+        assert!(matches!(
+            &all[0],
+            SceneOp::Remove { ids, missing_ok: true, .. } if ids == &["x"]
+        ));
+        let mut app = SceneState::new();
+        for chunk in snapshot_chunks(&shadow, &resync) {
+            // Over the wire, as `glassbox-mcp` forwards it.
+            let wire = serde_json::to_value(&chunk).unwrap();
+            let s = app.apply_all(&ops(wire), 0);
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            assert_eq!(s.removed, 0);
+        }
+        assert_eq!(ids(&app), ["y"]);
     }
 
     #[test]

@@ -3452,7 +3452,7 @@ fn scene_op_weight(op: &SceneOp) -> usize {
                 + a.heights.as_ref().map_or(0, |h| h.len() * 4)
                 + a.colors.as_ref().map_or(0, |c| c.len() * 32)
         }
-        SceneOp::Remove { ids, tag } => {
+        SceneOp::Remove { ids, tag, .. } => {
             ids.iter().map(|i| 24 + i.len()).sum::<usize>() + opt_len(tag.as_ref())
         }
         SceneOp::Select { ids } => ids.iter().map(|i| 24 + i.len()).sum::<usize>(),

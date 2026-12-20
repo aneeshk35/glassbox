@@ -131,7 +131,9 @@ After the app was unreachable, envelopes were dropped, or the server's connectio
 re-opened (the app restarted, even with no envelope lost), `glassbox-mcp` resends its whole scene
 as one or more ordinary `scene_apply` envelopes, so the app needs no special snapshot message.
 The app keeps one scene for all chats, so the snapshot only touches this server's objects:
-`remove` for ids it removed in batches the app may have missed, then `add` (which replaces an
+`remove` for ids it removed in batches the app may have missed (with `"missing_ok": true`: the
+app may never have had them, so an unknown id there is skipped without an error; an older app
+ignores the field and reports it), then `add` (which replaces an
 existing id) for every object it has, its lights, and its camera and selection if it set them.
 It starts with `clear` only when one of those missed batches itself contained `clear`.
 
