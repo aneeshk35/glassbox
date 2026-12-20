@@ -560,6 +560,41 @@ fn wrap_unwrap_list() {
 }
 
 #[test]
+fn servers_wrapped_by_a_moved_install_follow_the_new_proxy() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.desktop.parent().unwrap()).unwrap();
+    let old_proxy = sb.root.join("old").join(exe("glassbox-proxy"));
+    let old_proxy = old_proxy.to_string_lossy().into_owned();
+    let wrapped = |name: &str| json!({"command": old_proxy, "args": ["--name", name, "--", "uvx", name], "env": {"K": "v"}});
+    fs::write(
+        &sb.desktop,
+        pretty(&json!({"mcpServers": {"a": wrapped("a"), "b": wrapped("b")}})),
+    )
+    .unwrap();
+    let bin = sb.bin_arg();
+
+    // `wrap` points a server wrapped elsewhere at this proxy instead of calling it done.
+    let out = sb.run_ok(&["wrap", "a", "--bin-dir", &bin]);
+    assert!(out.contains("proxy updated"), "{out}");
+    let cfg = read_json(&sb.desktop);
+    assert_eq!(cfg["mcpServers"]["a"]["command"], sb.proxy_path());
+    assert_eq!(cfg["mcpServers"]["a"]["args"], wrapped("a")["args"]);
+    assert_eq!(cfg["mcpServers"]["b"], wrapped("b"));
+
+    // `install --desktop` moves the rest along with the GlassBox server.
+    let out = sb.run_ok(&["install", "--desktop", "--bin-dir", &bin]);
+    assert!(
+        out.contains("wrapped server \"b\" now runs through"),
+        "{out}"
+    );
+    let cfg = read_json(&sb.desktop);
+    assert_eq!(cfg["mcpServers"]["b"]["command"], sb.proxy_path());
+    assert_eq!(cfg["mcpServers"]["b"]["env"], json!({"K": "v"}));
+    let out = sb.run_ok(&["wrap", "--all", "--bin-dir", &bin]);
+    assert!(out.contains("a: already wrapped"), "{out}");
+}
+
+#[test]
 fn wrap_with_explicit_config() {
     let sb = Sandbox::new();
     let other = sb.root.join("other.json");

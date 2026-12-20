@@ -285,7 +285,7 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                                 ),
                             ));
                             desktop_advice.push(
-                                "Run `glassbox unwrap --all` then `glassbox wrap --all` to repoint wrapped servers at the current glassbox-proxy."
+                                "Run `glassbox wrap --all` (or `glassbox install --desktop`) to repoint wrapped servers at the current glassbox-proxy."
                                     .into(),
                             );
                         }

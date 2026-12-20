@@ -138,11 +138,30 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
                         "    Install Claude Desktop, open it once, then run `glassbox install --desktop`."
                     );
                 }
+                // Servers wrapped by an older or moved install follow this one's proxy, so they
+                // keep working once the old folder is gone.
+                let proxy = bin_dir
+                    .require(bins::PROXY)
+                    .ok()
+                    .or_else(|| opts.dry_run.then(|| bin_dir.path(bins::PROXY)))
+                    .map(|p| path_string(&p));
                 for t in &targets {
-                    match edit_json_file(t, opts.dry_run, |v| desktop::set_glassbox_server(v, &mcp))
-                    {
-                        Ok((outcome, _)) => {
+                    let edit = |v: &mut serde_json::Value| {
+                        desktop::set_glassbox_server(v, &mcp)?;
+                        Ok(proxy
+                            .as_deref()
+                            .map(|p| desktop::repoint_wrapped(v, p))
+                            .unwrap_or_default())
+                    };
+                    match edit_json_file(t, opts.dry_run, edit) {
+                        Ok((outcome, repointed)) => {
                             desktop_changed |= report_edit("MCP server \"glassbox\"", t, &outcome);
+                            for name in &repointed {
+                                println!(
+                                    "    wrapped server \"{name}\" now runs through {}",
+                                    proxy.as_deref().unwrap_or_default()
+                                );
+                            }
                         }
                         Err(e) => {
                             println!("  x {}: {e:#}", t.display());
