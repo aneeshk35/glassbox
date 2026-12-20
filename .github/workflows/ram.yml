@@ -1,0 +1,106 @@
+name: RAM
+
+# Measures the app's memory on every desktop OS with its default graphics backend, idle and while
+# demos play (scripts/measure-ram.sh on macOS and Linux, scripts/measure-ram.ps1 on Windows), and
+# fails when a phase goes over the budget (idle under 60 MB, active under 160 MB; see
+# docs/PERFORMANCE.md). Weekly and on demand: it opens real windows and takes several minutes.
+#
+# Runners have no real GPU except macOS' paravirtual Metal device. Linux renders on lavapipe
+# (Mesa's software Vulkan) under Xvfb; Windows has no OpenGL 3.3 driver, so it runs Direct3D 12
+# on WARP (software). Software renderers hold more memory than a GPU driver does, so treat
+# their numbers as a regression check rather than as what users see.
+
+on:
+  workflow_dispatch:
+    inputs:
+      demos:
+        description: Demo scenarios to play, in order (space separated)
+        default: code city chats research
+        type: string
+      check_budget:
+        description: Fail when a phase goes over the budget
+        default: true
+        type: boolean
+  schedule:
+    # Mondays, 06:17 UTC.
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ram-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  DEMOS: ${{ inputs.demos || 'code city chats research' }}
+  # Schedules have no inputs: check the budget then.
+  CHECK_BUDGET: ${{ github.event_name != 'workflow_dispatch' || inputs.check_budget }}
+
+jobs:
+  measure:
+    name: RAM (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            app_args: ''
+          - os: ubuntu-latest
+            app_args: ''
+          - os: windows-latest
+            # The default (OpenGL) needs a GL 3.3 driver, which the runner does not have.
+            app_args: '--graphics native'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Pinned by design: dtolnay/rust-toolchain selects the toolchain from the ref.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      # Build dependencies (as in ci.yml) plus what the app needs to open a window without a
+      # display: Xvfb, Mesa's software Vulkan (lavapipe) and GL, and a D-Bus session bus.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev \
+            mesa-vulkan-drivers libgl1-mesa-dri xvfb xauth dbus
+
+      - name: Build (release)
+        run: cargo build --release --locked -p glassbox-app -p glassbox-cli
+
+      - name: Measure (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          APP_ARGS: ${{ matrix.app_args }}
+        run: |
+          budget=()
+          if [ "$CHECK_BUDGET" != "true" ]; then budget=(--no-budget); fi
+          # Unset on purpose: the script runs itself under xvfb-run when there is no display.
+          unset DISPLAY WAYLAND_DISPLAY
+          bash scripts/measure-ram.sh --bin target/release --app-args "$APP_ARGS" \
+            --demos "$DEMOS" --label "${{ runner.os }}" "${budget[@]}"
+
+      - name: Measure (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          APP_ARGS: ${{ matrix.app_args }}
+        run: |
+          $demos = $env:DEMOS -split '\s+' | Where-Object { $_ }
+          $budget = @{}
+          if ($env:CHECK_BUDGET -ne 'true') { $budget.NoBudget = $true }
+          $bin = (Resolve-Path target/release).Path
+          ./scripts/measure-ram.ps1 -Bin $bin -AppArgs $env:APP_ARGS -Demos $demos `
+            -Label Windows @budget
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

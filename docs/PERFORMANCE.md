@@ -11,13 +11,50 @@ zero CPU when idle, and no effect on Claude's speed.
   running (`ViewportResponse::needs_repaint`).
 - **Bounded everything.** Ring buffer of 5,000 events; caps on tool calls (2,000), terminal
   entries (200), transcript entries (400), tracked files (500, 2 MiB each), scene objects
-  (100,000). Queues between threads are bounded and drop rather than grow.
+  (100,000). Queues between threads are bounded and drop rather than grow. The byte caps add up
+  within the active budget: see [Memory caps](#memory-caps).
 - **Instanced rendering.** Arrays of identical shapes are drawn with GPU instancing; meshes are
   cached per shape and re-uploaded only when an object's revision changes.
 - **Quality tiers.** Low (flat shading), Medium (lighting, fog, outline), High (light shafts,
   glow) so integrated GPUs stay cool.
 - **Tiny producers.** The hook is size-optimised and exits within its deadline; the MCP server and
   proxy forward without parsing more than they must.
+
+## Memory caps
+
+Every model the app keeps is bounded in bytes as well as in counts. The worst case below assumes
+every byte cap is full at once and counts every copy, as if nothing were shared:
+
+| What holds payload | Cap (constant) | Worst case |
+|---|---|---|
+| Global model: event log | `MAX_RETAINED_EVENT_BYTES` (glassbox-core `model.rs`) | 16 MiB |
+| Global model: transcript and terminal text derived from it | `MAX_TRANSCRIPT_TOTAL_BYTES` + `MAX_TERMINAL_TOTAL_BYTES` | 2 + 2 MiB |
+| Global model: file contents and edit snippets | `MAX_RETAINED_FILE_BYTES` | 10 MiB |
+| Chat shards: at most 8 live (`MAX_LIVE_SHARDS`), each 3 MiB of event log, 0.375 + 0.375 MiB of text, 1 MiB of files | `SHARD_EVENT_BYTES`, `SHARD_FILE_BYTES` (glassbox-app `chats.rs`) | 8 × 4.75 = 38 MiB |
+| A clear's undo copy (kept for at most 60 s) | `UNDO_CLEAR_MAX_BYTES` (glassbox-app `app.rs`) | 12 MiB |
+| **Total** (`PAYLOAD_CEILING_BYTES`) | | **80 MiB (83.9 MB)** |
+
+The app uses about 60 MB with every demo played (see the results below), when it holds little
+payload. 60 MB + 83.9 MB = about 144 MB, which leaves 16 MB of the 160 MB active budget for
+allocator slack and for the smaller derived state that is bounded by counts rather than bytes
+(tool calls with inputs of at most 4 KiB each, diffs of at most 400 lines per file, turns, plans,
+the scene). A compile-time check in `app.rs` fails the build if the caps ever add up to more than
+80 MiB. Shards that a view draws are never evicted, so the shards' shared budget
+(`SHARDS_EVENT_BUDGET`, 12 MiB) does not lower the worst case; the table counts each live shard at
+its own caps. Until 0.3.1 the same sum was about 250 MiB (64 MiB of event log and 64 MiB of files
+in the global model alone).
+
+**Shared, not copied.** The largest payload, a written file's content (`FileWrite`, up to 2 MiB),
+is reference-counted (`SharedText`): the global model's event log, the chat's shard, a timeline
+replay and a clear's undo copy all point at the same bytes. The other payloads (prompts, assistant
+text, command output, edits, tool inputs) are bounded per event and copied into the chat's shard;
+the table counts both copies. Each model's table of files keeps its own copy of the content it
+shows (edits change it), within the file caps above.
+
+**Not in the total:** scrubbing the timeline builds a replay of the model a view shows. For a
+chat's view that is at most one more shard (4.75 MiB); for the every-chat view it is at most one
+more global model (30 MiB, less the written files it shares), and only while the timeline is away
+from live.
 
 ## What to measure
 
@@ -74,6 +111,12 @@ footprint "$PID"                                                    # physical f
 Activity Monitor's "Memory" column is the physical footprint; prefer it over RSS for comparisons
 with other macOS apps.
 
+[`scripts/measure-ram.sh`](../scripts/measure-ram.sh) does all of this for macOS and Linux, like
+`measure-ram.ps1` on Windows: it starts the app on an endpoint and data folder of its own, samples
+the physical footprint and RSS once a second idle and while `glassbox demo` scenarios play, prints
+a table and exits 1 when a phase goes over the budget (`--no-budget` only reports). It opens a
+real window.
+
 ### Linux
 
 ```bash
@@ -83,7 +126,16 @@ pidstat -r -u -p "$PID" 1 30          # RSS and CPU per second (sysstat)
 grep -E 'VmRSS|VmHWM' /proc/$PID/status
 ```
 
-Note the session type (X11 or Wayland) and the GPU driver.
+Note the session type (X11 or Wayland) and the GPU driver. `scripts/measure-ram.sh` reports
+RssAnon + RssShmem (memory only the app holds, the closest to Windows' private working set) next
+to RSS, lists the graphics libraries the process mapped, and runs itself under `xvfb-run` when
+there is no display.
+
+The [RAM workflow](../.github/workflows/ram.yml) runs both scripts weekly (and on demand) on
+GitHub's macOS, Linux and Windows runners with the default backend (Metal; Vulkan on Mesa's
+software lavapipe under Xvfb; on Windows Direct3D 12 on WARP, since the runner has no OpenGL 3.3
+driver). Software renderers hold more than a GPU driver does, so its Linux and Windows numbers are
+a regression check rather than what users see.
 
 ### Producers
 
@@ -235,5 +287,8 @@ macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling
 
 ### Not measured yet
 
-- macOS and Linux (the builds have not been run on real machines yet).
+- macOS and Linux on real machines (the [RAM workflow](../.github/workflows/ram.yml) measures
+  them on CI runners; see [Linux](#linux)). On Linux, `Auto` lets wgpu enumerate every Vulkan
+  adapter, which cost 256 MB idle on a hybrid Windows laptop; if it does the same on Linux,
+  `--graphics gl` is the way out.
 - The Direct3D 12 single-adapter and Vulkan rows above are from before the current UI.

@@ -8,12 +8,19 @@
   its default 1280x760 size. Samples the private working set (Task Manager's "Memory" column), the
   working set and private bytes once a second, plays `glassbox demo` scenarios, then stops the app.
 
+  The app runs on an IPC endpoint and data folder of its own (GLASSBOX_SOCKET, GLASSBOX_DATA_DIR in
+  a temporary folder), so hooks of Claude Code chats running on the same machine cannot reach it
+  and your settings are not touched (-SharedEndpoint uses the usual ones). Exits 1 when a phase's
+  peak private working set goes over the budget (-IdleBudget 60, -ActiveBudget 160 MB; -NoBudget
+  only reports). scripts/measure-ram.sh does the same on macOS and Linux.
+
 .EXAMPLE
   cargo build --release
   ./scripts/measure-ram.ps1                                   # idle, code demo, city demo
   ./scripts/measure-ram.ps1 -AppArgs '--hud' -Demos city -Label hud
   ./scripts/measure-ram.ps1 -Demos (@('all') * 20) -Speed 50 -Quiet -Label soak
   ./scripts/measure-ram.ps1 -Demos chats,research -PopOuts 2 -Label chats   # 3 chats, 2 windows
+  ./scripts/measure-ram.ps1 -NoBudget                         # report only, never exit 1
 #>
 param(
   # Folder with glassbox-app.exe and glassbox.exe (default: the workspace's release build).
@@ -33,7 +40,15 @@ param(
   # Play the demos back to back without sampling during them, then measure once at the end.
   [switch]$Quiet,
   # Chats to pop out into windows of their own as they appear (memory with pop-outs; max 6).
-  [int]$PopOuts = 0
+  [int]$PopOuts = 0,
+  # Budget for the idle phase's peak private working set, in MB.
+  [int]$IdleBudget = 60,
+  # Budget for every phase with or after demos, in MB.
+  [int]$ActiveBudget = 160,
+  # Only report: never exit 1 for memory.
+  [switch]$NoBudget,
+  # Use the usual IPC endpoint and data folder instead of a temporary pair of its own.
+  [switch]$SharedEndpoint
 )
 $ErrorActionPreference = 'Stop'
 
@@ -97,7 +112,10 @@ public static class HiddenDesk {
 }
 '@
 
-function Measure-Phase([int]$appPid, [string]$name, [int]$n) {
+$script:Results = @()
+$script:OverBudget = $false
+
+function Measure-Phase([int]$appPid, [string]$name, [int]$n, [int]$budget) {
   $rows = @()
   $p = Get-Process -Id $appPid
   $cpu0 = $p.CPU; $t0 = Get-Date
@@ -111,20 +129,36 @@ function Measure-Phase([int]$appPid, [string]$name, [int]$n) {
   $cpuPct = 100 * ($p.CPU - $cpu0) / ((Get-Date) - $t0).TotalSeconds
   $last = $rows[-1]
   $peak = ($rows | Measure-Object pws -Maximum).Maximum
-  '{0,-28} pws {1,6:N1} (peak {2,6:N1})  ws {3,6:N1}  private bytes {4,6:N1}  cpu {5,5:N2}%' -f `
-    "$Label/$name", $last.pws, $peak, $last.ws, $last.pb, $cpuPct
+  $over = ''
+  if (-not $NoBudget -and $peak -gt $budget) {
+    $over = "  OVER the $budget MB budget"
+    $script:OverBudget = $true
+  }
+  $line = '{0,-28} pws {1,6:N1} (peak {2,6:N1})  ws {3,6:N1}  private bytes {4,6:N1}  cpu {5,5:N2}%{6}' -f `
+    "$Label/$name", $last.pws, $peak, $last.ws, $last.pb, $cpuPct, $over
+  $script:Results += $line
+  $line
 }
 
 function Start-Demo([string]$scenario) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = Join-Path $Bin 'glassbox.exe'
-  $psi.Arguments = "demo --scenario $scenario --speed $Speed"
+  # --no-launch: a demo never starts another app (on the usual endpoint, in a window).
+  $psi.Arguments = "demo --scenario $scenario --speed $Speed --no-launch"
   $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   return [System.Diagnostics.Process]::Start($psi)
 }
 
 $desk = "GlassBoxBench$PID"
+$work = $null
+if (-not $SharedEndpoint) {
+  # Its own endpoint (a pipe name) and data folder; the app and the demos inherit them.
+  $work = Join-Path ([System.IO.Path]::GetTempPath()) "glassbox-ram-$PID"
+  New-Item -ItemType Directory -Force (Join-Path $work 'data') | Out-Null
+  $env:GLASSBOX_SOCKET = "glassbox-ram-$PID"
+  $env:GLASSBOX_DATA_DIR = Join-Path $work 'data'
+}
 $appExe = (Resolve-Path (Join-Path $Bin 'glassbox-app.exe')).Path
 # The app inherits this process's environment: ask it for pop-outs (memory with several windows).
 $env:GLASSBOX_MEASURE_POPOUTS = "$PopOuts"
@@ -133,23 +167,36 @@ Remove-Item Env:GLASSBOX_MEASURE_POPOUTS -ErrorAction SilentlyContinue
 "launched glassbox-app pid $appPid on hidden desktop $desk ($AppArgs, $PopOuts pop-outs)"
 try {
   Start-Sleep -Seconds $IdleWait
-  Measure-Phase $appPid 'idle' $Samples
+  Measure-Phase $appPid 'idle' $Samples $IdleBudget
   $mods = (Get-Process -Id $appPid).Modules.ModuleName
   'graphics modules: ' + (($mods | Where-Object { $_ -match '^(ig|nv|opengl|d3d|dxgi|vulkan|atio)' }) -join ', ')
   foreach ($d in $Demos) {
     $demo = Start-Demo $d
     if ($Quiet) { [void]$demo.WaitForExit(240000); continue }
-    Measure-Phase $appPid "during-$d" $Samples
+    Measure-Phase $appPid "during-$d" $Samples $ActiveBudget
     if (-not $demo.WaitForExit(240000)) { $demo.Kill(); "demo $d timed out" }
     'demo {0}: exit {1} {2}' -f $d, $demo.ExitCode, ($demo.StandardError.ReadToEnd().Trim() -replace '\s+', ' ')
     Start-Sleep -Seconds 10
-    Measure-Phase $appPid "after-$d" 10
+    Measure-Phase $appPid "after-$d" 10 $ActiveBudget
     "windows after ${d}: $([HiddenDesk]::Windows($appPid))"
   }
-  if ($Quiet) { Start-Sleep -Seconds 10; Measure-Phase $appPid "after-$($Demos.Count)-demos" 10 }
+  if ($Quiet) { Start-Sleep -Seconds 10; Measure-Phase $appPid "after-$($Demos.Count)-demos" 10 $ActiveBudget }
 } finally {
   Stop-Process -Id $appPid -Force -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 500
   [void][HiddenDesk]::CloseDesktop([HiddenDesk]::Desk)
   "stopped pid $appPid"
+  if ($work) {
+    Remove-Item Env:GLASSBOX_SOCKET, Env:GLASSBOX_DATA_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+  }
+}
+
+''
+$checked = if ($NoBudget) { 'not checked' } else { 'checked' }
+"summary ($Label, budgets: idle $IdleBudget MB, active $ActiveBudget MB, $checked):"
+$script:Results | ForEach-Object { "  $_" }
+if ($script:OverBudget) {
+  Write-Error 'measure-ram: over budget' -ErrorAction Continue
+  exit 1
 }
