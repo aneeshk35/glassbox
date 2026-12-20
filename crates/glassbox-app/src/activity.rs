@@ -1545,7 +1545,7 @@ pub struct ActivityView {
     pitches: HashMap<u64, f32>,
     /// The tool rows drawn last frame, top to bottom, with their tops: what `j` / `k` walk.
     tool_rows: Vec<(String, f32)>,
-    /// The feed's keys apply (it is under the pointer or fills the window), as of the last draw.
+    /// The feed's keys apply ([`nav_allowed`]), as of the last draw.
     hot: bool,
     /// Call to scroll into view without centring it (a keyboard selection).
     scroll_near: Option<String>,
@@ -1557,6 +1557,10 @@ pub struct ActivityView {
     /// Failed web searches and page reads name their failure in plain English on their chips
     /// (`research.friendly_errors`), as the Research panel does. Set by the view each frame.
     pub friendly_errors: bool,
+    /// The view of this feed takes its window's keys, and no dialog, menu or popup owns them:
+    /// the feed's keys then apply wherever the pointer is (while no widget has the keyboard
+    /// focus). Set by the view each frame.
+    pub keys_ok: bool,
 }
 
 /// The live tail: whether the feed follows the live edge, what arrived while it did not, and the
@@ -2282,7 +2286,7 @@ impl ActivityView {
         // The live tail: paused or following, and what landed since the last frame.
         let live = replay.is_none();
         let now = fx.clock.now();
-        self.hot = nav_allowed(ui, content);
+        self.hot = nav_allowed(ui, content, self.keys_ok);
         let hovered = ui.rect_contains_pointer(content);
         let mut paused = live && self.pause_state(hovered, fx);
         if paused && self.hot && resume_key(ui) {
@@ -2437,14 +2441,14 @@ impl ActivityView {
             return;
         }
 
-        if let Some(forward) = nav_key(ui, content, egui::Key::E)
+        if let Some(forward) = nav_key(ui, content, self.keys_ok, egui::Key::E)
             && let Some((_, id)) = self.next_failed(forward)
         {
             let id = id.clone();
             self.cursor = Some(id.clone());
             self.jump_to(&id);
         }
-        if let Some(forward) = bracket_key(ui, content)
+        if let Some(forward) = bracket_key(ui, content, self.keys_ok)
             && let Some(y) = self.next_header(forward)
         {
             self.scroll_set = Some(y);
@@ -2863,7 +2867,8 @@ impl ActivityView {
     /// top of the view when nothing is selected), `Enter` / `O` open the call's file or command,
     /// `C` copies its command, path or input, `Esc` clears it. Never while a text field has the
     /// keyboard or `blocked` (a dialog, Settings or a popup is open and owns them); without a
-    /// selection only while the feed is under the pointer (or fills the window) this frame.
+    /// selection only while the feed takes the keys this frame ([`nav_allowed`]: under the
+    /// pointer, filling the window, or its view has the window's keys and no widget has focus).
     pub fn selection_keys(
         &mut self,
         ctx: &egui::Context,
@@ -4594,16 +4599,18 @@ fn merge_ticks(ys: impl Iterator<Item = f32>, gap: f32) -> Vec<(f32, f32)> {
     out
 }
 
-/// Whether feed keys apply: no text field has focus and the pointer is over the feed or the feed
-/// fills most of the window.
-fn nav_allowed(ui: &egui::Ui, content: Rect) -> bool {
+/// Whether feed keys apply: no text field has focus, and the pointer is over the feed, the feed
+/// fills most of the window, or the feed's view takes the window's keys (`keys_ok`, see
+/// [`ActivityView::keys_ok`]) and no widget has the keyboard focus (a focused button keeps its
+/// Enter, Space and arrows).
+fn nav_allowed(ui: &egui::Ui, content: Rect, keys_ok: bool) -> bool {
     let ctx = ui.ctx();
     if ctx.egui_wants_keyboard_input() {
         return false;
     }
     let screen = ctx.content_rect();
     let sole = content.width() >= screen.width() * 0.8 && content.height() >= screen.height() * 0.5;
-    sole || ui.rect_contains_pointer(content)
+    sole || ui.rect_contains_pointer(content) || (keys_ok && ctx.memory(|m| m.focused().is_none()))
 }
 
 /// Where the feed follows what happens now: the offset that shows the newest card's newest rows
@@ -4740,8 +4747,8 @@ fn fade_band(p: &egui::Painter, rect: Rect, solid_bottom: bool) {
 }
 
 /// `]` (forward) or `[` (back), Shift or not ([`nav_allowed`]).
-fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
-    if !nav_allowed(ui, content) {
+fn bracket_key(ui: &egui::Ui, content: Rect, keys_ok: bool) -> Option<bool> {
+    if !nav_allowed(ui, content, keys_ok) {
         return None;
     }
     ui.ctx().input_mut(|i| {
@@ -4759,8 +4766,8 @@ fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
 }
 
 /// `key` (forward) or `Shift+key` (back) ([`nav_allowed`]).
-fn nav_key(ui: &egui::Ui, content: Rect, key: egui::Key) -> Option<bool> {
-    if !nav_allowed(ui, content) {
+fn nav_key(ui: &egui::Ui, content: Rect, keys_ok: bool, key: egui::Key) -> Option<bool> {
+    if !nav_allowed(ui, content, keys_ok) {
         return None;
     }
     ui.ctx().input_mut(|i| {

@@ -798,6 +798,60 @@ fn esc_in_fullscreen_closes_the_topmost_thing_first() {
     assert!(left(&h), "an Esc with nothing open leaves fullscreen");
 }
 
+/// Keyboard paths: with several panels and the pointer off the feed, J still moves the feed's
+/// selection while no widget has the focus; a panel's title row takes the focus, Enter opens its
+/// menu, and its Pop out pops the panel out. Runs without a graphics device.
+#[test]
+fn feed_keys_and_panel_menus_work_from_the_keyboard() {
+    use glassbox_core::layout::PanelId;
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    play_demo(&mut h, Scenario::Code, 1);
+    h.event(egui::Event::PointerGone);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None);
+    h.key_press(egui::Key::J);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(
+        h.state().test_selected().is_some(),
+        "j selected a call with the pointer away from the feed"
+    );
+    h.key_press(egui::Key::Escape);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None);
+
+    let popped = |h: &Harness<'static, GlassBoxApp>| {
+        crate::dock_ui::prefs_of(h.state().test_ui_state().state()).is_popped(PanelId::Code)
+    };
+    assert!(!popped(&h));
+    h.get_by_label(&crate::dock_ui::panel_menu_label(PanelId::Code))
+        .focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().test_selected(), None, "Enter went to the menu");
+    let pop = format!(
+        "{}  {}",
+        crate::theme::icon::ARROW_SQUARE_OUT,
+        crate::dock_ui::POP_OUT
+    );
+    h.get_by_label(&pop).focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(popped(&h), "Pop out from the keyboard");
+}
+
 /// In a window small enough for a single tabbed slot, every panel is reachable by its tab, and
 /// the folded toolbar menu opens.
 #[test]
