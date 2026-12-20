@@ -1304,3 +1304,114 @@ fn a_full_uninstall_disconnects_deepseeks_agents() {
     let out = sb.run_ok(&["uninstall"]);
     assert!(!out.contains("DeepSeek Harness"), "{out}");
 }
+
+/// `glassbox update` asks nothing; `--check` runs `curl` (here a fake one) once, for GitHub's
+/// latest release, and says whether it is newer.
+#[test]
+fn update_check_is_opt_in_and_compares_versions() {
+    let sb = Sandbox::new();
+    let log = sb.root.join("curl-args.txt");
+    let reply = sb.root.join("release.json");
+    let curl = if cfg!(windows) {
+        let p = sb.root.join("curl.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\necho %*>>\"%~dp0curl-args.txt\"\r\ntype \"%~dp0release.json\"\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = sb.root.join("curl");
+        fs::write(
+            &p,
+            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/curl-args.txt\"\ncat \"$d/release.json\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+    let run = |args: &[&str]| {
+        let mut c = sb.cmd(args);
+        c.env("GLASSBOX_CURL", &curl);
+        if !cfg!(windows) {
+            c.env("PATH", "/usr/bin:/bin");
+        }
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+
+    let (ok, out) = run(&["update"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("never checks for updates by itself"), "{out}");
+    assert!(!log.exists(), "no request without --check");
+
+    fs::write(
+        &reply,
+        r#"{"tag_name": "v999.0.0", "html_url": "https://github.com/x/y/releases/tag/v999.0.0"}"#,
+    )
+    .unwrap();
+    let (ok, out) = run(&["update", "--check"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("GlassBox 999.0.0 is available"), "{out}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(
+        calls.contains("https://api.github.com/repos/") && calls.contains("/releases/latest"),
+        "{calls}"
+    );
+    assert!(calls.contains("=https"), "HTTPS only: {calls}");
+
+    fs::write(
+        &reply,
+        format!(
+            r#"{{"tag_name": "v{}", "html_url": "x"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    let (ok, out) = run(&["update", "--check"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("is up to date"), "{out}");
+
+    fs::write(&reply, r#"{"message": "Not Found"}"#).unwrap();
+    let (ok, out) = run(&["update", "--check"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("Not Found"), "{out}");
+}
+
+/// Doctor compares the versions the binaries report with its own, offline.
+#[test]
+fn doctor_notices_binaries_from_another_release() {
+    let sb = Sandbox::new();
+    let bin = sb.bin_arg();
+    // A real binary of this release answers `--version` with the same version: no warning.
+    fs::copy(env!("CARGO_BIN_EXE_glassbox"), sb.bin.join(exe("glassbox"))).unwrap();
+    let out = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!out.contains("different releases"), "{out}");
+    assert!(out.contains("glassbox update --check"), "{out}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = sb.bin.join("glassbox-hook");
+        fs::write(&hook, "#!/bin/sh\necho glassbox-hook 0.0.1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.contains("glassbox-hook is version 0.0.1") && out.contains("different releases"),
+            "{out}"
+        );
+    }
+}

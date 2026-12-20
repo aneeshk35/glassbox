@@ -136,6 +136,43 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
             "Reinstall GlassBox (scripts/install.ps1 or scripts/install.sh) so all five binaries sit in one directory, or pass --bin-dir.",
         );
     }
+    // Versions, offline: the binaries that answer `--version` at once must match this CLI.
+    {
+        let mut mixed = false;
+        let mut checks = Vec::new();
+        for name in [bins::CLI, bins::HOOK, bins::PROXY] {
+            let p = bin_dir.path(name);
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(v) = crate::update::binary_version(&p)
+                && crate::update::parse_version(&v)
+                    != crate::update::parse_version(crate::update::VERSION)
+            {
+                mixed = true;
+                checks.push(check(
+                    Level::Warn,
+                    format!(
+                        "{name} is version {v}, this glassbox is {}: the binaries come from different releases",
+                        crate::update::VERSION
+                    ),
+                ));
+            }
+        }
+        checks.push(check(
+            Level::Info,
+            format!(
+                "version {} (`glassbox update --check` asks GitHub for a newer release; GlassBox never checks by itself)",
+                crate::update::VERSION
+            ),
+        ));
+        r.sections[0].1.extend(checks);
+        if mixed {
+            r.advise(
+                "Run the installer of one GlassBox release again so every binary (and the app) is from that release.",
+            );
+        }
+    }
 
     // App.
     let running = glassbox_core::ipc::is_app_running();

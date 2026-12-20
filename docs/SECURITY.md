@@ -193,6 +193,13 @@ names are contacted (never an IP address, `localhost` or a local name), redirect
 by GlassBox itself and checked the same way, at most 16 KB per icon, no cookies or credentials.
 Details: [docs/CONFIG.md](CONFIG.md#research).
 
+GlassBox never checks for updates by itself. `glassbox update --check` is the one command that
+does, and only when you run it: it runs the system's `curl` once (HTTPS only) for
+`https://api.github.com/repos/<owner>/<repo>/releases/latest` and prints whether a newer release
+exists; nothing is downloaded or installed. `glassbox doctor` compares the versions of the
+installed binaries offline (`glassbox --version`, `glassbox-hook --version`,
+`glassbox-proxy --version`).
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository rather than a public issue.

@@ -50,6 +50,18 @@ pub enum Command {
     /// Show a Claude Code chat in GlassBox, or stop showing it (like typing /glassbox on|off in
     /// the chat).
     Chat(ChatArgs),
+    /// Say how updating works; with --check, ask GitHub for the latest release (GlassBox never
+    /// checks by itself).
+    Update(UpdateArgs),
+}
+
+/// `glassbox update`.
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Ask GitHub's releases API whether a newer release exists (a network request, made only
+    /// now). Nothing is downloaded or installed.
+    #[arg(long)]
+    pub check: bool,
 }
 
 /// `glassbox install`.
@@ -318,6 +330,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             run_chat(&a, bin_dir)?;
             Ok(0)
         }
+        Command::Update(a) => crate::update::update(a.check),
     }
 }
 
