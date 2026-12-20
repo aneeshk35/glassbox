@@ -9,8 +9,9 @@
 //!     "command": "\"<abs path>/glassbox-hook\" --client codex", "timeout": 5, "async": true}]}]}}
 //! ```
 //!
-//! * **command.** Codex runs a hook command through the shell (`cmd /C` on Windows, `sh -c`
-//!   elsewhere); the quoted absolute path works in both. The string is the same on every
+//! * **command.** Codex runs a hook command through the shell (`cmd /C "<command>"` on Windows,
+//!   the whole line in quotes, which cmd strips; `sh -c` elsewhere); the quoted absolute path
+//!   works in both, even from a folder whose name holds `( ) & ^ @` (a test runs it so). The string is the same on every
 //!   install, so Codex's trust (keyed by file, event, group and handler index, and the handler's
 //!   hash) holds across re-installs.
 //! * **async.** Observational events run in the background. `UserPromptSubmit` is synchronous
