@@ -1,5 +1,9 @@
-//! The connection from `glassbox-mcp` to the GlassBox app: liveness probe, one-shot auto-launch
-//! of the app, and never-blocking envelope forwarding.
+//! The connection from `glassbox-mcp` to the GlassBox app: liveness probe, opt-in one-shot
+//! auto-launch of the app, and never-blocking envelope forwarding.
+//!
+//! The server is registered for every Claude session, including chats where the user never
+//! turned GlassBox on, so a tool call does not start the app unless the user opted in with
+//! [`ENV_AUTOLAUNCH`]`=1`. Otherwise the tool result says the app is not running.
 //!
 //! Everything here is bounded in time so a missing, slow or wedged app can never stall the MCP
 //! session: the probe runs on a helper thread with a deadline, forwarding goes through a
@@ -18,7 +22,9 @@ use glassbox_core::ipc::{self, BackgroundSender, Ticket};
 use glassbox_core::paths::sibling_binary;
 use glassbox_core::protocol::Envelope;
 
-/// Environment variable; `"0"` stops `glassbox-mcp` from starting the app on the first tool call.
+/// Environment variable; `"1"` (or `true` / `yes` / `on`) lets `glassbox-mcp` start the app on
+/// its first tool call when it is not running. Off by default: a tool call never opens a window
+/// the user did not ask for.
 pub const ENV_AUTOLAUNCH: &str = "GLASSBOX_AUTOLAUNCH";
 /// Environment variable naming the `glassbox-app` executable (or its directory) to auto-launch
 /// when it is not installed next to `glassbox-mcp`.
@@ -60,8 +66,9 @@ pub enum Sent {
 
 /// Abstraction over the app connection so the MCP logic can be tested without a real app.
 pub trait AppLink {
-    /// Checks whether the app is reachable. On the very first call this may start the app (see
-    /// [`ENV_AUTOLAUNCH`]) and wait briefly for it. Bounded in time.
+    /// Checks whether the app is reachable. On the very first call this may start the app, but
+    /// only when the user opted in with [`ENV_AUTOLAUNCH`], and wait briefly for it. Bounded in
+    /// time.
     fn status(&mut self) -> LinkStatus;
     /// Forwards one envelope and waits briefly (bounded) to learn whether this very envelope
     /// was written.
@@ -83,8 +90,8 @@ pub struct IpcLink {
 }
 
 impl IpcLink {
-    /// Creates the link and starts the background sender thread. `autolaunch` enables starting
-    /// the app on the first tool call when it is not running.
+    /// Creates the link and starts the background sender thread. `autolaunch` (the user's opt-in)
+    /// enables starting the app on the first tool call when it is not running.
     pub fn new(autolaunch: bool) -> Self {
         Self {
             sender: BackgroundSender::spawn(QUEUE_CAPACITY),
@@ -147,7 +154,7 @@ impl AppLink for IpcLink {
         let connected = self.probe(PROBE_TIMEOUT);
         let first = !self.first_status_done;
         self.first_status_done = true;
-        if connected || !first || !self.autolaunch {
+        if !should_launch(connected, first, self.autolaunch) {
             return LinkStatus {
                 connected,
                 note: None,
@@ -196,9 +203,27 @@ impl AppLink for IpcLink {
     }
 }
 
-/// Whether auto-launch is enabled by the environment (anything but `"0"`).
+/// Whether a status check starts the app: only on the first check of this process, only when
+/// the app is down, and only when the user opted in ([`ENV_AUTOLAUNCH`]).
+fn should_launch(connected: bool, first: bool, autolaunch: bool) -> bool {
+    !connected && first && autolaunch
+}
+
+/// Whether the user opted in to auto-launch through the environment (see [`ENV_AUTOLAUNCH`]).
 pub fn autolaunch_enabled() -> bool {
-    std::env::var_os(ENV_AUTOLAUNCH).is_none_or(|v| v != "0")
+    autolaunch_value_enabled(std::env::var_os(ENV_AUTOLAUNCH).as_deref())
+}
+
+/// Parses an [`ENV_AUTOLAUNCH`] value: only an explicit yes turns auto-launch on.
+fn autolaunch_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .is_some_and(|v| {
+            ["1", "true", "yes", "on"]
+                .iter()
+                .any(|yes| v.eq_ignore_ascii_case(yes))
+        })
 }
 
 /// Where to look for the `glassbox-app` executable, gathered from the environment once so the
@@ -489,6 +514,33 @@ mod tests {
             ),
         }
         let _ = (win_default, mac_default, unix_default);
+    }
+
+    #[test]
+    fn autolaunch_is_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!autolaunch_value_enabled(None), "off when unset");
+        for off in ["", "0", "false", "no", "off", "2", "maybe"] {
+            assert!(!autolaunch_value_enabled(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "true", "TRUE", "yes", "On"] {
+            assert!(autolaunch_value_enabled(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn launch_only_on_opt_in_first_call_when_down() {
+        // (connected, first call, opted in) -> launch?
+        assert!(should_launch(false, true, true));
+        assert!(
+            !should_launch(false, true, false),
+            "never without the opt-in"
+        );
+        assert!(!should_launch(false, false, true), "only once per process");
+        assert!(
+            !should_launch(true, true, true),
+            "not when the app is running"
+        );
     }
 
     #[cfg(windows)]

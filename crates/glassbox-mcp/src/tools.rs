@@ -151,7 +151,10 @@ impl<L: AppLink> Server<L> {
                 }
             }
         } else {
-            format!("{NOT_RUNNING}, so {path} ({lines} lines) was not displayed.")
+            format!(
+                "{NOT_RUNNING}, so {path} ({lines} lines) was not displayed (the user can start it \
+                 with `glassbox launch`)."
+            )
         };
         push_note(&mut text, &status);
         text_result(text, false)

@@ -128,8 +128,8 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 |---|---|---|
 | `GLASSBOX_SOCKET` | all | IPC endpoint override |
 | `GLASSBOX_DATA_DIR` | all | Data directory override (preview sandbox, settings) |
-| `GLASSBOX_AUTOLAUNCH` | `glassbox-mcp` | `"0"` disables starting the app on demand |
-| `GLASSBOX_APP` | `glassbox-mcp` | The `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
+| `GLASSBOX_AUTOLAUNCH` | `glassbox-mcp` | `"1"` (or `true`/`yes`/`on`) starts the app on the first tool call when it is not running; off by default |
+| `GLASSBOX_APP` | `glassbox-mcp` | With `GLASSBOX_AUTOLAUNCH=1`: the `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
 | `GLASSBOX_HOOK_TIMEOUT_MS` | `glassbox-hook` | Hook deadline in ms (default 150, clamped to 10..2000) |
 | `GLASSBOX_HOOK_DEBUG` | `glassbox-hook` | `"1"` prints one diagnostic line to stderr |
 | `GLASSBOX_HOOK_NO_LAUNCH` | `glassbox-hook` | `"1"`: `/glassbox on` does not start the app when it is not running |
@@ -142,7 +142,7 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 All binaries (`glassbox`, `glassbox-app`, `glassbox-mcp`, `glassbox-proxy`, `glassbox-hook`) are
 siblings in one directory; each finds the others with `glassbox_core::paths::sibling_binary`.
 The one exception is a Claude Desktop extension (`.mcpb`), which installs `glassbox-mcp` alone:
-to start the app it then falls back to `GLASSBOX_APP`, the absolute entries of `PATH` and the
+to start the app (only with `GLASSBOX_AUTOLAUNCH=1`) it then falls back to `GLASSBOX_APP`, the absolute entries of `PATH` and the
 installers' default locations, in that order.
 
 ### 8. Oversized hook input

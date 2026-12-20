@@ -203,7 +203,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": TOOL_CODE_SHOW,
             "title": "GlassBox: show code",
-            "description": "Stream a file's contents into the user's GlassBox code panel (display only; nothing is written to disk). Use when writing code in chat so the user can watch it.",
+            "description": "Show a file's contents in the user's GlassBox code panel (display only; nothing is written to disk).",
             "inputSchema": {
                 "type":"object",
                 "properties":{

@@ -153,7 +153,11 @@ Arabic, Devanagari...) are drawn with a matching system font, looked up when fir
 - **Scene data via tools costs output tokens.** `scene_apply`, `code_show`, `preview_write` and
   `status_note` are real tool calls: Claude writes their arguments as output tokens. The scene
   schema is compact on purpose (an `array` op places thousands of blocks in one call), but it is
-  not free. The passive modes (hooks, proxy) cost zero tokens.
+  not free. The passive modes (hooks, proxy) cost zero tokens. The GlassBox MCP server, which
+  `glassbox install` also registers with Claude Code, adds its tool definitions and a short,
+  neutral description to each session's context; it does not tell Claude to use the tools unless
+  you ask for GlassBox output (remove it with `claude mcp remove --scope user glassbox` if you
+  never do).
 - **Cowork is not supported.**
 - **Blender MCP (and similar) sends Python, not geometry.** When wrapped, GlassBox shows the
   script Claude sent and the server's reply; it cannot render the Blender scene.
@@ -161,10 +165,11 @@ Arabic, Devanagari...) are drawn with a matching system font, looked up when fir
   Codewhale (see [docs/AGENTS.md](docs/AGENTS.md)). Other agents and IDE integrations (aider,
   Continue, OpenCode, Cline) are invisible.
 - Claude Desktop must be fully restarted after its config changes.
-- **The MCP server starts the app only once.** On its first tool call `glassbox-mcp` starts the
-  app if it is not running. If you quit the app later in the same Claude Desktop session, it is
-  not restarted; run `glassbox launch`. The scene built so far is kept by the server and replayed
-  on the next GlassBox tool call after the app is back.
+- **The MCP server does not start the app.** A GlassBox tool call while the app is closed shows
+  nothing and tells Claude the app is not running; run `glassbox launch`. (Opt in to starting it
+  on the server's first tool call with `GLASSBOX_AUTOLAUNCH=1` in the server's `env`.) The scene
+  built so far is kept by the server and replayed on the next GlassBox tool call after the app is
+  back, also after the app was restarted.
 - **HUD transparency depends on the graphics backend.** With the default OpenGL backend on
   Windows the whole HUD window fades (a Win32 layered window), instead of only the panel
   backgrounds. Forcing OpenGL on Linux gives no HUD transparency at all. See
@@ -486,15 +491,18 @@ Fully quit and restart Claude Desktop. Claude then has four tools:
 | Tool | What it does |
 |---|---|
 | `scene_apply` | Build a 3D scene with a batch of ops (boxes, extrusions, cylinders, arrays of thousands of instances, lights, camera). See [docs/SCENE_API.md](docs/SCENE_API.md). |
-| `code_show` | Stream a file into the code panel (display only). |
+| `code_show` | Show a file in the code panel (display only). |
 | `preview_write` | Write HTML/CSS/JS into a private sandbox folder and show it live in your browser. |
 | `status_note` | Show a one-line status in the HUD. |
 
 Ask for it in plain words: *"Build me a small city in GlassBox"*, *"Show the code in GlassBox as
-you write it"*, *"Make a landing page and preview it in GlassBox"*. If the app is not running at
-the server's first tool call, the MCP server starts it (once per server process; set
-`GLASSBOX_AUTOLAUNCH=0` in the server's `env` to disable). The server keeps its own copy of the
-scene, so a scene built while the app was closed appears on the next tool call after it starts.
+you write it"*, *"Make a landing page and preview it in GlassBox"*. The server's instructions to
+Claude only describe the tools; Claude calls them when you ask for GlassBox output. Start the app
+first (`glassbox launch`): a tool call does not open it, and when it is closed the tool tells
+Claude so. To have the server start the app on its first tool call instead, set
+`GLASSBOX_AUTOLAUNCH=1` in the server's `env`. The server keeps its own copy of the scene, so a
+scene built while the app was closed, or before it restarted, appears on the next tool call after
+it is running.
 
 ## Wrapping other MCP servers
 
@@ -691,9 +699,9 @@ It exits with status 1 when something is broken. `--skip-claude` skips the
   Check `glassbox doctor` for "hooks installed for all 11 events" and that the hook path exists.
 - **The app is not running.** `glassbox launch` (or `glassbox launch --hud`). Events sent while it
   is closed are dropped by design; only the GlassBox MCP server's 3D scene is kept and replayed.
-- **"glassbox-app not found" from a GlassBox tool.** The MCP server could not find the app to
-  start it (typical for a `.mcpb` install with the app in a custom folder). Start the app with
-  `glassbox launch`, or set `GLASSBOX_APP` to the app's path where the server can see it (the
+- **"glassbox-app not found" from a GlassBox tool.** With `GLASSBOX_AUTOLAUNCH=1`, the MCP
+  server could not find the app to start it (typical for a `.mcpb` install with the app in a
+  custom folder). Start the app with `glassbox launch`, or set `GLASSBOX_APP` to the app's path where the server can see it (the
   `env` of its entry in `claude_desktop_config.json`, or a user environment variable for a
   `.mcpb` install) and restart Claude Desktop.
 - **Undo an install by hand.** Every edited file has `.glassbox-backup-<unix-ms>` copies next to
@@ -708,8 +716,8 @@ It exits with status 1 when something is broken. `--skip-claude` skips the
   `glassbox-app --graphics native` (or `--graphics gl`), then make it permanent in the settings.
 
 Environment variables: `GLASSBOX_SOCKET` (IPC endpoint override), `GLASSBOX_DATA_DIR` (data
-directory override), `GLASSBOX_AUTOLAUNCH=0` (MCP server does not start the app),
-`GLASSBOX_APP` (MCP server: the `glassbox-app` executable, or its directory, to start when it is
+directory override), `GLASSBOX_AUTOLAUNCH=1` (MCP server starts the app on its first tool call;
+off by default), `GLASSBOX_APP` (MCP server: the `glassbox-app` executable, or its directory, to start when it is
 not installed next to `glassbox-mcp`),
 `GLASSBOX_HOOK_TIMEOUT_MS` (hook deadline in ms, default 150, clamped to 10..2000),
 `GLASSBOX_HOOK_DEBUG=1` (hook prints one diagnostic line to stderr), `GLASSBOX_PROXY_MIRROR=0`
