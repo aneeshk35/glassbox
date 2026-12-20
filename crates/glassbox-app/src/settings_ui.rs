@@ -375,6 +375,16 @@ pub fn settings_window(
                                 "Read edited files from disk to show them in full (up to 2 MiB)",
                             )
                             .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.redact_secrets,
+                                "Hide secrets (API keys, tokens, private keys, .env values)",
+                            )
+                            .on_hover_text(
+                                "Masks them as they arrive, so they never show on screen. \
+                                 Turning this off applies to new activity only.",
+                            )
+                            .changed();
                         egui::ComboBox::from_label("Reduce motion")
                             .selected_text(settings.reduce_motion.label())
                             .show_ui(ui, |ui| {

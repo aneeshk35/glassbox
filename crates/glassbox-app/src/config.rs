@@ -81,6 +81,9 @@ do_not_disturb = false      # GlassBox's own switch: no alerts at all
 site_icons = false          # true: ask each site the agent opened (read or visited, not search results) for https://<site>/favicon.ico (network access)
 friendly_errors = true
 
+[privacy]
+redact_secrets = true       # mask API keys, tokens, private keys and .env values in everything shown
+
 [layout]
 restore_last = true
 lock = false                # panels keep their place (no automatic tab switching)
@@ -145,6 +148,7 @@ const CHATS: &[&str] = &["chats"];
 const PROVIDERS: &[&str] = &["providers"];
 const NOTIFICATIONS: &[&str] = &["notifications"];
 const RESEARCH: &[&str] = &["research"];
+const PRIVACY: &[&str] = &["privacy"];
 const LAYOUT: &[&str] = &["layout"];
 const ADVANCED: &[&str] = &["advanced"];
 
@@ -182,6 +186,7 @@ const SLOTS: &[Slot] = &[
     slot(NOTIFICATIONS, "do_not_disturb", "dnd"),
     slot(RESEARCH, "site_icons", "research_site_icons"),
     slot(RESEARCH, "friendly_errors", "research_friendly_errors"),
+    slot(PRIVACY, "redact_secrets", "redact_secrets"),
     slot(LAYOUT, "restore_last", "restore_layout"),
     slot(LAYOUT, "lock", "lock_layout"),
     slot(LAYOUT, "inspector_width", "inspector_w"),
@@ -685,6 +690,7 @@ mod tests {
             research_site_icons: true,
             research_friendly_errors: false,
             restore_layout: false,
+            redact_secrets: false,
         }
     }
 
@@ -746,6 +752,7 @@ mod tests {
                 ][..],
             ),
             ("research", &["site_icons", "friendly_errors"][..]),
+            ("privacy", &["redact_secrets"][..]),
             ("layout", &["restore_last"][..]),
         ] {
             for key in keys {

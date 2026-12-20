@@ -85,6 +85,7 @@ use crate::mcp_tools::{
 };
 use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Source};
 use crate::provider::{self, Provider, ToolKind};
+use crate::redact;
 use crate::tool_detail;
 
 /// Reads a file from disk for the "show the whole file after an edit" feature. Returns `None` if
@@ -262,7 +263,33 @@ impl Normalizer {
     }
 
     /// Converts one envelope into zero or more events. Never panics on malformed input.
+    ///
+    /// Unless turned off ([`redact::set_enabled`]), the events' text has its secrets masked
+    /// ([`redact::redact_event`]): this is where agent text enters GlassBox, so every panel, the
+    /// HUD and the model only ever hold the masked text.
     pub fn normalize(&mut self, env: &Envelope) -> Vec<Event> {
+        if !redact::enabled() {
+            return self.normalize_raw(env);
+        }
+        let env_file = redact::payload_touches_env_file(&env.payload);
+        let mut events = if env_file && env.payload.get("tool_response").is_some() {
+            // A `.env` file read or printed: its lines are masked in the response itself, before
+            // a preview flattens them (a file read's result object becomes one line of JSON).
+            let mut masked = env.clone();
+            if let Some(r) = masked.payload.get_mut("tool_response") {
+                redact::redact_value(r, true);
+            }
+            self.normalize_raw(&masked)
+        } else {
+            self.normalize_raw(env)
+        };
+        for e in &mut events {
+            redact::redact_event(&mut e.kind, env_file);
+        }
+        events
+    }
+
+    fn normalize_raw(&mut self, env: &Envelope) -> Vec<Event> {
         match env.src {
             Source::Hook => self.hook(env, Origin::ClaudeCode),
             Source::Mcp => self.mcp(env, Origin::McpClient),
@@ -4131,5 +4158,110 @@ mod tests {
         };
         assert_eq!(b.steps[0].target, "https://docs.example/b");
         assert_eq!(b.error.as_deref(), Some("error -32000: timeout"));
+    }
+
+    /// Secrets in tool inputs, outputs, commands, prompts and files never reach the model
+    /// (synthetic values only).
+    #[test]
+    fn secrets_are_masked_before_they_reach_the_model() {
+        use crate::model::Model;
+        let token = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let pw = "Sup3rS3cretPw";
+        let env_value = "plain-looking-value";
+        let reader: FileReader = {
+            let env_value = env_value.to_string();
+            Box::new(move |path: &str| {
+                path.ends_with(".env")
+                    .then(|| format!("# local\nNAME={env_value}\n"))
+            })
+        };
+        let mut n = Normalizer::new().with_file_reader(reader);
+        let mut m = Model::new(1000);
+        let hook = |m: &mut Model, n: &mut Normalizer, payload: Value| {
+            for e in n.normalize(&env(Source::Hook, payload)) {
+                m.push(e);
+            }
+        };
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "s",
+            "prompt": format!("use {token} for the API")}),
+        );
+        let cmd = format!("curl -H 'Authorization: Bearer {token}' https://u:{pw}@x.test/");
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PreToolUse", "session_id": "s",
+            "tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": cmd}}),
+        );
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": cmd},
+            "tool_response": {"stdout": format!("DB_PASSWORD={pw}\n"), "stderr": ""}}),
+        );
+        // A `.env` file read, written and printed: every value goes.
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PreToolUse", "session_id": "s",
+            "tool_name": "Write", "tool_use_id": "w1",
+            "tool_input": {"file_path": "/w/.env", "content": format!("NAME={env_value}\n")}}),
+        );
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "tool_name": "Write", "tool_use_id": "w1",
+            "tool_input": {"file_path": "/w/.env", "content": format!("NAME={env_value}\n")},
+            "tool_response": {}}),
+        );
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "tool_name": "Read", "tool_use_id": "r1", "tool_input": {"file_path": "/w/.env"},
+            "tool_response": format!("     1\tNAME={env_value}")}),
+        );
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "tool_name": "Read", "tool_use_id": "r2", "tool_input": {"file_path": "/w/.env"},
+            "tool_response": {"type": "text", "file": {"filePath": "/w/.env",
+                "content": format!("# local\nNAME={env_value}\n"), "numLines": 2}}}),
+        );
+        hook(
+            &mut m,
+            &mut n,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "tool_name": "Bash", "tool_use_id": "b2", "tool_input": {"command": "cat .env"},
+            "tool_response": {"stdout": format!("NAME={env_value}\n"), "stderr": ""}}),
+        );
+
+        let mut seen = String::new();
+        for e in m.events() {
+            seen.push_str(&serde_json::to_string(e).unwrap());
+        }
+        for t in m.terminal() {
+            seen.push_str(&format!("{t:?}"));
+        }
+        for c in m.tool_calls() {
+            seen.push_str(&format!("{c:?}"));
+        }
+        for f in m.files().values() {
+            seen.push_str(&format!("{f:?}"));
+        }
+        for t in m.transcript() {
+            seen.push_str(&t.text);
+        }
+        for secret in [token.as_str(), pw, env_value] {
+            assert!(!seen.contains(secret), "{secret} leaked");
+        }
+        assert!(seen.contains("ghp_•••"), "the masked shape stays readable");
+        let file = m.files().values().next().unwrap();
+        assert_eq!(file.content, "# local\nNAME=•••\n");
     }
 }
