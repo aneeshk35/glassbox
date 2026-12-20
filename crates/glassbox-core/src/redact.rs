@@ -95,23 +95,22 @@ pub fn redact_event(kind: &mut EventKind, env_context: bool) {
             }
         }
         EventKind::FileWrite { path, content, .. } => {
-            // The content is shared (one copy for every model that keeps it): mask a copy and
-            // swap it in only when something was masked.
-            let mut text = content.to_string();
-            if is_env_file(path) {
-                redact_env_string(&mut text);
+            // The content is shared (one copy for every model that keeps it): a masked copy is
+            // swapped in only when something was masked.
+            let masked = if is_env_file(path) {
+                redact_env_snippet(content)
             } else {
-                redact_string(&mut text);
-            }
-            if text != content.as_str() {
+                redact(content)
+            };
+            if let Cow::Owned(text) = masked {
                 *content = text.into();
             }
         }
         EventKind::FileEdit { path, edits, .. } => {
             let env = is_env_file(path);
             for e in edits {
-                redact_output(&mut e.old, env);
-                redact_output(&mut e.new, env);
+                redact_snippet(&mut e.old, env);
+                redact_snippet(&mut e.new, env);
             }
         }
         EventKind::Command {
@@ -231,12 +230,50 @@ fn value_names_env_file(input: &Value) -> bool {
         })
 }
 
+/// The keys of a tool input or result that hold a piece of the file's content (`Write`'s
+/// `content`, `Edit`'s `old_string` / `new_string`, a file read's `content`, an edit result's
+/// `originalFile` and its patch's `lines`).
+const CONTENT_KEYS: [&str; 12] = [
+    "content",
+    "old_string",
+    "new_string",
+    "old_str",
+    "new_str",
+    "file_text",
+    "new_source",
+    "oldString",
+    "newString",
+    "originalFile",
+    "lines",
+    "structuredPatch",
+];
+
+/// How [`redact_value`] masks a string.
+#[derive(Clone, Copy)]
+enum Mode {
+    Text,
+    /// Output that shows a `.env` file ([`redact_env_file`]).
+    Env,
+    /// A piece of a `.env` file's content ([`redact_env_snippet`]).
+    EnvContent,
+}
+
 /// Masks the strings of a JSON value in place. In an object, the string value of a key that
-/// looks secret (`"password": "..."`) is masked whole. `env`: masked as `.env` file content.
+/// looks secret (`"password": "..."`) is masked whole. `env`: masked as `.env` file content, and
+/// the file's content itself (`content`, `old_string`, `new_string`...) as
+/// [`redact_env_snippet`] does.
 pub fn redact_value(v: &mut Value, env: bool) {
+    redact_value_as(v, if env { Mode::Env } else { Mode::Text });
+}
+
+fn redact_value_as(v: &mut Value, mode: Mode) {
     match v {
-        Value::String(s) => redact_output(s, env),
-        Value::Array(a) => a.iter_mut().for_each(|x| redact_value(x, env)),
+        Value::String(s) => match mode {
+            Mode::Text => redact_string(s),
+            Mode::Env => redact_env_string(s),
+            Mode::EnvContent => redact_snippet(s, true),
+        },
+        Value::Array(a) => a.iter_mut().for_each(|x| redact_value_as(x, mode)),
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
                 if let Value::String(s) = x
@@ -244,8 +281,10 @@ pub fn redact_value(v: &mut Value, env: bool) {
                     && value_is_secret(s, true, true)
                 {
                     *s = MASK.to_string();
+                } else if matches!(mode, Mode::Env) && CONTENT_KEYS.contains(&k.as_str()) {
+                    redact_value_as(x, Mode::EnvContent);
                 } else {
-                    redact_value(x, env);
+                    redact_value_as(x, mode);
                 }
             }
         }
@@ -273,6 +312,16 @@ fn redact_output(s: &mut String, env: bool) {
     }
 }
 
+/// A piece of a file's content in place: a `.env` file's (`env`) as [`redact_env_snippet`]
+/// does, another's as [`redact`] does.
+fn redact_snippet(s: &mut String, env: bool) {
+    if !env {
+        redact_string(s);
+    } else if let Cow::Owned(r) = redact_env_snippet(s) {
+        *s = r;
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // Text
 // -------------------------------------------------------------------------------------------------
@@ -289,13 +338,27 @@ pub fn redact(text: &str) -> Cow<'_, str> {
 /// and blank lines stay), then the rest as [`redact`] does. Line-number gutters (`cat -n`, an
 /// agent's file read) and diff markers before the key are allowed.
 pub fn redact_env_file(text: &str) -> Cow<'_, str> {
+    mask_env_lines(text, false)
+}
+
+/// `text` as a piece of a `.env` file's content (what a write puts in it, an edit's old and new
+/// text): as [`redact_env_file`], and a line that is no `KEY=VALUE` entry (a bare value, the
+/// rest of a multi-line value) is masked whole too. Comments and blank lines stay.
+pub fn redact_env_snippet(text: &str) -> Cow<'_, str> {
+    mask_env_lines(text, true)
+}
+
+/// [`redact_env_file`] (`bare`: [`redact_env_snippet`]).
+fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
     let b = text.as_bytes();
     let mut p = Patch::new(text);
     let mut start = 0;
     for line in text.split_inclusive('\n') {
         let end = start + line.len();
-        if let Some((vs, ve)) = env_value(b, start, end) {
-            p.mask(vs, ve, 0);
+        match env_line(b, start, end) {
+            EnvLine::Pair(Some((vs, ve))) => p.mask(vs, ve, 0),
+            EnvLine::Other(s, e) if bare && !text[s..e].contains(MASK_CHAR) => p.mask(s, e, 0),
+            EnvLine::Pair(None) | EnvLine::Other(..) | EnvLine::Blank => {}
         }
         start = end;
     }
@@ -967,10 +1030,19 @@ fn url_password(b: &[u8], s: usize) -> Option<(usize, usize)> {
     Some((colon + 1, k))
 }
 
-/// The value of an env-file line (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after an
-/// optional line-number gutter or diff marker; `None` for comments, blank lines and anything
-/// else.
-fn env_value(b: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
+/// What one line of an env file holds.
+enum EnvLine {
+    /// A blank line or a comment (after an optional gutter or diff marker).
+    Blank,
+    /// A `KEY=VALUE` / `KEY: VALUE` entry: its value's range, `None` when empty or masked.
+    Pair(Option<(usize, usize)>),
+    /// Anything else (a bare value, a quoted value's continuation): its range.
+    Other(usize, usize),
+}
+
+/// Reads the env-file line `start..end` (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after
+/// an optional line-number gutter or diff marker (see [`EnvLine`]).
+fn env_line(b: &[u8], start: usize, end: usize) -> EnvLine {
     let mut e = end;
     while e > start && b[e - 1].is_ascii_whitespace() {
         e -= 1;
@@ -1001,27 +1073,33 @@ fn env_value(b: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
         j += 1;
         skip_ws(&mut j);
     }
+    if j >= e || b[j] == b'#' {
+        return EnvLine::Blank;
+    }
+    let body = j;
     if b[j..e].starts_with(b"export ") {
         j += "export ".len();
         skip_ws(&mut j);
     }
     if j >= e || !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
-        return None;
+        return EnvLine::Other(body, e);
     }
     while j < e && (is_word(b[j]) || matches!(b[j], b'.' | b'-')) {
         j += 1;
     }
     skip_ws(&mut j);
     if j >= e || !matches!(b[j], b'=' | b':') {
-        return None;
+        return EnvLine::Other(body, e);
     }
     j += 1;
     skip_ws(&mut j);
-    let value = std::str::from_utf8(&b[j..e]).ok()?;
+    let Ok(value) = std::str::from_utf8(&b[j..e]) else {
+        return EnvLine::Pair(None);
+    };
     if value.is_empty() || value.contains(MASK_CHAR) || value == "\"\"" || value == "''" {
-        return None;
+        return EnvLine::Pair(None);
     }
-    Some((j, e))
+    EnvLine::Pair(Some((j, e)))
 }
 
 #[cfg(test)]
@@ -1322,6 +1400,72 @@ mod tests {
         assert!(
             matches!(&edit, EventKind::FileEdit { edits, .. } if edits[0].old == "MODE=•••" && edits[0].new == "MODE=•••")
         );
+
+        // Value-only snippets of a `.env` file: no `KEY=` to go by, so every line but comments
+        // and blank ones is masked.
+        let mut bare = EventKind::FileEdit {
+            path: "/w/.env".into(),
+            edits: vec![TextEdit {
+                old: "abc123old".into(),
+                new: "# rotated\n\nZx9-newProdSecret\n  more\"\nKEY=v".into(),
+                replace_all: false,
+            }],
+            language: String::new(),
+        };
+        redact_event(&mut bare, false);
+        assert!(
+            matches!(&bare, EventKind::FileEdit { edits, .. } if edits[0].old == "•••" && edits[0].new == "# rotated\n\n•••\n  •••\nKEY=•••"),
+            "{bare:?}"
+        );
+        let mut bare_write = EventKind::FileWrite {
+            path: "/w/prod.env".into(),
+            content: "A=\"line one\nline two\"\n".into(),
+            language: "dotenv".into(),
+            preview_root: None,
+        };
+        redact_event(&mut bare_write, false);
+        assert!(
+            matches!(&bare_write, EventKind::FileWrite { content, .. } if content == "A=•••\n•••\n")
+        );
+        let mut bare_start = EventKind::ToolStart {
+            id: "e".into(),
+            tool: "MultiEdit".into(),
+            summary: ".env".into(),
+            input: serde_json::json!({
+                "file_path": "/w/.env",
+                "edits": [{"old_string": "abc123old", "new_string": "Zx9-newProdSecret"}],
+            }),
+        };
+        redact_event(&mut bare_start, false);
+        assert!(
+            matches!(&bare_start, EventKind::ToolStart { input, .. } if input["edits"][0]["old_string"] == "•••" && input["edits"][0]["new_string"] == "•••" && input["file_path"] == "/w/.env"),
+            "{bare_start:?}"
+        );
+        // An edit's result, as the hook reports it for a `.env` file.
+        let mut response = serde_json::json!({
+            "filePath": "/w/.env",
+            "oldString": "abc123old",
+            "structuredPatch": [{"oldStart": 1, "lines": ["-abc123old", "+Zx9-newProdSecret"]}],
+        });
+        redact_value(&mut response, true);
+        assert_eq!(response["filePath"], "/w/.env");
+        assert_eq!(response["oldString"], "•••");
+        assert_eq!(
+            response["structuredPatch"][0]["lines"],
+            serde_json::json!(["-•••", "+•••"])
+        );
+        // Not a `.env` file: a bare word is left alone.
+        let mut plain = EventKind::FileEdit {
+            path: "/w/notes.md".into(),
+            edits: vec![TextEdit {
+                old: "abc123old".into(),
+                new: "hello".into(),
+                replace_all: false,
+            }],
+            language: String::new(),
+        };
+        redact_event(&mut plain, false);
+        assert!(matches!(&plain, EventKind::FileEdit { edits, .. } if edits[0].old == "abc123old"));
 
         let mut out = EventKind::CommandOutput {
             id: "c".into(),
