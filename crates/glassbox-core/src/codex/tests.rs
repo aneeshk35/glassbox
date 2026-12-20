@@ -1176,3 +1176,40 @@ fn recent_chats_are_found_past_many_subagents() {
     let ids: Vec<String> = found.into_iter().map(|c| c.session_id).collect();
     assert_eq!(ids, want, "every chat, newest first");
 }
+
+#[test]
+fn shell_exit_code_comes_only_from_codex_header() {
+    let code = |text: &str| match shell_output(text) {
+        Ok(v) => v.get("exit_code").and_then(Value::as_i64),
+        Err(e) => e
+            .strip_prefix("Exit code ")
+            .and_then(|r| r.split('\n').next())
+            .and_then(|n| n.parse().ok()),
+    };
+    // Finished exec_command: the header's code wins, even over a later output line.
+    assert_eq!(
+        code(
+            "Chunk ID: 1\nWall time: 0.2 seconds\nProcess exited with code 0\nOriginal token count: 3\nOutput:\nExit code: 2\n"
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        code("Process exited with code 101\nOutput:\nfailed\n"),
+        Some(101)
+    );
+    // The legacy shell header.
+    assert_eq!(
+        code("Exit code: 1\nWall time: 1 seconds\nOutput:\nnope\n"),
+        Some(1)
+    );
+    // Still running: the command's own `Exit code:` lines are not the call's result.
+    let running = "Chunk ID: 7\nWall time: 10.0 seconds\nProcess running with session ID 3\nOutput:\nExit code: 2\nProcess exited with code 9\n";
+    assert_eq!(code(running), None);
+    assert!(
+        shell_output(running).is_ok(),
+        "a running call has not failed"
+    );
+    // No `Output:` line: only the known leading header lines count.
+    assert_eq!(code("plain text\nExit code: 2\n"), None);
+    assert_eq!(code("Wall time: 1 seconds\nExit code: 3"), Some(3));
+}

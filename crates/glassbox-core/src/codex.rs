@@ -1965,13 +1965,40 @@ fn shell_output(text: &str) -> Result<Value, String> {
             .and_then(Value::as_i64);
         return shell_result(output.to_string(), code, false);
     }
-    let code = text.lines().find_map(|l| {
+    shell_result(text.to_string(), header_exit_code(text), false)
+}
+
+/// The exit code in the header Codex puts before a shell call's `Output:` line
+/// (`Chunk ID: …`, `Wall time: …`, `Process exited with code N` or `Exit code: N`, …).
+/// Only that header is read: the command's own output may print an `Exit code: 2` line
+/// of its own, and a still-running call (`Process running with session ID N`) has no
+/// exit line at all. Without an `Output:` line, only the leading lines Codex is known to
+/// write count as header.
+fn header_exit_code(text: &str) -> Option<i64> {
+    const HEADER: [&str; 5] = [
+        "Chunk ID:",
+        "Wall time:",
+        "Process running with session ID",
+        "Original token count:",
+        "Total output lines:",
+    ];
+    let has_output = text.lines().any(|l| l.trim() == "Output:");
+    for l in text.lines() {
         let l = l.trim();
-        l.strip_prefix("Process exited with code")
+        if l == "Output:" {
+            return None;
+        }
+        if let Some(n) = l
+            .strip_prefix("Process exited with code")
             .or_else(|| l.strip_prefix("Exit code:"))
-            .and_then(|n| n.trim().parse::<i64>().ok())
-    });
-    shell_result(text.to_string(), code, false)
+        {
+            return n.trim().parse::<i64>().ok();
+        }
+        if !(has_output || l.is_empty() || HEADER.iter().any(|h| l.starts_with(h))) {
+            return None;
+        }
+    }
+    None
 }
 
 /// A shell result: a failure when it exited non-zero (or `failed`), else its output.

@@ -132,8 +132,9 @@ pub struct Normalizer {
     /// Sessions already announced with `SessionStart`, with the agent announced for a hook
     /// session.
     sessions: BoundedMap<String, Option<SessionAgent>>,
-    /// (session, agent id) pairs already announced with `SubagentStart`.
-    agents: BoundedMap<(String, String), ()>,
+    /// (session, agent id) pairs already announced with `SubagentStart`, kept after their
+    /// `SubagentStop` so a late hook does not start them again.
+    agents: BoundedMap<(String, String), AgentSeen>,
     /// Sessions in which a `MessageDisplay` hook was seen (so `Stop` must not repeat the text).
     message_display: BoundedMap<String, ()>,
     /// In-flight proxied JSON-RPC requests, keyed by (server, proxy pid, request direction,
@@ -147,6 +148,16 @@ pub struct Normalizer {
 
 /// A hook session's agent and backend, as announced.
 type SessionAgent = (Provider, Option<String>);
+
+/// What the hooks have said about one subagent. Hooks run async, so one can arrive after
+/// the agent's `SubagentStop`: that one must not announce the agent again.
+#[derive(Clone, Copy, Debug, Default)]
+struct AgentSeen {
+    /// Its `SubagentStop` was seen.
+    stopped: bool,
+    /// Its own `SubagentStart` hook was seen (not just a hook carrying its id).
+    start_hook: bool,
+}
 
 /// (server, proxy pid, request direction, JSON-RPC id as compact JSON).
 type PendingKey = (String, u32, Direction, String);
@@ -287,14 +298,38 @@ impl Normalizer {
 
         if let Some(agent_id) = str_field(obj, "agent_id").filter(|s| !s.is_empty()) {
             out.agent = Some(agent_id.to_string());
-            if self
-                .agents
-                .insert((session_id.clone(), agent_id.to_string()), ())
-            {
+            let key = (session_id.clone(), agent_id.to_string());
+            let start_hook = event_name == "SubagentStart";
+            let announce = match self.agents.get(&key).copied() {
+                None => true,
+                // A stopped agent starts again only on a second `SubagentStart` of its own (a
+                // resumed agent). A late tool hook, or a first `SubagentStart` delivered after
+                // the stop, belongs to the run that already ended.
+                Some(seen) => seen.stopped && seen.start_hook && start_hook,
+            };
+            if announce {
+                self.agents.insert(
+                    key,
+                    AgentSeen {
+                        stopped: false,
+                        start_hook,
+                    },
+                );
                 out.push(EventKind::SubagentStart {
                     agent_id: agent_id.to_string(),
                     agent_type: str_field(obj, "agent_type").map(str::to_string),
                 });
+            } else if start_hook
+                && let Some(seen) = self.agents.get(&key).copied()
+                && !seen.start_hook
+            {
+                self.agents.insert(
+                    key,
+                    AgentSeen {
+                        start_hook: true,
+                        ..seen
+                    },
+                );
             }
         }
 
@@ -394,8 +429,15 @@ impl Normalizer {
                     out.push(EventKind::SubagentStop {
                         agent_id: agent_id.to_string(),
                     });
-                    self.agents
-                        .remove(&(session_id.clone(), agent_id.to_string()));
+                    let key = (session_id.clone(), agent_id.to_string());
+                    let seen = self.agents.get(&key).copied().unwrap_or_default();
+                    self.agents.insert(
+                        key,
+                        AgentSeen {
+                            stopped: true,
+                            ..seen
+                        },
+                    );
                 }
             }
             USAGE_EVENT => out.push(EventKind::Usage {
@@ -2802,6 +2844,51 @@ mod tests {
             kinds(&ev)[..],
             [EventKind::SessionStart { .. }, EventKind::Status { .. }]
         ));
+    }
+
+    #[test]
+    fn a_late_hook_does_not_restart_a_stopped_subagent() {
+        let mut n = Normalizer::new();
+        let hook = |n: &mut Normalizer, p: Value| n.normalize(&env(Source::Hook, p));
+        let starts = |ev: &[Event]| {
+            ev.iter()
+                .filter(|e| matches!(e.kind, EventKind::SubagentStart { .. }))
+                .count()
+        };
+        let start = json!({"session_id":"s1","hook_event_name":"SubagentStart","agent_id":"a1"});
+        let post = json!({"session_id":"s1","hook_event_name":"PostToolUse","agent_id":"a1",
+            "tool_name":"Read","tool_input":{"file_path":"/x"},"tool_use_id":"t1","tool_response":"ok"});
+        let stop = json!({"session_id":"s1","hook_event_name":"SubagentStop","agent_id":"a1"});
+        hook(
+            &mut n,
+            json!({"session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"hi"}),
+        );
+        assert_eq!(starts(&hook(&mut n, start.clone())), 1);
+        assert_eq!(starts(&hook(&mut n, stop.clone())), 0);
+        // The subagent's last PostToolUse, delivered after its SubagentStop.
+        let ev = hook(&mut n, post.clone());
+        assert_eq!(starts(&ev), 0, "a late hook does not start the agent again");
+        assert!(ev.iter().all(|e| e.agent.as_deref() == Some("a1")));
+        // A resumed agent's own SubagentStart is a new run.
+        assert_eq!(starts(&hook(&mut n, start.clone())), 1);
+        assert_eq!(starts(&hook(&mut n, post.clone())), 0);
+        // A new agent id is announced as before.
+        let other = json!({"session_id":"s1","hook_event_name":"PreToolUse","agent_id":"a2",
+            "tool_name":"Read","tool_input":{"file_path":"/y"},"tool_use_id":"t2"});
+        assert_eq!(starts(&hook(&mut n, other)), 1);
+
+        // Without a SubagentStart hook: first sight by a tool hook, then stop, then the late
+        // hooks (including the agent's own SubagentStart, delivered last) start nothing.
+        let mut n = Normalizer::new();
+        let b = |p: &Value| {
+            let mut p = p.clone();
+            p["agent_id"] = json!("b1");
+            p
+        };
+        assert_eq!(starts(&hook(&mut n, b(&post))), 1);
+        assert_eq!(starts(&hook(&mut n, b(&stop))), 0);
+        assert_eq!(starts(&hook(&mut n, b(&post))), 0);
+        assert_eq!(starts(&hook(&mut n, b(&start))), 0);
     }
 
     #[test]
