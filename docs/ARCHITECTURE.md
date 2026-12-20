@@ -91,7 +91,8 @@ them; GlassBox never writes that trust.
    responses.
 4. **Fold.** The UI thread pushes events into `glassbox_core::model::Model`: a ring buffer of
    events plus bounded derived state (sessions, tool calls, files, terminal, transcript, scene).
-   `Model::replay_until(seq)` rebuilds derived state for the timeline scrubber.
+   `Model::replay_until(seq)` rebuilds derived state for the timeline scrubber when it moves
+   back; `Model::replay_advance` applies only the newer events when it moves forward (playback).
 5. **Render.** The layout engine assigns panel rectangles from the window size; panels read the
    model; the viewport renders the `SceneState` with instancing and per-object spawn animations.
    The panels, inspector and timeline of a window form a *view* (`glassbox-app/src/view.rs`):
