@@ -389,18 +389,21 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
     // The quote of a quoted value left open at the end of a line (`KEY="-----BEGIN ...`): the
     // lines up to the one that closes it are the value's, masked whole. A stray quote does not
     // hide what follows: the value ends at the next `KEY=VALUE` line, or after
-    // `MAX_OPEN_LINES` lines.
+    // `MAX_OPEN_LINES` lines. A PEM block (`-----BEGIN ...`) has no line limit: it runs to its
+    // closing quote or its `-----END` line, so a 4096-bit key is masked to its last line.
     let mut open: Option<u8> = None;
     let mut open_lines = 0;
+    let mut pem = false;
     for line in text.split_inclusive('\n') {
         let end = start + line.len();
         if let Some(q) = open {
-            if open_lines >= MAX_OPEN_LINES || env_assignment_line(b, start, end) {
+            if (!pem && open_lines >= MAX_OPEN_LINES) || env_assignment_line(b, start, end) {
                 open = None;
             } else {
                 open_lines += 1;
                 let (s, e) = line_body(b, start, end);
-                if closing_quote(&b[s..e], q).is_some() {
+                if closing_quote(&b[s..e], q).is_some() || (pem && text[s..e].contains("-----END"))
+                {
                     open = None;
                 }
                 if s < e && !text[s..e].contains(MASK_CHAR) {
@@ -417,6 +420,7 @@ fn mask_env_lines(text: &str, bare: bool) -> Cow<'_, str> {
                 {
                     open = Some(q);
                     open_lines = 0;
+                    pem = text[vs + 1..ve].trim_start().starts_with("-----BEGIN");
                 }
                 p.mask(vs, ve, 0);
             }
@@ -1913,6 +1917,27 @@ mod tests {
             redact_env_file("K=\"abc\nZm9vYmE=\nZm9v==\"\nN=1\n"),
             "K=•••\n•••\n•••\nN=•••\n"
         );
+    }
+
+    #[test]
+    fn a_long_pem_value_in_an_env_file_is_masked_to_its_end() {
+        // A 4096-bit key runs to about 50 body lines, past the open-quote line limit.
+        let mut env = String::from("JWT_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n");
+        for n in 0..50 {
+            env.push_str(&format!(
+                "MIIJQgIBADANBgkqhkiG9w0BAQEFAASCCSwwggkoAgEAAoICAQ{n:02}xyz\n"
+            ));
+        }
+        env.push_str("-----END PRIVATE KEY-----\"\nPORT=3000\nbuild ok\n");
+        for masked in [redact_env_file(&env), redact_env_snippet(&env)] {
+            let lines: Vec<&str> = masked.lines().collect();
+            assert_eq!(lines[0], "JWT_PRIVATE_KEY=•••");
+            assert!(lines[1..=51].iter().all(|l| *l == MASK), "{masked}");
+            assert_eq!(lines[52], "PORT=•••");
+        }
+        // An unclosed PEM value still ends at its END line.
+        let env = "K=\"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\nN=1\nok\n";
+        assert_eq!(redact_env_file(env), "K=•••\n•••\n•••\nN=•••\nok\n");
     }
 
     #[test]
