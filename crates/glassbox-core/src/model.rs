@@ -1481,14 +1481,22 @@ impl Model {
             m.push_with_seq(e.clone());
         }
         m.finish_deferred_diffs();
-        // What is retired now stays out of the replay's aggregates too.
-        m.retired = self
+        self.retire_in_replay(&mut m);
+        m
+    }
+
+    /// What is retired now stays out of a replay's aggregates too.
+    fn retire_in_replay(&self, m: &mut Model) {
+        let retired: HashSet<SessionKey> = self
             .retired
             .iter()
             .filter(|k| m.sessions.contains_key(*k))
             .cloned()
             .collect();
-        m
+        if retired != m.retired {
+            m.retired = retired;
+            m.retired_rev = m.retired_rev.wrapping_add(1);
+        }
     }
 
     /// Moves `base`, a model built by [`Model::replay_until`] on this model (and possibly advanced
@@ -1515,10 +1523,14 @@ impl Model {
         }
         let start = self.events.partition_point(|e| e.seq <= from);
         let end = self.events.partition_point(|e| e.seq <= seq);
+        if start < end {
+            base.remembered_agents = self.known_agents();
+        }
         for e in self.events.range(start..end.max(start)) {
             base.push_with_seq(e.clone());
         }
         base.finish_deferred_diffs();
+        self.retire_in_replay(base);
         true
     }
 
@@ -4564,6 +4576,23 @@ mod tests {
             ..ev(2, "s", EventKind::UserPrompt { text: "x".into() })
         });
         assert!(!small.replay_advance(&mut early, u64::MAX));
+    }
+
+    #[test]
+    fn replay_advance_keeps_retired_sessions_out_like_replay_until() {
+        let mut m = Model::default();
+        m.push(ev(1, "a", EventKind::UserPrompt { text: "hi".into() }));
+        let mut base = m.replay_until(m.last_seq());
+        m.push(ev(2, "b", EventKind::UserPrompt { text: "yo".into() }));
+        assert!(m.retire_session(&SessionKey::new("b")));
+        assert!(m.replay_advance(&mut base, m.last_seq()));
+        let rebuilt = m.replay_until(m.last_seq());
+        assert!(base.is_retired(&SessionKey::new("b")));
+        assert_eq!(
+            base.is_retired(&SessionKey::new("b")),
+            rebuilt.is_retired(&SessionKey::new("b"))
+        );
+        assert!(!base.is_retired(&SessionKey::new("a")));
     }
 
     #[test]
