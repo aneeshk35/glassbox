@@ -24,8 +24,11 @@
 //! rollout followed keeps its converter): those there when it is turned on from their
 //! end (their history is the backfill's), those that appear later from their start. They are
 //! looked for when the chat is followed, then while a turn is under way at most every
-//! [`CHILD_SCAN_MS`] (in the newest day folders only), and at once on a hook event of a subagent
-//! not followed yet. Their tool calls, usage and turn ends (`SubagentStop`) go on as the chat's
+//! [`CHILD_SCAN_MS`], and at once on a hook event of a subagent not followed yet, each time in
+//! the newest day folders only: [`LiveTail`] runs on the thread every shown chat's events wait
+//! on, so it never walks the whole Codex home (a subagent at work now started in the last days;
+//! the history of older ones is the backfill's). Nor does it look for a chat's rollout by id
+//! ([`LiveTail::wants_rollout`]). Their tool calls, usage and turn ends (`SubagentStop`) go on as the chat's
 //! subagent activity; a hook's `SubagentStop` for a subagent whose rollout is followed is then a
 //! repeat.
 
@@ -61,6 +64,10 @@ const MAX_MERGE_ENTRIES: usize = 512;
 
 /// A turn under way looks for new subagent rollouts at most this often, in milliseconds.
 pub const CHILD_SCAN_MS: u64 = 5000;
+
+/// Most chats whose rollout [`LiveTail`] remembers once named (to follow it again without
+/// looking for it).
+const MAX_KNOWN_ROLLOUTS: usize = 256;
 
 /// Where a rollout is being read from.
 struct Cursor {
@@ -136,6 +143,8 @@ struct Tail {
     /// This chat's tool events, for showing each once (one per chat: another chat's calls are
     /// never merged into its own).
     merge: Merger,
+    /// Followed without a rollout, and [`LiveTail::wants_rollout`] said so already.
+    asked: bool,
 }
 
 impl Tail {
@@ -164,6 +173,8 @@ pub struct HookMerge {
 pub struct LiveTail {
     logs: CodexLogs,
     tails: HashMap<String, Tail>,
+    /// The rollout each chat was last followed in (at most [`MAX_KNOWN_ROLLOUTS`]).
+    known: HashMap<String, PathBuf>,
 }
 
 impl Default for LiveTail {
@@ -178,12 +189,34 @@ impl LiveTail {
         Self {
             logs,
             tails: HashMap::new(),
+            known: HashMap::new(),
         }
     }
 
-    /// The rollout of the Codex chat `session`, found by its file name.
-    pub fn find(&self, session: &str) -> Option<PathBuf> {
-        self.logs.find(session)
+    /// The Codex home whose rollouts are followed: where to look for a chat's rollout by its id
+    /// ([`CodexLogs::find`], a walk of its folders that is left to another thread).
+    pub fn home(&self) -> Option<PathBuf> {
+        self.logs.home().map(Path::to_path_buf)
+    }
+
+    /// Whether `session` is followed without a rollout (none was named, nor known from before),
+    /// said once per follow: the caller looks for it ([`CodexLogs::find`], off the thread that
+    /// handles events) and names it with [`Self::follow`].
+    pub fn wants_rollout(&mut self, session: &str) -> bool {
+        self.tails
+            .get_mut(session)
+            .is_some_and(|t| t.cursor.is_none() && !std::mem::replace(&mut t.asked, true))
+    }
+
+    /// Remembers `path` as the rollout of `session`.
+    fn know(&mut self, session: &str, path: &Path) {
+        if self.known.get(session).is_some_and(|p| p == path) {
+            return;
+        }
+        if self.known.len() >= MAX_KNOWN_ROLLOUTS {
+            self.known.clear();
+        }
+        self.known.insert(session.to_string(), path.to_path_buf());
     }
 
     /// Whether `session` is being followed.
@@ -244,8 +277,10 @@ impl LiveTail {
     }
 
     /// Follows the turned-on Codex chat `session` from its rollout's current end (the rollout at
-    /// `path`, else the one named for it), if not yet; a rollout named now replaces the one
-    /// followed. Nothing is read yet, and nothing polled until a turn starts.
+    /// `path`, else the one it was followed in before), if not yet; a rollout named now replaces
+    /// the one followed. Without either it is followed without a rollout until one is named
+    /// ([`Self::wants_rollout`]): no folder is walked here. Nothing is read yet, and nothing
+    /// polled until a turn starts.
     pub fn follow(&mut self, session: &str, path: Option<&Path>, now_ms: u64) {
         if !self.tails.contains_key(session) {
             while self.tails.len() >= MAX_TAILED_LOGS {
@@ -261,7 +296,10 @@ impl LiveTail {
             }
             let path = path
                 .map(Path::to_path_buf)
-                .or_else(|| self.logs.find(session));
+                .or_else(|| self.known.get(session).cloned());
+            if let Some(p) = &path {
+                self.know(session, p);
+            }
             let cursor = path.map(|p| {
                 let offset = file_len(&p);
                 self.logs.start_at(&p, offset);
@@ -276,38 +314,51 @@ impl LiveTail {
                 busy: false,
                 last_news_ms: now_ms,
                 merge: Merger::default(),
+                asked: false,
             };
             // The subagents it has: from their end (their history is the backfill's).
             self.scan_children(&mut tail, now_ms, false);
             self.tails.insert(session.to_string(), tail);
             return;
         }
-        if let Some(t) = self.tails.get_mut(session) {
-            t.last_news_ms = now_ms;
-            if let Some(h) = path
-                && t.cursor.as_ref().map(|c| c.path.as_path()) != Some(h)
-            {
-                // A rollout named now (or a new one): follow it from its current end.
-                if let Some(old) = t.cursor.take() {
+        let Some(mut t) = self.tails.remove(session) else {
+            return;
+        };
+        t.last_news_ms = now_ms;
+        if let Some(h) = path
+            && t.cursor.as_ref().map(|c| c.path.as_path()) != Some(h)
+        {
+            // A rollout named now (or a new one): follow it from its current end.
+            let first = match t.cursor.take() {
+                Some(old) => {
                     let mut sink = Vec::new();
                     self.logs.finish(&old.path, &mut sink);
+                    false
                 }
-                let offset = file_len(h);
-                self.logs.start_at(h, offset);
-                t.cursor = Some(Cursor::new(h.to_path_buf(), offset));
+                None => true,
+            };
+            self.know(session, h);
+            let offset = file_len(h);
+            self.logs.start_at(h, offset);
+            t.cursor = Some(Cursor::new(h.to_path_buf(), offset));
+            if first {
+                // Followed without a rollout until now: its subagents, from their end.
+                self.scan_children(&mut t, now_ms, false);
             }
         }
+        self.tails.insert(session.to_string(), t);
     }
 
-    /// Looks for subagent rollouts of `tail`'s chat not followed yet, and follows them: from
-    /// their start when `new` (they appeared since the chat was followed), else from their end.
+    /// Looks for subagent rollouts of `tail`'s chat not followed yet (in the newest day folders),
+    /// and follows them: from their start when `new` (they appeared since the chat was
+    /// followed), else from their end.
     fn scan_children(&mut self, tail: &mut Tail, now_ms: u64, new: bool) {
         tail.last_scan_ms = now_ms;
         tail.scan_due = false;
         let Some(parent) = tail.cursor.as_ref().map(|c| c.path.clone()) else {
             return;
         };
-        for p in codex::child_rollouts(&parent, &mut tail.checked, new) {
+        for p in codex::child_rollouts(&parent, &mut tail.checked, true) {
             if tail.children.iter().any(|c| c.path == p) {
                 continue;
             }
@@ -742,18 +793,42 @@ mod tests {
         assert!(!live.follows(ID));
     }
 
+    /// A chat whose hooks name no rollout is followed without one, asked for once (nothing is
+    /// looked for here), and read once it is named; followed again later, the rollout named
+    /// before is used.
     #[test]
-    fn the_rollout_is_found_by_id_without_a_transcript_path() {
+    fn a_rollout_not_named_is_asked_for_once_and_remembered() {
         let dir = home();
         let p = rollout(dir.path());
         let mut live = LiveTail::new(CodexLogs::new(Some(dir.path().to_path_buf())));
+        assert_eq!(live.home().as_deref(), Some(dir.path()));
         live.on_hook(
             ID,
             &hook("UserPromptSubmit", None, json!({"prompt":"x"})),
             1,
         );
+        assert!(live.follows(ID));
+        append(&p, &search_line("ws_0", "not followed yet"));
+        assert!(live.poll(2).is_empty(), "no rollout looked for here");
+        assert!(live.wants_rollout(ID));
+        assert!(!live.wants_rollout(ID), "asked once");
+        assert!(!live.wants_rollout("other"), "not followed");
+
+        // Named (found elsewhere): read from its end on.
+        live.follow(ID, Some(&p), 3);
         append(&p, &search_line("ws_1", "found"));
-        assert_eq!(live.poll(2).len(), 2);
+        assert_eq!(live.poll(4).len(), 2);
+
+        // Let go and followed again by a hook without a path: the same rollout.
+        live.forget(ID);
+        live.on_hook(
+            ID,
+            &hook("UserPromptSubmit", None, json!({"prompt":"y"})),
+            5,
+        );
+        assert!(!live.wants_rollout(ID));
+        append(&p, &search_line("ws_2", "again"));
+        assert_eq!(live.poll(6).len(), 2);
     }
 
     #[test]

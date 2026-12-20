@@ -23,7 +23,11 @@
 //!
 //! A turned-on Codex chat also has its rollout followed ([`codex_live::LiveTail`]) for what only
 //! the rollout records (web searches, messages, token use): read before each of the chat's hook
-//! events is handled, and polled every second only while one of its turns is under way.
+//! events is handled, and polled every second only while one of its turns is under way. A Codex
+//! chat known by id alone (no hook or request named its rollout) has its rollout looked for on a
+//! thread of its own (at most `MAX_FINDS` at once), since that walks the Codex folders: the
+//! ingest thread never walks a folder. The result comes back with the backfills'; the chat shows
+//! loading and its live envelopes are buffered meanwhile, as for a backfill.
 //!
 //! Before all that, a live hook envelope from an agent turned off under `[providers]` in
 //! `config.toml` is dropped ([`provider_allowed`]: only its provider tag is read), and DeepSeek
@@ -85,6 +89,9 @@ const MAX_FILLED: usize = 256;
 pub const CLEAR_LINK_MS: u64 = 10_000;
 /// Most halves of a `/clear` waiting for their other half.
 const MAX_CLEAR_NOTES: usize = 8;
+/// Most Codex rollouts looked for by id at once ([`Pipeline::start_find`]); more chats wait for
+/// a hook that names theirs.
+const MAX_FINDS: usize = 16;
 
 /// What the ingest thread hands to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -441,13 +448,27 @@ impl Job {
     }
 }
 
-/// A backfill's result, from its thread.
+/// A backfill's result, or a Codex chat's rollout looked for by id, from its thread.
 pub struct BackfillDone {
     session: String,
     generation: u64,
+    result: Done,
+}
+
+/// What a thread of [`BackfillDone`] did.
+enum Done {
     /// The backfill (its envelopes taken: only its dedupe index is left), its events, and the
     /// normaliser that made them (it goes on with the buffered live envelopes). `None`: failed.
-    result: Option<(Backfill, Vec<Event>, Normalizer)>,
+    History(Option<Box<(Backfill, Vec<Event>, Normalizer)>>),
+    /// The Codex chat's rollout, found by its id (`None`: none), see [`Pipeline::start_find`].
+    Found(Option<std::path::PathBuf>),
+}
+
+/// A Codex chat's rollout being looked for by id ([`Pipeline::start_find`]).
+struct Find {
+    generation: u64,
+    /// Its history is read once it is found (the chat was turned on and shows it loading).
+    backfill: bool,
 }
 
 /// Half of a `/clear` (see [`Pipeline::follow_clear`]).
@@ -485,6 +506,8 @@ pub struct Pipeline {
     clears: VecDeque<ClearNote>,
     /// The rollouts of turned-on Codex chats being followed.
     live: LiveTail,
+    /// Codex chats whose rollout a thread looks for by id (at most [`MAX_FINDS`]).
+    finds: HashMap<String, Find>,
     /// Codex chats' backends, read once from their rollouts (at most [`MAX_CODEX_BACKENDS`]).
     codex_backends: HashMap<String, Option<String>>,
     /// DeepSeek Harness chats: child sessions and idle closing (see the module docs).
@@ -525,6 +548,7 @@ impl Pipeline {
             filled: HashSet::new(),
             clears: VecDeque::new(),
             live: LiveTail::default(),
+            finds: HashMap::new(),
             codex_backends: HashMap::new(),
             harness: HarnessSessions::new(),
         }
@@ -747,6 +771,10 @@ impl Pipeline {
             let merged = self
                 .live
                 .on_hook(session, &env.payload, glassbox_core::now_ms());
+            // Followed without a rollout: it is looked for on another thread.
+            if self.live.wants_rollout(session) {
+                self.start_find(session, false);
+            }
             for log_env in &merged.before {
                 self.pass(Some(session), log_env, &mut out);
             }
@@ -985,29 +1013,22 @@ impl Pipeline {
                 g.note_auto(session);
             }
             drop(g);
-            // Not under the gate's lock (the UI thread takes it every frame): what follows looks
-            // on disk. A Codex chat known by id alone: its rollout, found by name.
-            if follow_codex
-                && path.is_none()
-                && let Some(found) = self.live.find(session)
-            {
-                let found = found.to_string_lossy().into_owned();
-                let mut g = self.gate.lock();
-                g.watched_mut().set_info(session, None, Some(&found), None);
-                g.mark_watch_dirty();
-                drop(g);
-                path = Some(found);
-            }
             // Its rollout is followed from now (history is the backfill's), and its subagents'.
+            // A Codex chat known by id alone: its rollout is looked for by name on another
+            // thread (a walk of the Codex folders), then followed and its history read.
+            let finding = follow_codex && path.is_none() && self.start_find(session, !again);
             if follow_codex {
                 self.live.follow(
                     session,
                     path.as_deref().map(Path::new),
                     glassbox_core::now_ms(),
                 );
+                // Asked for already.
+                self.live.wants_rollout(session);
             }
             self.gate.bump();
-            let loading = !again && path.is_some_and(|p| self.start_backfill(session, &p));
+            let loading =
+                !again && (finding || path.is_some_and(|p| self.start_backfill(session, &p)));
             vec![UiMsg::Chat(ChatMsg::On {
                 session: key,
                 focus,
@@ -1046,6 +1067,7 @@ impl Pipeline {
             drop(g);
             self.gate.bump();
             self.cancel_backfill(session);
+            self.finds.remove(session);
             self.filled.remove(session);
             self.live.forget(session);
             vec![UiMsg::Chat(ChatMsg::Off { session: key })]
@@ -1059,6 +1081,7 @@ impl Pipeline {
                 // Results of backfills under way are of the old models: drop them.
                 self.jobs.clear();
                 self.queue.clear();
+                self.finds.clear();
                 self.filled.clear();
                 vec![UiMsg::Reset]
             }
@@ -1163,6 +1186,18 @@ impl Pipeline {
         if self.jobs.contains_key(session) {
             return true;
         }
+        if !self.add_job(session, transcript_path) {
+            return false;
+        }
+        self.queue.push_back(session.to_string());
+        self.run_queued();
+        true
+    }
+
+    /// Adds a backfill of `session` from `transcript_path` (empty: its rollout is being looked
+    /// for, see [`Pipeline::start_find`]) that buffers its live envelopes from now on, without
+    /// starting it. False when there are too many.
+    fn add_job(&mut self, session: &str, transcript_path: &str) -> bool {
         if self.jobs.len() >= MAX_BACKFILLS {
             return false;
         }
@@ -1190,14 +1225,141 @@ impl Pipeline {
                 overflow: 0,
             },
         );
-        self.queue.push_back(session.to_string());
-        self.run_queued();
         true
     }
 
     fn cancel_backfill(&mut self, session: &str) {
         self.jobs.remove(session);
         self.queue.retain(|s| s != session);
+    }
+
+    /// Looks for the rollout of the Codex chat `session` by its id on a thread of its own: the
+    /// walk of the Codex folders (up to [`logs::MAX_DISCOVER_ENTRIES`] entries) never holds up
+    /// this thread, which every shown chat's events wait on. Its result comes back with the
+    /// backfills' ([`Pipeline::finish_backfill`]): the rollout is then followed and, with
+    /// `backfill`, the chat's history read. False when none is looked for (too many already).
+    fn start_find(&mut self, session: &str, backfill: bool) -> bool {
+        if let Some(f) = self.finds.get_mut(session) {
+            f.backfill |= backfill;
+            return true;
+        }
+        if self.finds.len() >= MAX_FINDS {
+            return false;
+        }
+        // The chat's live envelopes are buffered from now on for the history read once found.
+        if backfill && !self.jobs.contains_key(session) {
+            self.add_job(session, "");
+        }
+        let generation = self.next_gen;
+        self.next_gen += 1;
+        self.finds.insert(
+            session.to_string(),
+            Find {
+                generation,
+                backfill,
+            },
+        );
+        let home = self.live.home();
+        let tx = self.done_tx.clone();
+        let s = session.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("glassbox-find-rollout".into())
+            .spawn(move || {
+                let found = glassbox_core::panic_guard::catch(|| {
+                    home.and_then(|h| glassbox_core::codex::CodexLogs::new(Some(h)).find(&s))
+                })
+                .unwrap_or(None);
+                let _ = tx.send(BackfillDone {
+                    session: s,
+                    generation,
+                    result: Done::Found(found),
+                });
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start a thread to find a Codex rollout: {e}");
+            let _ = self.done_tx.send(BackfillDone {
+                session: session.to_string(),
+                generation,
+                result: Done::Found(None),
+            });
+        }
+        true
+    }
+
+    /// Starts the backfill of `session` from the rollout `path` just found: the one waiting for
+    /// it (buffering since the chat was turned on), or a new one.
+    fn start_found_backfill(&mut self, session: &str, path: &str) -> bool {
+        match self.jobs.get_mut(session) {
+            Some(job) if job.transcript_path.is_empty() => {
+                job.transcript_path = path.to_string();
+                self.queue.push_back(session.to_string());
+                self.run_queued();
+                true
+            }
+            Some(_) => true,
+            None => self.start_backfill(session, path),
+        }
+    }
+
+    /// Drops the backfill of `session` that waits for its rollout to be found, if any.
+    fn drop_waiting_job(&mut self, session: &str) {
+        if self
+            .jobs
+            .get(session)
+            .is_some_and(|j| j.transcript_path.is_empty())
+        {
+            self.cancel_backfill(session);
+        }
+    }
+
+    /// The rollout of the Codex chat `session` was looked for ([`Pipeline::start_find`]): found,
+    /// it is the chat's from now on, followed from its current end, and its history is read when
+    /// asked; not found, a chat shown loading its history stops loading.
+    fn found(
+        &mut self,
+        session: &str,
+        generation: u64,
+        path: Option<std::path::PathBuf>,
+    ) -> Vec<UiMsg> {
+        if self
+            .finds
+            .get(session)
+            .is_none_or(|f| f.generation != generation)
+        {
+            // Turned off (or looked for again) meanwhile.
+            return Vec::new();
+        }
+        let backfill = self.finds.remove(session).is_some_and(|f| f.backfill);
+        let path = path.map(|p| p.to_string_lossy().into_owned());
+        if let Some(p) = &path {
+            let mut g = self.gate.lock();
+            let w = g.watched_mut();
+            if !w.contains(session) {
+                drop(g);
+                self.drop_waiting_job(session);
+                return Vec::new();
+            }
+            if w.get(session).is_some_and(|e| e.transcript_path.is_none()) {
+                w.set_info(session, None, Some(p), None);
+                g.mark_watch_dirty();
+            }
+            drop(g);
+            self.live
+                .follow(session, Some(Path::new(p)), glassbox_core::now_ms());
+            self.gate.bump();
+        }
+        if backfill && !path.is_some_and(|p| self.start_found_backfill(session, &p)) {
+            self.drop_waiting_job(session);
+            return vec![UiMsg::Shard(Box::new(ShardFill {
+                session: SessionKey::new(session),
+                events: Vec::new(),
+                live_at: 0,
+                title: None,
+                ok: false,
+                dropped: 0,
+            }))];
+        }
+        Vec::new()
     }
 
     /// Starts waiting backfills while threads are free.
@@ -1226,7 +1388,7 @@ impl Pipeline {
                     let _ = tx.send(BackfillDone {
                         session: s,
                         generation,
-                        result,
+                        result: Done::History(result.map(Box::new)),
                     });
                 });
             match spawned {
@@ -1237,7 +1399,7 @@ impl Pipeline {
                     let _ = self.done_tx.send(BackfillDone {
                         session,
                         generation,
-                        result: None,
+                        result: Done::History(None),
                     });
                     self.running += 1;
                 }
@@ -1248,6 +1410,10 @@ impl Pipeline {
     /// Takes a finished backfill: the shard of its chat, the backfill then the live envelopes
     /// buffered meanwhile that it did not have (see the module docs).
     pub fn finish_backfill(&mut self, done: BackfillDone) -> Vec<UiMsg> {
+        let result = match done.result {
+            Done::Found(path) => return self.found(&done.session, done.generation, path),
+            Done::History(result) => result.map(|r| *r),
+        };
         self.running = self.running.saturating_sub(1);
         let current = self
             .jobs
@@ -1256,7 +1422,7 @@ impl Pipeline {
         let mut out = Vec::new();
         if current && let Some(job) = self.jobs.remove(&done.session) {
             let session = SessionKey::new(done.session.clone());
-            match done.result {
+            match result {
                 Some((bf, mut events, mut n)) => {
                     if job.overflow > 0 {
                         log::info!(
@@ -2358,6 +2524,81 @@ mod tests {
         p
     }
 
+    /// Hands the pipeline's finished threads (rollouts looked for, backfills) back to it until
+    /// one gives a shard fill.
+    fn next_fill(p: &mut Pipeline) -> Box<ShardFill> {
+        loop {
+            let done = p
+                .backfills()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a thread finishes");
+            match p.finish_backfill(done).as_slice() {
+                [] => {}
+                [UiMsg::Shard(f)] => return f.clone(),
+                other => panic!("one shard fill, got {other:?}"),
+            }
+        }
+    }
+
+    /// A Codex chat turned on by id alone has its rollout looked for on another thread, never
+    /// on the ingest thread: shown loading meanwhile, its live events buffered for the history,
+    /// and when there is none, it stops loading.
+    #[test]
+    fn a_codex_chats_rollout_is_looked_for_off_the_ingest_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.set_codex_logs(glassbox_core::codex::CodexLogs::new(Some(
+            dir.path().to_path_buf(),
+        )));
+        let out = p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox on"}),
+        ));
+        assert_eq!(chat_msgs(&out), vec![&on(CODEX_ID, true, true)]);
+        assert_eq!(p.backfills_pending(), 1, "live events buffered meanwhile");
+        // A hook meanwhile does not look again.
+        p.handle(&codex("PreToolUse", json!({"tool_name": "Bash"})));
+        let fill = next_fill(&mut p);
+        assert!(!fill.ok, "no rollout: loading ends");
+        assert_eq!(p.backfills_pending(), 0);
+        assert!(
+            g.lock()
+                .watched()
+                .get(CODEX_ID)
+                .is_some_and(|e| e.transcript_path.is_none())
+        );
+        // Nothing else comes back.
+        assert!(
+            p.backfills()
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+
+        // Turned off before its rollout is found: the result is dropped.
+        let rollout = codex_home(dir.path());
+        p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox off"}),
+        ));
+        let out = p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox on"}),
+        ));
+        assert_eq!(chat_msgs(&out), vec![&on(CODEX_ID, true, true)]);
+        p.handle(&codex(
+            "UserPromptSubmit",
+            json!({"prompt": "$glassbox off"}),
+        ));
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the look finishes");
+        assert!(p.finish_backfill(done).is_empty());
+        assert_eq!(p.backfills_pending(), 0);
+        assert!(rollout.exists());
+    }
+
     fn codex(event: &str, extra: Value) -> Envelope {
         let mut env = hook(CODEX_ID, event, extra);
         env.payload["glassbox_provider"] = json!("codex");
@@ -2425,14 +2666,17 @@ mod tests {
         ));
         assert_eq!(chat_msgs(&out), vec![&on(CODEX_ID, true, true)]);
         assert_eq!(p.live_wait(), None, "a command is no turn");
-        let done = p
-            .backfills()
-            .recv_timeout(Duration::from_secs(10))
-            .expect("backfill finishes");
-        let fill = match p.finish_backfill(done).as_slice() {
-            [UiMsg::Shard(f)] => f.clone(),
-            other => panic!("one shard fill, got {other:?}"),
-        };
+        let fill = next_fill(&mut p);
+        assert!(fill.ok);
+        assert_eq!(
+            g.lock()
+                .watched()
+                .get(CODEX_ID)
+                .and_then(|e| e.transcript_path.as_deref())
+                .map(std::path::PathBuf::from),
+            Some(rollout.clone()),
+            "found, it is the chat's"
+        );
         assert_eq!(fill.title.as_deref(), Some("Parser port"));
         assert!(fill.events.iter().any(|e| matches!(&e.kind,
             EventKind::SessionStart { backend: Some(b), .. } if b == "DeepSeek")));
@@ -2590,6 +2834,8 @@ mod tests {
             "UserPromptSubmit",
             json!({"prompt": "$glassbox on"}),
         ));
+        // Its rollout found (by id) and its history read.
+        assert!(next_fill(&mut p).ok);
         p.handle(&codex("UserPromptSubmit", json!({"prompt": "Work"})));
         assert!(p.live_wait().is_some(), "mid-turn: polled");
         // Codex is turned off: its `Stop` will never be seen, so the next poll lets it go.
