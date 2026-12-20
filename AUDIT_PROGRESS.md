@@ -38,10 +38,10 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 32 | [ ] | | Shortcut labels wrong on macOS | |
 | 33 | [x] | 6fdede5 | Every event redraws UI, even hidden chats | only the ingest thread wakes the UI, once per batch with news |
 | 34 | [x] | 6fdede5 | Timeline replay O(n^2) | replay advances incrementally; rebuild only on backward seek |
-| 35 | [ ] | | Memory caps exceed 160 MB; events stored twice | |
+| 35 | [x] | 8c31842 | Memory caps exceed 160 MB; events stored twice | caps total 80 MiB (was ~250); file content shared, not copied; const assert |
 | 36 | [~] | 6fdede5 | History backfill rereads whole transcripts; Codex follow stalls | backfill reads a bounded tail of huge transcripts; Codex follow reads usage backwards |
 | 37 | [x] | 6fdede5 | Watch list fsync on UI thread every 60 s | watch list saved off the UI thread, only when changed |
-| 38 | [ ] | | RAM never measured on default mac/Linux backends | |
+| 38 | [~] | 8c31842 | RAM never measured on default mac/Linux backends | measure-ram.sh (mac/Linux) + weekly ram.yml; never run yet (Actions blocked) |
 | 39 | [ ] | | Wayland hotkeys/pin/placement silently fail; click-through trap | |
 | 40 | [x] | ce80859 | macOS pinned/HUD not over full-screen apps | pinned/HUD join all Spaces + full-screen auxiliary (safe objc2; untested on a real Mac) |
 | 41 | [x] | ce80859 | Timestamps in UTC | unix local time via jiff (TZ or /etc/localtime) |
