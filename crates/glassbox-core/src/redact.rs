@@ -14,9 +14,11 @@
 //!   `PASSWORD`, `PASSWD`, `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`, ...), in env
 //!   files, shell commands, JSON, YAML and code alike, when the value looks like one: a value
 //!   that reads as code (a call, an index, a member or item path, a variable reference, `true`, a
-//!   number) is left alone, and an unquoted value is taken whatever it is only for an upper-case
-//!   key set with `=` in an env file or a shell command (`API_KEY=abc`, not
-//!   `const API_KEY = process.env.API_KEY`).
+//!   number) is left alone. An upper-case key set with a tight `=` (`API_KEY=abc`, in an env
+//!   file, a shell command, a diff or a `--from-literal=KEY=value` flag) has its value taken
+//!   whatever it is, unless the key is a member (`cfg.API_KEY=`, `self->TOKEN=`) or the value is
+//!   code; a spaced `KEY = value` (code style) has it taken only when it is quoted, looks random
+//!   or starts its line (`const API_KEY = process.env.API_KEY` stays).
 //! * Every value of a `.env` file ([`is_env_file`]), when that file is written, edited or shown.
 //!
 //! [`crate::normalize::Normalizer::normalize`] applies it to every event it makes
@@ -806,11 +808,17 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     if !quoted && spaced && is_code_path(value) {
         return Err(k);
     }
-    // An upper-case key set with `=` in an env file or a shell command (at a line's start, after
-    // `export`): any value is taken for a secret. In code (`const API_KEY = ...`) only a quoted
-    // one is.
-    let env_like =
-        eq && !key.iter().any(u8::is_ascii_lowercase) && (quoted || assignment_start(b, i));
+    // An upper-case key set with `=` (an env file, a shell command, a diff of either, a
+    // `--from-literal=KEY=value` flag): any value is taken for a secret, unless the assignment
+    // reads as code. Code spaces its `=` (`const API_KEY = ...`; there only a quoted value is
+    // taken, or any value of an assignment at a line's start), sets a member (`cfg.API_KEY=`,
+    // `self->TOKEN=`), or assigns a path (`API_KEY=settings.API_KEY`).
+    let upper = !key.iter().any(u8::is_ascii_lowercase);
+    let env_like = eq
+        && upper
+        && (quoted
+            || assignment_start(b, i)
+            || (!spaced && !member_key(b, i, key) && !is_code_path(value)));
     if !value_is_secret(value, quoted, env_like) {
         return Err(k);
     }
@@ -823,8 +831,18 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     Ok((vs, ve, keep))
 }
 
+/// Whether the key `key` at `i` names a member of something (`cfg.API_KEY`, `self->TOKEN`,
+/// `Config::SECRET`) rather than a variable of its own.
+fn member_key(b: &[u8], i: usize, key: &[u8]) -> bool {
+    key.contains(&b'.')
+        || b[..i].ends_with(b".")
+        || b[..i].ends_with(b"->")
+        || b[..i].ends_with(b"::")
+}
+
 /// Whether the key at `i` starts a shell or env-file assignment: it begins its line (after
-/// indentation, a line-number gutter, a YAML list's `- `, or an escaped `\n` in flattened JSON),
+/// a diff marker, indentation, a line-number gutter, a YAML list's `- `, or an escaped `\n` in
+/// flattened JSON),
 /// follows `export`, `set`, `env`, `-e`, Docker's `ENV` / `ARG` or `--build-arg`, or follows a
 /// shell separator (`;`, `&&`, `|`).
 fn assignment_start(b: &[u8], i: usize) -> bool {
@@ -867,6 +885,10 @@ fn assignment_start(b: &[u8], i: usize) -> bool {
     }
     if g < digits_end {
         s = blank(g);
+    }
+    // A diff marker (`+KEY=...`, `-  - KEY=...`).
+    if s > 0 && matches!(b[s - 1], b'+' | b'-') && (s == 1 || matches!(b[s - 2], b'\n' | b'\r')) {
+        s -= 1;
     }
     s == 0 || matches!(b[s - 1], b'\n' | b'\r' | b';' | b'&' | b'|') || b[..s].ends_with(b"\\n")
 }
@@ -966,7 +988,7 @@ const NOT_SECRETS: [&str; 34] = [
 
 /// Whether `v`, the value of a secret-looking key, looks like a secret rather than code: not a
 /// literal, a number, a variable reference or a placeholder. `env_like` (an upper-case key set
-/// with `=` in an env file or a shell command, or to a quoted value): any such value is.
+/// with `=` as an env file or a shell command sets it, or to a quoted value): any such value is.
 /// Otherwise it must look random: a digit and a letter, or three kinds of character, or (quoted)
 /// at least 16 characters.
 fn value_is_secret(v: &str, quoted: bool, env_like: bool) -> bool {
@@ -1291,6 +1313,51 @@ mod tests {
             ),
             // In code, a quoted value is still taken.
             ("const API_KEY = \"abc\";", "const API_KEY = \"•••\";"),
+            // A tight upper-case `KEY=value` anywhere: diffs, a second env prefix, a flag's
+            // value, after a quote, in YAML `run:` and inline code.
+            (
+                "-DB_PASSWORD=oldpass\n+DB_PASSWORD=supersecret",
+                "-DB_PASSWORD=•••\n+DB_PASSWORD=•••",
+            ),
+            (
+                "+      - POSTGRES_PASSWORD=supersecret",
+                "+      - POSTGRES_PASSWORD=•••",
+            ),
+            ("+DB_PASSWORD = SuperSecret", "+DB_PASSWORD = •••"),
+            (
+                "NODE_ENV=production API_KEY=CorrectHorseBattery npm start",
+                "NODE_ENV=production API_KEY=Cor••• npm start",
+            ),
+            (
+                "kubectl create secret generic db --from-literal=DB_PASSWORD=supersecret",
+                "kubectl create secret generic db --from-literal=DB_PASSWORD=•••",
+            ),
+            ("tool --env=API_KEY=abc", "tool --env=API_KEY=•••"),
+            (
+                "echo \"DB_PASSWORD=supersecret\" >> .env",
+                "echo \"DB_PASSWORD=•••\" >> .env",
+            ),
+            (
+                "set \"API_KEY=correct-horse-staple\"",
+                "set \"API_KEY=cor•••\"",
+            ),
+            (
+                "docker run -e \"API_KEY=abc\" img",
+                "docker run -e \"API_KEY=•••\" img",
+            ),
+            (
+                "bash -c \"API_KEY=abc ./run\"",
+                "bash -c \"API_KEY=••• ./run\"",
+            ),
+            (
+                "sudo DB_PASSWORD=abc ./migrate",
+                "sudo DB_PASSWORD=••• ./migrate",
+            ),
+            ("run: API_TOKEN=abc ./deploy", "run: API_TOKEN=••• ./deploy"),
+            (
+                "Run `DB_PASSWORD=abc npm start`.",
+                "Run `DB_PASSWORD=••• npm start`.",
+            ),
         ];
         for (text, want) in cases {
             assert_eq!(r(text), want, "{text}");
@@ -1329,6 +1396,16 @@ mod tests {
             "token: ${{ secrets.GITHUB_TOKEN }}",
             "token = self.token",
             "PASSWORD=$DB_PASSWORD",
+            "run: TOKEN=${{ secrets.TOKEN }} ./deploy",
+            // Members, code paths and spaced code assignments with an upper-case key.
+            "cfg.API_KEY=apiKey;",
+            "this->AUTH_TOKEN=token;",
+            "Config::SECRET=value;",
+            "var API_KEY=e.apiKey,b=1",
+            "let TOKEN_KIND=TokenKind::Ident;",
+            "x = f(API_KEY=get_key(), y)",
+            "if (DB_PASSWORD == confirm) {}",
+            "  const AUTH_TOKEN = token;",
             // Upper-case constants assigned from code.
             "const API_KEY = process.env.API_KEY;",
             "API_KEY = os.environ[\"API_KEY\"]",

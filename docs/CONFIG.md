@@ -172,10 +172,25 @@ GitHub `ghp_`/`gho_`/`github_pat_`, GitLab `glpat-`, AWS `AKIA`, Slack `xox.-`, 
 Stripe `sk_live_`, npm, Hugging Face, JWTs), `Bearer` and `Basic` credentials, the body of PEM
 private keys, passwords in URLs (`postgres://user:•••@host`), the value of a `KEY=VALUE` or
 `key: value` pair whose key looks secret (`TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`,
-`PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`...), and every value of a file named `.env`, `.env.*` or
-`*.env` when it is written, edited, read or printed (`cat .env`); in what a write or an edit puts
-in such a file, a line that is no `KEY=VALUE` entry (a bare value) is masked whole. A masked
-value keeps its well-known prefix where it has one (`ghp_•••`), so you can still tell what it was.
+`PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`...) when the value looks like one (see below), and every
+value of a file named `.env`, `.env.*` or `*.env` when it is written, edited, read or printed
+(`cat .env`); in what a write or an edit puts in such a file, a line that is no `KEY=VALUE` entry
+(a bare value) is masked whole. A masked value keeps its well-known prefix where it has one
+(`ghp_•••`), so you can still tell what it was.
+
+For a pair with a secret-looking key, a value that reads as code is never masked: a variable
+reference (`$DB_PASSWORD`, `${{ secrets.TOKEN }}`), a literal (`true`, a number), a call or an
+index (`next_token()`, `os.environ["API_KEY"]`). Otherwise:
+
+* an upper-case key set with a tight `=` (no space around it) has its value masked whatever it
+  is: `API_KEY=abc`, `+DB_PASSWORD=abc` in a diff, `--from-literal=DB_PASSWORD=abc`,
+  `set "API_KEY=abc"`. Away from a line's start or `export`, a code path (`API_KEY=cfg.key`) or a
+  member key (`cfg.API_KEY=`, `self->TOKEN=`) is left alone;
+* a spaced `KEY = value` with an upper-case key has it masked when it starts its line (and is no
+  code path such as `settings.API_KEY`); in code (`const API_KEY = token`) only as below;
+* any other pair (a lower-case key, `key: value`) has it masked when it looks random: a digit
+  and a letter, three kinds of character, or, quoted, 16 characters or more. A quoted value set
+  with `=` to an upper-case key is masked whatever it is (`const API_KEY = "abc"`).
 
 Masking happens once, as each event arrives (on the ingest thread, never per frame), so the
 secrets are not kept in memory either. Turning the setting off applies to new activity only:
