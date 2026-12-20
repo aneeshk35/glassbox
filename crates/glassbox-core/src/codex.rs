@@ -644,7 +644,7 @@ impl CodexLogs {
             self.convert_line(log, &buf, &mut out);
         }
         if !log.extension().is_some_and(|e| e == "zst") {
-            let counted = last_usage_total(log, offset);
+            let counted = last_usage_total(log, offset).unwrap_or(UNKNOWN_USAGE);
             self.tail(log).usage = counted;
         }
     }
@@ -672,57 +672,92 @@ impl CodexLogs {
     }
 }
 
-/// Most bytes [`last_usage_total`] reads back from where a tail starts before it reads the
-/// rollout from its start.
+/// [`last_usage_total`] reads the rollout backwards in pieces of this many bytes.
 const USAGE_SCAN_BYTES: u64 = 1024 * 1024;
+/// Most bytes [`last_usage_total`] reads back from where a tail starts. It runs on the ingest
+/// thread, which every shown chat waits on: past this it gives up rather than read a huge
+/// rollout whole.
+const MAX_USAGE_SCAN_BYTES: u64 = 64 * USAGE_SCAN_BYTES;
+/// The token total taken as already counted when [`last_usage_total`] gave up: every total is
+/// below it, so the next one the chat reports is only taken as where counting starts (see
+/// `Converter::usage`), never reported as used since the start of the chat.
+const UNKNOWN_USAGE: (u64, u64, u64) = (u64::MAX, u64::MAX, u64::MAX);
 
 /// The cumulative token total (input, cached input, output) the complete lines of the plain
-/// rollout `path` before byte `upto` last reported; zeros when none did. Reads the last
-/// [`USAGE_SCAN_BYTES`] before `upto` first, and everything before it only when those name none.
-fn last_usage_total(path: &Path, upto: u64) -> (u64, u64, u64) {
+/// rollout `path` before byte `upto` last reported; zeros when none did (or the file cannot be
+/// read). Reads backwards from `upto` and stops at the newest such line, so it costs what lies
+/// after it; `None` when none was found in the last [`MAX_USAGE_SCAN_BYTES`] (the rest is not
+/// read).
+fn last_usage_total(path: &Path, upto: u64) -> Option<(u64, u64, u64)> {
     let Ok(mut f) = File::open(path) else {
-        return (0, 0, 0);
+        return Some((0, 0, 0));
     };
-    let start = upto.saturating_sub(USAGE_SCAN_BYTES);
-    if io::Seek::seek(&mut f, io::SeekFrom::Start(start)).is_err() {
-        return (0, 0, 0);
-    }
-    let mut window = Vec::new();
-    if (&mut f)
-        .take(upto - start)
-        .read_to_end(&mut window)
-        .is_err()
-    {
-        return (0, 0, 0);
-    }
-    // The last piece has no `\n` yet: not a complete line. The first is cut off when the
-    // window does not start the file.
-    let mut lines: Vec<&[u8]> = window.split(|b| *b == b'\n').collect();
-    lines.pop();
-    let skip = usize::from(start > 0);
-    if let Some(t) = lines
-        .iter()
-        .skip(skip)
-        .rev()
-        .find_map(|l| usage_total_of(l))
-    {
-        return t;
-    }
-    if start == 0 || io::Seek::seek(&mut f, io::SeekFrom::Start(0)).is_err() {
-        return (0, 0, 0);
-    }
-    drop(window);
-    let mut reader = BufReader::with_capacity(64 * 1024, f.take(start));
-    let mut buf = Vec::new();
-    let mut last = (0, 0, 0);
-    while let Ok(Some(total)) = read_line_capped(&mut reader, MAX_LINE_BYTES, &mut buf) {
-        if total <= buf.len() as u64
-            && let Some(t) = usage_total_of(&buf)
-        {
-            last = t;
+    let max_line = MAX_LINE_BYTES as u64;
+    // The start of the line that begins at `pos` and runs to a `\n` already read (`ended`); its
+    // bytes are dropped (`long`) once it is too long to be a usage line.
+    let mut carry: Vec<u8> = Vec::new();
+    let (mut ended, mut long) = (false, false);
+    let mut pos = upto;
+    let mut chunk = Vec::new();
+    while pos > 0 {
+        if upto - pos >= MAX_USAGE_SCAN_BYTES {
+            return None;
         }
+        let start = pos.saturating_sub(USAGE_SCAN_BYTES);
+        chunk.clear();
+        if io::Seek::seek(&mut f, io::SeekFrom::Start(start)).is_err()
+            || (&mut f).take(pos - start).read_to_end(&mut chunk).is_err()
+            || chunk.len() as u64 != pos - start
+        {
+            return Some((0, 0, 0));
+        }
+        pos = start;
+        let Some(first_nl) = chunk.iter().position(|b| *b == b'\n') else {
+            // The whole piece is inside one line.
+            if !long && (chunk.len() + carry.len()) as u64 <= max_line {
+                chunk.extend_from_slice(&carry);
+                std::mem::swap(&mut carry, &mut chunk);
+            } else {
+                carry.clear();
+                long = true;
+            }
+            continue;
+        };
+        let last_nl = chunk.iter().rposition(|b| *b == b'\n').unwrap_or(first_nl);
+        // The line after the piece's last `\n`: complete only if it ends at a `\n` read before.
+        let after = &chunk[last_nl + 1..];
+        if ended && !long && (after.len() + carry.len()) as u64 <= max_line {
+            let mut line = after.to_vec();
+            line.extend_from_slice(&carry);
+            if let Some(t) = usage_total_of(&line) {
+                return Some(t);
+            }
+        }
+        // The lines whole inside the piece, newest first.
+        if let Some(t) = chunk
+            .get(first_nl + 1..last_nl)
+            .unwrap_or_default()
+            .rsplit(|b| *b == b'\n')
+            .filter(|l| l.len() as u64 <= max_line)
+            .find_map(usage_total_of)
+        {
+            return Some(t);
+        }
+        carry.clear();
+        long = first_nl as u64 > max_line;
+        if !long {
+            carry.extend_from_slice(&chunk[..first_nl]);
+        }
+        ended = true;
     }
-    last
+    // The first line of the file.
+    if ended
+        && !long
+        && let Some(t) = usage_total_of(&carry)
+    {
+        return Some(t);
+    }
+    Some((0, 0, 0))
 }
 
 /// The cumulative token total a rollout line reports (a `token_count` event or a

@@ -211,6 +211,21 @@ pub const MAX_BACKFILL_PENDING_INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// A live prompt within this many ms of the same prompt in a backfill is the same prompt.
 pub const BACKFILL_PROMPT_WINDOW_MS: u64 = 60_000;
 
+/// [`backfill`] converts only the end of a transcript longer than twice this: its last this many
+/// bytes, four times more each time those hold too few events (see [`backfill`]).
+pub const BACKFILL_TAIL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A tail [`backfill`] read is enough once it left out this many older events (so a call or
+/// turn cut by the start of the tail is not among those kept).
+const BACKFILL_TAIL_MARGIN: usize = 200;
+
+/// The first prompt of a transcript [`backfill`] read from its end is looked for in its first
+/// this many bytes.
+const BACKFILL_HEAD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Longest line a tail [`backfill`] looks at for the chat's title before the tail.
+const TITLE_LINE_BYTES: usize = 64 * 1024;
+
 /// Room left in a frame for the envelope around a payload.
 const ENVELOPE_OVERHEAD: usize = 1024;
 
@@ -408,7 +423,17 @@ impl Conversion {
 /// session's own file cannot be opened; read errors later end the replay early (see
 /// [`ReplayStats::read_error`]); a subagent file that cannot be read is left out.
 pub fn open_file<'a>(path: &Path, opts: &'a ReplayOptions) -> io::Result<Replay<'a, SessionFiles>> {
-    let files = SessionFiles::open(path, opts.include_subagents)?;
+    open_file_at(path, opts, 0)
+}
+
+/// [`open_file`], reading the session's own transcript from the first line that starts at or
+/// after byte `offset` (and its subagents' from the time of that line on).
+fn open_file_at<'a>(
+    path: &Path,
+    opts: &'a ReplayOptions,
+    offset: u64,
+) -> io::Result<Replay<'a, SessionFiles>> {
+    let files = SessionFiles::open_at(path, opts.include_subagents, offset)?;
     let merged = u64::try_from(files.subagent_count()).unwrap_or(u64::MAX);
     let mut replay = Replay::new(files, opts);
     replay.conv.stats.subagent_files = merged;
@@ -562,17 +587,60 @@ fn tool_key(event: &str, id: &str) -> u64 {
 /// [`MAX_BACKFILL_BYTES`] of payloads; [`DEFAULT_BACKFILL_EVENTS`] is a good count). What is still
 /// open at the end of the file (the running turn, subagents) stays open. Fails only if the
 /// transcript cannot be opened; memory stays bounded by the caps whatever the transcript's size.
+///
+/// Of a transcript longer than twice [`BACKFILL_TAIL_BYTES`] only the end is converted: the last
+/// [`BACKFILL_TAIL_BYTES`], four times more each time those leave fewer than
+/// [`BACKFILL_TAIL_MARGIN`] older events out (the whole file at worst). Its first prompt is then
+/// read from its first [`BACKFILL_HEAD_BYTES`], and its title, when the tail sets none, from
+/// the lines before the tail without converting them. [`Backfill::dropped`] and
+/// [`Backfill::stats`] then count only what the tail held.
 pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfill> {
+    backfill_tail(transcript_path, max_events, BACKFILL_TAIL_BYTES)
+}
+
+/// [`backfill`] with the first tail `window` bytes long.
+fn backfill_tail(transcript_path: &Path, max_events: usize, window: u64) -> io::Result<Backfill> {
     let opts = live_options(transcript_path);
-    let mut replay = open_file(transcript_path, &opts)?;
+    let len = std::fs::metadata(transcript_path)?.len();
+    let mut window = window.max(1);
+    loop {
+        // Skipping less than a window is not worth the second read of the head.
+        let start = if len > window.saturating_mul(2) {
+            len - window
+        } else {
+            0
+        };
+        let (mut out, capped) = backfill_from(transcript_path, &opts, max_events, start)?;
+        if start == 0 {
+            return Ok(out);
+        }
+        if out.dropped >= BACKFILL_TAIL_MARGIN.min(max_events) || (capped && out.dropped > 0) {
+            out.read_head(transcript_path, &opts, start);
+            return Ok(out);
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
+/// [`backfill`] of the transcript from byte `offset` on; also whether the byte cap left events
+/// out.
+fn backfill_from(
+    transcript_path: &Path,
+    opts: &ReplayOptions,
+    max_events: usize,
+    offset: u64,
+) -> io::Result<(Backfill, bool)> {
+    let mut replay = open_file_at(transcript_path, opts, offset)?;
     let mut kept: VecDeque<(Envelope, usize)> = VecDeque::new();
     let mut bytes = 0usize;
     let mut dropped = 0usize;
+    let mut capped = false;
     for step in replay.by_ref() {
         let size = json_len(&step.envelope.payload);
         kept.push_back((step.envelope, size));
         bytes = bytes.saturating_add(size);
         while kept.len() > max_events || (bytes > MAX_BACKFILL_BYTES && kept.len() > 1) {
+            capped |= kept.len() <= max_events;
             if let Some((_, n)) = kept.pop_front() {
                 bytes = bytes.saturating_sub(n);
                 dropped += 1;
@@ -591,7 +659,78 @@ pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfil
         prompts: Vec::new(),
     };
     out.index();
-    Ok(out)
+    Ok((out, capped))
+}
+
+impl Backfill {
+    /// Of a backfill read from byte `tail` of `path` on: the first prompt from the head of the
+    /// transcript (the tail's first is not the chat's), the title from the lines before the
+    /// tail when the tail set none, and the folder and session id when the tail named none.
+    fn read_head(&mut self, path: &Path, opts: &ReplayOptions, tail: u64) {
+        self.first_prompt = None;
+        self.stats.first_prompt = None;
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let head = io::Read::take(file, tail.min(BACKFILL_HEAD_BYTES));
+        let mut replay = Replay::new(BufReader::with_capacity(64 * 1024, head), opts);
+        while replay.stats().first_prompt.is_none() && replay.next().is_some() {}
+        self.first_prompt.clone_from(&replay.stats().first_prompt);
+        self.stats.first_prompt.clone_from(&self.first_prompt);
+        if self.cwd.is_none() {
+            self.cwd = replay.cwd().map(str::to_string);
+        }
+        if self.session_id.is_none() {
+            self.session_id = replay.session_id().map(str::to_string);
+        }
+        drop(replay);
+        if self.title.is_none()
+            && let Some(t) = last_title(path, tail)
+        {
+            self.title = Some(t.clone());
+            self.stats.title = Some(t);
+        }
+    }
+}
+
+/// The latest title (`custom-title` / `agent-name` line) of the transcript `path` before byte
+/// `upto`, found without converting the lines: only short lines that name one are parsed.
+fn last_title(path: &Path, upto: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, io::Read::take(file, upto));
+    let mut buf = Vec::new();
+    let mut title = None;
+    loop {
+        buf.clear();
+        match read_line_capped(&mut reader, TITLE_LINE_BYTES, &mut buf) {
+            Ok(Some(total)) => {
+                if total > buf.len() as u64
+                    || !(contains(&buf, b"custom-title") || contains(&buf, b"agent-name"))
+                {
+                    continue;
+                }
+                if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&buf)
+                    && let Some(t) = line_title(&obj)
+                {
+                    title = Some(t);
+                }
+            }
+            Ok(None) | Err(_) => return title,
+        }
+    }
+}
+
+/// The title a `custom-title` or `agent-name` line sets, at most [`MAX_TITLE_CHARS`] characters.
+fn line_title(obj: &Map<String, Value>) -> Option<String> {
+    let key = match str_field(obj, "type")? {
+        "custom-title" => "customTitle",
+        "agent-name" => "agentName",
+        _ => return None,
+    };
+    str_field(obj, key)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(MAX_TITLE_CHARS).collect())
 }
 
 /// A streaming conversion: an iterator of the transcript's steps that reads a line only once the
@@ -782,6 +921,10 @@ pub struct SessionFiles {
     sources: Vec<MergeSource>,
     /// Index of the source of the last line returned.
     current: usize,
+    /// Read from the middle of the session's transcript: subagent lines older than its first
+    /// line read are skipped (`Some(time)` once that line is read ahead).
+    from_middle: bool,
+    floor: Option<u64>,
 }
 
 struct MergeSource {
@@ -813,7 +956,24 @@ impl SessionFiles {
         Ok(Self {
             sources,
             current: 0,
+            from_middle: false,
+            floor: None,
         })
+    }
+
+    /// [`Self::open`], reading the session's own transcript from the first line that starts at
+    /// or after byte `offset`, and the subagents' lines from that line's time on.
+    pub fn open_at(path: &Path, subagents: bool, offset: u64) -> io::Result<Self> {
+        let mut files = Self::open(path, subagents)?;
+        if offset > 0 {
+            let main = &mut files.sources[0];
+            // From the byte before: a line that starts exactly at `offset` is kept.
+            io::Seek::seek(&mut main.reader, io::SeekFrom::Start(offset - 1))?;
+            read_line_capped(&mut main.reader, 0, &mut Vec::new())?;
+            main.first = false;
+            files.from_middle = true;
+        }
+        Ok(files)
     }
 
     /// Number of subagent transcripts merged in.
@@ -883,6 +1043,18 @@ impl LineSource for SessionFiles {
         let sub_cap = subagent_line_cap(cap, self.sources.len() - 1);
         for s in &mut self.sources {
             s.fill(if s.agent.is_some() { sub_cap } else { cap })?;
+        }
+        if self.from_middle && self.floor.is_none() {
+            self.floor = Some(self.sources[0].ahead.as_ref().map_or(0, |a| a.2));
+        }
+        if let Some(floor) = self.floor.filter(|f| *f > 0) {
+            // What the subagents did before the part of the session read is not read either.
+            for s in self.sources.iter_mut().skip(1) {
+                while s.ahead.as_ref().is_some_and(|a| a.2 < floor) {
+                    s.ahead = None;
+                    s.fill(sub_cap)?;
+                }
+            }
         }
         // The earliest line next; the session's own first on a tie (a call precedes its
         // subagent's work).
@@ -1275,17 +1447,9 @@ impl<'a> Converter<'a> {
                 }
                 self.stats.ignored += 1;
             }
-            Some(kind @ ("custom-title" | "agent-name")) => {
-                let key = if kind == "custom-title" {
-                    "customTitle"
-                } else {
-                    "agentName"
-                };
-                if let Some(t) = str_field(&obj, key)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
-                    self.stats.title = Some(t.chars().take(MAX_TITLE_CHARS).collect());
+            Some("custom-title" | "agent-name") => {
+                if let Some(t) = line_title(&obj) {
+                    self.stats.title = Some(t);
                 }
                 self.stats.ignored += 1;
             }
@@ -2861,6 +3025,129 @@ mod tests {
         assert_eq!(b2.display_title().as_deref(), Some("widgets"));
         // A missing transcript is an error the app ignores.
         assert!(backfill(&dir.path().join("missing.jsonl"), 10).is_err());
+    }
+
+    /// A line `v` at `i` seconds after the base time (any number of them).
+    fn at_time(v: Value, i: u32) -> Value {
+        let (m, sec) = (i / 60, i % 60);
+        with(
+            v,
+            json!({"timestamp": format!("2025-03-04T{:02}:{:02}:{sec:02}.250Z", 5 + m / 60, m % 60)}),
+        )
+    }
+
+    /// A long transcript read from its end gives the same newest events, title, first prompt,
+    /// folder and session as read whole; its subagents' older lines are not read either.
+    #[test]
+    fn a_long_transcript_is_backfilled_from_its_end() {
+        let mut main = vec![
+            at_time(prompt(0, "Start the migration"), 0),
+            at_time(
+                json!({"type": "custom-title", "customTitle": "Migration", "sessionId": SESSION}),
+                1,
+            ),
+        ];
+        let call = |i: u32| {
+            let id = format!("toolu_{i}");
+            [
+                at_time(
+                    tool_use(
+                        0,
+                        &format!("m{i}"),
+                        &id,
+                        "Bash",
+                        json!({"command": format!("echo {i}")}),
+                    ),
+                    10 + 2 * i,
+                ),
+                at_time(
+                    tool_result(
+                        0,
+                        &id,
+                        json!(format!("{i} {}", "x".repeat(200))),
+                        false,
+                        None,
+                    ),
+                    11 + 2 * i,
+                ),
+            ]
+        };
+        for i in 0..400 {
+            main.extend(call(i));
+        }
+        let task = |i: u32| {
+            at_time(
+                side(
+                    tool_use(
+                        0,
+                        &format!("a{i}"),
+                        &format!("toolu_a{i}"),
+                        "Read",
+                        json!({"file_path": "/w/a.rs"}),
+                    ),
+                    Some("sub"),
+                ),
+                10 + 2 * i,
+            )
+        };
+        let agent = vec![task(5), task(395)];
+        let (_dir, path) = session_dir(&main, &[("sub", Some("explorer"), agent)]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let window = 16 * 1024;
+        assert!(len > 4 * window, "long enough to read from its end");
+
+        let whole = backfill_tail(&path, 30, u64::MAX / 8).unwrap();
+        let tail = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(tail.envelopes.len(), 30);
+        // The same events, but for the subagent's start: read whole, it started long before.
+        let shown = |b: &Backfill| {
+            b.envelopes
+                .iter()
+                .filter(|e| e.payload["hook_event_name"] != "SubagentStart")
+                .map(|e| (e.ts_ms, e.payload.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (got, want) = (shown(&tail), shown(&whole));
+        assert_eq!(got.len(), 29);
+        assert_eq!(got[..], want[want.len() - got.len()..]);
+        assert_eq!(
+            tail.title.as_deref(),
+            Some("Migration"),
+            "from before the tail"
+        );
+        assert_eq!(tail.first_prompt.as_deref(), Some("Start the migration"));
+        assert_eq!(tail.first_prompt, whole.first_prompt);
+        assert_eq!(tail.cwd, whole.cwd);
+        assert_eq!(tail.session_id, whole.session_id);
+        assert!(tail.dropped >= 30 && tail.dropped < whole.dropped);
+        assert!(
+            tail.stats.lines < whole.stats.lines,
+            "only the end was read"
+        );
+
+        // Read from the middle, the subagent's lines before it are left out.
+        let opts = live_options(&path);
+        let start = len - window;
+        let steps: Vec<Step> = open_file_at(&path, &opts, start).unwrap().collect();
+        let first = steps.first().map(|s| s.envelope.ts_ms).unwrap();
+        assert!(steps.iter().all(|s| s.envelope.ts_ms >= first));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.envelope.payload["tool_use_id"] == "toolu_a395")
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.envelope.payload["tool_use_id"] == "toolu_a5")
+        );
+        // A line that starts exactly at the offset is kept.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let second = u64::try_from(text.find('\n').unwrap() + 1).unwrap();
+        let mut files = SessionFiles::open_at(&path, false, second).unwrap();
+        let mut buf = Vec::new();
+        files.read_line(usize::MAX, &mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf).contains("custom-title"));
     }
 
     #[test]

@@ -1176,3 +1176,74 @@ fn recent_chats_are_found_past_many_subagents() {
     let ids: Vec<String> = found.into_iter().map(|c| c.session_id).collect();
     assert_eq!(ids, want, "every chat, newest first");
 }
+
+fn usage_line(input: u64, output: u64) -> String {
+    line(
+        9,
+        "event_msg",
+        json!({"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": input, "cached_input_tokens": 0,
+                "output_tokens": output}}}),
+    )
+}
+
+/// The token total a tail starts from is the newest one before it, read backwards in pieces
+/// whatever lies between (lines across pieces, lines longer than a piece), and a rollout too
+/// long to look through says so instead of being read whole.
+#[test]
+fn last_usage_total_reads_backwards_and_gives_up_on_huge_rollouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.jsonl");
+    let big = |n: usize| {
+        line(
+            5,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "c", "output": "x".repeat(n)}),
+        )
+    };
+    let write = |lines: &[String]| {
+        let text = lines.join("\n") + "\n";
+        std::fs::write(&path, &text).unwrap();
+        text.len() as u64
+    };
+    // Nothing reported: zeros.
+    let end = write(&[meta(ID, "openai"), big(10)]);
+    assert_eq!(last_usage_total(&path, end), Some((0, 0, 0)));
+    // The first line of the file counts.
+    let end = write(&[usage_line(7, 1), big(10)]);
+    assert_eq!(last_usage_total(&path, end), Some((7, 0, 1)));
+    // The newest before `upto`, past outputs larger than a piece; one after `upto` is not read,
+    // nor an incomplete last line.
+    let piece = USAGE_SCAN_BYTES as usize;
+    let lines = [
+        meta(ID, "openai"),
+        usage_line(10, 2),
+        big(piece / 3),
+        usage_line(20, 4),
+        big(piece * 2 + 17),
+        big(piece / 2),
+        usage_line(30, 6),
+    ];
+    let end = write(&lines);
+    let upto = end - lines[6].len() as u64 - 1;
+    assert_eq!(last_usage_total(&path, upto), Some((20, 0, 4)));
+    assert_eq!(last_usage_total(&path, end), Some((30, 0, 6)));
+    assert_eq!(
+        last_usage_total(&path, end - 3),
+        Some((20, 0, 4)),
+        "cut off"
+    );
+    // A usage line split across two pieces is still read whole.
+    for pad in [0usize, 1, 100, 400] {
+        let lines = [meta(ID, "openai"), usage_line(40, 8), big(piece - pad)];
+        let end = write(&lines);
+        assert_eq!(last_usage_total(&path, end), Some((40, 0, 8)), "pad {pad}");
+    }
+    // More than the scan cap without a usage line: unknown, not read whole.
+    let mut lines = vec![meta(ID, "openai"), usage_line(50, 9)];
+    let chunk = big(piece * 4);
+    let n = usize::try_from(MAX_USAGE_SCAN_BYTES).unwrap() / chunk.len() + 2;
+    lines.extend(std::iter::repeat_n(chunk, n));
+    let end = write(&lines);
+    assert_eq!(last_usage_total(&path, end), None);
+}
