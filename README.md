@@ -22,7 +22,8 @@ What the window shows:
 - **3D viewport**: scenes built with the `scene_apply` tool, rising block by block, with orbit,
   zoom and click-to-select.
 - **Timeline**: scrub back through the session and return to live.
-- **HUD mode**: a translucent, click-through overlay you can keep on top of your editor.
+- **HUD mode**: a small translucent overlay you can keep on top of your editor; it can also let
+  clicks through to the windows below (`advanced.hud_click_through`, off by default).
 
 The layout adapts to whatever window you give it: full screen, windowed, landscape or portrait,
 large or small. (The panel arrangement is being redesigned, so this README describes features,
@@ -230,9 +231,11 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 ```
 
 Binaries go to `~/.local/bin` and a desktop entry is added (same options as on macOS; uninstall
-with `uninstall.sh`). Global hotkeys need an X11 session
-(they are unavailable under pure Wayland). Claude Desktop has no official Linux build; the
-Claude Code integration works fully.
+with `uninstall.sh`). On a Wayland session the compositor owns window placement, so there are no
+global hotkeys (the shortcuts work while GlassBox has focus, and HUD click-through stays off),
+Keep on top and the HUD's always-on-top and corner docking do nothing, and "Show GlassBox" cannot
+raise a covered window. An X11 session has none of these limits. Claude Desktop has no official
+Linux build; the Claude Code integration works fully.
 
 ### From source
 
@@ -521,20 +524,27 @@ also accepts `--bin-dir <dir>` to point at the GlassBox binaries when they are n
 
 | Keys | Action |
 |---|---|
-| Ctrl+Alt+G | Pin the window on top / unpin |
-| Ctrl+Alt+H | Toggle HUD mode (translucent, click-through) |
-| Ctrl+Alt+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
-| Ctrl+Alt+R | Reset (clear sessions and the scene) |
+| Ctrl+Alt+Shift+G | Pin the window on top / unpin |
+| Ctrl+Alt+Shift+H | Toggle HUD mode (the small translucent overlay) |
+| Ctrl+Alt+Shift+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
+| Ctrl+Alt+Shift+R | Reset (clear sessions and the scene; asks first) |
 | F11 | Fullscreen on / off (only while GlassBox has focus; Esc also leaves fullscreen) |
 | Ctrl+Shift+Z (Cmd+Shift+Z on macOS) | Zen mode on / off: no 3D scene (only while GlassBox has focus; also the header's cube button and `appearance.zen`) |
 
 In the main window (when it has focus): Ctrl+Tab / Ctrl+Shift+Tab, Alt+Right / Alt+Left and
 Ctrl+1..9 switch chats (see [Watching a chat](#watching-a-chat-glassbox-on)).
 
-The Ctrl+Alt hotkeys are global, so they work while Claude Desktop or your editor has focus. On
-macOS use the same keys with Ctrl and Option. Zen mode is not global: on macOS it is
-Cmd+Shift+Z. On Linux they need X11. If another app already owns a
-combination, that hotkey is skipped and the status bar says so.
+The Ctrl+Alt+Shift hotkeys are global, so they work while Claude Desktop or your editor has
+focus. On macOS they are Ctrl+Option+Shift. They include Shift because Windows sends AltGr as
+Ctrl+Alt: a global Ctrl+Alt+letter would swallow AltGr characters such as `]` on Czech or
+Hungarian layouts. Change or turn off each one, or all global hotkeys, under `[hotkeys]` in
+`config.toml` (Settings > Shortcuts has the switches; see [docs/CONFIG.md](docs/CONFIG.md)). A
+hotkey that is not global (turned off system-wide, owned by another app, or on Wayland) still
+works while GlassBox has focus, and the status bar says why. Zen mode is not global: on macOS it
+is Cmd+Shift+Z, as zoom is Cmd+= / Cmd+- / Cmd+0.
+
+HUD click-through (`advanced.hud_click_through`, off by default) is only turned on while the HUD
+hotkey works globally, since it is then the only way back to a clickable window.
 
 ## Settings and graphics backend
 
@@ -588,10 +598,10 @@ prefer the integrated one.
   header are refused, so other web pages cannot read it.
 - The app only serves `preview_write` roots that are inside the sandbox; symlinks and traversal
   attempts are rejected.
-- **One exception:** when there is no `preview_write` project yet, the preview button / Ctrl+Alt+P
-  serves the active Claude Code session's working folder (if it contains an `index.html`), which
-  can include files other than the page itself. Hidden files and folders (`.env`, `.git/`...)
-  are never served. This happens only when you ask for it.
+- **One exception:** when there is no `preview_write` project yet, the preview button /
+  Ctrl+Alt+Shift+P serves the active Claude Code session's working folder (if it contains an
+  `index.html`), which can include files other than the page itself. Hidden files and folders
+  (`.env`, `.git/`...) are never served. This happens only when you ask for it.
 - Nothing is executed on your machine except in your browser's normal web sandbox.
 
 Details: [docs/SECURITY.md](docs/SECURITY.md).

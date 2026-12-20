@@ -65,7 +65,7 @@ machine.
   drive prefixes and paths that resolve outside it (including through symlinks) are refused, and
   so is any path with a hidden component (`.env`, `.git/`, `.ssh/`...). No directory listings; files over 32 MiB are refused. Only GET/HEAD are served.
 - **Exception, on your request only:** when no `preview_write` project exists yet, the preview
-  button / Ctrl+Alt+P serves the active Claude Code session's working directory (if it has an
+  button / Ctrl+Alt+Shift+P serves the active Claude Code session's working directory (if it has an
   `index.html`) as a root, under the same token, loopback and Host rules. Everything inside that
   directory except hidden files and folders, not only the web page, is then reachable at the
   tokenised URL for the rest of the app's run.

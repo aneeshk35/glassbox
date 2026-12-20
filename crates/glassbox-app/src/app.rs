@@ -298,6 +298,8 @@ pub struct GlassBoxApp {
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
+    /// A Wayland limit (keep on top, HUD docking) was explained this run: said once.
+    wayland_told: bool,
     /// The tray icon and its menu (none in headless renders and tests).
     tray: Tray,
     /// Native notifications and the chime, and the OS for "Jump to chat" (disabled in headless
@@ -525,10 +527,17 @@ impl GlassBoxApp {
             None => (None, "no GPU render state".to_string()),
         };
 
+        // Wayland ignores global hotkeys, window levels, positions and focus requests (#39).
+        let wayland = !opts.headless && crate::hotkeys::is_wayland(cc);
+        if wayland {
+            log::info!(
+                "Wayland session: no global hotkeys, keep-on-top, HUD docking or focus requests"
+            );
+        }
         let hotkeys = if opts.headless {
             Hotkeys::disabled()
         } else {
-            Hotkeys::register(Arc::clone(&wake))
+            Hotkeys::register(Arc::clone(&wake), &opts.settings, wayland)
         };
         let mut toasts = Toasts::default();
         for e in &hotkeys.errors {
@@ -618,6 +627,7 @@ impl GlassBoxApp {
             viewport,
             gpu_name,
             hotkeys,
+            wayland_told: false,
             tray,
             notifier: crate::notify::Notifier::new(desk),
             notify_buf: Vec::new(),
@@ -786,6 +796,8 @@ impl GlassBoxApp {
             self.chats.set_mode(new.chats);
         }
         new.apply_providers(self.chats.gate());
+        self.apply_hotkeys();
+        let new = &self.settings;
         if new.quality != old.quality {
             self.quality = new.quality;
         }
@@ -841,10 +853,22 @@ impl GlassBoxApp {
         self.hud = on;
         self.sync_hud(ctx);
         if on && self.settings.hud_click_through && !self.hotkeys.hud_escape_available() {
+            let why = match self.hotkeys.label(HotkeyAction::ToggleHud) {
+                Some(k) if self.hotkeys.wayland() => {
+                    format!("{k} cannot work system-wide on Wayland")
+                }
+                Some(k) => format!("the {k} hotkey is unavailable"),
+                None => "the HUD hotkey is off".to_string(),
+            };
             self.notice(
-                "HUD without click-through: the Ctrl+Alt+H hotkey is unavailable, so the window stays clickable",
+                format!("HUD without click-through: {why}, so the window stays clickable"),
                 Level::Warning,
                 Some(NoticeAction::ChangeShortcut),
+            );
+        }
+        if on {
+            self.tell_wayland_once(
+                "On Wayland the HUD cannot stay on top or dock in a corner: the compositor places it",
             );
         }
         self.sync_passthrough(ctx);
@@ -1130,7 +1154,32 @@ impl GlassBoxApp {
         }
     }
 
+    /// Explains a Wayland limit, once a run (nothing elsewhere).
+    fn tell_wayland_once(&mut self, text: &str) {
+        if self.hotkeys.wayland() && !self.wayland_told {
+            self.wayland_told = true;
+            self.notice(text, Level::Warning, None);
+        }
+    }
+
+    /// Takes the shortcuts of the settings after an edit: registers again what changed and
+    /// reports what failed (HUD click-through follows on the next frame).
+    fn apply_hotkeys(&mut self) {
+        for e in self.hotkeys.apply(&self.settings) {
+            self.notice(
+                format!("hotkey: {e}"),
+                Level::Warning,
+                Some(NoticeAction::ChangeShortcut),
+            );
+        }
+    }
+
     fn set_pinned(&mut self, ctx: &egui::Context, on: bool) {
+        if on {
+            self.tell_wayland_once(
+                "Keep on top is not available on Wayland: the compositor decides which window is on top",
+            );
+        }
         self.pinned = on;
         self.settings.pinned = on;
         self.mark_settings_dirty();
@@ -2555,28 +2604,10 @@ impl GlassBoxApp {
         if zen {
             self.set_zen(!self.settings.zen);
         }
-        let pressed: Vec<HotkeyAction> = ctx.input(|i| {
-            if !(i.modifiers.ctrl || i.modifiers.command) || !i.modifiers.alt {
-                return Vec::new();
-            }
-            HotkeyAction::ALL
-                .into_iter()
-                .filter(|a| {
-                    let key = match a {
-                        HotkeyAction::TogglePin => egui::Key::G,
-                        HotkeyAction::ToggleHud => egui::Key::H,
-                        HotkeyAction::OpenPreview => egui::Key::P,
-                        HotkeyAction::Reset => egui::Key::R,
-                    };
-                    i.key_pressed(key)
-                })
-                .collect()
-        });
+        // A shortcut registered system-wide arrives through `pump`; the others work here.
+        let pressed = ctx.input(|i| self.hotkeys.pressed_in_window(i));
         for a in pressed {
-            // When the global hotkey is registered the OS delivers it there; avoid double toggles.
-            if !self.hotkeys.is_registered(a) {
-                self.apply_action(ctx, a);
-            }
+            self.apply_action(ctx, a);
         }
     }
 
@@ -2862,6 +2893,7 @@ impl GlassBoxApp {
                     self.chats.set_mode(self.settings.chats);
                     // As an edit of `[providers]` in config.toml does (`adopt_settings`).
                     self.settings.apply_providers(self.chats.gate());
+                    self.apply_hotkeys();
                     self.mark_settings_dirty();
                 }
                 SettingsAction::Follow(f) => {
@@ -3227,6 +3259,7 @@ impl eframe::App for GlassBoxApp {
                 chats: &pick,
                 overview: overview_on,
                 zen: self.settings.zen,
+                hotkeys: &self.hotkeys,
             };
             // The window's chrome asks on behalf of its view; the view's panels get the view's
             // own selection (see `view_ui`).

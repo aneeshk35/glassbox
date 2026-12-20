@@ -1010,14 +1010,7 @@ fn capsule_row(
         );
         let clicked = ui
             .scope_builder(UiBuilder::new().max_rect(button), |ui| {
-                theme::icon_button(
-                    ui,
-                    icon::CORNERS_OUT,
-                    false,
-                    true,
-                    "Open full window (Ctrl+Alt+H)",
-                )
-                .clicked()
+                theme::icon_button(ui, icon::CORNERS_OUT, false, true, "Open full window").clicked()
             })
             .inner;
         out.leave_hud = clicked;

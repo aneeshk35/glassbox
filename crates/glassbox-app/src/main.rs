@@ -257,6 +257,8 @@ fn native_options(
         .with_min_inner_size(app::MIN_INNER_SIZE)
         .with_transparent(!use_gl)
         .with_decorations(!hud);
+    // Wayland ignores window levels (and positions, and focus requests): the app finds out from
+    // its window and says so instead (see `hotkeys::is_wayland`).
     if pinned || hud {
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
     }
