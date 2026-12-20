@@ -6,11 +6,16 @@
 //! out `claude_code.api_request` records (tokens, cost). Metrics and traces posts are acknowledged
 //! and discarded so an exporter configured for them does not log errors.
 //!
+//! Loopback TCP is open to every local account, so every request must carry this install's
+//! secret in the [`KEY_HEADER`] header (kept in [`KEY_FILE`] in the data directory, owner-only on
+//! Unix); requests without it get `401` and are never forwarded.
+//!
 //! Point Claude Code at it with:
 //! `CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_EXPORTER_OTLP_PROTOCOL=http/json
-//! OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`.
+//! OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=<key>`.
 
 use std::io::{self, Cursor, Read};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,6 +28,76 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 pub const DEFAULT_ADDR: &str = "127.0.0.1:4318";
 /// Largest accepted request body.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Header carrying the per-install secret (set through `OTEL_EXPORTER_OTLP_HEADERS`).
+pub const KEY_HEADER: &str = "x-glassbox-key";
+/// File (in the data directory) holding the per-install secret.
+pub const KEY_FILE: &str = "usage-receiver.key";
+
+/// Whether `key` has the shape [`load_or_create_key`] writes: 32 lowercase hex characters.
+fn valid_key(key: &str) -> bool {
+    key.len() == 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The receiver's per-install secret from `dir`/[`KEY_FILE`], created (128 random bits, hex;
+/// mode 0600 on Unix) when missing or malformed. The same key is used across runs, so the
+/// telemetry setup the user pasted keeps working.
+pub fn load_or_create_key(dir: &Path) -> io::Result<String> {
+    let path = dir.join(KEY_FILE);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let key = text.trim();
+        if valid_key(key) {
+            return Ok(key.to_string());
+        }
+        std::fs::remove_file(&path)?;
+    }
+    std::fs::create_dir_all(dir)?;
+    let key = crate::preview::random_token();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(key.as_bytes())?;
+            f.sync_all()?;
+            Ok(key)
+        }
+        // Another GlassBox wrote it first: use theirs.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let text = std::fs::read_to_string(&path)?;
+            let key = text.trim();
+            if valid_key(key) {
+                Ok(key.to_string())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage receiver key file is malformed",
+                ))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A plain explanation of a failed bind, for the settings and the notice. A port in use is
+/// spelled out: Claude Code would then send its telemetry to whatever holds it.
+pub fn bind_error_text(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::AddrInUse {
+        "the port is already taken by another program (perhaps another user's, or another OTLP \
+         collector). Claude Code's telemetry, with your account email and session ids, would go \
+         to that program, not GlassBox: stop it, or unset the OTEL_ variables"
+            .to_string()
+    } else {
+        e.to_string()
+    }
+}
 
 /// Counters shown in the UI.
 #[derive(Debug, Default)]
@@ -42,13 +117,16 @@ pub struct OtelReceiver {
 }
 
 impl OtelReceiver {
-    /// Binds `addr` (normally [`DEFAULT_ADDR`]) and forwards accepted bodies into `tx`.
+    /// Binds `addr` (normally [`DEFAULT_ADDR`]) and forwards accepted bodies that carry `key`
+    /// into `tx`.
     pub fn start(
         addr: &str,
+        key: String,
         tx: Sender<Envelope>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<OtelReceiver> {
-        let server = Arc::new(Server::http(addr).map_err(io::Error::other)?);
+        let listener = std::net::TcpListener::bind(addr)?;
+        let server = Arc::new(Server::from_listener(listener, None).map_err(io::Error::other)?);
         let port = server
             .server_addr()
             .to_ip()
@@ -70,7 +148,7 @@ impl OtelReceiver {
                     }
                     match srv.recv() {
                         Ok(req) => {
-                            if handle(req, port, &tx, &st) {
+                            if handle(req, port, &key, &tx, &st) {
                                 wake();
                             }
                         }
@@ -120,16 +198,27 @@ pub enum Verdict {
     Reject(u16),
 }
 
-/// Validates method, path, host, content type and declared length.
-pub fn check(
-    method: &Method,
-    url: &str,
-    host: Option<&str>,
-    content_type: Option<&str>,
-    content_length: Option<usize>,
-    port: u16,
-) -> Verdict {
-    let host_ok = host.is_some_and(|h| {
+/// What [`check`] looks at in a request.
+#[derive(Debug, Clone, Copy)]
+pub struct Meta<'a> {
+    /// HTTP method.
+    pub method: &'a Method,
+    /// Request target (path and query).
+    pub url: &'a str,
+    /// `Host` header.
+    pub host: Option<&'a str>,
+    /// `Content-Type` header.
+    pub content_type: Option<&'a str>,
+    /// Declared body length.
+    pub content_length: Option<usize>,
+    /// The [`KEY_HEADER`] header.
+    pub key: Option<&'a str>,
+}
+
+/// Validates host, path, secret, method, content type and declared length. `key` is the
+/// install's secret; a missing or wrong [`KEY_HEADER`] is `401`.
+pub fn check(m: &Meta, port: u16, key: &str) -> Verdict {
+    let host_ok = m.host.is_some_and(|h| {
         let h = h.trim();
         h.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
             || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
@@ -137,11 +226,18 @@ pub fn check(
     if !host_ok {
         return Verdict::Reject(403);
     }
-    let path = url.split('?').next().unwrap_or("");
+    let path = m.url.split('?').next().unwrap_or("");
     let known = matches!(path, "/v1/logs" | "/v1/metrics" | "/v1/traces");
     if !known {
         return Verdict::Reject(404);
     }
+    let key_ok = !key.is_empty()
+        && m.key
+            .is_some_and(|k| constant_time_eq(k.trim().as_bytes(), key.as_bytes()));
+    if !key_ok {
+        return Verdict::Reject(401);
+    }
+    let (method, content_type, content_length) = (m.method, m.content_type, m.content_length);
     if *method != Method::Post {
         return Verdict::Reject(405);
     }
@@ -161,6 +257,13 @@ pub fn check(
     } else {
         Verdict::Discard
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn header_value(req: &Request, name: &'static str) -> Option<String> {
@@ -185,14 +288,27 @@ fn reply(req: Request, code: u16, body: &str) {
 }
 
 /// Handles one request; returns true if an envelope was forwarded.
-fn handle(mut req: Request, port: u16, tx: &Sender<Envelope>, stats: &OtelStats) -> bool {
+fn handle(
+    mut req: Request,
+    port: u16,
+    key: &str,
+    tx: &Sender<Envelope>,
+    stats: &OtelStats,
+) -> bool {
+    let host = header_value(&req, "Host");
+    let content_type = header_value(&req, "Content-Type");
+    let sent_key = header_value(&req, KEY_HEADER);
     let verdict = check(
-        req.method(),
-        req.url(),
-        header_value(&req, "Host").as_deref(),
-        header_value(&req, "Content-Type").as_deref(),
-        req.body_length(),
+        &Meta {
+            method: req.method(),
+            url: req.url(),
+            host: host.as_deref(),
+            content_type: content_type.as_deref(),
+            content_length: req.body_length(),
+            key: sent_key.as_deref(),
+        },
         port,
+        key,
     );
     match verdict {
         Verdict::Reject(code) => {
@@ -242,70 +358,149 @@ mod tests {
     use std::io::Write;
     use std::net::TcpStream;
 
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn meta<'a>(
+        method: &'a Method,
+        url: &'a str,
+        host: Option<&'a str>,
+        content_type: Option<&'a str>,
+        content_length: Option<usize>,
+    ) -> Meta<'a> {
+        Meta {
+            method,
+            url,
+            host,
+            content_type,
+            content_length,
+            key: Some(KEY),
+        }
+    }
+
     #[test]
     fn verdicts() {
         let h = Some("127.0.0.1:4318");
         let j = Some("application/json; charset=utf-8");
+        let (post, get) = (Method::Post, Method::Get);
+        let v = |m: Meta| check(&m, 4318, KEY);
+        assert_eq!(v(meta(&post, "/v1/logs", h, j, Some(10))), Verdict::Forward);
+        assert_eq!(v(meta(&post, "/v1/metrics", h, j, None)), Verdict::Discard);
+        assert_eq!(v(meta(&get, "/v1/logs", h, j, None)), Verdict::Reject(405));
+        assert_eq!(v(meta(&post, "/x", h, j, None)), Verdict::Reject(404));
         assert_eq!(
-            check(&Method::Post, "/v1/logs", h, j, Some(10), 4318),
-            Verdict::Forward
-        );
-        assert_eq!(
-            check(&Method::Post, "/v1/metrics", h, j, None, 4318),
-            Verdict::Discard
-        );
-        assert_eq!(
-            check(&Method::Get, "/v1/logs", h, j, None, 4318),
-            Verdict::Reject(405)
-        );
-        assert_eq!(
-            check(&Method::Post, "/x", h, j, None, 4318),
-            Verdict::Reject(404)
-        );
-        assert_eq!(
-            check(
-                &Method::Post,
+            v(meta(
+                &post,
                 "/v1/logs",
                 h,
                 Some("application/x-protobuf"),
-                None,
-                4318
-            ),
+                None
+            )),
             Verdict::Reject(415)
         );
         assert_eq!(
-            check(
-                &Method::Post,
-                "/v1/logs",
-                h,
-                j,
-                Some(MAX_BODY_BYTES + 1),
-                4318
-            ),
+            v(meta(&post, "/v1/logs", h, j, Some(MAX_BODY_BYTES + 1))),
             Verdict::Reject(413)
         );
         assert_eq!(
-            check(&Method::Post, "/v1/logs", Some("evil:4318"), j, None, 4318),
+            v(meta(&post, "/v1/logs", Some("evil:4318"), j, None)),
             Verdict::Reject(403)
         );
     }
 
+    /// Without this install's secret nothing is accepted, not even metrics.
     #[test]
-    fn forwards_logs_end_to_end() {
-        let (tx, rx) = crossbeam_channel::bounded(4);
-        let r = OtelReceiver::start("127.0.0.1:0", tx, Arc::new(|| {})).unwrap();
-        let port = r.port();
-        let body = r#"{"resourceLogs":[]}"#;
+    fn requires_the_install_key() {
+        let h = Some("127.0.0.1:4318");
+        let j = Some("application/json");
+        let post = Method::Post;
+        for (key, path) in [
+            (None, "/v1/logs"),
+            (Some(""), "/v1/logs"),
+            (Some("0123456789abcdef0123456789abcdee"), "/v1/logs"),
+            (Some("0123456789abcdef"), "/v1/logs"),
+            (None, "/v1/metrics"),
+        ] {
+            let m = Meta {
+                key,
+                ..meta(&post, path, h, j, Some(2))
+            };
+            assert_eq!(check(&m, 4318, KEY), Verdict::Reject(401), "{key:?} {path}");
+        }
+        // An empty configured key never matches (not even an empty header).
+        let m = Meta {
+            key: Some(""),
+            ..meta(&post, "/v1/logs", h, j, Some(2))
+        };
+        assert_eq!(check(&m, 4318, ""), Verdict::Reject(401));
+    }
+
+    #[test]
+    fn key_file_is_created_once_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = load_or_create_key(dir.path()).unwrap();
+        assert!(valid_key(&a), "{a}");
+        assert_eq!(load_or_create_key(dir.path()).unwrap(), a);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A damaged file is replaced.
+        std::fs::write(dir.path().join(KEY_FILE), "nope").unwrap();
+        let b = load_or_create_key(dir.path()).unwrap();
+        assert!(valid_key(&b));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn port_in_use_is_spelled_out() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let Err(e) = OtelReceiver::start(&addr, KEY.into(), tx, Arc::new(|| {})) else {
+            panic!("bound a port that is in use");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        let text = bind_error_text(&e);
+        assert!(text.contains("already taken by another program"), "{text}");
+    }
+
+    fn post(port: u16, key: Option<&str>, body: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let key = key
+            .map(|k| format!("{KEY_HEADER}: {k}\r\n"))
+            .unwrap_or_default();
         write!(
             s,
-            "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn forwards_logs_end_to_end() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let r = OtelReceiver::start("127.0.0.1:0", KEY.into(), tx, Arc::new(|| {})).unwrap();
+        let port = r.port();
+        let body = r#"{"resourceLogs":[]}"#;
+
+        let out = post(port, None, body);
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        let out = post(port, Some("ffffffffffffffffffffffffffffffff"), body);
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        assert_eq!(r.stats().rejected.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_err(), "nothing forwarded without the key");
+
+        let out = post(port, Some(KEY), body);
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         let env = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(env.src, Source::Otel);

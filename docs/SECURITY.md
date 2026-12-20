@@ -105,6 +105,19 @@ Off unless enabled in the app. When on, it binds `127.0.0.1:4318`, accepts only 
 `POST`s (`/v1/logs`; `/v1/metrics` and `/v1/traces` are acknowledged and discarded) with a 4 MiB
 body cap and a loopback `Host` header, and only extracts usage counters from the logs.
 
+- **Per-install secret.** Loopback TCP is open to every local account, so every request must
+  carry `x-glassbox-key: <key>` (Claude Code sends it from `OTEL_EXPORTER_OTLP_HEADERS`, which
+  the setup snippet in Settings > Token and cost usage includes). The key is 128 random bits in
+  `<data dir>/usage-receiver.key` (0600 on macOS/Linux), kept across runs. Requests without it
+  get `401` and are never read, so another user cannot inject usage records.
+- **Squatting.** The port is fixed because Claude Code's exporter is configured once. If another
+  program already holds `127.0.0.1:4318` when you turn the receiver on, GlassBox does not start
+  and says so plainly (in Settings and as a notice): Claude Code would be sending its telemetry,
+  which includes your account email and session ids, and the key, to that program. While GlassBox
+  is closed, or the receiver is off, any local user could bind the port and receive those
+  exports; on a shared machine set the variables only in the shell you start `claude` from
+  rather than in `~/.claude/settings.json`.
+
 ## What the installer changes
 
 `glassbox install` / `uninstall` / `wrap` / `unwrap` edit at most these files (and, for
@@ -140,6 +153,7 @@ registry key on Windows:
 | `watched-chats.json` | The chats turned on (id, folder, title, provider, nickname, pin) |
 | `favicons/` | Site icons, only when `[research] site_icons` is on (at most 200) |
 | `preview/` | `preview_write` projects (see above) |
+| `usage-receiver.key` | The usage receiver's secret (see "Optional OTLP receiver"), created the first time the receiver or its setup is shown |
 | `glassbox.ico`, `notifications-registered` | Windows only, written the first time a notification is shown: the icon and the marker `glassbox uninstall` reads |
 | `HKCU\Software\Classes\AppUserModelId\GlassBox.App` | Windows only, same time: a display name and the icon path, so Windows attributes the notifications to GlassBox |
 

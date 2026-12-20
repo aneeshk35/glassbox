@@ -83,6 +83,8 @@ pub struct SettingsCx<'a> {
     pub notices: &'a crate::toasts::Toasts,
     /// The usage receiver's state.
     pub usage: UsageReceiver<'a>,
+    /// The usage receiver's per-install secret, for the setup snippet (empty while closed).
+    pub usage_key: &'a str,
     /// Events received in the last second.
     pub ev_per_s: usize,
     /// GlassBox's memory use, bytes.
@@ -597,7 +599,7 @@ pub fn settings_window(
                         }
                         receiver_status(ui, cx.usage);
                         ui.add_space(4.0);
-                        telemetry_setup(ui, clock);
+                        telemetry_setup(ui, clock, cx.usage_key);
                     });
 
                     heading(
@@ -691,7 +693,7 @@ fn vitals(cx: &SettingsCx) -> String {
 /// The usage receiver's status line: a dot and what it is doing.
 fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
     /// Characters of the bind error shown.
-    const MAX_ERROR_CHARS: usize = 160;
+    const MAX_ERROR_CHARS: usize = 320;
     let (dot, color, text) = match state {
         UsageReceiver::Off => (
             theme::FAINT_DECOR,
@@ -744,13 +746,23 @@ fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
     });
 }
 
-/// Environment that points Claude Code's telemetry at the usage receiver (as in [`crate::otel`]).
-const TELEMETRY_ENV: [(&str, &str); 4] = [
-    ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
-    ("OTEL_LOGS_EXPORTER", "otlp"),
-    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
-    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
-];
+/// Environment that points Claude Code's telemetry at the usage receiver (as in [`crate::otel`]),
+/// including the header with this install's secret `key`.
+fn telemetry_env(key: &str) -> [(&'static str, String); 5] {
+    [
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1".into()),
+        ("OTEL_LOGS_EXPORTER", "otlp".into()),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json".into()),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "http://127.0.0.1:4318".into(),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            format!("{}={key}", crate::otel::KEY_HEADER),
+        ),
+    ]
+}
 
 /// Opacity of the setup snippet's sideways scroll bar at rest.
 const SNIPPET_BAR_OPACITY: f32 = 0.3;
@@ -793,12 +805,13 @@ impl SetupTarget {
         }
     }
 
-    /// The text to copy: commands that set [`TELEMETRY_ENV`] for this shell, or an `env` object
+    /// The text to copy: commands that set [`telemetry_env`] for this shell, or an `env` object
     /// for `~/.claude/settings.json`. cmd quotes each `set` so no space before `&&` ends up in a
     /// value.
-    fn snippet(self) -> String {
+    fn snippet(self, key: &str) -> String {
+        let env = telemetry_env(key);
         let each = |f: fn(&str, &str) -> String| -> Vec<String> {
-            TELEMETRY_ENV.iter().map(|(k, v)| f(k, v)).collect()
+            env.iter().map(|(k, v)| f(k, v)).collect()
         };
         match self {
             SetupTarget::PowerShell => each(|k, v| format!("$env:{k}='{v}'")).join("; "),
@@ -813,9 +826,10 @@ impl SetupTarget {
 
     /// The snippet as shown: one statement per line, so the block never wraps inside a token.
     /// Each line works when pasted on its own, as do the lines together.
-    fn display(self) -> String {
+    fn display(self, key: &str) -> String {
+        let env = telemetry_env(key);
         let each = |f: fn(&str, &str) -> String| -> Vec<String> {
-            TELEMETRY_ENV.iter().map(|(k, v)| f(k, v)).collect()
+            env.iter().map(|(k, v)| f(k, v)).collect()
         };
         match self {
             SetupTarget::PowerShell => each(|k, v| format!("$env:{k}='{v}'")).join("\n"),
@@ -823,7 +837,7 @@ impl SetupTarget {
             SetupTarget::Bash => {
                 format!("export {}", each(|k, v| format!("{k}={v}")).join(" \\\n  "))
             }
-            SetupTarget::SettingsJson => self.snippet(),
+            SetupTarget::SettingsJson => self.snippet(key),
         }
     }
 
@@ -841,11 +855,14 @@ impl SetupTarget {
 
 /// The telemetry setup: a tab per shell (and settings.json), each with its snippet and a copy
 /// button that reads "Copied" for [`COPIED_FOR`].
-fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
+fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock, key: &str) {
     ui.label(
-        egui::RichText::new("Then start Claude Code with telemetry on:")
-            .size(theme::FONT_SMALL)
-            .color(theme::DIM),
+        egui::RichText::new(
+            "Then start Claude Code with telemetry on. The key is this install's secret: the \
+             receiver refuses telemetry without it.",
+        )
+        .size(theme::FONT_SMALL)
+        .color(theme::DIM),
     );
     let tab_id = egui::Id::unique("settings_telemetry_tab");
     let copied_id = egui::Id::unique("settings_telemetry_copied");
@@ -859,7 +876,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
         }
     });
     ui.data_mut(|d| d.insert_temp(tab_id, target));
-    let snippet = target.snippet();
+    let snippet = target.snippet(key);
     egui::Frame::new()
         .fill(*theme::BG)
         .stroke(Stroke::new(1.0, theme::BORDER))
@@ -880,7 +897,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(target.display())
+                            egui::RichText::new(target.display(key))
                                 .font(theme::mono())
                                 .color(theme::TEXT),
                         )
@@ -1294,78 +1311,94 @@ mod tests {
 
     #[test]
     fn setup_snippets_match_the_receiver() {
+        const K: &str = "k1";
         assert_eq!(
-            SetupTarget::PowerShell.snippet(),
+            SetupTarget::PowerShell.snippet(K),
             "$env:CLAUDE_CODE_ENABLE_TELEMETRY='1'; $env:OTEL_LOGS_EXPORTER='otlp'; \
              $env:OTEL_EXPORTER_OTLP_PROTOCOL='http/json'; \
-             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'"
+             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'; \
+             $env:OTEL_EXPORTER_OTLP_HEADERS='x-glassbox-key=k1'"
         );
         assert_eq!(
-            SetupTarget::Cmd.snippet(),
+            SetupTarget::Cmd.snippet(K),
             "set \"CLAUDE_CODE_ENABLE_TELEMETRY=1\" && set \"OTEL_LOGS_EXPORTER=otlp\" && \
              set \"OTEL_EXPORTER_OTLP_PROTOCOL=http/json\" && \
-             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\""
+             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\" && \
+             set \"OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1\""
         );
         assert_eq!(
-            SetupTarget::Bash.snippet(),
+            SetupTarget::Bash.snippet(K),
             "export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp \
              OTEL_EXPORTER_OTLP_PROTOCOL=http/json \
-             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318"
+             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+             OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1"
         );
         let json: serde_json::Value =
-            serde_json::from_str(&SetupTarget::SettingsJson.snippet()).expect("valid JSON");
-        // The four variables are the ones the receiver's docs name, with the same values.
+            serde_json::from_str(&SetupTarget::SettingsJson.snippet(K)).expect("valid JSON");
+        // The variables are the ones the receiver's docs name, with the same values (the key
+        // stands in for `<key>` there).
         let docs = include_str!("otel.rs");
-        for (k, v) in TELEMETRY_ENV {
+        for (k, v) in telemetry_env(K) {
+            let documented = v.replace(K, "<key>");
             assert!(
-                docs.contains(&format!("{k}={v}")),
+                docs.contains(&format!("{k}={documented}")),
                 "{k} is in otel.rs's docs"
             );
-            assert_eq!(json["env"][k], v, "settings.json sets {k}");
+            assert_eq!(json["env"][k], v.as_str(), "settings.json sets {k}");
             for t in SetupTarget::ALL {
-                assert!(t.snippet().contains(k), "{} sets {k}", t.label());
+                assert!(t.snippet(K).contains(k), "{} sets {k}", t.label());
             }
         }
         assert_eq!(
-            TELEMETRY_ENV[3].1,
+            telemetry_env(K)[3].1,
             format!("http://{DEFAULT_ADDR}"),
             "the endpoint is the receiver's address"
         );
-        assert_eq!(json["env"].as_object().map(serde_json::Map::len), Some(4));
+        assert_eq!(
+            telemetry_env(K)[4].1,
+            format!("{}={K}", crate::otel::KEY_HEADER),
+            "the header the receiver checks"
+        );
+        assert_eq!(json["env"].as_object().map(serde_json::Map::len), Some(5));
     }
 
     #[test]
     fn setup_display_has_one_statement_per_line() {
+        const K: &str = "k1";
         assert_eq!(
-            SetupTarget::PowerShell.display(),
+            SetupTarget::PowerShell.display(K),
             "$env:CLAUDE_CODE_ENABLE_TELEMETRY='1'\n$env:OTEL_LOGS_EXPORTER='otlp'\n\
              $env:OTEL_EXPORTER_OTLP_PROTOCOL='http/json'\n\
-             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'"
+             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'\n\
+             $env:OTEL_EXPORTER_OTLP_HEADERS='x-glassbox-key=k1'"
         );
         assert_eq!(
-            SetupTarget::Cmd.display(),
+            SetupTarget::Cmd.display(K),
             "set \"CLAUDE_CODE_ENABLE_TELEMETRY=1\"\nset \"OTEL_LOGS_EXPORTER=otlp\"\n\
              set \"OTEL_EXPORTER_OTLP_PROTOCOL=http/json\"\n\
-             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\""
+             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\"\n\
+             set \"OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1\""
         );
         assert_eq!(
-            SetupTarget::Bash.display(),
+            SetupTarget::Bash.display(K),
             "export CLAUDE_CODE_ENABLE_TELEMETRY=1 \\\n  OTEL_LOGS_EXPORTER=otlp \\\n  \
              OTEL_EXPORTER_OTLP_PROTOCOL=http/json \\\n  \
-             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318"
+             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \\\n  \
+             OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1"
         );
         assert_eq!(
-            SetupTarget::SettingsJson.display(),
-            SetupTarget::SettingsJson.snippet()
+            SetupTarget::SettingsJson.display(K),
+            SetupTarget::SettingsJson.snippet(K)
         );
         // Each shown line sets one variable (and the copy is still one line).
+        let env = telemetry_env(K);
         for t in [SetupTarget::PowerShell, SetupTarget::Cmd, SetupTarget::Bash] {
-            let shown = t.display();
-            assert_eq!(shown.lines().count(), TELEMETRY_ENV.len(), "{}", t.label());
-            for ((k, _), line) in TELEMETRY_ENV.iter().zip(shown.lines()) {
+            let shown = t.display(K);
+            assert_eq!(shown.lines().count(), env.len(), "{}", t.label());
+            for ((k, _), line) in env.iter().zip(shown.lines()) {
                 assert!(line.contains(k), "{}: {line}", t.label());
             }
-            assert_eq!(t.snippet().lines().count(), 1);
+            assert_eq!(t.snippet(K).lines().count(), 1);
         }
     }
 }

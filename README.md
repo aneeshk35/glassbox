@@ -611,7 +611,14 @@ export CLAUDE_CODE_ENABLE_TELEMETRY=1
 export OTEL_LOGS_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=<key>
 ```
+
+`<key>` is this install's secret (in `usage-receiver.key` in GlassBox's data directory); the
+receiver refuses telemetry without it, so other local users cannot feed it fake numbers. The
+setup snippet under Settings > Token and cost usage has it filled in, ready to copy. If another
+program holds port 4318, GlassBox says so instead of starting: Claude Code's telemetry (your
+account email, session ids) would go to that program.
 
 (PowerShell: `$env:CLAUDE_CODE_ENABLE_TELEMETRY = "1"` and so on.) Only the logs signal is used,
 and only OTLP/HTTP **JSON** is accepted (not protobuf).
