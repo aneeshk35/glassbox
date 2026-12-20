@@ -1023,8 +1023,10 @@ impl Pipeline {
                     path.as_deref().map(Path::new),
                     glassbox_core::now_ms(),
                 );
-                // Asked for already.
-                self.live.wants_rollout(session);
+                if finding {
+                    // Looked for already.
+                    self.live.wants_rollout(session);
+                }
             }
             self.gate.bump();
             let loading =
