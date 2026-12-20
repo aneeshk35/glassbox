@@ -7,17 +7,17 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 1 | [x] | 9598afe | MCP server steers every Claude session | neutral MCP instructions; no auto-launch unless GLASSBOX_AUTOLAUNCH=1 |
 | 2 | [ ] | | Copy buttons never reach system clipboard | |
 | 3 | [ ] | | Links in Research panel/feed do nothing | |
-| 4 | [ ] | | Secrets shown unredacted | |
+| 4 | [x] | 9888ebd | Secrets shown unredacted | core redact module at normalize choke point; [privacy] redact_secrets on by default |
 | 5 | [ ] | | macOS/Linux socket path mismatch for Claude Desktop | |
 | 6 | [ ] | | Preview pages share one origin | |
 | 7 | [ ] | | Preview hidden-file block bypass (8.3 names, symlinks) | |
 | 8 | [ ] | | Disk re-read follows UNC paths (NTLM leak) | |
 | 9 | [ ] | | OTLP receiver on 4318 unauthenticated/squattable | |
 | 10 | [ ] | | Linux preview token visible; folders world-readable | |
-| 11 | [ ] | | Needs-you cleared by unrelated events | |
-| 12 | [ ] | | Needs-you never expires; redraws every second | |
-| 13 | [ ] | | Esc/interrupt shows Working then Quiet, never stopped | |
-| 14 | [ ] | | No-match grep/diff/test ends turn in red Error | |
+| 11 | [x] | f9c79ec | Needs-you cleared by unrelated events | NeedsYou tied to the waiting call/agent; parallel events don't clear it |
+| 12 | [x] | f9c79ec | Needs-you never expires; redraws every second | NeedsYou idles after 10 min silence; ticker stops |
+| 13 | [~] | f9c79ec | Esc/interrupt shows Working then Quiet, never stopped | Claude Code interrupt + Codex turn_aborted end the turn as interrupted (other interrupt paths unverified) |
+| 14 | [x] | f9c79ec | No-match grep/diff/test ends turn in red Error | shared quiet_failure: no-match grep/diff/test and interrupts don't set Error |
 | 15 | [x] | b3ffd78 | Codex exit code read from command output | exit code only from Codex's header |
 | 16 | [x] | b3ffd78 | Late subagent event revives finished subagent | stopped subagents remembered; late hooks don't restart them |
 | 17 | [x] | b3ffd78 | Codewhale calls without id show twice/spin | id-less calls paired via per-tool FIFO |
@@ -29,18 +29,18 @@ Items from AUDIT-2026-12-19.md (evidence and scenarios there). Status: `[ ]` ope
 | 23 | [ ] | | /glassbox on cold-start timeout; busy-app wrong replies | |
 | 24 | [ ] | | chat off with app closed leaves chat saved | |
 | 25 | [ ] | | Screen readers get nothing | |
-| 26 | [ ] | | Clear dialog: Enter on Cancel clears everything | |
+| 26 | [x] | 43c299b | Clear dialog: Enter on Cancel clears everything | Enter on focused Cancel no longer clears |
 | 27 | [ ] | | Ctrl+Alt hotkeys block AltGr, can't be turned off | |
-| 28 | [ ] | | Leaving HUD loses maximized; start_in_hud overwrites size | |
-| 29 | [ ] | | Esc in fullscreen also exits fullscreen | |
-| 30 | [ ] | | Mouse-only controls | |
+| 28 | [x] | 43c299b | Leaving HUD loses maximized; start_in_hud overwrites size | HUD restores maximized/fullscreen; start_in_hud keeps saved geometry |
+| 29 | [x] | 43c299b | Esc in fullscreen also exits fullscreen | Esc closes topmost thing before leaving fullscreen |
+| 30 | [x] | 43c299b | Mouse-only controls | feed keys work without hover; panel pop-out/dock via keyboard menu |
 | 31 | [ ] | | HUD click-through advertised but off by default | |
 | 32 | [ ] | | Shortcut labels wrong on macOS | |
-| 33 | [ ] | | Every event redraws UI, even hidden chats | |
-| 34 | [ ] | | Timeline replay O(n^2) | |
+| 33 | [x] | 6fdede5 | Every event redraws UI, even hidden chats | only the ingest thread wakes the UI, once per batch with news |
+| 34 | [x] | 6fdede5 | Timeline replay O(n^2) | replay advances incrementally; rebuild only on backward seek |
 | 35 | [ ] | | Memory caps exceed 160 MB; events stored twice | |
-| 36 | [ ] | | History backfill rereads whole transcripts; Codex follow stalls | |
-| 37 | [ ] | | Watch list fsync on UI thread every 60 s | |
+| 36 | [~] | 6fdede5 | History backfill rereads whole transcripts; Codex follow stalls | backfill reads a bounded tail of huge transcripts; Codex follow reads usage backwards |
+| 37 | [x] | 6fdede5 | Watch list fsync on UI thread every 60 s | watch list saved off the UI thread, only when changed |
 | 38 | [ ] | | RAM never measured on default mac/Linux backends | |
 | 39 | [ ] | | Wayland hotkeys/pin/placement silently fail; click-through trap | |
 | 40 | [ ] | | macOS pinned/HUD not over full-screen apps | |
