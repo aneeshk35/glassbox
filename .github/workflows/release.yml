@@ -210,7 +210,7 @@ jobs:
           {
             echo '> [!NOTE]'
             echo '> **The macOS and Linux builds are experimental.** CI builds and tests them (macOS on'
-            echo '> Apple Silicon and Intel, Linux against glibc 2.34), but they have not yet been run on real'
+            echo '> Apple Silicon and Intel, Linux for glibc 2.34 and newer), but they have not yet been run on real'
             echo '> machines by the authors. Windows is the tested platform. Please report problems.'
             echo
             echo '**Verify a download:** `sha256sum -c SHA256SUMS.txt --ignore-missing` (macOS: `shasum -a 256 -c`,'

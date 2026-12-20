@@ -176,8 +176,9 @@ Arabic, Devanagari...) are drawn with a matching system font, looked up when fir
   machine: the demo end to end and the RAM measurements below.
 - **macOS and Linux:** the code has platform-specific paths for both (Unix sockets, Metal/Vulkan,
   `.app`/`.dmg` and `.tar.gz` packaging, `install.sh`), and CI is set up to build and test on
-  `macos-latest` and `ubuntu-latest`, but they **have not yet been compiled or run on real
-  machines** by the authors. Expect rough edges there, and please report them.
+  `macos-latest`, an Intel macOS runner and `ubuntu-latest` and to run the install and uninstall
+  scripts there, but they **have not yet been compiled or run on real machines** by the authors.
+  Releases label those builds experimental. Expect rough edges there, and please report them.
 
 ## Install
 
