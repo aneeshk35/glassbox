@@ -473,6 +473,8 @@ fn doctor_accepts_claude_code_plugin() {
     let mut settings = read_json(&sb.settings());
     settings["enabledPlugins"] = json!({"glassbox@glassbox": true});
     fs::write(sb.settings(), pretty(&settings)).unwrap();
+    let out = sb.run_ok(&["install", "--code", "--bin-dir", &bin]);
+    assert!(out.contains("still has GlassBox hooks"), "{out}");
     let o = sb.run(&["doctor", "--skip-claude", "--bin-dir", &bin]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("every event is forwarded twice"), "{out}");

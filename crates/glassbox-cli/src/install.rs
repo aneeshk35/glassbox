@@ -242,6 +242,14 @@ pub fn install(opts: &InstallOptions) -> Result<()> {
             println!(
                 "    disable the plugin in Claude Code (/plugin), then run `glassbox install --code`."
             );
+            if current
+                .as_ref()
+                .is_some_and(|v| !hooks::hook_status(v).present.is_empty())
+            {
+                println!(
+                    "  ! settings.json still has GlassBox hooks from an earlier install, so events show twice: `glassbox uninstall --code` removes them (the plugin stays)."
+                );
+            }
         }
     }
 
