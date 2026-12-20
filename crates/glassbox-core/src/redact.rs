@@ -1,0 +1,1246 @@
+//! Masks secrets in the text GlassBox shows, so a screen share does not leak them.
+//!
+//! What is masked:
+//!
+//! * API keys and tokens of well-known shapes: Anthropic (`sk-ant-`), OpenAI (`sk-`), GitHub
+//!   (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab (`glpat-`), AWS access key
+//!   ids (`AKIA`, `ASIA`), Slack (`xoxb-` and the like), Google (`AIza`), Stripe (`sk_live_`,
+//!   `rk_live_`, `sk_test_`, `rk_test_`), npm (`npm_`), Hugging Face (`hf_`) and JWTs (`eyJ...`).
+//!   The well-known prefix stays, so the masked shape is still readable (`ghp_•••`).
+//! * `Bearer` and `Basic` credentials (`Authorization: Bearer •••`).
+//! * The body of a PEM private key block (`-----BEGIN ... PRIVATE KEY-----`); its line breaks stay.
+//! * Passwords in URLs (`postgres://user:•••@host`).
+//! * The value of a `KEY=VALUE` / `key: value` pair whose key looks secret (`TOKEN`, `SECRET`,
+//!   `PASSWORD`, `PASSWD`, `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`, ...), in env
+//!   files, shell commands, JSON, YAML and code alike, when the value looks like one: a value
+//!   that reads as code (a call, a type, a variable reference, `true`, a number) is left alone.
+//! * Every value of a `.env` file ([`is_env_file`]), when that file is written, edited or shown.
+//!
+//! [`crate::normalize::Normalizer::normalize`] applies it to every event it makes
+//! ([`redact_event`]), on the ingest thread: the model, and so every panel, the HUD and replays,
+//! only ever hold the masked text. It is on by default; [`set_enabled`] (the app's
+//! `[privacy] redact_secrets`) turns it off for the events that arrive afterwards.
+//!
+//! The scan is linear in the text and allocates nothing when nothing matches. It is a heuristic:
+//! a secret with no recognisable shape and no telling key (a bare password in a prompt) is not
+//! found, and a token split across two streamed assistant-text batches is not either.
+
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::Value;
+
+use crate::event::EventKind;
+
+/// What a secret is replaced with.
+pub const MASK: &str = "•••";
+/// The masking character (a masked value contains it, so it is never masked twice).
+const MASK_CHAR: char = '•';
+
+/// Longest value looked at for a `key = value` pair; a longer one is not taken for a secret.
+const MAX_VALUE_BYTES: usize = 1024;
+/// Longest key looked at for a `key = value` pair.
+const MAX_KEY_BYTES: usize = 64;
+/// Longest user info (`user:password`) looked at in a URL.
+const MAX_USERINFO_BYTES: usize = 256;
+/// Longest JWT segment looked at.
+const MAX_JWT_SEGMENT: usize = 16 * 1024;
+
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Whether events are redacted (on unless [`set_enabled`] turned it off).
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Turns redaction on or off for every event normalised from now on (process-wide).
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Events
+// -------------------------------------------------------------------------------------------------
+
+/// Masks the secrets in one event's text. `env_context`: the event belongs to a tool call that
+/// reads or shows a `.env` file ([`payload_touches_env_file`]), so its output is masked as one.
+pub fn redact_event(kind: &mut EventKind, env_context: bool) {
+    match kind {
+        EventKind::UserPrompt { text }
+        | EventKind::AssistantText { text, .. }
+        | EventKind::Status { text, .. }
+        | EventKind::Attention { text, .. } => redact_string(text),
+        EventKind::ToolStart { summary, input, .. } => {
+            redact_string(summary);
+            let env = env_context || value_names_env_file(input);
+            redact_value(input, env);
+        }
+        EventKind::ToolEnd { output_preview, .. } => redact_output(output_preview, env_context),
+        EventKind::FileWrite { path, content, .. } => {
+            if is_env_file(path) {
+                redact_env_string(content);
+            } else {
+                redact_string(content);
+            }
+        }
+        EventKind::FileEdit { path, edits, .. } => {
+            let env = is_env_file(path);
+            for e in edits {
+                redact_output(&mut e.old, env);
+                redact_output(&mut e.new, env);
+            }
+        }
+        EventKind::Command {
+            command,
+            description,
+            ..
+        } => {
+            redact_string(command);
+            if let Some(d) = description {
+                redact_string(d);
+            }
+        }
+        EventKind::CommandOutput { stdout, stderr, .. } => {
+            redact_output(stdout, env_context);
+            redact_output(stderr, env_context);
+        }
+        EventKind::McpMessage { summary, .. } => redact_string(summary),
+        EventKind::SessionStart { .. }
+        | EventKind::SessionEnd { .. }
+        | EventKind::Scene { .. }
+        | EventKind::SubagentStart { .. }
+        | EventKind::SubagentStop { .. }
+        | EventKind::Usage { .. }
+        | EventKind::PreviewUpdate { .. }
+        | EventKind::TurnEnd { .. }
+        | EventKind::Reset => {}
+    }
+}
+
+/// Whether a hook payload's tool call reads, writes or prints a `.env` file: its input names
+/// one as its path, or its shell command mentions one (`cat .env`).
+pub fn payload_touches_env_file(payload: &Value) -> bool {
+    let Some(input) = payload.get("tool_input") else {
+        return false;
+    };
+    if value_names_env_file(input) {
+        return true;
+    }
+    match input.get("command").or_else(|| input.get("cmd")) {
+        Some(Value::String(c)) => mentions_env_file(c),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(Value::as_str)
+            .any(mentions_env_file),
+        _ => false,
+    }
+}
+
+/// Whether a tool input's path field names a `.env` file.
+fn value_names_env_file(input: &Value) -> bool {
+    ["file_path", "path", "filePath", "notebook_path"]
+        .iter()
+        .any(|k| {
+            input
+                .get(k)
+                .and_then(Value::as_str)
+                .is_some_and(is_env_file)
+        })
+}
+
+/// Masks the strings of a JSON value in place. In an object, the string value of a key that
+/// looks secret (`"password": "..."`) is masked whole. `env`: masked as `.env` file content.
+pub fn redact_value(v: &mut Value, env: bool) {
+    match v {
+        Value::String(s) => redact_output(s, env),
+        Value::Array(a) => a.iter_mut().for_each(|x| redact_value(x, env)),
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if let Value::String(s) = x
+                    && secret_key(k.as_bytes())
+                    && value_is_secret(s, true, true)
+                {
+                    *s = MASK.to_string();
+                } else {
+                    redact_value(x, env);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// [`redact`] in place.
+pub fn redact_string(s: &mut String) {
+    if let Cow::Owned(r) = redact(s) {
+        *s = r;
+    }
+}
+
+/// [`redact_env_file`] in place.
+pub fn redact_env_string(s: &mut String) {
+    if let Cow::Owned(r) = redact_env_file(s) {
+        *s = r;
+    }
+}
+
+fn redact_output(s: &mut String, env: bool) {
+    if env {
+        redact_env_string(s);
+    } else {
+        redact_string(s);
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Text
+// -------------------------------------------------------------------------------------------------
+
+/// `text` with its secrets masked (borrowed back when there are none).
+pub fn redact(text: &str) -> Cow<'_, str> {
+    match mask_pem(text) {
+        Cow::Borrowed(t) => scan(t),
+        Cow::Owned(s) => Cow::Owned(scan(&s).into_owned()),
+    }
+}
+
+/// `text` as the content of a `.env` file: every `KEY=VALUE` line's value is masked (comments
+/// and blank lines stay), then the rest as [`redact`] does. Line-number gutters (`cat -n`, an
+/// agent's file read) and diff markers before the key are allowed.
+pub fn redact_env_file(text: &str) -> Cow<'_, str> {
+    let b = text.as_bytes();
+    let mut p = Patch::new(text);
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        if let Some((vs, ve)) = env_value(b, start, end) {
+            p.mask(vs, ve, 0);
+        }
+        start = end;
+    }
+    match p.finish() {
+        Cow::Borrowed(t) => redact(t),
+        Cow::Owned(s) => Cow::Owned(redact(&s).into_owned()),
+    }
+}
+
+/// Whether `path` names an env file: `.env`, `.env.<anything>` (`.env.local`), or `<name>.env`.
+pub fn is_env_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".env")
+}
+
+/// Whether a shell command mentions a `.env` file (`cat .env`, `type app\.env.local`), not
+/// `process.env` or `.envrc`.
+pub fn mentions_env_file(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut from = 0;
+    while let Some(off) = text[from..].find(".env") {
+        let s = from + off;
+        let e = s + 4;
+        let before = s == 0
+            || matches!(
+                b[s - 1],
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'/'
+                    | b'\\'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'='
+                    | b'<'
+                    | b'>'
+                    | b'('
+            );
+        let after = b.get(e).is_none_or(|c| !is_word(*c));
+        if before && after {
+            return true;
+        }
+        from = e;
+    }
+    false
+}
+
+/// The output being built: the source copied up to each masked range.
+struct Patch<'a> {
+    src: &'a str,
+    out: Option<String>,
+    copied: usize,
+}
+
+impl<'a> Patch<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            out: None,
+            copied: 0,
+        }
+    }
+
+    /// Masks `start..end`, keeping its first `keep` bytes. Ranges come in order and are char
+    /// boundaries.
+    fn mask(&mut self, start: usize, end: usize, keep: usize) {
+        let out = self
+            .out
+            .get_or_insert_with(|| String::with_capacity(self.src.len()));
+        out.push_str(&self.src[self.copied..start + keep]);
+        out.push_str(MASK);
+        self.copied = end;
+    }
+
+    fn finish(self) -> Cow<'a, str> {
+        match self.out {
+            None => Cow::Borrowed(self.src),
+            Some(mut out) => {
+                out.push_str(&self.src[self.copied..]);
+                Cow::Owned(out)
+            }
+        }
+    }
+}
+
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// Masks the body of each PEM private key block, line by line (blank lines and the line breaks
+/// stay). A block without its `-----END` line is masked to the end of the text.
+fn mask_pem(text: &str) -> Cow<'_, str> {
+    if !text.contains("PRIVATE KEY") {
+        return Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut p = Patch::new(text);
+    let mut from = 0;
+    while let Some(off) = text[from..].find("-----BEGIN ") {
+        let after = from + off + "-----BEGIN ".len();
+        let window = &b[after..b.len().min(after + 64)];
+        let Some(label_len) = window.windows(5).position(|w| w == b"-----") else {
+            from = after;
+            continue;
+        };
+        if !window[..label_len].ends_with(b"PRIVATE KEY")
+            && !window[..label_len].ends_with(b"PRIVATE KEY BLOCK")
+        {
+            from = after;
+            continue;
+        }
+        let body = after + label_len + 5;
+        let end = text[body..].find("-----END").map_or(b.len(), |e| body + e);
+        let mut s = body;
+        for seg in text[body..end].split('\n') {
+            let lead = seg.len() - seg.trim_start().len();
+            let t = seg.trim();
+            if !t.is_empty() && !t.contains(MASK_CHAR) {
+                p.mask(s + lead, s + lead + t.len(), 0);
+            }
+            s += seg.len() + 1;
+        }
+        if end >= b.len() {
+            break;
+        }
+        from = end + "-----END".len();
+    }
+    p.finish()
+}
+
+/// The main pass: token shapes, `key = value` pairs, `Bearer`/`Basic` credentials and URL
+/// passwords.
+fn scan(text: &str) -> Cow<'_, str> {
+    let b = text.as_bytes();
+    let mut p = Patch::new(text);
+    // Word starts before these were already looked at (as part of a longer token or key).
+    let (mut token_quiet, mut pair_quiet) = (0, 0);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if is_word(c) {
+            if i >= token_quiet {
+                match token_at(b, i) {
+                    Ok((keep, end)) => {
+                        p.mask(i, end, keep);
+                        i = end;
+                        continue;
+                    }
+                    Err(scanned) => token_quiet = scanned,
+                }
+            }
+            if i >= pair_quiet {
+                match pair_at(b, i) {
+                    Ok((vs, ve, keep)) => {
+                        p.mask(vs, ve, keep);
+                        i = ve;
+                        continue;
+                    }
+                    Err(key_end) => pair_quiet = key_end,
+                }
+            }
+            if let Some((vs, ve)) = auth_scheme_at(b, i) {
+                p.mask(vs, ve, 0);
+                i = ve;
+                continue;
+            }
+            while i < b.len() && is_word(b[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b':'
+            && b[i + 1..].starts_with(b"//")
+            && let Some((ps, pe)) = url_password(b, i + 3)
+        {
+            p.mask(ps, pe, 0);
+            i = pe;
+            continue;
+        }
+        i += 1;
+    }
+    p.finish()
+}
+
+/// Which bytes a token's body may hold.
+#[derive(Clone, Copy)]
+enum Body {
+    /// `[A-Za-z0-9]`
+    Alnum,
+    /// `[A-Za-z0-9_]`
+    Word,
+    /// `[A-Za-z0-9_-]`
+    Dash,
+    /// `[A-Z0-9]`
+    Upper,
+}
+
+impl Body {
+    fn holds(self, c: u8) -> bool {
+        match self {
+            Body::Alnum => c.is_ascii_alphanumeric(),
+            Body::Word => is_word(c),
+            Body::Dash => is_word(c) || c == b'-',
+            Body::Upper => c.is_ascii_uppercase() || c.is_ascii_digit(),
+        }
+    }
+}
+
+/// A token shape: a fixed prefix, then `min..=max` body bytes.
+struct Shape {
+    prefix: &'static [u8],
+    body: Body,
+    min: usize,
+    max: usize,
+    /// The body must hold a digit and a letter (for prefixes as plain as `sk-`).
+    mixed: bool,
+}
+
+const fn shape(prefix: &'static [u8], body: Body, min: usize) -> Shape {
+    Shape {
+        prefix,
+        body,
+        min,
+        max: 4096,
+        mixed: false,
+    }
+}
+
+/// The token shapes, longest prefix first where two share a start.
+const SHAPES: &[Shape] = &[
+    shape(b"sk-ant-", Body::Dash, 20),
+    Shape {
+        mixed: true,
+        ..shape(b"sk-", Body::Dash, 20)
+    },
+    shape(b"sk_live_", Body::Alnum, 10),
+    shape(b"rk_live_", Body::Alnum, 10),
+    shape(b"sk_test_", Body::Alnum, 10),
+    shape(b"rk_test_", Body::Alnum, 10),
+    shape(b"ghp_", Body::Alnum, 30),
+    shape(b"gho_", Body::Alnum, 30),
+    shape(b"ghu_", Body::Alnum, 30),
+    shape(b"ghs_", Body::Alnum, 30),
+    shape(b"ghr_", Body::Alnum, 30),
+    shape(b"github_pat_", Body::Word, 30),
+    shape(b"glpat-", Body::Dash, 20),
+    shape(b"xoxb-", Body::Dash, 10),
+    shape(b"xoxp-", Body::Dash, 10),
+    shape(b"xoxa-", Body::Dash, 10),
+    shape(b"xoxr-", Body::Dash, 10),
+    shape(b"xoxs-", Body::Dash, 10),
+    shape(b"xoxe-", Body::Dash, 10),
+    Shape {
+        max: 16,
+        ..shape(b"AKIA", Body::Upper, 16)
+    },
+    Shape {
+        max: 16,
+        ..shape(b"ASIA", Body::Upper, 16)
+    },
+    shape(b"AIza", Body::Dash, 30),
+    shape(b"npm_", Body::Alnum, 36),
+    shape(b"hf_", Body::Alnum, 30),
+];
+
+/// A token starting at word start `i`: `Ok((bytes kept, end))`, or `Err(end of what was looked
+/// at)` (past `i` when a prefix matched but its body did not fit).
+fn token_at(b: &[u8], i: usize) -> Result<(usize, usize), usize> {
+    if !matches!(b[i], b's' | b'r' | b'g' | b'x' | b'A' | b'n' | b'h' | b'e') {
+        return Err(i);
+    }
+    let rest = &b[i..];
+    if rest.starts_with(b"eyJ") {
+        return jwt_at(b, i);
+    }
+    let mut scanned = i;
+    for s in SHAPES {
+        if !rest.starts_with(s.prefix) {
+            continue;
+        }
+        let start = i + s.prefix.len();
+        let mut end = start;
+        while end < b.len() && end - start <= s.max && s.body.holds(b[end]) {
+            end += 1;
+        }
+        let len = end - start;
+        let body = &b[start..end];
+        let fits = (len >= s.min || (clipped_at(b, end) && len >= 4))
+            && len <= s.max
+            && b.get(end).is_none_or(|c| !is_word(*c))
+            && (!s.mixed
+                || (body.iter().any(u8::is_ascii_digit)
+                    && body.iter().any(u8::is_ascii_alphabetic)));
+        if fits {
+            return Ok((s.prefix.len(), end));
+        }
+        scanned = scanned.max(end);
+    }
+    Err(scanned)
+}
+
+/// Whether the text was cut at `end` (`…`, as previews and summaries are): a token clipped
+/// there is masked even though it is shorter than its shape.
+fn clipped_at(b: &[u8], end: usize) -> bool {
+    b[end..].starts_with("…".as_bytes())
+}
+
+/// A JWT (`eyJ<header>.eyJ<payload>.<signature>`) at `i`.
+fn jwt_at(b: &[u8], i: usize) -> Result<(usize, usize), usize> {
+    let seg = |from: usize| {
+        let mut e = from;
+        while e < b.len() && e - from < MAX_JWT_SEGMENT && Body::Dash.holds(b[e]) {
+            e += 1;
+        }
+        e
+    };
+    let h = seg(i);
+    if h - i < 10 || b.get(h) != Some(&b'.') || !b[h + 1..].starts_with(b"eyJ") {
+        return Err(h);
+    }
+    let pl = seg(h + 1);
+    if pl - (h + 1) < 10 || b.get(pl) != Some(&b'.') {
+        return Err(pl);
+    }
+    Ok((3, seg(pl + 1)))
+}
+
+/// A `key = value` pair whose key starts at word start `i` and looks secret: `Ok((value start,
+/// value end, bytes kept))`, or `Err(end of the key)`.
+fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
+    let first = b[i];
+    let mut k = i;
+    while k < b.len() && (is_word(b[k]) || b[k] == b'-' || b[k] == b'.') {
+        k += 1;
+    }
+    while k > i + 1 && matches!(b[k - 1], b'-' | b'.') {
+        k -= 1;
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') || !secret_key(&b[i..k]) {
+        return Err(k);
+    }
+    let key = &b[i..k];
+    // The closing quote of a quoted key (`"api_key":`, `\"token\":`).
+    let mut j = k;
+    let mut quotes = 0;
+    while j < b.len() && quotes < 2 && matches!(b[j], b'"' | b'\'' | b'`' | b'\\') {
+        j += 1;
+        quotes += 1;
+    }
+    let after_key = j;
+    while j < b.len() && matches!(b[j], b' ' | b'\t') {
+        j += 1;
+    }
+    let mut eq = false;
+    match b.get(j) {
+        Some(b'=') => match b.get(j + 1) {
+            Some(b'=') => return Err(k),
+            Some(b'>') => j += 2,
+            _ => {
+                eq = true;
+                j += 1;
+            }
+        },
+        Some(b':') => match b.get(j + 1) {
+            Some(b':') => return Err(k),
+            Some(b'=') => j += 2,
+            _ => j += 1,
+        },
+        // `--password hunter2`
+        Some(_) if j > after_key && quotes == 0 && b[..i].ends_with(b"--") => {}
+        _ => return Err(k),
+    }
+    while j < b.len() && matches!(b[j], b' ' | b'\t') {
+        j += 1;
+    }
+    // A quoted value, its quote possibly escaped (`\"`).
+    let escaped = b.get(j) == Some(&b'\\');
+    let q = b.get(j + usize::from(escaped)).copied();
+    let (vs, ve, quoted) = if let Some(q @ (b'"' | b'\'' | b'`')) = q {
+        let vs = j + usize::from(escaped) + 1;
+        let mut e = vs;
+        loop {
+            match b.get(e) {
+                None | Some(b'\n') => return Err(k),
+                Some(&c) if c == q && (!escaped || b[e - 1] == b'\\') => break,
+                Some(_) if e - vs > MAX_VALUE_BYTES => return Err(k),
+                Some(_) => e += 1,
+            }
+        }
+        let ve = if escaped { e - 1 } else { e };
+        (vs, ve, true)
+    } else {
+        let vs = j;
+        let mut e = vs;
+        while e < b.len() && !value_stop(b[e]) {
+            e += 1;
+            if e - vs > MAX_VALUE_BYTES {
+                return Err(k);
+            }
+        }
+        if b.get(e) == Some(&b'(') {
+            return Err(k);
+        }
+        (vs, e, false)
+    };
+    if ve <= vs {
+        return Err(k);
+    }
+    let Ok(value) = std::str::from_utf8(&b[vs..ve]) else {
+        return Err(k);
+    };
+    let env_like = eq && !key.iter().any(u8::is_ascii_lowercase);
+    if !value_is_secret(value, quoted, env_like) {
+        return Err(k);
+    }
+    // A long key-like value keeps a short prefix (`sk-•••`), a short one nothing.
+    let keep = if value.len() >= 16 && value.as_bytes()[..3].iter().all(u8::is_ascii_alphanumeric) {
+        3
+    } else {
+        0
+    };
+    Ok((vs, ve, keep))
+}
+
+/// Bytes that end an unquoted value.
+fn value_stop(c: u8) -> bool {
+    c.is_ascii_whitespace()
+        || matches!(
+            c,
+            b',' | b';'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'<'
+                | b'>'
+                | b'"'
+                | b'\''
+                | b'`'
+                | b'|'
+                | b'&'
+                | b'\\'
+        )
+}
+
+/// Whether a key names a secret: `TOKEN`, `GITHUB_TOKEN`, `apiKey`, `db.password`,
+/// `X-Api-Key`, `client_secret`, `AWS_SECRET_ACCESS_KEY`... but not `max_tokens` or
+/// `tokenizer`.
+fn secret_key(key: &[u8]) -> bool {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let mut n = 0;
+    for &c in key {
+        if c.is_ascii_alphanumeric() {
+            if n == buf.len() {
+                return false;
+            }
+            buf[n] = c.to_ascii_lowercase();
+            n += 1;
+        }
+    }
+    let k = &buf[..n];
+    const WITHIN: [&[u8]; 9] = [
+        b"password",
+        b"passwd",
+        b"passphrase",
+        b"secret",
+        b"apikey",
+        b"privatekey",
+        b"accesskey",
+        b"credential",
+        b"authtoken",
+    ];
+    const ENDS: [&[u8]; 2] = [b"token", b"pwd"];
+    WITHIN.iter().any(|w| k.windows(w.len()).any(|x| x == *w))
+        || ENDS.iter().any(|e| k.ends_with(e))
+}
+
+/// Values that are never secrets (case-insensitive): literals, type names, placeholders.
+const NOT_SECRETS: [&str; 34] = [
+    "true",
+    "false",
+    "null",
+    "none",
+    "nil",
+    "undefined",
+    "yes",
+    "no",
+    "on",
+    "off",
+    "required",
+    "optional",
+    "string",
+    "str",
+    "bool",
+    "boolean",
+    "int",
+    "integer",
+    "number",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "redacted",
+];
+
+/// Whether `v`, the value of a secret-looking key, looks like a secret rather than code: not a
+/// literal, a number, a variable reference or a placeholder. `env_like` (an upper-case key and
+/// `=`, as in an env file): any such value is. Otherwise it must look random: a digit and a
+/// letter, or three kinds of character, or (quoted) at least 16 characters.
+fn value_is_secret(v: &str, quoted: bool, env_like: bool) -> bool {
+    let Some(first) = v.chars().next() else {
+        return false;
+    };
+    if v.contains(MASK_CHAR)
+        || matches!(first, '$' | '%' | '{' | '<' | '[' | '(' | '*' | '&')
+        || NOT_SECRETS.iter().any(|n| v.eq_ignore_ascii_case(n))
+        || v.bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_' | b'+'))
+    {
+        return false;
+    }
+    if env_like {
+        return true;
+    }
+    if v.bytes().any(|c| c.is_ascii_whitespace()) || (!quoted && is_code_path(v)) {
+        return false;
+    }
+    let (mut lower, mut upper, mut digit, mut other) = (false, false, false, false);
+    for c in v.bytes() {
+        match c {
+            b'a'..=b'z' => lower = true,
+            b'A'..=b'Z' => upper = true,
+            b'0'..=b'9' => digit = true,
+            _ => other = true,
+        }
+    }
+    let kinds = [lower, upper, digit, other].iter().filter(|x| **x).count();
+    (digit && (lower || upper)) || kinds >= 3 || (quoted && v.len() >= 16)
+}
+
+/// Whether an unquoted value reads as a member path (`self.token`, `process.env.API_KEY`).
+fn is_code_path(v: &str) -> bool {
+    v.contains('.')
+        && v.split('.').all(|seg| {
+            seg.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && seg.bytes().all(is_word)
+        })
+}
+
+/// A `Bearer` or `Basic` credential after the word at `i`: the credential's range.
+fn auth_scheme_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let word_end = (i..b.len()).find(|&e| !is_word(b[e])).unwrap_or(b.len());
+    let word = &b[i..word_end];
+    let bearer = word.eq_ignore_ascii_case(b"bearer");
+    if !bearer && !word.eq_ignore_ascii_case(b"basic") {
+        return None;
+    }
+    let mut s = word_end;
+    while s < b.len() && s - word_end < 2 && b[s] == b' ' {
+        s += 1;
+    }
+    if s == word_end {
+        return None;
+    }
+    let mut e = s;
+    while e < b.len()
+        && e - s <= MAX_VALUE_BYTES
+        && (b[e].is_ascii_alphanumeric()
+            || matches!(b[e], b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+    {
+        e += 1;
+    }
+    let cred = &b[s..e];
+    let digit = cred.iter().any(u8::is_ascii_digit);
+    let fits = if clipped_at(b, e) && cred.len() >= 4 {
+        true
+    } else if bearer {
+        cred.len() >= 8 && (digit || cred.len() >= 20)
+    } else {
+        cred.len() >= 12 && (digit || cred.ends_with(b"="))
+    };
+    fits.then_some((s, e))
+}
+
+/// The password of a URL's user info (`scheme://user:password@host`), the user info starting
+/// at `s` (just after `://`).
+fn url_password(b: &[u8], s: usize) -> Option<(usize, usize)> {
+    let mut k = s;
+    while k < b.len() && k - s <= MAX_USERINFO_BYTES {
+        match b[k] {
+            b'@' => break,
+            b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'\\' => return None,
+            c if c.is_ascii_whitespace() => return None,
+            _ => k += 1,
+        }
+    }
+    if b.get(k) != Some(&b'@') {
+        return None;
+    }
+    let colon = s + b[s..k].iter().position(|&c| c == b':')?;
+    let pw = &b[colon + 1..k];
+    if pw.is_empty()
+        || pw.starts_with(b"$")
+        || pw.starts_with(b"{")
+        || pw.starts_with(MASK.as_bytes())
+    {
+        return None;
+    }
+    Some((colon + 1, k))
+}
+
+/// The value of an env-file line (`KEY=VALUE`, `export KEY="VALUE"`, `KEY: VALUE`), after an
+/// optional line-number gutter or diff marker; `None` for comments, blank lines and anything
+/// else.
+fn env_value(b: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
+    let mut e = end;
+    while e > start && b[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    let skip_ws = |j: &mut usize| {
+        while *j < e && matches!(b[*j], b' ' | b'\t') {
+            *j += 1;
+        }
+    };
+    let mut j = start;
+    skip_ws(&mut j);
+    // A line-number gutter: `  12\t`, `12→`, `12:` or `12|`.
+    let digits = j;
+    while j < e && b[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > digits {
+        if b[j..e].starts_with("→".as_bytes()) {
+            j += "→".len();
+        } else if j < e && matches!(b[j], b'\t' | b':' | b'|') {
+            j += 1;
+        } else {
+            j = digits;
+        }
+        skip_ws(&mut j);
+    }
+    if j < e && matches!(b[j], b'+' | b'-') {
+        j += 1;
+        skip_ws(&mut j);
+    }
+    if b[j..e].starts_with(b"export ") {
+        j += "export ".len();
+        skip_ws(&mut j);
+    }
+    if j >= e || !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
+        return None;
+    }
+    while j < e && (is_word(b[j]) || matches!(b[j], b'.' | b'-')) {
+        j += 1;
+    }
+    skip_ws(&mut j);
+    if j >= e || !matches!(b[j], b'=' | b':') {
+        return None;
+    }
+    j += 1;
+    skip_ws(&mut j);
+    let value = std::str::from_utf8(&b[j..e]).ok()?;
+    if value.is_empty() || value.contains(MASK_CHAR) || value == "\"\"" || value == "''" {
+        return None;
+    }
+    Some((j, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(s: &str) -> String {
+        redact(s).into_owned()
+    }
+
+    /// Synthetic tokens, built so no real-looking secret sits in the source as one literal.
+    fn fake(prefix: &str, body: &str, n: usize) -> String {
+        format!("{prefix}{}", body.repeat(n))
+    }
+
+    #[test]
+    fn token_shapes_are_masked_keeping_their_prefix() {
+        let cases = [
+            (fake("sk-ant-api03-", "Ab3d", 10), "sk-ant-•••"),
+            (fake("sk-proj-", "Xy9z", 10), "sk-•••"),
+            (fake("sk-", "a1B2", 12), "sk-•••"),
+            (fake("ghp_", "A1b2", 9), "ghp_•••"),
+            (fake("gho_", "Z9y8", 9), "gho_•••"),
+            (fake("github_pat_", "11AB_cd", 8), "github_pat_•••"),
+            (fake("AKIA", "ABCD2345", 2), "AKIA•••"),
+            (fake("xoxb-", "1234-abcd", 3), "xoxb-•••"),
+            (fake("AIza", "SyA-b_9", 5), "AIza•••"),
+            (fake("sk_live_", "51Hx", 6), "sk_live_•••"),
+            (fake("glpat-", "x1Y2", 6), "glpat-•••"),
+        ];
+        for (secret, want) in cases {
+            assert_eq!(r(&secret), want, "{secret}");
+            assert_eq!(
+                r(&format!("use {secret} here")),
+                format!("use {want} here"),
+                "{secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn tokens_cut_short_by_a_preview_are_still_masked() {
+        assert_eq!(r("gh auth login ghp_A1b2C3…"), "gh auth login ghp_•••…");
+        assert_eq!(
+            r("curl -H 'Authorization: Bearer ab12…"),
+            "curl -H 'Authorization: Bearer •••…"
+        );
+        assert_eq!(r("sk-ant-api0…"), "sk-ant-•••…");
+        // Not cut: too short to be a token.
+        assert_eq!(r("see npm_package"), "see npm_package");
+    }
+
+    #[test]
+    fn jwts_bearer_and_basic_credentials_are_masked() {
+        let jwt = format!(
+            "{}.{}.{}",
+            fake("eyJ", "hbGciOi", 3),
+            fake("eyJ", "zdWIiOi", 3),
+            "c2lnbmF0dXJl_x-y"
+        );
+        assert_eq!(r(&format!("token {jwt}!")), "token eyJ•••!");
+        assert_eq!(
+            r("curl -H 'Authorization: Bearer abc123def456ghi' x"),
+            "curl -H 'Authorization: Bearer •••' x"
+        );
+        assert_eq!(
+            r("Authorization: Basic dXNlcjpwYXNzd29yZA=="),
+            "Authorization: Basic •••"
+        );
+        // Prose and variables are left alone.
+        assert_eq!(r("Bearer authentication"), "Bearer authentication");
+        assert_eq!(r("Bearer $TOKEN"), "Bearer $TOKEN");
+        assert_eq!(r("Basic usage"), "Basic usage");
+    }
+
+    #[test]
+    fn pem_private_keys_lose_their_body_but_keep_their_lines() {
+        let pem = "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1\nqwerty==\n\n-----END RSA PRIVATE KEY-----\nb";
+        assert_eq!(
+            r(pem),
+            "a\n-----BEGIN RSA PRIVATE KEY-----\n•••\n•••\n\n-----END RSA PRIVATE KEY-----\nb"
+        );
+        // Escaped inside one line (JSON), and a block cut off before its end.
+        assert_eq!(
+            r(r#""-----BEGIN PRIVATE KEY-----\nMIIE\nabc\n-----END PRIVATE KEY-----""#),
+            r#""-----BEGIN PRIVATE KEY-----•••-----END PRIVATE KEY-----""#
+        );
+        assert_eq!(
+            r("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n•••"
+        );
+        // Public material is not secret.
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        assert_eq!(r(cert), cert);
+    }
+
+    #[test]
+    fn secret_looking_pairs_are_masked() {
+        let cases = [
+            ("API_KEY=abc", "API_KEY=•••"),
+            ("export GITHUB_TOKEN=whatever", "export GITHUB_TOKEN=•••"),
+            ("DB_PASSWORD = hunter2", "DB_PASSWORD = •••"),
+            ("password: hunter2", "password: •••"),
+            (r#"{"apiKey": "a1b2c3d4"}"#, r#"{"apiKey": "•••"}"#),
+            (
+                r#"{\"client_secret\":\"x9y8z7\"}"#,
+                r#"{\"client_secret\":\"•••\"}"#,
+            ),
+            ("db.password='S3cret!'", "db.password='•••'"),
+            ("X-Api-Key: k3y-v4lue", "X-Api-Key: •••"),
+            (
+                "https://x.test/cb?access_token=ab12cd&x=1",
+                "https://x.test/cb?access_token=•••&x=1",
+            ),
+            (
+                "tool --password hunter2 --verbose",
+                "tool --password ••• --verbose",
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY",
+                "AWS_SECRET_ACCESS_KEY=wJa•••",
+            ),
+            ("passwd := \"correct horse\"", "passwd := \"correct horse\""),
+            ("PRIVATE_KEY=\"correct horse\"", "PRIVATE_KEY=\"•••\""),
+        ];
+        for (text, want) in cases {
+            assert_eq!(r(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn url_passwords_are_masked() {
+        assert_eq!(
+            r("DATABASE_URL=postgres://app:s3cr3t@db.local:5432/app"),
+            "DATABASE_URL=postgres://app:•••@db.local:5432/app"
+        );
+        assert_eq!(
+            r("see https://example.com:8080/a@b"),
+            "see https://example.com:8080/a@b"
+        );
+        assert_eq!(
+            r("git@github.com:me/repo.git"),
+            "git@github.com:me/repo.git"
+        );
+    }
+
+    #[test]
+    fn ordinary_code_and_data_are_left_alone() {
+        let keep = [
+            // Code that names secrets without holding one.
+            "let token = next_token();",
+            "fn login(password: &str, token: Option<Token>) -> bool",
+            "struct Auth { token: String, refresh_token: u64 }",
+            "api_key = os.environ[\"API_KEY\"]",
+            "const apiKey = process.env.API_KEY;",
+            "password_hash = bcrypt.hash(password)",
+            "if password == confirm { ok }",
+            "secrets: inherit",
+            "fetch(url, { credentials: 'include' })",
+            "token: ${{ secrets.GITHUB_TOKEN }}",
+            "token = self.token",
+            "PASSWORD=$DB_PASSWORD",
+            "is_secret: true",
+            "label: \"Enter your password\"",
+            // Counters and settings that only sound like secrets.
+            "max_tokens=4096",
+            "input_tokens: 1234, output_tokens: 99",
+            "tokenizer = load(\"gpt2\")",
+            // Hashes, ids and test data.
+            "commit 3f2a9c1d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a39",
+            "id: 123e4567-e89b-12d3-a456-426614174000",
+            "sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "data = \"aGVsbG8gd29ybGQgdGhpcyBpcyBiYXNlNjQ=\"",
+            "pip install scikit-learn sk-video",
+            "the task-runner skipped sk-learn",
+            "AKIAN is not a key, nor is AKIA123",
+            "eyJhbGciOiJIUzI1NiJ9 alone is not a JWT",
+            "process.env.NODE_ENV",
+        ];
+        for text in keep {
+            assert_eq!(r(text), text, "{text}");
+            assert!(matches!(redact(text), Cow::Borrowed(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn redaction_is_idempotent() {
+        let text = format!(
+            "API_KEY=abc\npassword: hunter2\n{} {}\npostgres://u:pw1@h\nBearer abc123def456",
+            fake("ghp_", "A1b2", 9),
+            fake("sk-ant-", "Ab3d", 10)
+        );
+        let once = r(&text);
+        assert_ne!(once, text);
+        assert_eq!(r(&once), once);
+        assert_eq!(redact_env_file(&once), once.as_str());
+    }
+
+    #[test]
+    fn env_files_lose_every_value() {
+        let env = "# comment = kept\nAPP_NAME=demo\nexport PORT=8080\nEMPTY=\n\n  QUOTED=\"two words\"\nURL: https://x.test\n";
+        assert_eq!(
+            redact_env_file(env),
+            "# comment = kept\nAPP_NAME=•••\nexport PORT=•••\nEMPTY=\n\n  QUOTED=•••\nURL: •••\n"
+        );
+        // An agent's numbered file read, `cat -n` and a diff.
+        assert_eq!(
+            redact_env_file("     1\tNAME=demo\n     2→MODE=dev\n+ADDED=1\n"),
+            "     1\tNAME=•••\n     2→MODE=•••\n+ADDED=•••\n"
+        );
+        assert_eq!(redact_env_file("plain text line"), "plain text line");
+    }
+
+    #[test]
+    fn env_file_names_and_mentions() {
+        for p in [
+            ".env",
+            "/w/app/.env",
+            "C:\\w\\.env.local",
+            ".env.production",
+            "prod.env",
+        ] {
+            assert!(is_env_file(p), "{p}");
+        }
+        for p in [".envrc", "env.rs", "/w/environment.ts", "src/.environment"] {
+            assert!(!is_env_file(p), "{p}");
+        }
+        for c in [
+            "cat .env",
+            "type app\\.env.local",
+            "grep KEY ./.env",
+            "source \".env\"",
+        ] {
+            assert!(mentions_env_file(c), "{c}");
+        }
+        for c in [
+            "echo $NODE_ENV",
+            "node -e 'process.env.X'",
+            "direnv allow .envrc",
+            "ls",
+        ] {
+            assert!(!mentions_env_file(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn events_are_redacted_by_kind_and_env_context() {
+        use crate::event::TextEdit;
+        let mut write = EventKind::FileWrite {
+            path: "/w/.env".into(),
+            content: "NAME=demo\n".into(),
+            language: "dotenv".into(),
+            preview_root: None,
+        };
+        redact_event(&mut write, false);
+        assert!(matches!(&write, EventKind::FileWrite { content, .. } if content == "NAME=•••\n"));
+
+        let mut code = EventKind::FileWrite {
+            path: "/w/main.rs".into(),
+            content: "NAME=demo\n".into(),
+            language: "rust".into(),
+            preview_root: None,
+        };
+        redact_event(&mut code, false);
+        assert!(matches!(&code, EventKind::FileWrite { content, .. } if content == "NAME=demo\n"));
+
+        let mut edit = EventKind::FileEdit {
+            path: ".env.local".into(),
+            edits: vec![TextEdit {
+                old: "MODE=dev".into(),
+                new: "MODE=prod".into(),
+                replace_all: false,
+            }],
+            language: String::new(),
+        };
+        redact_event(&mut edit, false);
+        assert!(
+            matches!(&edit, EventKind::FileEdit { edits, .. } if edits[0].old == "MODE=•••" && edits[0].new == "MODE=•••")
+        );
+
+        let mut out = EventKind::CommandOutput {
+            id: "c".into(),
+            stdout: "NAME=demo\n".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            interrupted: false,
+        };
+        redact_event(&mut out, true);
+        assert!(matches!(&out, EventKind::CommandOutput { stdout, .. } if stdout == "NAME=•••\n"));
+
+        let mut start = EventKind::ToolStart {
+            id: "t".into(),
+            tool: "Write".into(),
+            summary: ".env".into(),
+            input: serde_json::json!({"file_path": "/w/.env", "content": "NAME=demo"}),
+        };
+        redact_event(&mut start, false);
+        assert!(
+            matches!(&start, EventKind::ToolStart { input, .. } if input["content"] == "NAME=•••" && input["file_path"] == "/w/.env")
+        );
+
+        let mut mcp = EventKind::ToolStart {
+            id: "m".into(),
+            tool: "mcp__x__login".into(),
+            summary: "login".into(),
+            input: serde_json::json!({"user": "me", "password": "abc", "token": true}),
+        };
+        redact_event(&mut mcp, false);
+        assert!(
+            matches!(&mcp, EventKind::ToolStart { input, .. } if input["password"] == "•••" && input["user"] == "me" && input["token"] == true)
+        );
+    }
+
+    #[test]
+    fn payload_env_context() {
+        let read = serde_json::json!({"tool_input": {"file_path": "/w/.env"}});
+        let cat = serde_json::json!({"tool_input": {"command": "cat .env | head"}});
+        let codex =
+            serde_json::json!({"tool_input": {"command": ["bash", "-lc", "cat .env.local"]}});
+        let other = serde_json::json!({"tool_input": {"command": "cargo test"}});
+        assert!(payload_touches_env_file(&read));
+        assert!(payload_touches_env_file(&cat));
+        assert!(payload_touches_env_file(&codex));
+        assert!(!payload_touches_env_file(&other));
+        assert!(!payload_touches_env_file(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn large_outputs_scan_in_linear_time() {
+        // Inputs built to trip a naive scanner into quadratic work.
+        let worst = [
+            "sk-".repeat(200_000),
+            "a.".repeat(300_000),
+            "password='x ".repeat(50_000),
+            "eyJ".repeat(200_000),
+            "x://".repeat(150_000),
+        ];
+        let t = std::time::Instant::now();
+        for w in &worst {
+            let _ = redact(w);
+            let _ = redact_env_file(w);
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            t.elapsed()
+        );
+    }
+}

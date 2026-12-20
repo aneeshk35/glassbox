@@ -41,6 +41,8 @@
 //! * [`codex`]: Codex's session logs (rollouts) as hook-shaped payloads ([`codex::CodexLogs`]).
 //! * [`codex_live`]: following a turned-on Codex chat's rollout live, merged with its hooks.
 //! * [`apply_patch`]: reads Codex's `apply_patch` format into per-file changes.
+//! * [`redact`]: masks secrets (API keys, tokens, private keys, `.env` values) in every event
+//!   [`normalize`] makes, so nothing on screen or in the model shows them.
 
 // The MCP tool schemas are large `json!` literals.
 #![recursion_limit = "512"]
@@ -67,6 +69,7 @@ pub mod normalize;
 pub mod paths;
 pub mod protocol;
 pub mod provider;
+pub mod redact;
 pub mod research;
 pub mod scene;
 pub mod sites;

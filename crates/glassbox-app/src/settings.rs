@@ -493,6 +493,9 @@ pub struct Settings {
     pub research_friendly_errors: bool,
     /// Restore the remembered layout (`state.json`) on start.
     pub restore_layout: bool,
+    /// Mask secrets (API keys, tokens, private keys, `.env` values) in everything shown
+    /// (`[privacy] redact_secrets`; see `glassbox_core::redact`).
+    pub redact_secrets: bool,
 }
 
 impl Default for Settings {
@@ -543,6 +546,7 @@ impl Default for Settings {
             research_site_icons: false,
             research_friendly_errors: true,
             restore_layout: true,
+            redact_secrets: true,
         }
     }
 }
@@ -827,6 +831,7 @@ mod tests {
             research_site_icons: true,
             research_friendly_errors: false,
             restore_layout: false,
+            redact_secrets: false,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

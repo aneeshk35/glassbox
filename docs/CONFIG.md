@@ -161,6 +161,27 @@ Turned on, GlassBox asks each site the agent opened (a page it read or visited) 
 - **Windows only in 0.3** (it uses WinHTTP, part of Windows). On macOS and Linux the setting has
   no effect and sites keep their letter badges.
 
+### `[privacy]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, replays and the HUD. Settings > General > Display has the same switch. |
+
+**What is masked.** API keys and tokens of well-known shapes (Anthropic `sk-ant-`, OpenAI `sk-`,
+GitHub `ghp_`/`gho_`/`github_pat_`, GitLab `glpat-`, AWS `AKIA`, Slack `xox.-`, Google `AIza`,
+Stripe `sk_live_`, npm, Hugging Face, JWTs), `Bearer` and `Basic` credentials, the body of PEM
+private keys, passwords in URLs (`postgres://user:•••@host`), the value of a `KEY=VALUE` or
+`key: value` pair whose key looks secret (`TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`,
+`PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`...), and every value of a file named `.env`, `.env.*` or
+`*.env` when it is written, edited, read or printed (`cat .env`). A masked value keeps its
+well-known prefix where it has one (`ghp_•••`), so you can still tell what it was.
+
+Masking happens once, as each event arrives (on the ingest thread, never per frame), so the
+secrets are not kept in memory either. Turning the setting off applies to new activity only:
+what was masked stays masked. It is a heuristic: a secret with no telling shape or key (a bare
+password typed into a prompt) is not found, and code that only names a secret
+(`token = next_token()`, `password: &str`) is left as it is.
+
 ### `[layout]`
 
 | Key | Default | Meaning |

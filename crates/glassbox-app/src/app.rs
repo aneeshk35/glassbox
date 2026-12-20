@@ -470,6 +470,8 @@ impl GlassBoxApp {
             }
         });
 
+        // Before the ingest thread normalises its first event.
+        glassbox_core::redact::set_enabled(opts.settings.redact_secrets);
         let read_files = Arc::new(AtomicBool::new(opts.settings.read_files_from_disk));
         // The chats turned on in earlier runs.
         let watched = opts
@@ -782,6 +784,7 @@ impl GlassBoxApp {
         let new = &self.settings;
         self.read_files
             .store(new.read_files_from_disk, Ordering::Relaxed);
+        glassbox_core::redact::set_enabled(new.redact_secrets);
         if new.chats != old.chats {
             self.chats.set_mode(new.chats);
         }
@@ -2858,6 +2861,7 @@ impl GlassBoxApp {
                 SettingsAction::Changed => {
                     self.read_files
                         .store(self.settings.read_files_from_disk, Ordering::Relaxed);
+                    glassbox_core::redact::set_enabled(self.settings.redact_secrets);
                     self.settings = self.settings.clone().sanitized();
                     self.chats.set_mode(self.settings.chats);
                     // As an edit of `[providers]` in config.toml does (`adopt_settings`).
