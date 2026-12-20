@@ -79,7 +79,7 @@ rm -rf "$ICONSET"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# Ad-hoc signature: required for arm64 binaries to run; not notarized (see README).
+# Ad-hoc signature: required for arm64 binaries to run; not notarized (see docs/INSTALL.md).
 codesign --force --deep -s - "$APP"
 codesign --verify --deep --strict "$APP"
 

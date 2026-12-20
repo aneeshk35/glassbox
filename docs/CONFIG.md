@@ -219,7 +219,7 @@ The 0.2 settings that have no better home.
 | Key | Default | Meaning |
 |---|---|---|
 | `quality` | `"medium"` | 3D scene quality: `low`, `medium` or `high`. |
-| `graphics` | `"auto"` | Graphics API at the next start: `auto`, `open_gl` or `native` (`gl` and `opengl` are read as `open_gl`). Auto is OpenGL on Windows, Metal on macOS and wgpu's default (Vulkan, falling back to OpenGL) on Linux. See the README. |
+| `graphics` | `"auto"` | Graphics API at the next start: `auto`, `open_gl` or `native` (`gl` and `opengl` are read as `open_gl`). Auto is OpenGL on Windows, Metal on macOS and wgpu's default (Vulkan, falling back to OpenGL) on Linux. See [USAGE.md](USAGE.md#settings-and-graphics-backend). |
 | `pinned` | `false` | Keep the window above other windows (not available on Wayland). |
 | `start_in_hud` | `false` | Start in HUD mode. |
 | `hud_opacity` | `0.55` | The HUD's resting opacity, 0.35 to 1. |
