@@ -187,9 +187,14 @@ index (`next_token()`, `os.environ["API_KEY"]`). Otherwise:
   `set "API_KEY=abc"`, `NODE_ENV=prod DB_PASSWORD=a.b`. Away from a line's start, `export`,
   another variable's assignment or a `--flag=`, a code path (`API_KEY=cfg.key`) or a member key
   (`cfg.API_KEY=`, `self->TOKEN=`) is left alone; a dotted token with a random-looking part
-  (`SG.<id>.<key>`) is no code path;
+  (`SG.<id>.<key>`) is no code path. A keyword argument set to a variable name with no digit
+  (`f(SECRET_KEY=secret_key)`) is code and left alone too;
 * a spaced `KEY = value` with an upper-case key has it masked when it starts its line (and is no
   code path such as `settings.API_KEY`); in code (`const API_KEY = token`) only as below;
+* an upper-case `KEY: value` that starts its line with nothing after the value but a comment
+  (`POSTGRES_PASSWORD: supersecret` in a compose file, a Kubernetes secret or a workflow's
+  `env:`) has it masked whatever it is, as does a variable set with Windows' `setx KEY value` or
+  `[Environment]::SetEnvironmentVariable("KEY", "value")`;
 * any other pair (a lower-case key, `key: value`) has it masked when it looks random: a digit
   and a letter, three kinds of character, or, quoted, 16 characters or more. A quoted value set
   with `=` to an upper-case key is masked whatever it is (`const API_KEY = "abc"`).

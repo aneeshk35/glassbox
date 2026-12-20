@@ -16,10 +16,14 @@
 //!   that reads as code (a call, an index, a member or item path, a variable reference, `true`, a
 //!   number) is left alone. An upper-case key set with a tight `=` (`API_KEY=abc`, in an env
 //!   file, a shell command, a diff or a `--from-literal=KEY=value` flag) has its value taken
-//!   whatever it is, unless the key is a member (`cfg.API_KEY=`, `self->TOKEN=`) or the value is
-//!   code (a path, which after another assignment, `X=1 API_KEY=a.b`, or a `--flag=` is taken
-//!   too, and a dotted token such as `SG.<id>.<key>` is not); a spaced `KEY = value` (code style) has it taken only when it is quoted, looks random
-//!   or starts its line (`const API_KEY = process.env.API_KEY` stays).
+//!   whatever it is, unless the key is a member (`cfg.API_KEY=`, `self->TOKEN=`), a keyword
+//!   argument set to a variable (`f(SECRET_KEY=secret_key)`), or the value is a code path (taken
+//!   all the same after another assignment, `X=1 API_KEY=a.b`, or a `--flag=`; a dotted token
+//!   such as `SG.<id>.<key>` is no path). So has an upper-case `KEY: value` alone on its line
+//!   (compose, Kubernetes, a workflow's `env:`) and a variable set by Windows' `setx KEY value`
+//!   or `SetEnvironmentVariable("KEY", "value")`. A spaced `KEY = value` (code style) has it
+//!   taken only when it is quoted, looks random or starts its line (`const API_KEY =
+//!   process.env.API_KEY` stays).
 //! * Every value of a `.env` file ([`is_env_file`]), when that file is written, edited or shown.
 //!
 //! [`crate::normalize::Normalizer::normalize`] applies it to every event it makes
@@ -803,7 +807,9 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     }
     // Whitespace around the separator (`KEY = value`): code style, not a shell assignment.
     let mut spaced = j > after_key;
-    let mut eq = false;
+    // How the value is set: `=`, a YAML-style `: ` mapping, or a Windows setter (`setx KEY
+    // value`, `SetEnvironmentVariable("KEY", "value"`), which only ever sets a variable.
+    let (mut eq, mut colon, mut setter) = (false, false, false);
     match b.get(j) {
         Some(b'=') => match b.get(j + 1) {
             Some(b'=') => return Err(k),
@@ -816,10 +822,18 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
         Some(b':') => match b.get(j + 1) {
             Some(b':') => return Err(k),
             Some(b'=') => j += 2,
-            _ => j += 1,
+            _ => {
+                colon = true;
+                j += 1;
+            }
         },
         // `--password hunter2`
         Some(_) if j > after_key && quotes == 0 && b[..i].ends_with(b"--") => {}
+        Some(_) if j > after_key && quotes == 0 && after_setx(b, i) => setter = true,
+        Some(b',') if quotes == 1 && after_set_env_call(b, i) => {
+            setter = true;
+            j += 1;
+        }
         _ => return Err(k),
     }
     let after_sep = j;
@@ -830,7 +844,8 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     // A quoted value, its quote possibly escaped (`\"`).
     let escaped = b.get(j) == Some(&b'\\');
     let q = b.get(j + usize::from(escaped)).copied();
-    let (vs, ve, quoted) = if let Some(q @ (b'"' | b'\'' | b'`')) = q {
+    // `close`: where the value ends, its closing quote included.
+    let (vs, ve, close, quoted) = if let Some(q @ (b'"' | b'\'' | b'`')) = q {
         let vs = j + usize::from(escaped) + 1;
         let mut e = vs;
         loop {
@@ -842,7 +857,7 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
             }
         }
         let ve = if escaped { e - 1 } else { e };
-        (vs, ve, true)
+        (vs, ve, e + 1, true)
     } else {
         let vs = j;
         let mut e = vs;
@@ -856,7 +871,7 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
         if matches!(b.get(e), Some(b'(' | b'[')) {
             return Err(k);
         }
-        (vs, e, false)
+        (vs, e, e, false)
     };
     if ve <= vs {
         return Err(k);
@@ -866,7 +881,7 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     };
     // `API_KEY = settings.API_KEY`, `token: TokenKind::Ident`: a path in code. (A tight
     // `KEY=a.b` is a shell or env-file value, looked at below.)
-    if !quoted && spaced && is_code_path(value) {
+    if !quoted && spaced && !setter && is_code_path(value) {
         return Err(k);
     }
     // An upper-case key set with `=` (an env file, a shell command, a diff of either, a
@@ -876,13 +891,21 @@ fn pair_at(b: &[u8], i: usize) -> Result<(usize, usize, usize), usize> {
     // `self->TOKEN=`), or assigns a path (`API_KEY=settings.API_KEY`). Where only a shell sets a
     // variable (after another one, `NODE_ENV=prod API_KEY=a.b`, or as a `--flag=`'s value), a
     // path is taken too.
+    //
+    // A keyword argument set to a variable (`f(SECRET_KEY=secret_key)`) is code, and a
+    // YAML-style mapping that starts its line and holds nothing after its value
+    // (`  POSTGRES_PASSWORD: supersecret` in a compose file or a Kubernetes secret) is taken as
+    // an assignment is.
     let upper = !key.iter().any(u8::is_ascii_lowercase);
-    let env_like = eq
-        && upper
-        && (quoted
-            || assignment_start(b, i)
-            || (!spaced && shell_assignment_context(b, i))
-            || (!spaced && !member_key(b, i, key) && !is_code_path(value)));
+    let env_like = setter
+        || (eq
+            && upper
+            && !(!quoted && keyword_argument(b, i, value, close))
+            && (quoted
+                || assignment_start(b, i)
+                || (!spaced && shell_assignment_context(b, i))
+                || (!spaced && !member_key(b, i, key) && !is_code_path(value))))
+        || (colon && upper && assignment_start(b, i) && rest_of_line_blank(b, close));
     if !value_is_secret(value, quoted, env_like) {
         return Err(k);
     }
@@ -955,6 +978,73 @@ fn assignment_start(b: &[u8], i: usize) -> bool {
         s -= 1;
     }
     s == 0 || matches!(b[s - 1], b'\n' | b'\r' | b';' | b'&' | b'|') || b[..s].ends_with(b"\\n")
+}
+
+/// Whether the key at `i` follows Windows' `setx` (`setx API_KEY value`, `setx /M API_KEY
+/// value`).
+fn after_setx(b: &[u8], i: usize) -> bool {
+    let blank = |mut s: usize| {
+        while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
+            s -= 1;
+        }
+        s
+    };
+    let mut s = blank(i);
+    if s >= 2 && b[s - 2] == b'/' && b[s - 1].eq_ignore_ascii_case(&b'm') {
+        s = blank(s - 2);
+    }
+    s >= 4 && b[s - 4..s].eq_ignore_ascii_case(b"setx") && (s == 4 || !is_word(b[s - 5]))
+}
+
+/// Whether the quoted key at `i` is the name given to .NET's `SetEnvironmentVariable("KEY", `
+/// (PowerShell's `[Environment]::SetEnvironmentVariable`).
+fn after_set_env_call(b: &[u8], i: usize) -> bool {
+    const CALL: &[u8] = b"setenvironmentvariable(";
+    if i == 0 || !matches!(b[i - 1], b'"' | b'\'') {
+        return false;
+    }
+    let mut s = i - 1;
+    while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
+        s -= 1;
+    }
+    s >= CALL.len() && b[s - CALL.len()..s].eq_ignore_ascii_case(CALL)
+}
+
+/// Whether the unquoted `value` of the key at `i`, ending at `end`, is a keyword argument's
+/// variable (`f(SECRET_KEY=secret_key)`, `@override_settings(SECRET_KEY=TEST_SECRET_KEY,`): an
+/// identifier with no digit, followed by `,` or `)`, its key after `(`, `,` or only indentation.
+fn keyword_argument(b: &[u8], i: usize, value: &str, end: usize) -> bool {
+    let v = value.as_bytes();
+    if !v.iter().all(|c| c.is_ascii_alphabetic() || *c == b'_') {
+        return false;
+    }
+    let mut e = end;
+    while e < b.len() && matches!(b[e], b' ' | b'\t') {
+        e += 1;
+    }
+    if !matches!(b.get(e), Some(b',' | b')')) {
+        return false;
+    }
+    let mut s = i;
+    while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
+        s -= 1;
+    }
+    match s.checked_sub(1).map(|p| b[p]) {
+        Some(b',') => true,
+        Some(b'(') => !b[..s - 1].ends_with(b"$"),
+        // Only indentation before the key: a keyword argument on a line of its own.
+        Some(b'\n') => s < i,
+        _ => false,
+    }
+}
+
+/// Whether nothing but blanks or a `#` comment follows `end` on its line.
+fn rest_of_line_blank(b: &[u8], end: usize) -> bool {
+    let mut e = end;
+    while e < b.len() && matches!(b[e], b' ' | b'\t') {
+        e += 1;
+    }
+    matches!(b.get(e), None | Some(b'\n' | b'\r' | b'#'))
 }
 
 /// Whether the key at `i` is set where only a shell or a command line sets one: after another
@@ -1584,6 +1674,91 @@ mod tests {
     }
 
     #[test]
+    fn keyword_arguments_set_to_a_variable_stay() {
+        for text in [
+            "app.config.update(SECRET_KEY=secret_key, DEBUG=True)",
+            "@override_settings(SECRET_KEY=TEST_SECRET_KEY)",
+            "Client(API_TOKEN=api_token)",
+            "f(a, DB_PASSWORD = db_password)",
+            "app.config.update(\n    SECRET_KEY=secret_key,\n    DEBUG=True,\n)",
+        ] {
+            assert_eq!(r(text), text, "{text}");
+        }
+        // A literal, a value with a digit, and a shell subshell are still taken.
+        for (text, want) in [
+            ("f(SECRET_KEY=\"abc\")", "f(SECRET_KEY=\"•••\")"),
+            ("Client(API_TOKEN=Tr0ub4dor)", "Client(API_TOKEN=•••)"),
+            ("(API_KEY=hunter ./run)", "(API_KEY=••• ./run)"),
+            ("echo $(API_KEY=hunter)", "echo $(API_KEY=•••)"),
+            ("API_KEY=hunter,", "API_KEY=•••,"),
+        ] {
+            assert_eq!(r(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn yaml_mappings_of_upper_case_secret_keys_are_masked() {
+        for (text, want) in [
+            (
+                "environment:\n  POSTGRES_PASSWORD: supersecret\n",
+                "environment:\n  POSTGRES_PASSWORD: •••\n",
+            ),
+            (
+                "stringData:\n  DB_PASSWORD: changeme # rotate",
+                "stringData:\n  DB_PASSWORD: ••• # rotate",
+            ),
+            (
+                "env:\n  API_TOKEN: \"mytokenvalue\"\n",
+                "env:\n  API_TOKEN: \"•••\"\n",
+            ),
+            ("+  API_TOKEN: mytokenvalue", "+  API_TOKEN: •••"),
+        ] {
+            assert_eq!(r(text), want, "{text}");
+        }
+        // Code and references stay: a type, a variable, a path, a call, text after the value.
+        for text in [
+            "env:\n  API_TOKEN: ${{ secrets.API_TOKEN }}",
+            "  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}",
+            "class S:\n    API_KEY: str",
+            "    API_KEY: Optional[str] = None",
+            "  SECRET_KEY: settings.SECRET_KEY",
+            "const c = {\n  API_KEY: apiKey,\n};",
+            "  API_KEY: missing value",
+            "  password: hunter",
+            "error = API_KEY: hunter",
+        ] {
+            assert_eq!(r(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn windows_environment_setters_are_masked() {
+        for (text, want) in [
+            ("setx DB_PASSWORD hunter", "setx DB_PASSWORD •••"),
+            ("SETX /M API_KEY \"two words\"", "SETX /M API_KEY \"•••\""),
+            ("cmd /c setx TOKEN a.b", "cmd /c setx TOKEN •••"),
+            (
+                "[Environment]::SetEnvironmentVariable(\"STRIPE_WEBHOOK_SECRET\",\"whsec_abc\",\"User\")",
+                "[Environment]::SetEnvironmentVariable(\"STRIPE_WEBHOOK_SECRET\",\"•••\",\"User\")",
+            ),
+            (
+                "[System.Environment]::SetEnvironmentVariable('API_KEY', 'hunter', 'Machine')",
+                "[System.Environment]::SetEnvironmentVariable('API_KEY', '•••', 'Machine')",
+            ),
+        ] {
+            assert_eq!(r(text), want, "{text}");
+        }
+        for text in [
+            "setx API_KEY %API_KEY%",
+            "[Environment]::SetEnvironmentVariable(\"API_KEY\", $null, \"User\")",
+            "upsetx API_KEY hunter",
+            "Environment.GetEnvironmentVariable(\"API_KEY\")",
+        ] {
+            assert_eq!(r(text), text, "{text}");
+        }
+    }
+
+    #[test]
     fn url_passwords_are_masked() {
         assert_eq!(
             r("DATABASE_URL=postgres://app:s3cr3t@db.local:5432/app"),
@@ -2071,6 +2246,13 @@ mod tests {
             "  12\t- export TOKEN=a.b ".repeat(50_000),
             "abc123old\n".repeat(100_000),
             "K=\"-----BEGIN PRIVATE KEY-----\nab==\n\"\n".repeat(50_000),
+            "A=1 TOKEN=a.b ".repeat(50_000),
+            "--x=TOKEN=a.b ".repeat(50_000),
+            format!("X=1{}TOKEN=a", " ".repeat(500_000)),
+            "f(\n  TOKEN=abc,".repeat(50_000),
+            "setx /M TOKEN abc ".repeat(50_000),
+            "  TOKEN: abc\n".repeat(50_000),
+            "K=\"open\nline\n".repeat(50_000),
         ];
         let t = std::time::Instant::now();
         for w in &worst {
