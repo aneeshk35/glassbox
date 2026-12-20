@@ -2570,7 +2570,7 @@ impl GlassBoxApp {
         if f11 || (esc && fullscreen && !dragging && self.main.selected.is_none()) {
             self.send(ctx, ViewportCommand::Fullscreen(!fullscreen));
         }
-        // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
+        // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets (Cmd on macOS).
         let zoom = ctx.input_mut(|i| {
             if i.consume_shortcut(&kb_shortcuts::ZOOM_RESET) {
                 Some(None)

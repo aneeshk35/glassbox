@@ -444,6 +444,8 @@ impl Hotkeys {
             system: true,
             wayland,
             rx,
+            // `disabled` took the defaults in the window only: apply them for real.
+            applied: None,
             ..Hotkeys::disabled()
         };
         h.apply(settings);
@@ -477,6 +479,7 @@ impl Hotkeys {
         if self.applied == Some(want) {
             return Vec::new();
         }
+        let was_enabled = self.applied.is_some_and(|(on, _)| on);
         self.applied = Some(want);
         if let Some(m) = &self.manager {
             for (_, _, hk) in self.registered.drain(..) {
@@ -496,7 +499,8 @@ impl Hotkeys {
                 }
             }
         }
-        if self.system && settings.hotkeys_enabled && self.wayland {
+        // Said when they are turned on, not again for every edit of a key.
+        if self.system && settings.hotkeys_enabled && self.wayland && !was_enabled {
             errors.push(
                 "global hotkeys are unavailable on Wayland: the shortcuts work only while \
                  GlassBox has focus"
@@ -744,9 +748,9 @@ mod tests {
         let mut h = Hotkeys {
             system: true,
             wayland: true,
+            applied: None,
             ..Hotkeys::disabled()
         };
-        h.applied = None;
         let errors = h.apply(&Settings::default());
         assert!(errors.iter().any(|e| e.contains("Wayland")), "{errors:?}");
         assert!(h.manager.is_none(), "nothing registered system-wide");
@@ -755,11 +759,14 @@ mod tests {
             h.status(HotkeyAction::ToggleHud),
             &Status::InWindow("unavailable on Wayland".into())
         );
-        // Turned off: no warning.
-        let s = Settings {
-            hotkeys_enabled: false,
+        // Another key: not said again.
+        let mut s = Settings {
+            hotkey_toggle_pin: Binding(None),
             ..Settings::default()
         };
+        assert!(h.apply(&s).is_empty());
+        // Turned off: no warning.
+        s.hotkeys_enabled = false;
         assert!(h.apply(&s).is_empty());
     }
 

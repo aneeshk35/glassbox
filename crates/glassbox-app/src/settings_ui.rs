@@ -1047,7 +1047,7 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
             )
             .step_by(0.05)
             .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-            .text("Zoom (Ctrl+= / Ctrl+- / Ctrl+0)"),
+            .text(format!("Zoom ({})", zoom_keys(Os::CURRENT))),
         )
         .changed();
     changed
@@ -1240,11 +1240,12 @@ fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path
         );
     };
     changed |= ui
-        .checkbox(
-            &mut settings.hotkeys_enabled,
-            "System-wide (they work while another app has focus)",
-        )
+        .checkbox(&mut settings.hotkeys_enabled, "System-wide shortcuts")
         .changed();
+    hint(
+        ui,
+        "On, they work while another app has focus; off, only while GlassBox has it.",
+    );
     if hotkeys.wayland() {
         hint(
             ui,
