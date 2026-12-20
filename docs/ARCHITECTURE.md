@@ -37,7 +37,8 @@ hooks do not carry (web searches, messages, token use).
  |         v try_send (bounded; full = drop + count)                                  |
  |  ingest thread: provider filter, chat gate, Normalizer (stateful: sessions,        |
  |    subagents, JSON-RPC ids); tails a turned-on Codex chat's rollout mid-turn       |
- |  backfill threads (<= 2): a chat's history from its transcript / rollout          |
+ |  backfill threads (<= 2): a chat's history from its transcript / rollout           |
+ |  rollout-find threads (<= 16): a Codex chat known by id alone, its rollout         |
  |         | Vec<Event>                                                               |
  |         v bounded channel, request_repaint()                                       |
  |  UI thread (eframe): Model::push (ring buffer) -> derived state -> panels           |
@@ -58,7 +59,7 @@ hooks do not carry (web searches, messages, token use).
 | `glassbox-hook` | One process per hook event of Claude Code, Codex (`--client codex`), DeepSeek Harness (`--client dsh`) or Codewhale (`--client codewhale --event <name>`) | main + one sender thread bounded by a deadline (`GLASSBOX_HOOK_TIMEOUT_MS`, default 150 ms). On a `/glassbox on` prompt with no app running, it first starts the sibling `glassbox-app` detached and waits up to 3 s for it (`GLASSBOX_HOOK_NO_LAUNCH=1` turns that off). Exit code and output: see below. |
 | `glassbox-mcp` | Lives as long as the MCP client keeps it | stdio JSON-RPC loop + a `BackgroundSender` worker that owns the IPC connection |
 | `glassbox-proxy` | Lives as long as the wrapped server | stdin pump, stdout pump, stderr pass-through, child waiter, `BackgroundSender` worker |
-| `glassbox-app` | Until the user quits | UI thread, IPC accept thread + one reader per connection, ingest thread, backfill threads (at most 2, while a chat's history loads), preview server, optional OTLP receiver, hotkey listener, tray icon; started on demand: the notification thread (Windows toasts; short-lived D-Bus senders on Linux), the opt-in site-icon fetch thread (one batch at a time, Windows only), and a reaper for deep-link openers (macOS, Linux) |
+| `glassbox-app` | Until the user quits | UI thread, IPC accept thread + one reader per connection, ingest thread, backfill threads (at most 2, while a chat's history loads), rollout-find threads (at most 16, while a Codex chat known by id alone has its rollout looked for), preview server, optional OTLP receiver, hotkey listener, tray icon; started on demand: the notification thread (Windows toasts; short-lived D-Bus senders on Linux), the opt-in site-icon fetch thread (one batch at a time, Windows only), and a reaper for deep-link openers (macOS, Linux) |
 | `glassbox` CLI | One command | main (+ bounded output readers when it runs `claude`) |
 
 ### The hook's contract per agent

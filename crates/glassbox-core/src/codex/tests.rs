@@ -1284,3 +1284,143 @@ fn last_usage_total_reads_backwards_and_gives_up_on_huge_rollouts() {
     let end = write(&lines);
     assert_eq!(last_usage_total(&path, end), None);
 }
+
+/// A long rollout is backfilled from its end: the same newest events (token counts and model
+/// included), folder, session and first prompt as read whole, its subagent's older lines left
+/// out; read again, its head is not.
+#[test]
+fn a_long_rollout_is_backfilled_from_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |i: u32, kind: &str, payload: Value| {
+        let ts = format!(
+            "2026-12-17T{:02}:{:02}:{:02}.000Z",
+            10 + i / 3600,
+            (i / 60) % 60,
+            i % 60
+        );
+        json!({"timestamp": ts, "type": kind, "payload": payload}).to_string()
+    };
+    let call = |i: u32, id: &str| {
+        [
+            at(
+                i,
+                "response_item",
+                json!({"type": "function_call", "name": "exec_command", "call_id": id,
+                    "arguments": format!("{{\"cmd\":\"echo {i} {}\"}}", "z".repeat(200))}),
+            ),
+            at(
+                i + 1,
+                "response_item",
+                json!({"type": "function_call_output", "call_id": id,
+                    "output": "Process exited with code 0\nOutput:\nok\n"}),
+            ),
+        ]
+    };
+    let mut lines = vec![
+        meta(ID, "deepseek"),
+        at(
+            1,
+            "turn_context",
+            json!({"cwd": "/w/app", "model": "gpt-5.5"}),
+        ),
+        at(
+            1,
+            "event_msg",
+            json!({"type": "user_message", "message": "start the port"}),
+        ),
+    ];
+    for i in 0..300u32 {
+        let s = 10 + 3 * i;
+        lines.extend(call(s, &format!("call_{i}")));
+        lines.push(at(
+            s + 2,
+            "event_msg",
+            json!({"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": 100 * (i + 1), "cached_input_tokens": 0,
+                "output_tokens": 10 * (i + 1)}}}),
+        ));
+    }
+    let p = write_named(dir.path(), "10-00-00", ID, &lines);
+    // A subagent that worked early and late.
+    let mut child = vec![child_meta(3, CHILD, ID, ID)];
+    child.extend(call(20, "sub_early"));
+    child.extend(call(10 + 3 * 295, "sub_late"));
+    write_named(dir.path(), "10-00-03", CHILD, &child);
+
+    let len = std::fs::metadata(&p).unwrap().len();
+    let window = 16 * 1024;
+    assert!(len > 4 * window, "long enough to read from its end");
+    let whole = backfill_rollout(&p, 30, u64::MAX / 8).unwrap();
+    let tail = backfill_rollout(&p, 30, window).unwrap();
+    assert_eq!(tail.envelopes.len(), 30);
+    let shown = |b: &Backfill| {
+        b.envelopes
+            .iter()
+            .filter(|e| e.payload["hook_event_name"] != "SubagentStart")
+            .map(|e| (e.ts_ms, e.payload.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (got, want) = (shown(&tail), shown(&whole));
+    assert!(got.len() >= 29);
+    assert_eq!(got[..], want[want.len() - got.len()..]);
+    assert!(
+        got.iter()
+            .any(|(_, p)| p["hook_event_name"] == USAGE_EVENT && p["model"] == "gpt-5.5"),
+        "token counts as read whole, with the model"
+    );
+    assert!(
+        got.iter().any(|(_, p)| p["tool_use_id"] == "sub_late"),
+        "the subagent's late call"
+    );
+    assert_eq!(tail.first_prompt.as_deref(), Some("start the port"));
+    assert_eq!(tail.first_prompt, whole.first_prompt);
+    assert_eq!(tail.cwd, whole.cwd);
+    assert_eq!(tail.session_id.as_deref(), Some(ID));
+    assert!(tail.dropped >= 30 && tail.dropped < whole.dropped);
+    assert!(
+        tail.stats.lines < whole.stats.lines,
+        "only the end was read"
+    );
+    // Who the chat is comes from its first line, never read again in the tail.
+    assert!(
+        tail.envelopes
+            .iter()
+            .filter(|e| e.payload.get("agent_id").is_none())
+            .all(|e| e.payload[BACKEND_KEY] == "DeepSeek")
+    );
+
+    // Read from the middle, the subagent's early call is left out.
+    let start = len - window;
+    let (mid, _) = backfill_rollout_from(
+        &p,
+        &[p.with_file_name(format!("rollout-2026-12-17T10-00-03-{CHILD}.jsonl"))],
+        usize::MAX,
+        start,
+    )
+    .unwrap();
+    assert!(
+        !mid.envelopes
+            .iter()
+            .any(|e| e.payload["tool_use_id"] == "sub_early")
+    );
+    assert!(
+        mid.envelopes
+            .iter()
+            .any(|e| e.payload["tool_use_id"] == "sub_late")
+    );
+
+    // Read again: the first prompt is the one remembered, not read from the head.
+    let head = transcript::cached_head(&p, len).expect("remembered");
+    assert_eq!(head.first_prompt.as_deref(), Some("start the port"));
+    transcript::remember_head(
+        &p,
+        len,
+        transcript::HeadInfo {
+            first_prompt: Some("remembered".into()),
+            ..head
+        },
+    );
+    let again = backfill_rollout(&p, 30, window).unwrap();
+    assert_eq!(again.first_prompt.as_deref(), Some("remembered"));
+    assert_eq!(shown(&again), got);
+}
