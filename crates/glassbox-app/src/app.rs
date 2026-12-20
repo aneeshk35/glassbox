@@ -75,9 +75,24 @@ const UNDO_CLEAR_FOR: Duration = motion::NOTICE_TTL.saturating_add(Duration::fro
 /// How long a clear can be undone at most: a toast whose timer stays paused (waiting while the
 /// window shows no toasts, as in HUD mode) then goes with the copy, which can be large.
 const UNDO_CLEAR_MAX_FOR: Duration = Duration::from_secs(60);
-/// Largest model (event log plus file contents) a clear keeps a copy of for undo; clearing a
-/// bigger one asks first instead.
-const UNDO_CLEAR_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Largest model (event log, file contents, transcript and terminal text) a clear keeps a copy
+/// of for undo; clearing a bigger one asks first instead.
+const UNDO_CLEAR_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// The most payload bytes (event logs, file contents, transcript and terminal text) the byte caps
+/// let the app hold at once, counting every copy as if none were shared: the global model, every
+/// live chat shard at its own caps, and a clear's undo copy. Replays while the timeline is
+/// scrubbed come on top (see "Memory caps" in `docs/PERFORMANCE.md`).
+pub(crate) const PAYLOAD_CEILING_BYTES: usize = glassbox_core::model::payload_limit(
+    glassbox_core::model::MAX_RETAINED_EVENT_BYTES,
+    glassbox_core::model::MAX_RETAINED_FILE_BYTES,
+) + crate::chats::MAX_LIVE_SHARDS
+    * crate::chats::SHARD_PAYLOAD_BYTES
+    + UNDO_CLEAR_MAX_BYTES;
+/// What the active memory budget (160 MB) leaves for [`PAYLOAD_CEILING_BYTES`]: the app uses about
+/// 60 MB with every demo played (little payload), and 16 MB stays spare for allocator slack and
+/// the smaller derived state bounded by counts. 80 MiB is 83.9 MB.
+const PAYLOAD_BUDGET_BYTES: usize = 80 * 1024 * 1024;
+const _: () = assert!(PAYLOAD_CEILING_BYTES <= PAYLOAD_BUDGET_BYTES);
 /// Most loop alerts remembered with their chat, to take back when it is turned off.
 const MAX_LOOP_TOASTS: usize = 8;
 /// Width of the attention glow's edge stroke around the window.
@@ -3093,7 +3108,10 @@ fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
 /// What keeping a copy of `model` for an undo costs: its events and its files' content.
 fn clear_bytes(model: &Model) -> usize {
     let files: usize = model.files().values().map(|f| f.content.len()).sum();
-    model.retained_bytes().saturating_add(files)
+    model
+        .retained_bytes()
+        .saturating_add(files)
+        .saturating_add(model.derived_text_bytes())
 }
 
 /// Pushes `events` (already shown live) onto `model`. A preview they asked to open was opened
