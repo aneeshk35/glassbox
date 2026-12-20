@@ -331,8 +331,10 @@ jobs:
           # Pass 1 connects Codex; pass 2 (an upgrade without the flag) must keep it.
           for pass in 1 2; do
             echo "::group::install.sh (pass $pass)"
+            # ${a[@]+"${a[@]}"}: macOS' bash 3.2 treats "${a[@]}" of an empty array as unbound
+            # under set -u.
             codex_flag=(); if [ "$pass" = 1 ]; then codex_flag=(--codex); fi
-            (cd "$sb/pkg" && "$GITHUB_WORKSPACE/scripts/install.sh" --bin-dir "$bin" --app-dir "$app_dir" "${codex_flag[@]}")
+            (cd "$sb/pkg" && "$GITHUB_WORKSPACE/scripts/install.sh" --bin-dir "$bin" --app-dir "$app_dir" ${codex_flag[@]+"${codex_flag[@]}"})
             echo "::endgroup::"
           done
 

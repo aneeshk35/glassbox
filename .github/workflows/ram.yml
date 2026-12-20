@@ -1,14 +1,15 @@
 name: RAM
 
 # Measures the app's memory on every desktop OS with its default graphics backend, idle and while
-# demos play (scripts/measure-ram.sh on macOS and Linux, scripts/measure-ram.ps1 on Windows), and
-# fails when a phase goes over the budget (idle under 60 MB, active under 160 MB; see
-# docs/PERFORMANCE.md). Weekly and on demand: it opens real windows and takes several minutes.
+# demos play (scripts/measure-ram.sh on macOS and Linux, scripts/measure-ram.ps1 on Windows).
+# Weekly and on demand: it opens real windows and takes several minutes.
 #
 # Runners have no real GPU except macOS' paravirtual Metal device. Linux renders on lavapipe
 # (Mesa's software Vulkan) under Xvfb; Windows has no OpenGL 3.3 driver, so it runs Direct3D 12
-# on WARP (software). Software renderers hold more memory than a GPU driver does, so treat
-# their numbers as a regression check rather than as what users see.
+# on WARP (software). Software renderers hold more memory than a GPU driver does, so the user
+# budgets (idle under 60 MB, active under 160 MB; see docs/PERFORMANCE.md) fail the run only on
+# macOS. Linux and Windows report their numbers without failing until a baseline for the software
+# renderers exists (each matrix entry's `budget`; the `budget` input overrides it on demand).
 
 on:
   workflow_dispatch:
@@ -17,10 +18,13 @@ on:
         description: Demo scenarios to play, in order (space separated)
         default: code city chats research
         type: string
-      check_budget:
-        description: Fail when a phase goes over the budget
-        default: true
-        type: boolean
+      budget:
+        description: >-
+          Fail when a phase goes over the budget: per-runner (macOS only; Linux and Windows
+          render in software and only report), all, or none
+        default: per-runner
+        type: choice
+        options: [per-runner, all, none]
   schedule:
     # Mondays, 06:17 UTC.
     - cron: '17 6 * * 1'
@@ -35,8 +39,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   DEMOS: ${{ inputs.demos || 'code city chats research' }}
-  # Schedules have no inputs: check the budget then.
-  CHECK_BUDGET: ${{ github.event_name != 'workflow_dispatch' || inputs.check_budget }}
+  # Schedules have no inputs: per-runner then.
+  BUDGET_MODE: ${{ inputs.budget || 'per-runner' }}
 
 jobs:
   measure:
@@ -45,22 +49,50 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # budget: check fails the run over budget; report only prints the numbers (software
+          # renderers, until they have a baseline of their own).
           - os: macos-latest
             app_args: ''
+            budget: check
           - os: ubuntu-latest
             app_args: ''
+            budget: report
           - os: windows-latest
             # The default (OpenGL) needs a GL 3.3 driver, which the runner does not have.
             app_args: '--graphics native'
+            budget: report
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7.0.1
+      # Actions are pinned to full commit SHAs (as in ci.yml); the comment names the tag or branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Pinned by design: dtolnay/rust-toolchain selects the toolchain from the ref.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Whether this runner fails over budget: per-runner follows the matrix entry's budget.
+      - name: Budget mode
+        id: budget
+        shell: bash
+        env:
+          RUNNER_BUDGET: ${{ matrix.budget }}
+        run: |
+          case "$BUDGET_MODE" in
+            all) check=true ;;
+            none) check=false ;;
+            *) if [ "$RUNNER_BUDGET" = check ]; then check=true; else check=false; fi ;;
+          esac
+          echo "check=$check" >> "$GITHUB_OUTPUT"
+          if [ "$check" = true ]; then
+            echo "Budget checked: a phase over budget fails the run."
+          else
+            echo "::notice::RAM budget not checked on ${{ runner.os }} (report only)."
+          fi
 
       # Build dependencies (as in ci.yml) plus what the app needs to open a window without a
       # display: Xvfb, Mesa's software Vulkan (lavapipe) and GL, and a D-Bus session bus.
@@ -83,19 +115,24 @@ jobs:
         shell: bash
         env:
           APP_ARGS: ${{ matrix.app_args }}
+          CHECK_BUDGET: ${{ steps.budget.outputs.check }}
         run: |
+          set -euo pipefail
+          # ${a[@]+"${a[@]}"}: macOS' bash 3.2 treats "${a[@]}" of an empty array as unbound
+          # under set -u.
           budget=()
           if [ "$CHECK_BUDGET" != "true" ]; then budget=(--no-budget); fi
           # Unset on purpose: the script runs itself under xvfb-run when there is no display.
           unset DISPLAY WAYLAND_DISPLAY
           bash scripts/measure-ram.sh --bin target/release --app-args "$APP_ARGS" \
-            --demos "$DEMOS" --label "${{ runner.os }}" "${budget[@]}"
+            --demos "$DEMOS" --label "${{ runner.os }}" ${budget[@]+"${budget[@]}"}
 
       - name: Measure (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           APP_ARGS: ${{ matrix.app_args }}
+          CHECK_BUDGET: ${{ steps.budget.outputs.check }}
         run: |
           $demos = $env:DEMOS -split '\s+' | Where-Object { $_ }
           $budget = @{}
