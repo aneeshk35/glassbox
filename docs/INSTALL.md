@@ -118,7 +118,7 @@ tar xzf GlassBox-<version>-linux-x64.tar.gz
 ./GlassBox-<version>-linux-x64/install.sh
 ```
 
-The x64 build needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later); on older
+The x64 build needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later); on older
 systems install from source.
 Binaries go to `~/.local/bin` and a desktop entry with the GlassBox icon is added to
 `~/.local/share/applications` (same options as on macOS; `--autostart` adds
@@ -276,7 +276,11 @@ Codex, DeepSeek Harness and Codewhale have their own install flags (`--codex`, `
 
 ```json
 "mcpServers": {
-  "glassbox": { "command": "<absolute path to glassbox-mcp>", "args": [], "env": {} }
+  "glassbox": {
+    "command": "<absolute path to glassbox-mcp>",
+    "args": [],
+    "env": { "GLASSBOX_AUTOLAUNCH": "1" }
+  }
 }
 ```
 

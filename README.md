@@ -94,7 +94,7 @@ Intel), open it, and run the installer from Terminal:
 The app is not notarized. If macOS refuses to open it, go to **System Settings > Privacy &
 Security** and click **Open Anyway**. To remove it, run `~/.local/bin/glassbox-uninstall`.
 
-**Linux** (experimental). Needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later):
+**Linux** (experimental). Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later):
 
 ```bash
 tar xzf GlassBox-<version>-linux-x64.tar.gz
