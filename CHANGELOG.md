@@ -4,7 +4,7 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.2] - Unreleased
+## [0.3.2] - 2026-12-21
 
 This release fixes the issues found in a full audit of 0.3.1. Read **Upgrade notes** first:
 a few defaults changed.

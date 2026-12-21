@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-hook"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossbeam-channel",
  "glassbox-core",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-mcp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossbeam-channel",
  "glassbox-core",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-proxy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossbeam-channel",
  "glassbox-core",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "glassbox-viewport"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytemuck",
  "eframe",
