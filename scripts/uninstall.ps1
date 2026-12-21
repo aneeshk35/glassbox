@@ -237,9 +237,11 @@ function Test-OurShortcut([string]$LinkPath) {
     }
     catch { return $true }
 }
-foreach ($link in @(
-        (Join-Path ([Environment]::GetFolderPath('Programs')) 'GlassBox.lnk'),
-        (Join-Path ([Environment]::GetFolderPath('Startup')) 'GlassBox.lnk'))) {
+foreach ($folder in 'Programs', 'Startup') {
+    # Empty for an account without these shell folders (install.ps1 then made no shortcut there).
+    $dir = [Environment]::GetFolderPath($folder)
+    if (-not $dir) { continue }
+    $link = Join-Path $dir 'GlassBox.lnk'
     if (Test-Path -LiteralPath $link -PathType Leaf) {
         if (Test-OurShortcut $link) {
             Write-Step "Removing $link"

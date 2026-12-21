@@ -152,6 +152,8 @@ a few defaults changed.
   longer overwrites a release app in `/Applications`. The installers' closing steps point to the
   ones `glassbox install` printed, so they no longer contradict it, and an upgrade says to restart
   Claude Desktop when it runs GlassBox's server.
+- Windows installer: an account without a Start menu or Startup folder (a service account, a CI
+  runner) gets a warning and no shortcut, instead of the install stopping with an error.
 
 ### Changed
 

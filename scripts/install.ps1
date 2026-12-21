@@ -304,6 +304,7 @@ finally {
 
 # --- 4. Start menu shortcut and autostart --------------------------------------------------------
 function New-GlassBoxShortcut([string]$LinkPath) {
+    if (-not $LinkPath) { throw 'this account has no Start menu folder' }
     $dir = Split-Path -Parent $LinkPath
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $shell = New-Object -ComObject WScript.Shell
@@ -319,8 +320,15 @@ function New-GlassBoxShortcut([string]$LinkPath) {
         [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
     }
 }
-$StartMenuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'GlassBox.lnk'
-$StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'GlassBox.lnk'
+# A shell folder can be empty (a service account or a profile without a Start menu, as on CI
+# runners): then that shortcut is skipped with a warning instead of stopping the install.
+function Get-GlassBoxLink([string]$Folder) {
+    $dir = [Environment]::GetFolderPath($Folder)
+    if (-not $dir) { return $null }
+    return Join-Path $dir 'GlassBox.lnk'
+}
+$StartMenuLink = Get-GlassBoxLink 'Programs'
+$StartupLink = Get-GlassBoxLink 'Startup'
 $ShortcutMade = $false
 $AutostartMade = $false
 if (-not $NoShortcut) {
