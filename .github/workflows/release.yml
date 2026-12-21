@@ -124,16 +124,17 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: Linux (tar.gz, glibc 2.34+)
+    name: Linux (tar.gz, glibc 2.35+)
     needs: [preflight, ci]
     runs-on: ubuntu-latest
     # Built against Ubuntu 22.04's glibc rather than ubuntu-latest's, so the binaries also start on
-    # Ubuntu 22.04, Debian 12 and RHEL 9 (glibc 2.34). The last step enforces GLIBC_MAX.
+    # Ubuntu 22.04 and Debian 12. Not on glibc 2.34 (RHEL 9): the app calls hypotf, whose newest
+    # symbol version is GLIBC_2.35. A step below enforces GLIBC_MAX.
     # Pinned by digest (ubuntu:22.04). To refresh it, look up the current digest of the tag, e.g.
     # `docker buildx imagetools inspect ubuntu:22.04`.
     container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
     env:
-      GLIBC_MAX: '2.34'
+      GLIBC_MAX: '2.35'
     defaults:
       run:
         shell: bash
@@ -239,7 +240,7 @@ jobs:
             echo '> [!NOTE]'
             echo '> **The macOS and Linux builds are experimental.** CI runs the test suite on macOS (Apple Silicon'
             echo '> and Intel) and Linux (Ubuntu). The Linux release binaries are built on Ubuntu 22.04, checked to'
-            echo '> need glibc 2.34 or older, and started (`--version`) there; the app window itself has not yet'
+            echo '> need glibc 2.35 or older, and started (`--version`) there; the app window itself has not yet'
             echo '> been run on real macOS or Linux machines by the authors. Windows is the tested platform.'
             echo '> Please report problems.'
             echo

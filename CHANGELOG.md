@@ -4,7 +4,7 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.2] - Unreleased
+## [0.3.2] - 2026-12-21
 
 This release fixes the issues found in a full audit of 0.3.1. Read **Upgrade notes** first:
 a few defaults changed.
@@ -19,8 +19,16 @@ a few defaults changed.
 - **Usage meter users: copy the setup snippet from Settings > Usage again.** The receiver now
   requires a per-install key, sent by Claude Code through `OTEL_EXPORTER_OTLP_HEADERS`; requests
   without it are refused.
-- **Claude Code users: re-run `glassbox install`.** GlassBox's prompt hook is now synchronous
-  (10 s timeout), so `/glassbox on` reports what really happened and a cold start is not cut off.
+- **Claude Code users: run the 0.3.2 installer, then start a new session.** The installer runs
+  `glassbox install` for you, which updates GlassBox's prompt hook: it is now synchronous (10 s
+  timeout), so `/glassbox on` reports what really happened and a cold start is not cut off. With
+  the Claude Code plugin, install the new binaries and then update the plugin too:
+  `claude plugin marketplace update glassbox`, then `claude plugin update glassbox@glassbox`.
+- **Claude Desktop extension (`.mcpb`) users: install the new 0.3.2 `.mcpb` too,** then fully quit
+  and restart Claude Desktop. The installer does not update the extension, and on macOS the 0.3.1
+  extension cannot reach the 0.3.2 app.
+- **Installed 0.3.1 with `--no-hooks` / `-NoHooks`? Pass it once more when you upgrade.** 0.3.1 did
+  not record that choice; 0.3.2 remembers it from then on.
 - **Codex is opt-in.** The installers and `glassbox install` set up Codex only with `-Codex` /
   `--codex` (an existing Codex setup is still updated on upgrade).
 - **The GlassBox MCP server no longer starts the app on its own** in Claude Code; set
@@ -30,7 +38,9 @@ a few defaults changed.
   lines and `.env` values) everywhere GlassBox shows text; turn it off with
   `[privacy] redact_secrets = false`.
 - macOS/Linux: the app's socket moved to `/run/user/<uid>/glassbox/` or `/tmp/glassbox-<uid>/`;
-  hooks and MCP servers still find an app started by an older version.
+  0.3.2 hooks and MCP servers still find an app started by an older version, but MCP servers
+  started by 0.3.1 may not find the new app: restart Claude Desktop and open Claude Code sessions
+  after upgrading.
 
 ### Security
 
@@ -50,8 +60,8 @@ a few defaults changed.
 - **Secrets are masked** everywhere GlassBox shows text, including the HUD (see Upgrade notes).
 - **The MCP server no longer steers Claude.** Its instructions only describe the tools; they no
   longer tell Claude in every session that you are watching a HUD and should stream code to it.
-- Releases use least-privilege tokens and SHA-pinned actions; the README explains how to verify
-  downloads with `SHA256SUMS.txt`.
+- Releases use least-privilege tokens and SHA-pinned actions; `docs/INSTALL.md` explains how to
+  verify downloads with `SHA256SUMS.txt`.
 - A proxied MCP server can no longer fake glassbox-proxy's start, exit or dropped events by
   printing them. Windows packaging no longer passes a PFX signing password on signtool's command
   line.
@@ -114,8 +124,8 @@ a few defaults changed.
 - `glassbox install` no longer drops a working Claude Code MCP registration when `claude mcp add`
   fails, no longer duplicates the GlassBox plugin's hooks or the `.mcpb` extension's server, and
   repoints servers wrapped by a moved install. Re-running the installer keeps earlier choices
-  (`--stream-text` until `--no-stream-text`, `--no-hooks` until `--hooks`). Codewhale hooks work
-  from install paths containing `( ) & ^ @`.
+  (`--stream-text` until `glassbox install --no-stream-text`; `--no-hooks`, from 0.3.2 on, until
+  `glassbox install --hooks`). Codewhale hooks work from install paths containing `( ) & ^ @`.
 - Uninstall no longer deletes GlassBox while an agent's config still points at it (it stops if
   config cleanup fails; `-Force`/`--force` overrides), no longer kills Claude Desktop's wrapped
   MCP servers, and removes only GlassBox's exact hook commands.
@@ -158,8 +168,8 @@ a few defaults changed.
 ### Changed
 
 - Windows release binaries include the C runtime, so they no longer need the Visual C++
-  redistributable. Linux release binaries are built against glibc 2.34 (Ubuntu 22.04, Debian 12,
-  RHEL 9 and newer). macOS and Linux builds are labelled experimental in release notes.
+  redistributable. Linux release binaries are built against glibc 2.35 (Ubuntu 22.04, Debian 12
+  and newer). macOS and Linux builds are labelled experimental in release notes.
 - Releases run the full CI suite first (including Intel macOS, the minimum Rust version and the
   install/uninstall scripts on all three OSes) and check that the tag matches the version. Release
   notes come from this changelog.

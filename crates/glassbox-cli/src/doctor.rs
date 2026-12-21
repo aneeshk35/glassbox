@@ -228,7 +228,7 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         } else {
             s.push(check(
                 Level::Warn,
-                "app is not running (the MCP server starts it on demand; or run `glassbox launch`)",
+                "app is not running (start it with `glassbox launch`; Claude Desktop's GlassBox tools also start it on first use)",
             ));
         }
     }

@@ -2288,19 +2288,23 @@ mod tests {
             let _ = redact_env_snippet(input);
             t.elapsed()
         }
-        // Compared by growth, not against a fixed time, so a slow or busy CI machine does not
-        // fail it: 4x the input takes about 4x as long when linear and 16x when quadratic. The
-        // small size is timed twice (the faster run counts) to damp scheduler noise.
+        // Compared by growth, not against a fixed time, so a slow machine does not fail it: 4x
+        // the input takes about 4x as long when linear and 16x when quadratic. A busy machine can
+        // stall one timing, so an input over the limit is timed again and the fastest run of each
+        // size counts; a quadratic scan stays over the limit in every round.
+        const ROUNDS: usize = 8;
         let (small, large) = (worst(1), worst(4));
         for (i, (s, l)) in small.iter().zip(&large).enumerate() {
-            let base = scan(s)
-                .min(scan(s))
-                .max(std::time::Duration::from_micros(200));
-            let big = scan(l);
-            let ratio = big.as_secs_f64() / base.as_secs_f64();
+            let (mut base, mut big) = (std::time::Duration::MAX, std::time::Duration::MAX);
+            let linear = (0..ROUNDS).any(|_| {
+                base = base.min(scan(s)).min(scan(s));
+                big = big.min(scan(l));
+                big < base.max(std::time::Duration::from_micros(200)) * 10
+            });
             assert!(
-                ratio < 10.0,
-                "input {i}: 4x the input took {ratio:.1}x as long ({base:?} -> {big:?})"
+                linear,
+                "input {i}: 4x the input took over 10x as long in {ROUNDS} rounds \
+                 (fastest: {base:?} -> {big:?})"
             );
         }
     }
