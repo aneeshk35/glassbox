@@ -5,7 +5,7 @@ use crate::settings::{GraphicsSetting, QualitySetting};
 /// Parsed command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
-    /// `--hud`: start in click-through HUD mode.
+    /// `--hud`: start in HUD mode (the small translucent overlay).
     pub hud: bool,
     /// `--pinned`: start always-on-top.
     pub pinned: bool,
@@ -30,7 +30,7 @@ USAGE:
     glassbox-app [--hud] [--pinned] [--quality low|medium|high] [--graphics auto|gl|native]
 
 FLAGS:
-    --hud                 start in click-through HUD mode (Ctrl+Alt+H toggles it)
+    --hud                 start in HUD mode, a small translucent overlay (Ctrl+Alt+Shift+H toggles it)
     --pinned              keep the window above other windows
     --quality <tier>      3D viewport quality: low, medium or high
     --graphics <api>      auto (OpenGL on Windows: lowest memory), gl, or native

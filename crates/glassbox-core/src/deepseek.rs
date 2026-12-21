@@ -786,4 +786,93 @@ mod tests {
                 if label == "Codewhale"
         ));
     }
+
+    #[test]
+    fn codewhale_calls_without_a_call_id_pair_their_start_and_end() {
+        let base = [
+            ("DEEPSEEK_SESSION_ID", "sess_1"),
+            ("DEEPSEEK_WORKSPACE", "/w"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v: Vec<(&str, &str)> = base.to_vec();
+            v.extend_from_slice(extra);
+            v
+        };
+        let mut n = crate::normalize::Normalizer::new();
+        let mut m = crate::model::Model::new(1000);
+        let mut feed_into =
+            |m: &mut crate::model::Model, event: &str, extra: &[(&'static str, &'static str)]| {
+                let p = codewhale_payload(event, &vars(&with(extra)), None).unwrap();
+                for ev in n.normalize(&Envelope::new(Source::Hook, p)) {
+                    m.push(ev);
+                }
+            };
+        macro_rules! feed {
+            ($e:expr, $x:expr) => {
+                feed_into(&mut m, $e, $x)
+            };
+        }
+        let doc = [("DEEPSEEK_MESSAGE", "go")];
+        feed!("message_submit", &doc);
+        let shell = [
+            ("DEEPSEEK_TOOL_NAME", "shell"),
+            ("DEEPSEEK_TOOL_ARGS", "{\"cmd\":\"ls\"}"),
+        ];
+        let read = [
+            ("DEEPSEEK_TOOL_NAME", "read_file"),
+            ("DEEPSEEK_TOOL_ARGS", "{\"path\":\"/w/a\"}"),
+        ];
+        // Two shell calls and a read, none with DEEPSEEK_TOOL_CALL_ID, ends in start order.
+        feed!("tool_call_before", &shell);
+        feed!("tool_call_before", &read);
+        feed!("tool_call_before", &shell);
+        feed!(
+            "tool_call_after",
+            &[
+                ("DEEPSEEK_TOOL_NAME", "shell"),
+                ("DEEPSEEK_TOOL_RESULT", "a")
+            ]
+        );
+        feed!(
+            "tool_call_after",
+            &[
+                ("DEEPSEEK_TOOL_NAME", "read_file"),
+                ("DEEPSEEK_TOOL_RESULT", "x")
+            ]
+        );
+        feed!(
+            "tool_call_after",
+            &[
+                ("DEEPSEEK_TOOL_NAME", "shell"),
+                ("DEEPSEEK_TOOL_RESULT", "b")
+            ]
+        );
+        let calls = m.tool_calls();
+        assert_eq!(calls.len(), 3, "each call is shown once");
+        assert!(calls.iter().all(|c| c.ok == Some(true)), "every call ended");
+        let shells: Vec<&str> = calls
+            .iter()
+            .filter(|c| c.tool == "shell")
+            .map(|c| c.output_preview.as_str())
+            .collect();
+        assert_eq!(shells, ["a", "b"]);
+        let s = &m.sessions()[&crate::event::SessionKey::new("sess_1")];
+        assert_eq!(s.open_tools, 0);
+
+        // A call whose end never came does not take a later turn's end.
+        feed!("tool_call_before", &shell);
+        feed!("turn_end", &[]);
+        feed!("message_submit", &doc);
+        feed!("tool_call_before", &shell);
+        feed!(
+            "tool_call_after",
+            &[
+                ("DEEPSEEK_TOOL_NAME", "shell"),
+                ("DEEPSEEK_TOOL_RESULT", "c")
+            ]
+        );
+        let last = m.tool_calls().back().unwrap();
+        assert_eq!((last.ok, last.output_preview.as_str()), (Some(true), "c"));
+        assert_eq!(m.tool_calls().len(), 5);
+    }
 }

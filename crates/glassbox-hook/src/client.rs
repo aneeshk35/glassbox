@@ -5,14 +5,16 @@
 //!   plus the backend when Claude Code talks to another API than Anthropic's
 //!   ([`tag_claude`]): only the host of `ANTHROPIC_BASE_URL` is looked at, and only the backend
 //!   name a known host stands for is forwarded, never the URL, the host or a token. An unknown
-//!   host (a proxy or gateway in front of Anthropic's API) adds nothing.
+//!   host (a proxy or gateway in front of Anthropic's API) adds nothing. A `/glassbox on|off`
+//!   prompt is not blocked (the `glassbox` skill answers it); the hook writes what became of it
+//!   as `additionalContext` on stdout, which the skill tells Claude to relay.
 //! * **Codex** (`--client codex`): the payload as Codex wrote it, tagged with the provider. A
 //!   `$glassbox on|off` prompt (Codex's chat command) is answered on stdout with
 //!   `{"decision":"block","reason":...}` and exit code 0, Codex's way to block a prompt.
 //! * **DeepSeek Harness** (`--client dsh`): the payload of its Claude Code hook bridge, tagged
 //!   with the provider. The bridge runs hooks one at a time and waits for each, so this path does
 //!   nothing more than the Claude one. A `/glassbox on|off` prompt exits with code 2 and a short
-//!   reason on stderr, so dsh drops the prompt without a model call ([`Client::blocks_commands`]).
+//!   reason on stderr, so dsh drops the prompt without a model call.
 //! * **Codewhale** (`--client codewhale --event <name>`): no payload on stdin for most events;
 //!   the hook-shaped payload is built from its `DEEPSEEK_*` variables (see
 //!   [`glassbox_core::deepseek::codewhale_payload`]). A `/glassbox on|off` `message_submit` exits
@@ -66,54 +68,119 @@ impl Client {
         }
     }
 
-    /// Whether a `/glassbox on|off` prompt is answered (see [`Client::command_reply`]) so the
-    /// agent drops it.
-    pub fn blocks_commands(&self) -> bool {
-        !matches!(self, Client::Claude)
-    }
-
     /// Whether the answer to a chat command is exit code 2 (dsh, Codewhale). Codex blocks by
-    /// its stdout document and wants exit code 0.
+    /// its stdout document and wants exit code 0; Claude Code does not block the prompt at all
+    /// (the `glassbox` skill answers it, relaying the hook's note).
     pub fn blocks_with_exit_code(&self) -> bool {
         matches!(self, Client::Dsh | Client::Codewhale { .. })
     }
 
-    /// Whether the answer to a chat command goes to stdout (Codex, Codewhale) rather than to
-    /// stderr (dsh).
+    /// Whether the answer to a chat command goes to stdout (Claude Code, Codex, Codewhale) rather
+    /// than to stderr (dsh).
     pub fn replies_on_stdout(&self) -> bool {
-        matches!(self, Client::Codex | Client::Codewhale { .. })
+        !matches!(self, Client::Dsh)
     }
 
-    /// What to tell the user when a `/glassbox on|off` prompt was taken (`sent`: the app got it).
-    /// Codex and Codewhale read a structured reason from stdout; dsh shows stderr.
-    pub fn command_reply(&self, cmd: ChatCmd, sent: bool) -> String {
-        if *self == Client::Codex {
-            let reason = match (cmd, sent) {
-                // The app drops a Codex chat's hooks while `[providers] codex = false`.
-                (ChatCmd::On, true) => {
-                    "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"
-                }
-                (ChatCmd::On, false) => {
-                    "GlassBox: the app is not running (open GlassBox, then try again)"
-                }
-                (ChatCmd::Off, _) => "GlassBox: stopped watching this chat",
-            };
-            return serde_json::json!({ "decision": "block", "reason": reason }).to_string();
-        }
-        let text = match (cmd, sent) {
-            (ChatCmd::On, true) => {
-                "GlassBox: showing this chat (turn this agent on under [providers] in GlassBox's config.toml if it does not appear)"
-            }
-            (ChatCmd::On, false) => {
-                "GlassBox: the app is not running; start it with `glassbox launch`, then try again"
-            }
-            (ChatCmd::Off, _) => "GlassBox: no longer showing this chat",
-        };
+    /// The command that turns a chat on, as the user types it in this agent.
+    fn on_command(&self) -> &'static str {
         match self {
-            Client::Codewhale { .. } => serde_json::json!({ "reason": text }).to_string(),
-            _ => text.to_string(),
+            Client::Codex => "$glassbox on",
+            _ => "/glassbox on",
         }
     }
+
+    /// What to tell the user when a `/glassbox on|off` prompt was taken, `result` being what
+    /// became of it. Each agent gets it in its own form:
+    ///
+    /// * Claude Code: `hookSpecificOutput.additionalContext` on stdout, which Claude Code adds to
+    ///   the prompt, so the `glassbox` skill's one-line answer relays it;
+    /// * Codex: `{"decision":"block","reason":...}` on stdout;
+    /// * Codewhale: `{"reason":...}` on stdout;
+    /// * dsh: the plain line (on stderr).
+    pub fn command_reply(&self, cmd: ChatCmd, result: CmdResult) -> String {
+        let text = self.reply_text(cmd, result);
+        match self {
+            Client::Claude => serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": text,
+                }
+            })
+            .to_string(),
+            Client::Codex => serde_json::json!({ "decision": "block", "reason": text }).to_string(),
+            Client::Codewhale { .. } => serde_json::json!({ "reason": text }).to_string(),
+            Client::Dsh => text,
+        }
+    }
+
+    /// The one line [`Client::command_reply`] wraps: what happened, and what to do when the
+    /// command did not take.
+    fn reply_text(&self, cmd: ChatCmd, result: CmdResult) -> String {
+        let again = self.on_command();
+        let codex = *self == Client::Codex;
+        match (cmd, result) {
+            (ChatCmd::On, CmdResult::Done) if codex => "GlassBox: watching this chat".into(),
+            (ChatCmd::On, CmdResult::Done) => match self {
+                // dsh and Codewhale are off by default in GlassBox (`[providers]`): the app
+                // drops their events until they are turned on.
+                Client::Dsh | Client::Codewhale { .. } => "GlassBox: showing this chat (if it \
+                     does not appear, turn this agent on in GlassBox under Settings > Providers)"
+                    .into(),
+                _ => "GlassBox: showing this chat".into(),
+            },
+            (ChatCmd::Off, CmdResult::Done) if codex => {
+                "GlassBox: stopped watching this chat".into()
+            }
+            (ChatCmd::Off, CmdResult::Done) => "GlassBox: no longer showing this chat".into(),
+            (ChatCmd::Off, CmdResult::OffSaved) => "GlassBox: stopped showing this chat (the app \
+                 is not running; the chat stays off when it starts)"
+                .into(),
+            (ChatCmd::Off, CmdResult::NoAnswer) => "GlassBox: the app did not answer in time, so \
+                 it still shows this chat (it may be busy; try again in a moment)"
+                .into(),
+            (ChatCmd::Off, _) => {
+                "GlassBox: the app is not running, so there is nothing to stop showing".into()
+            }
+            (ChatCmd::On, CmdResult::LaunchDisabled) => format!(
+                "GlassBox: the app is not running, and GLASSBOX_HOOK_NO_LAUNCH=1 keeps the hook \
+                 from starting it (open GlassBox, then type {again} again)"
+            ),
+            (ChatCmd::On, CmdResult::StartFailed) => format!(
+                "GlassBox: could not start the app (open GlassBox yourself, then type {again} \
+                 again; `glassbox doctor` shows what is missing)"
+            ),
+            (ChatCmd::On, CmdResult::Starting) => format!(
+                "GlassBox: the app is starting but did not answer in time (type {again} again \
+                 once its window is open)"
+            ),
+            (ChatCmd::On, CmdResult::NoAnswer) => format!(
+                "GlassBox: the app is running but did not answer in time (it may be busy; type \
+                 {again} again in a moment)"
+            ),
+            (ChatCmd::On, CmdResult::NotRunning | CmdResult::OffSaved) => {
+                format!("GlassBox: the app is not running (open GlassBox, then type {again} again)")
+            }
+        }
+    }
+}
+
+/// What became of a chat command, as far as the hook can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmdResult {
+    /// The app took it.
+    Done,
+    /// `off` with the app not running: the chat was taken off the watch list the app saved.
+    OffSaved,
+    /// The app is not running (for `off`: and the chat was not on its saved list).
+    NotRunning,
+    /// `on` with the app not running, and launching turned off (`GLASSBOX_HOOK_NO_LAUNCH=1`).
+    LaunchDisabled,
+    /// `on`: the app could not be started.
+    StartFailed,
+    /// `on`: the hook started the app, but it did not take the command in time.
+    Starting,
+    /// The app is running but did not take the command in time.
+    NoAnswer,
 }
 
 /// Adds the backend Claude Code runs on to its payload (see the module docs): the backend of the
@@ -194,9 +261,8 @@ mod tests {
             Client::Claude
         );
         assert_eq!(Client::from_args(&args(&["--client"])), Client::Claude);
-        assert!(!Client::Claude.blocks_commands());
-        assert!(Client::Dsh.blocks_commands());
-        assert!(Client::Codex.blocks_commands());
+        // Claude Code is told on stdout and never blocked.
+        assert!(!Client::Claude.blocks_with_exit_code() && Client::Claude.replies_on_stdout());
         // Codex blocks with a stdout document and exit code 0; dsh with exit code 2 and stderr.
         assert!(!Client::Codex.blocks_with_exit_code() && Client::Codex.replies_on_stdout());
         assert!(Client::Dsh.blocks_with_exit_code() && !Client::Dsh.replies_on_stdout());
@@ -279,18 +345,82 @@ mod tests {
 
     #[test]
     fn replies_to_chat_commands() {
-        let r = Client::Dsh.command_reply(ChatCmd::On, true);
+        let r = Client::Dsh.command_reply(ChatCmd::On, CmdResult::Done);
         assert!(r.starts_with("GlassBox: showing this chat"), "{r}");
         assert!(
             Client::Dsh
-                .command_reply(ChatCmd::On, false)
+                .command_reply(ChatCmd::On, CmdResult::NotRunning)
                 .contains("not running")
         );
         let cw = Client::Codewhale {
             event: "message_submit".into(),
         }
-        .command_reply(ChatCmd::Off, true);
+        .command_reply(ChatCmd::Off, CmdResult::Done);
         let v: Value = serde_json::from_str(&cw).expect("json");
         assert_eq!(v["reason"], "GlassBox: no longer showing this chat");
+    }
+
+    #[test]
+    fn claude_code_gets_the_result_as_context() {
+        let reply = |cmd, result| {
+            let v: Value =
+                serde_json::from_str(&Client::Claude.command_reply(cmd, result)).expect("json");
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .expect("text")
+                .to_owned()
+        };
+        assert_eq!(
+            reply(ChatCmd::On, CmdResult::Done),
+            "GlassBox: showing this chat"
+        );
+        assert_eq!(
+            reply(ChatCmd::Off, CmdResult::Done),
+            "GlassBox: no longer showing this chat"
+        );
+        // Every failure says so, and how to retry, in Claude Code's own words.
+        for result in [
+            CmdResult::NotRunning,
+            CmdResult::LaunchDisabled,
+            CmdResult::StartFailed,
+            CmdResult::Starting,
+            CmdResult::NoAnswer,
+        ] {
+            let text = reply(ChatCmd::On, result);
+            assert!(text.starts_with("GlassBox: "), "{text}");
+            assert!(!text.contains("showing this chat"), "{text}");
+            assert!(text.contains("type /glassbox on again"), "{text}");
+        }
+        assert!(reply(ChatCmd::On, CmdResult::LaunchDisabled).contains("GLASSBOX_HOOK_NO_LAUNCH"));
+        assert!(reply(ChatCmd::Off, CmdResult::OffSaved).contains("stays off"));
+        assert!(reply(ChatCmd::Off, CmdResult::NoAnswer).contains("still shows this chat"));
+        assert!(reply(ChatCmd::Off, CmdResult::NotRunning).contains("not running"));
+    }
+
+    #[test]
+    fn codex_replies_say_what_happened() {
+        let reason = |cmd, result| {
+            let v: Value =
+                serde_json::from_str(&Client::Codex.command_reply(cmd, result)).expect("json");
+            assert_eq!(v["decision"], "block");
+            v["reason"].as_str().expect("reason").to_owned()
+        };
+        // Codex is on by default: a turned-on chat is not sent to the config file.
+        assert_eq!(
+            reason(ChatCmd::On, CmdResult::Done),
+            "GlassBox: watching this chat"
+        );
+        // An app the hook started but that was slow is starting, not "not running".
+        let starting = reason(ChatCmd::On, CmdResult::Starting);
+        assert!(starting.contains("starting"), "{starting}");
+        assert!(!starting.contains("not running"), "{starting}");
+        assert!(starting.contains("$glassbox on"), "{starting}");
+        assert!(reason(ChatCmd::On, CmdResult::NotRunning).contains("not running"));
+        assert!(reason(ChatCmd::On, CmdResult::StartFailed).contains("could not start"));
+        assert_eq!(
+            reason(ChatCmd::Off, CmdResult::Done),
+            "GlassBox: stopped watching this chat"
+        );
     }
 }

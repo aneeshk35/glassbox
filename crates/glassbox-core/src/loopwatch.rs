@@ -105,6 +105,27 @@ fn marker_line<'a>(text: &'a str, markers: &[&str]) -> Option<&'a str> {
     Some(line)
 }
 
+/// Whether a failed call is no error: the user interrupted it, or its command's non-zero exit is
+/// expected ([`expected_nonzero`]). `term` is the call's terminal entry, if any; without one the
+/// exit code comes from the top of the call's output preview (Claude Code puts it there). The
+/// Problems view skips such failures, and the run state does not end a turn on them in an error.
+pub fn quiet_failure(call: &ToolCall, term: Option<&TerminalEntry>) -> bool {
+    if term.is_some_and(|t| t.interrupted) {
+        return true;
+    }
+    // The terminal ring is shorter than the call list: for older shell calls, fall back to the
+    // exit code Claude Code puts at the top of the error text.
+    let exit = term.map_or_else(|| preview_exit_code(&call.output_preview), |t| t.exit_code);
+    call_command(call, term).is_some_and(|c| expected_nonzero(c, exit))
+}
+
+/// A call's command line: its terminal entry's, else its input's `command`.
+fn call_command<'a>(call: &'a ToolCall, term: Option<&'a TerminalEntry>) -> Option<&'a str> {
+    term.map(|t| t.command.as_str())
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| call.input.get("command").and_then(Value::as_str))
+}
+
 /// Whether a non-zero exit is the command's normal "no" answer rather than a failure: exit 1 of
 /// `grep`, `rg`, `egrep`, `fgrep`, `diff`, `cmp`, `test`, `[` or `git diff --exit-code` (or
 /// `--quiet`) as the command whose status the shell returns: the last command of the last
@@ -596,18 +617,9 @@ fn classify<'a>(call: &'a ToolCall, term: Option<&'a TerminalEntry>) -> Option<C
     } else {
         Outcome::Failure
     };
-    let command = term
-        .map(|t| t.command.as_str())
-        .filter(|c| !c.trim().is_empty())
-        .or_else(|| call.input.get("command").and_then(Value::as_str));
-    if outcome == Outcome::Failure {
-        // The terminal ring is shorter than the call list: for older shell calls, fall back to
-        // the exit code Claude Code puts at the top of the error text.
-        let exit = term.map_or_else(|| preview_exit_code(&call.output_preview), |t| t.exit_code);
-        let interrupted = term.is_some_and(|t| t.interrupted);
-        if interrupted || command.is_some_and(|c| expected_nonzero(c, exit)) {
-            return None;
-        }
+    let command = call_command(call, term);
+    if outcome == Outcome::Failure && quiet_failure(call, term) {
+        return None;
     }
     let mut h = DefaultHasher::new();
     call.session.hash(&mut h);
@@ -1472,8 +1484,10 @@ mod tests {
         assert!(!expected_nonzero("git -C dir status", Some(1)));
     }
 
-    /// Time limit for one `update` over 2,000 calls in a debug build (see the test).
-    const UPDATE_BUDGET_MS: u128 = 250;
+    /// Time limit for one `update` over 2,000 calls in a debug build (see the test). Each update
+    /// is timed as the fastest of three identical runs, so one stall of a loaded machine does not
+    /// fail it.
+    const UPDATE_BUDGET_MS: u128 = 500;
 
     #[test]
     fn update_is_cached_and_fast() {
@@ -1501,18 +1515,30 @@ mod tests {
             }
         }
         assert_eq!(m.tool_calls().len(), 2_000);
+        // As many full-size outputs as the terminal's text budget keeps.
+        let full =
+            crate::model::MAX_TERMINAL_TOTAL_BYTES / (3 * crate::model::MAX_TERMINAL_OUTPUT_BYTES);
         assert!(
             m.terminal()
                 .iter()
                 .filter(|t| t.stdout.len() >= 60 * 1024)
                 .count()
-                >= 40
+                >= full
         );
         let th = Thresholds::default();
-        let mut idx = ProblemIndex::new();
-        let start = std::time::Instant::now();
-        assert!(idx.update(&m, None, &th));
-        let took = start.elapsed();
+        // The fastest of three updates of copies of `base`, and the updated index.
+        let timed = |m: &Model, base: &ProblemIndex| {
+            (0..3)
+                .map(|_| {
+                    let mut idx = base.clone();
+                    let start = std::time::Instant::now();
+                    assert!(idx.update(m, None, &th));
+                    (start.elapsed(), idx)
+                })
+                .min_by_key(|(took, _)| *took)
+                .expect("three runs")
+        };
+        let (took, mut idx) = timed(&m, &ProblemIndex::new());
         // Well under 50 ms in a debug build on a desktop; the bound is loose because shared CI
         // runners are several times slower. A quadratic regression would take seconds.
         assert!(took.as_millis() < UPDATE_BUDGET_MS, "update took {took:?}");
@@ -1523,9 +1549,7 @@ mod tests {
         assert_eq!(idx.revision(), 1);
         // A new event recomputes, reusing the causes already worked out.
         bash(&mut m, "more", 10_000_000, "ls", 0, false);
-        let start = std::time::Instant::now();
-        assert!(idx.update(&m, None, &th));
-        let took = start.elapsed();
+        let (took, idx) = timed(&m, &idx);
         assert!(
             took.as_millis() < UPDATE_BUDGET_MS,
             "second update took {took:?}"

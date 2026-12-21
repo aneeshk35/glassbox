@@ -118,6 +118,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -210,6 +211,28 @@ pub const MAX_BACKFILL_PENDING_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A live prompt within this many ms of the same prompt in a backfill is the same prompt.
 pub const BACKFILL_PROMPT_WINDOW_MS: u64 = 60_000;
+
+/// [`backfill`] converts only the end of a transcript longer than twice this: its last this many
+/// bytes, four times more each time those hold too few events (see [`backfill`]).
+pub const BACKFILL_TAIL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A tail [`backfill`] read is enough once it left out this many older events (so a call or
+/// turn cut by the start of the tail is not among those kept).
+pub(crate) const BACKFILL_TAIL_MARGIN: usize = 200;
+
+/// The first prompt of a transcript [`backfill`] read from its end is looked for in its first
+/// this many bytes.
+pub const BACKFILL_HEAD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Longest line a tail [`backfill`] looks at for the chat's title before the tail.
+const TITLE_LINE_BYTES: usize = 64 * 1024;
+
+/// Most logs whose head a tail backfill remembers ([`cached_head`]): a few hundred bytes each.
+const MAX_HEAD_CACHE: usize = 32;
+
+/// Bytes at the start of a log hashed to tell it is the same file as when its head was
+/// remembered.
+const HEAD_GUARD_BYTES: u64 = 4096;
 
 /// Room left in a frame for the envelope around a payload.
 const ENVELOPE_OVERHEAD: usize = 1024;
@@ -408,7 +431,17 @@ impl Conversion {
 /// session's own file cannot be opened; read errors later end the replay early (see
 /// [`ReplayStats::read_error`]); a subagent file that cannot be read is left out.
 pub fn open_file<'a>(path: &Path, opts: &'a ReplayOptions) -> io::Result<Replay<'a, SessionFiles>> {
-    let files = SessionFiles::open(path, opts.include_subagents)?;
+    open_file_at(path, opts, 0)
+}
+
+/// [`open_file`], reading the session's own transcript from the first line that starts at or
+/// after byte `offset` (and its subagents' from the time of that line on).
+fn open_file_at<'a>(
+    path: &Path,
+    opts: &'a ReplayOptions,
+    offset: u64,
+) -> io::Result<Replay<'a, SessionFiles>> {
+    let files = SessionFiles::open_at(path, opts.include_subagents, offset)?;
     let merged = u64::try_from(files.subagent_count()).unwrap_or(u64::MAX);
     let mut replay = Replay::new(files, opts);
     replay.conv.stats.subagent_files = merged;
@@ -562,17 +595,75 @@ fn tool_key(event: &str, id: &str) -> u64 {
 /// [`MAX_BACKFILL_BYTES`] of payloads; [`DEFAULT_BACKFILL_EVENTS`] is a good count). What is still
 /// open at the end of the file (the running turn, subagents) stays open. Fails only if the
 /// transcript cannot be opened; memory stays bounded by the caps whatever the transcript's size.
+///
+/// Of a transcript longer than twice [`BACKFILL_TAIL_BYTES`] only the end is converted: the last
+/// [`BACKFILL_TAIL_BYTES`], four times more each time those leave fewer than
+/// `BACKFILL_TAIL_MARGIN` older events out (the whole file at worst). Its first prompt is then
+/// read from its first [`BACKFILL_HEAD_BYTES`], and its title, when the tail sets none, from
+/// the lines before the tail without converting them. [`Backfill::dropped`] and
+/// [`Backfill::stats`] then count only what the tail held. What was learnt of the head (the
+/// first prompt, folder, session id, the title before the tail and how far that was looked
+/// for, and the tail that was enough) is remembered for the last 32 such transcripts, so
+/// reading one again (a chat whose shard was evicted and is shown again) reads only its tail:
+/// not its head, not the shorter tails, and for a title only the lines added before the tail
+/// since. The tail's events are not kept between reads: they cost what the evicted shard did
+/// (up to [`MAX_BACKFILL_BYTES`] a chat), and a shorter transcript, read whole, is not
+/// remembered at all.
 pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfill> {
+    backfill_tail(transcript_path, max_events, BACKFILL_TAIL_BYTES)
+}
+
+/// [`backfill`] with the first tail `window` bytes long.
+fn backfill_tail(transcript_path: &Path, max_events: usize, window: u64) -> io::Result<Backfill> {
     let opts = live_options(transcript_path);
-    let mut replay = open_file(transcript_path, &opts)?;
+    let len = std::fs::metadata(transcript_path)?.len();
+    // Read from its end before (a shard rebuilt): the tail that was enough then, and the head.
+    let cached = if len > window.saturating_mul(2) {
+        cached_head(transcript_path, len)
+    } else {
+        None
+    };
+    let mut window = window.max(cached.as_ref().map_or(1, |c| c.window)).max(1);
+    loop {
+        // Skipping less than a window is not worth the second read of the head.
+        let start = if len > window.saturating_mul(2) {
+            len - window
+        } else {
+            0
+        };
+        let (mut out, capped) = backfill_from(transcript_path, &opts, max_events, start)?;
+        if start == 0 {
+            return Ok(out);
+        }
+        if out.dropped >= BACKFILL_TAIL_MARGIN.min(max_events) || (capped && out.dropped > 0) {
+            let mut head = out.read_head(transcript_path, &opts, start, cached);
+            head.window = window;
+            remember_head(transcript_path, len, head);
+            return Ok(out);
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
+/// [`backfill`] of the transcript from byte `offset` on; also whether the byte cap left events
+/// out.
+fn backfill_from(
+    transcript_path: &Path,
+    opts: &ReplayOptions,
+    max_events: usize,
+    offset: u64,
+) -> io::Result<(Backfill, bool)> {
+    let mut replay = open_file_at(transcript_path, opts, offset)?;
     let mut kept: VecDeque<(Envelope, usize)> = VecDeque::new();
     let mut bytes = 0usize;
     let mut dropped = 0usize;
+    let mut capped = false;
     for step in replay.by_ref() {
         let size = json_len(&step.envelope.payload);
         kept.push_back((step.envelope, size));
         bytes = bytes.saturating_add(size);
         while kept.len() > max_events || (bytes > MAX_BACKFILL_BYTES && kept.len() > 1) {
+            capped |= kept.len() <= max_events;
             if let Some((_, n)) = kept.pop_front() {
                 bytes = bytes.saturating_sub(n);
                 dropped += 1;
@@ -591,7 +682,199 @@ pub fn backfill(transcript_path: &Path, max_events: usize) -> io::Result<Backfil
         prompts: Vec::new(),
     };
     out.index();
-    Ok(out)
+    Ok((out, capped))
+}
+
+impl Backfill {
+    /// Of a backfill read from byte `tail` of `path` on: the first prompt from the head of the
+    /// transcript (the tail's first is not the chat's), the title from the lines before the
+    /// tail when the tail set none, and the folder and session id when the tail named none.
+    /// What `cached` (the head as read before) holds is not read again, and the lines before the
+    /// tail are looked through for a title only past where they were before. Returns the head
+    /// to remember.
+    fn read_head(
+        &mut self,
+        path: &Path,
+        opts: &ReplayOptions,
+        tail: u64,
+        cached: Option<HeadInfo>,
+    ) -> HeadInfo {
+        let mut head = cached.unwrap_or_else(|| read_head_info(path, opts, tail));
+        self.first_prompt.clone_from(&head.first_prompt);
+        self.stats.first_prompt.clone_from(&head.first_prompt);
+        if self.cwd.is_none() {
+            self.cwd.clone_from(&head.cwd);
+        }
+        if self.session_id.is_none() {
+            self.session_id.clone_from(&head.session_id);
+        }
+        if self.title.is_none() {
+            if head.title_upto > tail {
+                head.title = None;
+                head.title_upto = 0;
+            }
+            let (title, upto) = last_title(path, head.title_upto, tail);
+            if title.is_some() {
+                head.title = title;
+            }
+            head.title_upto = upto;
+            if let Some(t) = &head.title {
+                self.title = Some(t.clone());
+                self.stats.title = Some(t.clone());
+            }
+        }
+        head
+    }
+}
+
+/// The first prompt, folder and session id of the transcript `path`, from its first
+/// [`BACKFILL_HEAD_BYTES`] (at most `upto`).
+fn read_head_info(path: &Path, opts: &ReplayOptions, upto: u64) -> HeadInfo {
+    let Ok(file) = std::fs::File::open(path) else {
+        return HeadInfo::default();
+    };
+    let head = io::Read::take(file, upto.min(BACKFILL_HEAD_BYTES));
+    let mut replay = Replay::new(BufReader::with_capacity(64 * 1024, head), opts);
+    while replay.stats().first_prompt.is_none() && replay.next().is_some() {}
+    HeadInfo {
+        first_prompt: replay.stats().first_prompt.clone(),
+        cwd: replay.cwd().map(str::to_string),
+        session_id: replay.session_id().map(str::to_string),
+        ..HeadInfo::default()
+    }
+}
+
+/// The latest title (`custom-title` / `agent-name` line) of the transcript `path` in its lines
+/// from byte `from` (a line start) to byte `upto`, found without converting them: only short
+/// lines that name one are parsed. Also where the last whole line read ends (where to go on
+/// from).
+fn last_title(path: &Path, from: u64, upto: u64) -> (Option<String>, u64) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (None, from);
+    };
+    if from >= upto || io::Seek::seek(&mut file, io::SeekFrom::Start(from)).is_err() {
+        return (None, from);
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, io::Read::take(file, upto - from));
+    let mut buf = Vec::new();
+    let mut title = None;
+    let mut pos = from;
+    loop {
+        buf.clear();
+        match read_line_capped(&mut reader, TITLE_LINE_BYTES, &mut buf) {
+            Ok(Some(total)) => {
+                // A line cut by `upto` (no `\n` read) is read again next time.
+                let end = pos.saturating_add(total).saturating_add(1);
+                if end > upto {
+                    return (title, pos);
+                }
+                pos = end;
+                if total > buf.len() as u64
+                    || !(contains(&buf, b"custom-title") || contains(&buf, b"agent-name"))
+                {
+                    continue;
+                }
+                if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&buf)
+                    && let Some(t) = line_title(&obj)
+                {
+                    title = Some(t);
+                }
+            }
+            Ok(None) | Err(_) => return (title, pos),
+        }
+    }
+}
+
+/// What reading a long log from its end learnt of what lies before its tail, remembered per log
+/// ([`cached_head`], [`remember_head`]) so a chat whose shard is rebuilt reads only its tail
+/// again: not its head, not the lines before the tail it already looked through for a title,
+/// and not the shorter tails that were too short. The tail's events are not kept: they cost
+/// what the shard did, which is what evicting it freed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeadInfo {
+    /// The chat's first prompt.
+    pub(crate) first_prompt: Option<String>,
+    /// The folder and session id the head names.
+    pub(crate) cwd: Option<String>,
+    pub(crate) session_id: Option<String>,
+    /// The latest title of the lines before `title_upto` (a line start).
+    pub(crate) title: Option<String>,
+    pub(crate) title_upto: u64,
+    /// The tail that held enough events.
+    pub(crate) window: u64,
+}
+
+struct HeadEntry {
+    path: PathBuf,
+    /// The log's length then: a log now shorter is another.
+    len: u64,
+    /// Hash of its first [`HEAD_GUARD_BYTES`].
+    guard: u64,
+    info: HeadInfo,
+}
+
+/// The heads remembered, least recently remembered first (at most [`MAX_HEAD_CACHE`]).
+static HEAD_CACHE: Mutex<VecDeque<HeadEntry>> = Mutex::new(VecDeque::new());
+
+fn head_cache() -> std::sync::MutexGuard<'static, VecDeque<HeadEntry>> {
+    HEAD_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Hash of the first [`HEAD_GUARD_BYTES`] of the file at `path`.
+fn head_guard(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, HEAD_GUARD_BYTES), &mut bytes).ok()?;
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(h.finish())
+}
+
+/// The head remembered of the log `path`, now `len` bytes long, if it is still the same log
+/// (grown since, its start unchanged).
+pub(crate) fn cached_head(path: &Path, len: u64) -> Option<HeadInfo> {
+    let guard = head_guard(path)?;
+    head_cache()
+        .iter()
+        .find(|e| e.path == path && e.len <= len && e.guard == guard)
+        .map(|e| e.info.clone())
+}
+
+/// Remembers the head of the log `path`, `len` bytes long (the oldest entry goes past
+/// [`MAX_HEAD_CACHE`]).
+pub(crate) fn remember_head(path: &Path, len: u64, info: HeadInfo) {
+    let Some(guard) = head_guard(path) else {
+        return;
+    };
+    let mut cache = head_cache();
+    cache.retain(|e| e.path != path);
+    while cache.len() >= MAX_HEAD_CACHE {
+        cache.pop_front();
+    }
+    cache.push_back(HeadEntry {
+        path: path.to_path_buf(),
+        len,
+        guard,
+        info,
+    });
+}
+
+/// The title a `custom-title` or `agent-name` line sets, at most [`MAX_TITLE_CHARS`] characters.
+fn line_title(obj: &Map<String, Value>) -> Option<String> {
+    let key = match str_field(obj, "type")? {
+        "custom-title" => "customTitle",
+        "agent-name" => "agentName",
+        _ => return None,
+    };
+    str_field(obj, key)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            crate::redact::redact_title(t)
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect()
+        })
 }
 
 /// A streaming conversion: an iterator of the transcript's steps that reads a line only once the
@@ -782,6 +1065,10 @@ pub struct SessionFiles {
     sources: Vec<MergeSource>,
     /// Index of the source of the last line returned.
     current: usize,
+    /// Read from the middle of the session's transcript: subagent lines older than its first
+    /// line read with a time are skipped (`floor`: `Some(time)` once that line is read ahead).
+    from_middle: bool,
+    floor: Option<u64>,
 }
 
 struct MergeSource {
@@ -813,7 +1100,24 @@ impl SessionFiles {
         Ok(Self {
             sources,
             current: 0,
+            from_middle: false,
+            floor: None,
         })
+    }
+
+    /// [`Self::open`], reading the session's own transcript from the first line that starts at
+    /// or after byte `offset`, and the subagents' lines from that line's time on.
+    pub fn open_at(path: &Path, subagents: bool, offset: u64) -> io::Result<Self> {
+        let mut files = Self::open(path, subagents)?;
+        if offset > 0 {
+            let main = &mut files.sources[0];
+            // From the byte before: a line that starts exactly at `offset` is kept.
+            io::Seek::seek(&mut main.reader, io::SeekFrom::Start(offset - 1))?;
+            read_line_capped(&mut main.reader, 0, &mut Vec::new())?;
+            main.first = false;
+            files.from_middle = true;
+        }
+        Ok(files)
     }
 
     /// Number of subagent transcripts merged in.
@@ -883,6 +1187,24 @@ impl LineSource for SessionFiles {
         let sub_cap = subagent_line_cap(cap, self.sources.len() - 1);
         for s in &mut self.sources {
             s.fill(if s.agent.is_some() { sub_cap } else { cap })?;
+        }
+        if self.from_middle && self.floor.is_none() {
+            // The first line of the session's own with a time sets it: one without (a
+            // `file-history-snapshot`) reads as time 0 and would let every subagent line in.
+            self.floor = self.sources[0]
+                .ahead
+                .as_ref()
+                .map(|a| a.2)
+                .filter(|ts| *ts > 0);
+        }
+        if let Some(floor) = self.floor.filter(|f| *f > 0) {
+            // What the subagents did before the part of the session read is not read either.
+            for s in self.sources.iter_mut().skip(1) {
+                while s.ahead.as_ref().is_some_and(|a| a.2 < floor) {
+                    s.ahead = None;
+                    s.fill(sub_cap)?;
+                }
+            }
         }
         // The earliest line next; the session's own first on a tie (a call precedes its
         // subagent's work).
@@ -1275,17 +1597,9 @@ impl<'a> Converter<'a> {
                 }
                 self.stats.ignored += 1;
             }
-            Some(kind @ ("custom-title" | "agent-name")) => {
-                let key = if kind == "custom-title" {
-                    "customTitle"
-                } else {
-                    "agentName"
-                };
-                if let Some(t) = str_field(&obj, key)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
-                    self.stats.title = Some(t.chars().take(MAX_TITLE_CHARS).collect());
+            Some("custom-title" | "agent-name") => {
+                if let Some(t) = line_title(&obj) {
+                    self.stats.title = Some(t);
                 }
                 self.stats.ignored += 1;
             }
@@ -1400,7 +1714,12 @@ impl<'a> Converter<'a> {
         if self.stats.first_prompt.is_none() && crate::chat_cmd::parse(&prompt).is_none() {
             let first = prompt.trim();
             if !first.is_empty() {
-                self.stats.first_prompt = Some(first.chars().take(MAX_TITLE_CHARS).collect());
+                self.stats.first_prompt = Some(
+                    crate::redact::redact_title(first)
+                        .chars()
+                        .take(MAX_TITLE_CHARS)
+                        .collect(),
+                );
             }
         }
         if self.turn_open {
@@ -1466,7 +1785,7 @@ impl<'a> Converter<'a> {
                     .map(|e| strip_tool_use_error(&e))
                     .filter(|e| !e.trim().is_empty())
                     .unwrap_or_else(|| "tool failed".to_string());
-                let interrupted = error.contains("interrupted by user");
+                let interrupted = is_interrupt_marker(&error);
                 extra.insert("error".into(), Value::String(error));
                 extra.insert("is_interrupt".into(), Value::Bool(interrupted));
                 self.emit(ctx.ts, "PostToolUseFailure", agent.as_deref(), extra, bytes);
@@ -2204,6 +2523,15 @@ fn unwrap_pasted(text: &str) -> String {
 }
 
 /// A tool error without the `<tool_use_error>…</tool_use_error>` Claude Code wraps it in.
+/// Whether a failed call's error is Claude Code's own mark of a call the user interrupted (Esc):
+/// the text is, or starts with, `[Request interrupted by user]` or `[Request interrupted by user
+/// for tool use]`. A command's output that only mentions the words (a `grep` hit) is not.
+fn is_interrupt_marker(error: &str) -> bool {
+    let t = error.trim_start();
+    t.starts_with("[Request interrupted by user]")
+        || t.starts_with("[Request interrupted by user for tool use]")
+}
+
 fn strip_tool_use_error(error: &str) -> String {
     let t = error.trim();
     match t.strip_prefix("<tool_use_error>") {
@@ -2661,6 +2989,35 @@ mod tests {
         with(v, extra)
     }
 
+    /// Read from the middle, a first line without a time (a `file-history-snapshot`) does not
+    /// set the floor: the subagent lines before the first dated line read are still left out.
+    #[test]
+    fn tail_floor_waits_for_a_dated_line() {
+        let ts = |s: u32| format!("2026-01-01T00:00:{s:02}.000Z");
+        let main = [
+            json!({"type": "user", "timestamp": ts(1), "message": {"role": "user", "content": "a"}}),
+            json!({"type": "file-history-snapshot", "messageId": "m"}),
+            json!({"type": "user", "timestamp": ts(5), "message": {"role": "user", "content": "b"}}),
+        ];
+        let agent = vec![
+            json!({"type": "user", "timestamp": ts(2), "isSidechain": true, "tag": "old"}),
+            json!({"type": "user", "timestamp": ts(6), "isSidechain": true, "tag": "new"}),
+        ];
+        let (_dir, path) = session_dir(&main, &[("x", None, agent)]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let second = u64::try_from(text.find('\n').unwrap() + 1).unwrap();
+        let mut files = SessionFiles::open_at(&path, true, second).unwrap();
+        let mut lines = Vec::new();
+        let mut buf = Vec::new();
+        while files.read_line(usize::MAX, &mut buf).unwrap().is_some() {
+            lines.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("file-history-snapshot"));
+        assert!(lines[1].contains("\"b\""));
+        assert!(lines[2].contains("\"new\""));
+    }
+
     #[test]
     fn subagent_files_are_merged_by_time() {
         let main = [
@@ -2796,6 +3153,19 @@ mod tests {
         );
         let untitled = convert(&jsonl(&[prompt(1, "hello")]));
         assert_eq!(untitled.stats.title, None);
+
+        // Secrets in a title or the first prompt are masked: they name the chat in the list and
+        // are saved with the watch list.
+        let ghp = format!("ghp_{}", "A1b2".repeat(9));
+        let secret = convert(&jsonl(&[
+            prompt(1, &format!("push with {ghp} please")),
+            json!({"type": "custom-title", "customTitle": "deploy API_KEY=abc123", "sessionId": SESSION}),
+        ]));
+        assert_eq!(secret.stats.title.as_deref(), Some("deploy API_KEY=•••"));
+        assert_eq!(
+            secret.stats.first_prompt.as_deref(),
+            Some("push with ghp_••• please")
+        );
     }
 
     #[test]
@@ -2861,6 +3231,219 @@ mod tests {
         assert_eq!(b2.display_title().as_deref(), Some("widgets"));
         // A missing transcript is an error the app ignores.
         assert!(backfill(&dir.path().join("missing.jsonl"), 10).is_err());
+    }
+
+    /// A line `v` at `i` seconds after the base time (any number of them).
+    fn at_time(v: Value, i: u32) -> Value {
+        let (m, sec) = (i / 60, i % 60);
+        with(
+            v,
+            json!({"timestamp": format!("2025-03-04T{:02}:{:02}:{sec:02}.250Z", 5 + m / 60, m % 60)}),
+        )
+    }
+
+    /// A long transcript read from its end gives the same newest events, title, first prompt,
+    /// folder and session as read whole; its subagents' older lines are not read either.
+    #[test]
+    fn a_long_transcript_is_backfilled_from_its_end() {
+        let mut main = vec![
+            at_time(prompt(0, "Start the migration"), 0),
+            at_time(
+                json!({"type": "custom-title", "customTitle": "Migration", "sessionId": SESSION}),
+                1,
+            ),
+        ];
+        let call = |i: u32| {
+            let id = format!("toolu_{i}");
+            [
+                at_time(
+                    tool_use(
+                        0,
+                        &format!("m{i}"),
+                        &id,
+                        "Bash",
+                        json!({"command": format!("echo {i}")}),
+                    ),
+                    10 + 2 * i,
+                ),
+                at_time(
+                    tool_result(
+                        0,
+                        &id,
+                        json!(format!("{i} {}", "x".repeat(200))),
+                        false,
+                        None,
+                    ),
+                    11 + 2 * i,
+                ),
+            ]
+        };
+        for i in 0..400 {
+            main.extend(call(i));
+        }
+        let task = |i: u32| {
+            at_time(
+                side(
+                    tool_use(
+                        0,
+                        &format!("a{i}"),
+                        &format!("toolu_a{i}"),
+                        "Read",
+                        json!({"file_path": "/w/a.rs"}),
+                    ),
+                    Some("sub"),
+                ),
+                10 + 2 * i,
+            )
+        };
+        let agent = vec![task(5), task(395)];
+        let (_dir, path) = session_dir(&main, &[("sub", Some("explorer"), agent)]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let window = 16 * 1024;
+        assert!(len > 4 * window, "long enough to read from its end");
+
+        let whole = backfill_tail(&path, 30, u64::MAX / 8).unwrap();
+        let tail = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(tail.envelopes.len(), 30);
+        // The same events, but for the subagent's start: read whole, it started long before.
+        let shown = |b: &Backfill| {
+            b.envelopes
+                .iter()
+                .filter(|e| e.payload["hook_event_name"] != "SubagentStart")
+                .map(|e| (e.ts_ms, e.payload.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (got, want) = (shown(&tail), shown(&whole));
+        assert_eq!(got.len(), 29);
+        assert_eq!(got[..], want[want.len() - got.len()..]);
+        assert_eq!(
+            tail.title.as_deref(),
+            Some("Migration"),
+            "from before the tail"
+        );
+        assert_eq!(tail.first_prompt.as_deref(), Some("Start the migration"));
+        assert_eq!(tail.first_prompt, whole.first_prompt);
+        assert_eq!(tail.cwd, whole.cwd);
+        assert_eq!(tail.session_id, whole.session_id);
+        assert!(tail.dropped >= 30 && tail.dropped < whole.dropped);
+        assert!(
+            tail.stats.lines < whole.stats.lines,
+            "only the end was read"
+        );
+
+        // Read from the middle, the subagent's lines before it are left out.
+        let opts = live_options(&path);
+        let start = len - window;
+        let steps: Vec<Step> = open_file_at(&path, &opts, start).unwrap().collect();
+        let first = steps.first().map(|s| s.envelope.ts_ms).unwrap();
+        assert!(steps.iter().all(|s| s.envelope.ts_ms >= first));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.envelope.payload["tool_use_id"] == "toolu_a395")
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.envelope.payload["tool_use_id"] == "toolu_a5")
+        );
+        // A line that starts exactly at the offset is kept.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let second = u64::try_from(text.find('\n').unwrap() + 1).unwrap();
+        let mut files = SessionFiles::open_at(&path, false, second).unwrap();
+        let mut buf = Vec::new();
+        files.read_line(usize::MAX, &mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf).contains("custom-title"));
+    }
+
+    /// A long transcript read from its end again (its shard rebuilt) takes its head, and the
+    /// title of the lines before its tail, from what was remembered, and looks only past it; a
+    /// replaced transcript is read afresh.
+    #[test]
+    fn a_long_transcript_read_again_reuses_its_head() {
+        let call = |i: u32| {
+            at_time(
+                tool_use(
+                    0,
+                    &format!("m{i}"),
+                    &format!("toolu_{i}"),
+                    "Bash",
+                    json!({"command": format!("echo {i} {}", "y".repeat(300))}),
+                ),
+                10 + i,
+            )
+        };
+        let mut main = vec![
+            at_time(prompt(0, "First ask"), 0),
+            at_time(
+                json!({"type": "custom-title", "customTitle": "Early", "sessionId": SESSION}),
+                1,
+            ),
+        ];
+        main.extend((0..300).map(call));
+        let (_dir, path) = session_dir(&main, &[]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let window = 16 * 1024;
+        assert!(len > 4 * window, "long enough to read from its end");
+        let payloads = |b: &Backfill| {
+            b.envelopes
+                .iter()
+                .map(|e| e.payload.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(first.first_prompt.as_deref(), Some("First ask"));
+        assert_eq!(first.title.as_deref(), Some("Early"));
+        let head = cached_head(&path, len).expect("remembered");
+        assert_eq!(head.first_prompt.as_deref(), Some("First ask"));
+        assert_eq!(head.title.as_deref(), Some("Early"));
+        assert!(head.window >= window);
+        assert!(head.title_upto > 0 && head.title_upto <= len - head.window);
+
+        // What is remembered is not read again: a head remembered otherwise shows.
+        remember_head(
+            &path,
+            len,
+            HeadInfo {
+                first_prompt: Some("Remembered".into()),
+                title: Some("Kept".into()),
+                ..head.clone()
+            },
+        );
+        let again = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(again.first_prompt.as_deref(), Some("Remembered"));
+        assert_eq!(again.title.as_deref(), Some("Kept"));
+        assert_eq!(payloads(&again), payloads(&first), "the same tail");
+
+        // Grown since: the lines between the old and the new tail are looked through.
+        let mut more = vec![at_time(
+            json!({"type": "custom-title", "customTitle": "Later", "sessionId": SESSION}),
+            400,
+        )];
+        more.extend((400..600).map(call));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        io::Write::write_all(&mut f, jsonl(&more).as_bytes()).unwrap();
+        drop(f);
+        let grown = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(grown.first_prompt.as_deref(), Some("Remembered"));
+        assert_eq!(grown.title.as_deref(), Some("Later"));
+        assert_eq!(
+            grown.envelopes.last().unwrap().payload["tool_use_id"],
+            "toolu_599"
+        );
+
+        // Replaced by another transcript: nothing remembered of the old one is used.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replacen("First ask", "Other ask", 1)).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(cached_head(&path, len), None);
+        let fresh = backfill_tail(&path, 30, window).unwrap();
+        assert_eq!(fresh.first_prompt.as_deref(), Some("Other ask"));
+        assert_eq!(fresh.title.as_deref(), Some("Later"));
     }
 
     #[test]
@@ -3244,6 +3827,24 @@ mod tests {
                 true,
                 None,
             ),
+            // A failed search whose output only mentions the words is no interrupt.
+            prompt(7, "find it"),
+            tool_use(
+                8,
+                "m3",
+                "toolu_g",
+                "Bash",
+                json!({"command": "grep -r x log"}),
+            ),
+            tool_result(
+                9,
+                "toolu_g",
+                json!(
+                    "Exit code 2\nlog/a.txt: [Request interrupted by user] at 12:00\ngrep: b: No such file"
+                ),
+                true,
+                None,
+            ),
         ]);
         let c = convert(&input);
         let failures: Vec<&Value> = c
@@ -3252,12 +3853,27 @@ mod tests {
             .map(|s| &s.envelope.payload)
             .filter(|p| p["hook_event_name"] == "PostToolUseFailure")
             .collect();
-        assert_eq!(failures.len(), 2);
+        assert_eq!(failures.len(), 3);
         assert_eq!(failures[0]["error"], "Exit code 2\nmake: *** no rule");
         assert_eq!(failures[0]["is_interrupt"], false);
         assert_eq!(failures[0]["tool_input"]["command"], "make");
         assert_eq!(failures[1]["is_interrupt"], true);
+        assert_eq!(failures[2]["is_interrupt"], false);
         let kinds = normalise(&c);
+        // Only the real interrupt ends a turn as stopped.
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| matches!(
+                    k,
+                    EventKind::TurnEnd {
+                        interrupted: true,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
         assert!(kinds.iter().any(|k| matches!(
             k,
             EventKind::CommandOutput {
@@ -3270,7 +3886,7 @@ mod tests {
                 .iter()
                 .filter(|k| matches!(k, EventKind::ToolEnd { ok: false, .. }))
                 .count(),
-            2
+            3
         );
     }
 

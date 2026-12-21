@@ -715,6 +715,14 @@ fn backfill_reads_history_with_a_title() {
         Some("not this")
     );
     assert_eq!(session_title(dir.path(), "nope"), None);
+    // A secret in a name is masked.
+    let secret = "0199a213-81c0-7800-8aa1-000000000001";
+    let index = json!({"id": secret, "thread_name": "use password: hunter2 here"}).to_string();
+    std::fs::write(dir.path().join("session_index.jsonl"), index).unwrap();
+    assert_eq!(
+        session_title(dir.path(), secret).as_deref(),
+        Some("use password: ••• here")
+    );
 
     // Bounded: the newest events only.
     let bf = logs.backfill(&p, 5).unwrap();
@@ -1175,4 +1183,252 @@ fn recent_chats_are_found_past_many_subagents() {
     let found = recent_chats(dir.path(), crate::now_ms(), 20, 7 * 86_400_000);
     let ids: Vec<String> = found.into_iter().map(|c| c.session_id).collect();
     assert_eq!(ids, want, "every chat, newest first");
+}
+
+#[test]
+fn shell_exit_code_comes_only_from_codex_header() {
+    let code = |text: &str| match shell_output(text) {
+        Ok(v) => v.get("exit_code").and_then(Value::as_i64),
+        Err(e) => e
+            .strip_prefix("Exit code ")
+            .and_then(|r| r.split('\n').next())
+            .and_then(|n| n.parse().ok()),
+    };
+    // Finished exec_command: the header's code wins, even over a later output line.
+    assert_eq!(
+        code(
+            "Chunk ID: 1\nWall time: 0.2 seconds\nProcess exited with code 0\nOriginal token count: 3\nOutput:\nExit code: 2\n"
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        code("Process exited with code 101\nOutput:\nfailed\n"),
+        Some(101)
+    );
+    // The legacy shell header.
+    assert_eq!(
+        code("Exit code: 1\nWall time: 1 seconds\nOutput:\nnope\n"),
+        Some(1)
+    );
+    // Still running: the command's own `Exit code:` lines are not the call's result.
+    let running = "Chunk ID: 7\nWall time: 10.0 seconds\nProcess running with session ID 3\nOutput:\nExit code: 2\nProcess exited with code 9\n";
+    assert_eq!(code(running), None);
+    assert!(
+        shell_output(running).is_ok(),
+        "a running call has not failed"
+    );
+    // No `Output:` line: only the known leading header lines count.
+    assert_eq!(code("plain text\nExit code: 2\n"), None);
+    assert_eq!(code("Wall time: 1 seconds\nExit code: 3"), Some(3));
+}
+
+fn usage_line(input: u64, output: u64) -> String {
+    line(
+        9,
+        "event_msg",
+        json!({"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": input, "cached_input_tokens": 0,
+                "output_tokens": output}}}),
+    )
+}
+
+/// The token total a tail starts from is the newest one before it, read backwards in pieces
+/// whatever lies between (lines across pieces, lines longer than a piece), and a rollout too
+/// long to look through says so instead of being read whole.
+#[test]
+fn last_usage_total_reads_backwards_and_gives_up_on_huge_rollouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.jsonl");
+    let big = |n: usize| {
+        line(
+            5,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "c", "output": "x".repeat(n)}),
+        )
+    };
+    let write = |lines: &[String]| {
+        let text = lines.join("\n") + "\n";
+        std::fs::write(&path, &text).unwrap();
+        text.len() as u64
+    };
+    // Nothing reported: zeros.
+    let end = write(&[meta(ID, "openai"), big(10)]);
+    assert_eq!(last_usage_total(&path, end), Some((0, 0, 0)));
+    // The first line of the file counts.
+    let end = write(&[usage_line(7, 1), big(10)]);
+    assert_eq!(last_usage_total(&path, end), Some((7, 0, 1)));
+    // The newest before `upto`, past outputs larger than a piece; one after `upto` is not read,
+    // nor an incomplete last line.
+    let piece = USAGE_SCAN_BYTES as usize;
+    let lines = [
+        meta(ID, "openai"),
+        usage_line(10, 2),
+        big(piece / 3),
+        usage_line(20, 4),
+        big(piece * 2 + 17),
+        big(piece / 2),
+        usage_line(30, 6),
+    ];
+    let end = write(&lines);
+    let upto = end - lines[6].len() as u64 - 1;
+    assert_eq!(last_usage_total(&path, upto), Some((20, 0, 4)));
+    assert_eq!(last_usage_total(&path, end), Some((30, 0, 6)));
+    assert_eq!(
+        last_usage_total(&path, end - 3),
+        Some((20, 0, 4)),
+        "cut off"
+    );
+    // A usage line split across two pieces is still read whole.
+    for pad in [0usize, 1, 100, 400] {
+        let lines = [meta(ID, "openai"), usage_line(40, 8), big(piece - pad)];
+        let end = write(&lines);
+        assert_eq!(last_usage_total(&path, end), Some((40, 0, 8)), "pad {pad}");
+    }
+    // More than the scan cap without a usage line: unknown, not read whole.
+    let mut lines = vec![meta(ID, "openai"), usage_line(50, 9)];
+    let chunk = big(piece * 4);
+    let n = usize::try_from(MAX_USAGE_SCAN_BYTES).unwrap() / chunk.len() + 2;
+    lines.extend(std::iter::repeat_n(chunk, n));
+    let end = write(&lines);
+    assert_eq!(last_usage_total(&path, end), None);
+}
+
+/// A long rollout is backfilled from its end: the same newest events (token counts and model
+/// included), folder, session and first prompt as read whole, its subagent's older lines left
+/// out; read again, its head is not.
+#[test]
+fn a_long_rollout_is_backfilled_from_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |i: u32, kind: &str, payload: Value| {
+        let ts = format!(
+            "2026-12-17T{:02}:{:02}:{:02}.000Z",
+            10 + i / 3600,
+            (i / 60) % 60,
+            i % 60
+        );
+        json!({"timestamp": ts, "type": kind, "payload": payload}).to_string()
+    };
+    let call = |i: u32, id: &str| {
+        [
+            at(
+                i,
+                "response_item",
+                json!({"type": "function_call", "name": "exec_command", "call_id": id,
+                    "arguments": format!("{{\"cmd\":\"echo {i} {}\"}}", "z".repeat(200))}),
+            ),
+            at(
+                i + 1,
+                "response_item",
+                json!({"type": "function_call_output", "call_id": id,
+                    "output": "Process exited with code 0\nOutput:\nok\n"}),
+            ),
+        ]
+    };
+    let mut lines = vec![
+        meta(ID, "deepseek"),
+        at(
+            1,
+            "turn_context",
+            json!({"cwd": "/w/app", "model": "gpt-5.5"}),
+        ),
+        at(
+            1,
+            "event_msg",
+            json!({"type": "user_message", "message": "start the port"}),
+        ),
+    ];
+    for i in 0..300u32 {
+        let s = 10 + 3 * i;
+        lines.extend(call(s, &format!("call_{i}")));
+        lines.push(at(
+            s + 2,
+            "event_msg",
+            json!({"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": 100 * (i + 1), "cached_input_tokens": 0,
+                "output_tokens": 10 * (i + 1)}}}),
+        ));
+    }
+    let p = write_named(dir.path(), "10-00-00", ID, &lines);
+    // A subagent that worked early and late.
+    let mut child = vec![child_meta(3, CHILD, ID, ID)];
+    child.extend(call(20, "sub_early"));
+    child.extend(call(10 + 3 * 295, "sub_late"));
+    write_named(dir.path(), "10-00-03", CHILD, &child);
+
+    let len = std::fs::metadata(&p).unwrap().len();
+    let window = 16 * 1024;
+    assert!(len > 4 * window, "long enough to read from its end");
+    let whole = backfill_rollout(&p, 30, u64::MAX / 8).unwrap();
+    let tail = backfill_rollout(&p, 30, window).unwrap();
+    assert_eq!(tail.envelopes.len(), 30);
+    let shown = |b: &Backfill| {
+        b.envelopes
+            .iter()
+            .filter(|e| e.payload["hook_event_name"] != "SubagentStart")
+            .map(|e| (e.ts_ms, e.payload.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (got, want) = (shown(&tail), shown(&whole));
+    assert!(got.len() >= 29);
+    assert_eq!(got[..], want[want.len() - got.len()..]);
+    assert!(
+        got.iter()
+            .any(|(_, p)| p["hook_event_name"] == USAGE_EVENT && p["model"] == "gpt-5.5"),
+        "token counts as read whole, with the model"
+    );
+    assert!(
+        got.iter().any(|(_, p)| p["tool_use_id"] == "sub_late"),
+        "the subagent's late call"
+    );
+    assert_eq!(tail.first_prompt.as_deref(), Some("start the port"));
+    assert_eq!(tail.first_prompt, whole.first_prompt);
+    assert_eq!(tail.cwd, whole.cwd);
+    assert_eq!(tail.session_id.as_deref(), Some(ID));
+    assert!(tail.dropped >= 30 && tail.dropped < whole.dropped);
+    assert!(
+        tail.stats.lines < whole.stats.lines,
+        "only the end was read"
+    );
+    // Who the chat is comes from its first line, never read again in the tail.
+    assert!(
+        tail.envelopes
+            .iter()
+            .filter(|e| e.payload.get("agent_id").is_none())
+            .all(|e| e.payload[BACKEND_KEY] == "DeepSeek")
+    );
+
+    // Read from the middle, the subagent's early call is left out.
+    let start = len - window;
+    let (mid, _) = backfill_rollout_from(
+        &p,
+        &[p.with_file_name(format!("rollout-2026-12-17T10-00-03-{CHILD}.jsonl"))],
+        usize::MAX,
+        start,
+    )
+    .unwrap();
+    assert!(
+        !mid.envelopes
+            .iter()
+            .any(|e| e.payload["tool_use_id"] == "sub_early")
+    );
+    assert!(
+        mid.envelopes
+            .iter()
+            .any(|e| e.payload["tool_use_id"] == "sub_late")
+    );
+
+    // Read again: the first prompt is the one remembered, not read from the head.
+    let head = transcript::cached_head(&p, len).expect("remembered");
+    assert_eq!(head.first_prompt.as_deref(), Some("start the port"));
+    transcript::remember_head(
+        &p,
+        len,
+        transcript::HeadInfo {
+            first_prompt: Some("remembered".into()),
+            ..head
+        },
+    );
+    let again = backfill_rollout(&p, 30, window).unwrap();
+    assert_eq!(again.first_prompt.as_deref(), Some("remembered"));
+    assert_eq!(shown(&again), got);
 }

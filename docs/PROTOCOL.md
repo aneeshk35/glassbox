@@ -9,7 +9,7 @@ terminated by `\n`. The source of truth is `glassbox_core::protocol`.
 | Platform | Endpoint |
 |---|---|
 | Windows | Named pipe `\\.\pipe\glassbox-<SID>` (the current user's security identifier). Its security descriptor is owned by that user and grants access only to that user and SYSTEM; clients refuse a pipe owned by anyone else. |
-| macOS / Linux | Unix domain socket `glassbox-<user>.sock` in `$XDG_RUNTIME_DIR` (mode 0700) or, when that is unset, `glassbox.sock` in a private, owner-checked `glassbox-<uid>/` directory (mode 0700) under the temp dir. Both ends check that the peer has the same uid. Abstract-namespace sockets are not used. |
+| macOS / Linux | Unix domain socket `glassbox.sock` in a private, owner-checked directory (mode 0700) named after the effective uid only: `/run/user/<uid>/glassbox/` when `/run/user/<uid>` exists and is owned by the user (a systemd login session), otherwise `/tmp/glassbox-<uid>/`. No environment variable goes into the path (MCP clients such as Claude Desktop start servers without `TMPDIR` or `XDG_RUNTIME_DIR`), so every process of the user finds the same socket. Producers that find nothing there also try `/tmp/glassbox-<uid>/glassbox.sock` and the paths GlassBox 0.3.1 and earlier used (`$XDG_RUNTIME_DIR/glassbox-<user>.sock`, `$TMPDIR/glassbox-<uid>/glassbox.sock`), so they still reach an app started before an upgrade. Both ends check that the peer has the same uid. Abstract-namespace sockets are not used. |
 
 `GLASSBOX_SOCKET` overrides the endpoint (a pipe name on Windows, a socket path elsewhere), e.g.
 to run two instances side by side or in tests.
@@ -75,7 +75,30 @@ Besides mirroring traffic, `glassbox-proxy` sends two synthetic envelopes with
 `code` is an integer or `null` (killed by a signal). When the wrapped command could not be
 started, the exit payload also has `"error": "<message>"` (and the proxy exits with 127).
 Mirroring, including these two events, is off with `--no-mirror` or `GLASSBOX_PROXY_MIRROR=0`.
-The normaliser maps them to `SessionStart` / `SessionEnd` for session `proxy:<server>`.
+The normaliser maps them to `SessionStart` / `SessionEnd` for session `proxy:<server>`. The exit
+event is always the proxy's last envelope; lines still queued for the app when the proxy exits
+get a bounded time to be written and are then dropped, so the exit event is never held up.
+
+A response that is not mirrored whole (a line over 8 MiB, or one dropped because the app fell
+behind) is replaced, when its id can be read from the start of the line, by a marker in the
+response's direction:
+
+```json
+{"glassbox_proxy_event": "dropped", "id": 7, "error": false, "bytes": 10485760, "reason": "too large"}
+```
+
+`reason` is `"too large"` or `"mirror busy"`. The normaliser ends the call with that id. A
+response that arrives before its request is kept for 10 s (by envelope timestamps), so the
+request still ends at once when it arrives.
+
+When a proxy's connection to the app closes without an exit event (the proxy was killed
+outright), the app's IPC server delivers one in its place, from the same `server` and `pid`:
+`{"glassbox_proxy_event": "exit", "code": null, "lost": true}`.
+
+Only the proxy itself makes these events: a mirrored line (from the wrapped server or its
+client) that has a top-level `glassbox_proxy_event` key is forwarded with that key renamed to
+`glassbox_proxy_event_forwarded`, so a server cannot end its own session, fail calls in flight or
+turn off the lost-proxy exit by printing one.
 
 ### 2. `preview_write` augmentation
 
@@ -104,9 +127,15 @@ MCP client's `clientInfo.name`, e.g. `claude-ai`) or `MCP client` when unknown. 
 end-of-session envelope: the session simply stops receiving calls when the server exits. Tool
 calls are reported as `mcp__glassbox__<tool>`.
 
-After the app was unreachable or envelopes were dropped, `glassbox-mcp` resends its whole scene
-as one or more ordinary `scene_apply` envelopes (starting with a `clear` op), so the app needs no
-special snapshot message.
+After the app was unreachable, envelopes were dropped, or the server's connection to the app was
+re-opened (the app restarted, even with no envelope lost), `glassbox-mcp` resends its whole scene
+as one or more ordinary `scene_apply` envelopes, so the app needs no special snapshot message.
+The app keeps one scene for all chats, so the snapshot only touches this server's objects:
+`remove` for ids it removed in batches the app may have missed (with `"missing_ok": true`: the
+app may never have had them, so an unknown id there is skipped without an error; an older app
+ignores the field and reports it), then `add` (which replaces an
+existing id) for every object it has, its lights, and its camera and selection if it set them.
+It starts with `clear` only when one of those missed batches itself contained `clear`.
 
 ### 4. No double application of GlassBox tool calls
 
@@ -128,8 +157,8 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 |---|---|---|
 | `GLASSBOX_SOCKET` | all | IPC endpoint override |
 | `GLASSBOX_DATA_DIR` | all | Data directory override (preview sandbox, settings) |
-| `GLASSBOX_AUTOLAUNCH` | `glassbox-mcp` | `"0"` disables starting the app on demand |
-| `GLASSBOX_APP` | `glassbox-mcp` | The `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
+| `GLASSBOX_AUTOLAUNCH` | `glassbox-mcp` | `"1"` (or `true`/`yes`/`on`) starts the app on the first tool call when it is not running; off by default |
+| `GLASSBOX_APP` | `glassbox-mcp` | With `GLASSBOX_AUTOLAUNCH=1`: the `glassbox-app` executable (or its directory) to start when it is not a sibling, e.g. in a `.mcpb` install |
 | `GLASSBOX_HOOK_TIMEOUT_MS` | `glassbox-hook` | Hook deadline in ms (default 150, clamped to 10..2000) |
 | `GLASSBOX_HOOK_DEBUG` | `glassbox-hook` | `"1"` prints one diagnostic line to stderr |
 | `GLASSBOX_HOOK_NO_LAUNCH` | `glassbox-hook` | `"1"`: `/glassbox on` does not start the app when it is not running |
@@ -142,7 +171,7 @@ it; those come only from `src = mcp`, so nothing is applied twice.
 All binaries (`glassbox`, `glassbox-app`, `glassbox-mcp`, `glassbox-proxy`, `glassbox-hook`) are
 siblings in one directory; each finds the others with `glassbox_core::paths::sibling_binary`.
 The one exception is a Claude Desktop extension (`.mcpb`), which installs `glassbox-mcp` alone:
-to start the app it then falls back to `GLASSBOX_APP`, the absolute entries of `PATH` and the
+to start the app (only with `GLASSBOX_AUTOLAUNCH=1`) it then falls back to `GLASSBOX_APP`, the absolute entries of `PATH` and the
 installers' default locations, in that order.
 
 ### 8. Oversized hook input

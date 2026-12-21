@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::{Binding, HotkeyAction};
+
 /// Largest settings file we are willing to parse (anything bigger is certainly not ours).
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 
@@ -77,7 +79,8 @@ pub enum GraphicsSetting {
     /// OpenGL on Windows (low memory), the platform default elsewhere (Metal on macOS).
     #[default]
     Auto,
-    /// Force OpenGL.
+    /// Force OpenGL. Written `open_gl`; `gl` and `opengl` (the `--graphics` words) are read too.
+    #[serde(alias = "gl", alias = "opengl")]
     OpenGl,
     /// Force the platform's native API (Direct3D 12 on Windows, Metal on macOS, Vulkan on Linux).
     Native,
@@ -450,7 +453,7 @@ pub struct Settings {
 
     // Preferences new in `config.toml` (0.3). The appearance and chat order ones apply; the
     // others are read, kept and written now, and what they do arrives with the feature that owns
-    // them (see `docs/proposals/v0.3.md`).
+    // them.
     /// Light, dark or follow the OS.
     pub theme: ThemeSetting,
     /// Accent colour.
@@ -493,6 +496,20 @@ pub struct Settings {
     pub research_friendly_errors: bool,
     /// Restore the remembered layout (`state.json`) on start.
     pub restore_layout: bool,
+    /// Mask secrets (API keys, tokens, private keys, `.env` values) in everything shown
+    /// (`[privacy] redact_secrets`; see `glassbox_core::redact`).
+    pub redact_secrets: bool,
+    /// Register the shortcuts system-wide (`[hotkeys] enabled`); off, they work only while
+    /// GlassBox has focus.
+    pub hotkeys_enabled: bool,
+    /// The HUD shortcut (`[hotkeys] toggle_hud`): the way out of click-through.
+    pub hotkey_toggle_hud: Binding,
+    /// The pin shortcut (`[hotkeys] toggle_pin`).
+    pub hotkey_toggle_pin: Binding,
+    /// The preview shortcut (`[hotkeys] open_preview`).
+    pub hotkey_open_preview: Binding,
+    /// The clear shortcut (`[hotkeys] clear_session`).
+    pub hotkey_clear_session: Binding,
 }
 
 impl Default for Settings {
@@ -543,6 +560,12 @@ impl Default for Settings {
             research_site_icons: false,
             research_friendly_errors: true,
             restore_layout: true,
+            redact_secrets: true,
+            hotkeys_enabled: true,
+            hotkey_toggle_hud: Binding::default_for(HotkeyAction::ToggleHud),
+            hotkey_toggle_pin: Binding::default_for(HotkeyAction::TogglePin),
+            hotkey_open_preview: Binding::default_for(HotkeyAction::OpenPreview),
+            hotkey_clear_session: Binding::default_for(HotkeyAction::Reset),
         }
     }
 }
@@ -716,14 +739,18 @@ impl Settings {
     }
 }
 
-/// Writes `bytes` to a temporary sibling of `path`, syncs it and renames it over `path`.
+/// Writes `bytes` to a temporary sibling of `path`, syncs it and renames it over `path`. On macOS
+/// and Linux the file gets mode 0600 and folders created for it 0700 (the data folder holds
+/// chat titles and project paths).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        glassbox_core::paths::create_private_dir_all(parent)?;
     }
     let tmp = temp_sibling(path);
+    // A temp file left by a crash is replaced (the private create never opens an existing one).
+    let _ = std::fs::remove_file(&tmp);
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = glassbox_core::paths::create_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -827,6 +854,12 @@ mod tests {
             research_site_icons: true,
             research_friendly_errors: false,
             restore_layout: false,
+            redact_secrets: false,
+            hotkeys_enabled: false,
+            hotkey_toggle_hud: Binding(crate::hotkeys::Chord::parse("Ctrl+F9").unwrap()),
+            hotkey_toggle_pin: Binding(None),
+            hotkey_open_preview: Binding::default_for(HotkeyAction::OpenPreview),
+            hotkey_clear_session: Binding(None),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

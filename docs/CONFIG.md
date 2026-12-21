@@ -161,6 +161,50 @@ Turned on, GlassBox asks each site the agent opened (a page it read or visited) 
 - **Windows only in 0.3** (it uses WinHTTP, part of Windows). On macOS and Linux the setting has
   no effect and sites keep their letter badges.
 
+### `[privacy]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, the Research panel, chat titles, replays and the HUD. Settings > General > Display has the same switch. |
+
+**What is masked.** API keys and tokens of well-known shapes (Anthropic `sk-ant-`, OpenAI `sk-`,
+GitHub `ghp_`/`gho_`/`github_pat_`, GitLab `glpat-`, AWS `AKIA`, Slack `xox.-`, Google `AIza`,
+Stripe `sk_live_`, npm, Hugging Face, JWTs), `Bearer` and `Basic` credentials, the body of PEM
+private keys, passwords in URLs (`postgres://user:•••@host`), the value of a `KEY=VALUE` or
+`key: value` pair whose key looks secret (`TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`,
+`PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`...) when the value looks like one (see below), and every
+value of a file named `.env`, `.env.*` or `*.env` when it is written, edited, read or printed
+(`cat .env`); in what a write or an edit puts in such a file, a line that is no `KEY=VALUE` entry
+(a bare value) is masked whole. A masked value keeps its well-known prefix where it has one
+(`ghp_•••`), so you can still tell what it was.
+
+For a pair with a secret-looking key, a value that reads as code is never masked: a variable
+reference (`$DB_PASSWORD`, `${{ secrets.TOKEN }}`), a literal (`true`, a number), a call or an
+index (`next_token()`, `os.environ["API_KEY"]`). Otherwise:
+
+* an upper-case key set with a tight `=` (no space around it) has its value masked whatever it
+  is: `API_KEY=abc`, `+DB_PASSWORD=abc` in a diff, `--from-literal=DB_PASSWORD=abc`,
+  `set "API_KEY=abc"`, `NODE_ENV=prod DB_PASSWORD=a.b`. Away from a line's start, `export`,
+  another variable's assignment or a `--flag=`, a code path (`API_KEY=cfg.key`) or a member key
+  (`cfg.API_KEY=`, `self->TOKEN=`) is left alone; a dotted token with a random-looking part
+  (`SG.<id>.<key>`) is no code path. A keyword argument set to a variable name with no digit
+  (`f(SECRET_KEY=secret_key)`) is code and left alone too;
+* a spaced `KEY = value` with an upper-case key has it masked when it starts its line (and is no
+  code path such as `settings.API_KEY`); in code (`const API_KEY = token`) only as below;
+* an upper-case `KEY: value` that starts its line with nothing after the value but a comment
+  (`POSTGRES_PASSWORD: supersecret` in a compose file, a Kubernetes secret or a workflow's
+  `env:`) has it masked whatever it is, as does a variable set with Windows' `setx KEY value` or
+  `[Environment]::SetEnvironmentVariable("KEY", "value")`;
+* any other pair (a lower-case key, `key: value`) has it masked when it looks random: a digit
+  and a letter, three kinds of character, or, quoted, 16 characters or more. A quoted value set
+  with `=` to an upper-case key is masked whatever it is (`const API_KEY = "abc"`).
+
+Masking happens once, as each event arrives (on the ingest thread, never per frame), so the
+secrets are not kept in memory either. Turning the setting off applies to new activity only:
+what was masked stays masked. It is a heuristic: a secret with no telling shape or key (a bare
+password typed into a prompt) is not found, and code that only names a secret
+(`token = next_token()`, `password: &str`, `API_KEY = settings.API_KEY`) is left as it is.
+
 ### `[layout]`
 
 | Key | Default | Meaning |
@@ -169,6 +213,32 @@ Turned on, GlassBox asks each site the agent opened (a page it read or visited) 
 | `lock` | `false` | Panels keep their place: no automatic tab switching or relayout. |
 | `inspector_width` | `400.0` | Width of the inspector docked at the right, in points (360 to 480). |
 
+### `[hotkeys]`
+
+Keyboard shortcuts for the window toggles. Each one is modifiers and a key joined by `+`, in any
+order and case: modifiers `Ctrl`, `Alt` (or `Option`), `Shift`, `Cmd` (or `Win`, `Super`); keys
+`A` to `Z`, `0` to `9`, `F1` to `F12`. A shortcut needs Ctrl, Alt or Cmd. `"off"` (or `""`) turns
+one off. A value GlassBox cannot read keeps its default, with a log line. Settings > Shortcuts
+has the switches; edits to the file apply while GlassBox runs.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Register the shortcuts system-wide, so they work while another app has focus. `false`: they work only while GlassBox has focus. |
+| `toggle_hud` | `"Ctrl+Alt+Shift+H"` | Enter or leave HUD mode. With HUD click-through on, it is the only way back. |
+| `toggle_pin` | `"Ctrl+Alt+Shift+G"` | Keep the window on top, or stop. |
+| `open_preview` | `"Ctrl+Alt+Shift+P"` | Open the live preview in the browser. |
+| `clear_session` | `"Ctrl+Alt+Shift+R"` | Clear the session (asks first). |
+
+The defaults include Shift because Windows sends AltGr as Ctrl+Alt: a system-wide
+`Ctrl+Alt+G` would also catch AltGr+G, which types `]` on Czech, Slovak, Croatian and Hungarian
+layouts. On macOS, Alt is the Option key. With `enabled = false`, and on a Wayland session
+(which has no global hotkeys), the shortcuts work only while GlassBox has focus, except those with
+`Win`/`Super` on Windows and Linux: GlassBox's window cannot see that key there, so they work
+system-wide or not at all. A shortcut another app already owns never reaches GlassBox, focused or
+not, and the same keys set for two actions work only for the first. Settings > Shortcuts marks
+each of these ("taken by another app", "duplicate of toggle_hud: does nothing", "does nothing:
+Win works only system-wide"), and the status bar says so when it happens.
+
 ### `[advanced]`
 
 The 0.2 settings that have no better home.
@@ -176,12 +246,12 @@ The 0.2 settings that have no better home.
 | Key | Default | Meaning |
 |---|---|---|
 | `quality` | `"medium"` | 3D scene quality: `low`, `medium` or `high`. |
-| `graphics` | `"auto"` | Graphics API at the next start: `auto`, `open_gl` or `native`. See the README. |
-| `pinned` | `false` | Keep the window above other windows. |
+| `graphics` | `"auto"` | Graphics API at the next start: `auto`, `open_gl` or `native` (`gl` and `opengl` are read as `open_gl`). Auto is OpenGL on Windows, Metal on macOS and wgpu's default (Vulkan, falling back to OpenGL) on Linux. See [USAGE.md](USAGE.md#settings-and-graphics-backend). |
+| `pinned` | `false` | Keep the window above other windows (not available on Wayland). |
 | `start_in_hud` | `false` | Start in HUD mode. |
 | `hud_opacity` | `0.55` | The HUD's resting opacity, 0.35 to 1. |
 | `hud_corner` | `"top_right"` | Where the HUD docks: `top_left`, `top_right`, `bottom_left`, `bottom_right`. |
-| `hud_click_through` | `false` | The HUD lets clicks through to the windows below. |
+| `hud_click_through` | `false` | The HUD lets clicks through to the windows below. Applies only while `hotkeys.toggle_hud` works system-wide (never on Wayland), since it is then the only way back to a clickable window. |
 | `hud_expanded_on_hover` | `true` | The HUD capsule opens into a card while the pointer rests on it. |
 | `usage_receiver` | `false` | Run the OTLP usage receiver on `127.0.0.1:4318`. |
 | `read_files_from_disk` | `true` | After an edit, read the file (up to 2 MiB) to show it in full. |

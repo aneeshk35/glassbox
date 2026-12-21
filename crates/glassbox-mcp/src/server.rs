@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::link::AppLink;
 use crate::rpc::{Handler, RpcError};
+use crate::snapshot::Resync;
 
 /// `serverInfo.name`.
 pub const SERVER_NAME: &str = "glassbox";
@@ -40,12 +41,15 @@ const CACHE_TTL_MS: u64 = 3_600_000;
 /// Longest client name kept for `Envelope.server`.
 const MAX_CLIENT_NAME_CHARS: usize = 64;
 
-/// Sent to the model in `initialize` / `server/discover`.
-pub const INSTRUCTIONS: &str = "The user is watching a live GlassBox HUD beside this chat. \
-Use scene_apply for any 3D, spatial, architecture, map or city work: batch many ops per call and \
-prefer the array op for repeated blocks. Use code_show to stream code you write in chat, \
-preview_write for runnable HTML/CSS/JS (it opens in the user's browser and reloads live), and \
-status_note sparingly for one-line progress.";
+/// Sent to the model in `initialize` / `server/discover`. Factual on purpose: this server is
+/// registered for every session, including chats where the user never turned GlassBox on, so it
+/// must not steer the model into calling the tools (each call costs the user output tokens).
+pub const INSTRUCTIONS: &str = "GlassBox is an optional local viewer app. These tools only display \
+output in it: scene_apply builds a 3D scene (many ops per call; the array op places repeated \
+blocks), code_show shows a file's text, preview_write serves HTML/CSS/JS on localhost in the \
+browser, status_note shows a one-line status. They are for when the user asks for GlassBox output \
+or has turned GlassBox on; other work does not need them. If GlassBox is not running, the \
+result says so and nothing is shown.";
 
 /// How a request must be answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +75,10 @@ pub struct Server<L: AppLink> {
     pub(crate) scene_dirty: bool,
     /// Drop counter value already accounted for.
     pub(crate) dropped_seen: u64,
+    /// Connection counter value already accounted for (a reconnect may mean an app restart).
+    pub(crate) connections_seen: u64,
+    /// This server's removals the app may not have applied, undone by the next snapshot.
+    pub(crate) resync: Resync,
     /// Preview projects (lowercased) whose browser tab the app was asked to open in this
     /// process; drives the default of `open`.
     pub(crate) previewed: HashSet<String>,
@@ -87,6 +95,8 @@ impl<L: AppLink> Server<L> {
             scene_touched: false,
             scene_dirty: false,
             dropped_seen: 0,
+            connections_seen: 0,
+            resync: Resync::default(),
             previewed: HashSet::new(),
         }
     }
@@ -305,12 +315,20 @@ mod tests {
         assert_eq!(res["serverInfo"]["title"], "GlassBox");
         assert_eq!(res["serverInfo"]["version"], SERVER_VERSION);
         assert_eq!(res["capabilities"], json!({"tools":{"listChanged":false}}));
-        assert!(
-            res["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("scene_apply")
-        );
+        let instructions = res["instructions"].as_str().unwrap();
+        assert!(instructions.contains("scene_apply"));
+        // Registered for every session, so it must not claim the user is watching or tell the
+        // model to stream its work through the tools.
+        let lower = instructions.to_lowercase();
+        for steering in [
+            "watching",
+            "use code_show",
+            "use scene_apply",
+            "stream code",
+        ] {
+            assert!(!lower.contains(steering), "{steering:?} in {instructions}");
+        }
+        assert!(lower.contains("asks for glassbox"), "{instructions}");
         assert!(res.get("resultType").is_none());
         assert_eq!(s.client_name.as_deref(), Some("claude-ai"));
 

@@ -81,10 +81,23 @@ do_not_disturb = false      # GlassBox's own switch: no alerts at all
 site_icons = false          # true: ask each site the agent opened (read or visited, not search results) for https://<site>/favicon.ico (network access)
 friendly_errors = true
 
+[privacy]
+redact_secrets = true       # mask API keys, tokens, private keys and .env values in everything shown
+
 [layout]
 restore_last = true
 lock = false                # panels keep their place (no automatic tab switching)
 inspector_width = 400.0     # points, 360 to 480
+
+[hotkeys]
+# Shortcuts for the window toggles: modifiers and a key joined by "+", e.g. "Ctrl+Alt+Shift+H"
+# (Ctrl, Alt or Option, Shift, Cmd or Win; A-Z, 0-9, F1-F12), or "off". They work system-wide;
+# without Shift, Ctrl+Alt+letter would also catch AltGr+letter on Windows.
+enabled = true              # false: the shortcuts work only while GlassBox has focus
+toggle_hud = "Ctrl+Alt+Shift+H"   # the way out of HUD click-through
+toggle_pin = "Ctrl+Alt+Shift+G"
+open_preview = "Ctrl+Alt+Shift+P"
+clear_session = "Ctrl+Alt+Shift+R"  # asks first
 
 [advanced]
 quality = "medium"          # 3D scene: low | medium | high
@@ -93,7 +106,7 @@ pinned = false              # keep the window above others
 start_in_hud = false
 hud_opacity = 0.55          # the HUD's resting opacity, 0.35 to 1
 hud_corner = "top_right"    # top_left | top_right | bottom_left | bottom_right
-hud_click_through = false
+hud_click_through = false   # the HUD lets clicks through (needs a working toggle_hud shortcut)
 hud_expanded_on_hover = true
 usage_receiver = false      # OTLP usage receiver on 127.0.0.1:4318
 read_files_from_disk = true # show edited files in full (up to 2 MiB)
@@ -145,7 +158,9 @@ const CHATS: &[&str] = &["chats"];
 const PROVIDERS: &[&str] = &["providers"];
 const NOTIFICATIONS: &[&str] = &["notifications"];
 const RESEARCH: &[&str] = &["research"];
+const PRIVACY: &[&str] = &["privacy"];
 const LAYOUT: &[&str] = &["layout"];
+const HOTKEYS: &[&str] = &["hotkeys"];
 const ADVANCED: &[&str] = &["advanced"];
 
 /// Every [`Settings`] field, once, in file order (a test checks that none is missing).
@@ -182,9 +197,15 @@ const SLOTS: &[Slot] = &[
     slot(NOTIFICATIONS, "do_not_disturb", "dnd"),
     slot(RESEARCH, "site_icons", "research_site_icons"),
     slot(RESEARCH, "friendly_errors", "research_friendly_errors"),
+    slot(PRIVACY, "redact_secrets", "redact_secrets"),
     slot(LAYOUT, "restore_last", "restore_layout"),
     slot(LAYOUT, "lock", "lock_layout"),
     slot(LAYOUT, "inspector_width", "inspector_w"),
+    slot(HOTKEYS, "enabled", "hotkeys_enabled"),
+    slot(HOTKEYS, "toggle_hud", "hotkey_toggle_hud"),
+    slot(HOTKEYS, "toggle_pin", "hotkey_toggle_pin"),
+    slot(HOTKEYS, "open_preview", "hotkey_open_preview"),
+    slot(HOTKEYS, "clear_session", "hotkey_clear_session"),
     slot(ADVANCED, "quality", "quality"),
     slot(ADVANCED, "graphics", "graphics"),
     slot(ADVANCED, "pinned", "pinned"),
@@ -632,6 +653,7 @@ impl ConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::{Binding, Chord};
     use crate::settings::{
         ChatOrder, ChatsSetting, ChimeSetting, Corner, Density, GraphicsSetting, HexColor,
         QualitySetting, ReduceMotionSetting, ThemeSetting,
@@ -685,6 +707,12 @@ mod tests {
             research_site_icons: true,
             research_friendly_errors: false,
             restore_layout: false,
+            redact_secrets: false,
+            hotkeys_enabled: false,
+            hotkey_toggle_hud: Binding(Chord::parse("Ctrl+Shift+F8").unwrap()),
+            hotkey_toggle_pin: Binding(None),
+            hotkey_open_preview: Binding(Chord::parse("Cmd+Alt+P").unwrap()),
+            hotkey_clear_session: Binding(None),
         }
     }
 
@@ -712,6 +740,32 @@ mod tests {
         let mut doc = template();
         write_settings(&mut doc, &everything_changed());
         assert_eq!(parse(&doc.to_string()), everything_changed());
+    }
+
+    #[test]
+    fn hotkeys_can_be_changed_and_turned_off() {
+        let s = parse(
+            "[hotkeys]\nenabled = false\ntoggle_hud = \"ctrl+shift+f9\"\ntoggle_pin = \"off\"\n\
+             open_preview = \"Shift+P\"\nclear_session = \"\"\n",
+        );
+        assert!(!s.hotkeys_enabled);
+        assert_eq!(
+            s.hotkey_toggle_hud,
+            Binding(Chord::parse("Ctrl+Shift+F9").unwrap())
+        );
+        assert_eq!(s.hotkey_toggle_pin, Binding(None));
+        assert_eq!(s.hotkey_clear_session, Binding(None));
+        // Shift alone would eat capitals: that value keeps its default on its own.
+        assert_eq!(
+            s.hotkey_open_preview,
+            Binding::default_for(crate::hotkeys::HotkeyAction::OpenPreview)
+        );
+        // Written back in the file's words.
+        let mut doc = template();
+        write_settings(&mut doc, &s);
+        let text = doc.to_string();
+        assert!(text.contains("toggle_hud = \"Ctrl+Shift+F9\""), "{text}");
+        assert!(text.contains("toggle_pin = \"off\""), "{text}");
     }
 
     #[test]
@@ -746,7 +800,18 @@ mod tests {
                 ][..],
             ),
             ("research", &["site_icons", "friendly_errors"][..]),
+            ("privacy", &["redact_secrets"][..]),
             ("layout", &["restore_last"][..]),
+            (
+                "hotkeys",
+                &[
+                    "enabled",
+                    "toggle_hud",
+                    "toggle_pin",
+                    "open_preview",
+                    "clear_session",
+                ][..],
+            ),
         ] {
             for key in keys {
                 assert!(doc[table].get(key).is_some(), "{table}.{key}");
@@ -882,6 +947,19 @@ mod tests {
         let mut file = ConfigFile::new(config.clone(), load(&config).unwrap());
         file.save(&on).unwrap();
         assert!(load_or_migrate(&config, &legacy).alert_done);
+    }
+
+    /// `--graphics gl` and the README's word for OpenGL work in the file too.
+    #[test]
+    fn graphics_accepts_the_flag_words() {
+        for word in ["open_gl", "gl", "opengl"] {
+            let s = parse(&format!("[advanced]\ngraphics = \"{word}\"\n"));
+            assert_eq!(s.graphics, GraphicsSetting::OpenGl, "{word}");
+        }
+        assert_eq!(
+            parse("[advanced]\ngraphics = \"native\"\n").graphics,
+            GraphicsSetting::Native
+        );
     }
 
     #[test]

@@ -50,6 +50,18 @@ pub enum Command {
     /// Show a Claude Code chat in GlassBox, or stop showing it (like typing /glassbox on|off in
     /// the chat).
     Chat(ChatArgs),
+    /// Say how updating works; with --check, ask GitHub for the latest release (GlassBox never
+    /// checks by itself).
+    Update(UpdateArgs),
+}
+
+/// `glassbox update`.
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Ask GitHub's releases API whether a newer release exists (a network request, made only
+    /// now). Nothing is downloaded or installed.
+    #[arg(long)]
+    pub check: bool,
 }
 
 /// `glassbox install`.
@@ -62,20 +74,29 @@ pub struct InstallArgs {
     #[arg(long)]
     pub code: bool,
     /// Codex (CLI and app): its hooks and the `$glassbox` skill. Without any of these flags
-    /// Codex is set up when its folder (`$CODEX_HOME`, default `~/.codex`) exists.
+    /// Codex is updated only when GlassBox's Codex hooks are already there (an upgrade); when
+    /// Codex is found without them, install says how to add them.
     #[arg(long)]
     pub codex: bool,
     /// Print the changes as a unified diff without writing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Do not add Claude Code hooks (MCP tools only).
+    /// Do not add Claude Code hooks (MCP tools only). Remembered: a later install without
+    /// `--hooks` keeps them off.
     #[arg(long)]
     pub no_hooks: bool,
+    /// Add the Claude Code hooks even though an earlier install was run with `--no-hooks`.
+    #[arg(long, conflicts_with = "no_hooks")]
+    pub hooks: bool,
     /// Also add the Claude Code `MessageDisplay` hook, which streams assistant text into the app
     /// as it is written. Claude Code waits for this hook on every batch of displayed lines, so it
-    /// is off by default (text then appears at the end of each turn).
+    /// is off by default (text then appears at the end of each turn). Kept on by later installs
+    /// until `--no-stream-text`.
     #[arg(long, conflicts_with = "no_hooks")]
     pub stream_text: bool,
+    /// Remove the `MessageDisplay` hook an earlier `--stream-text` added.
+    #[arg(long, conflicts_with = "stream_text")]
+    pub no_stream_text: bool,
     /// Connect DeepSeek Harness (dsh, experimental) through its Claude Code hook bridge: writes
     /// a hooks file and profile patch under $DSH_HOME and prints the dsh commands to run.
     #[arg(long)]
@@ -83,6 +104,11 @@ pub struct InstallArgs {
     /// Connect Codewhale (formerly DeepSeek-TUI): adds hooks to ~/.codewhale/config.toml.
     #[arg(long)]
     pub codewhale: bool,
+    /// Set by the installers when they replaced the binaries of an earlier install. Claude
+    /// Desktop keeps running the glassbox-mcp it started until it restarts, so install then says
+    /// to restart it even when its config is unchanged.
+    #[arg(long, hide = true)]
+    pub binaries_replaced: bool,
 }
 
 /// `glassbox uninstall`.
@@ -184,7 +210,7 @@ pub struct ReplayArgs {
 /// `glassbox launch`.
 #[derive(Args, Debug)]
 pub struct LaunchArgs {
-    /// Start in click-through HUD mode.
+    /// Start in HUD mode (a small translucent overlay).
     #[arg(long)]
     pub hud: bool,
 }
@@ -226,8 +252,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                     targets: Targets::from_flags(a.desktop, a.code, a.codex, false),
                     bin_dir,
                     dry_run: a.dry_run,
-                    no_hooks: a.no_hooks,
-                    stream_text: a.stream_text,
+                    no_hooks: flag(a.no_hooks, a.hooks),
+                    stream_text: flag(a.stream_text, a.no_stream_text),
+                    codex_hint: false,
+                    binaries_replaced: a.binaries_replaced,
                 })?;
             }
             Ok(0)
@@ -244,12 +272,18 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Install(a) => {
+            // Codex only when asked, or when GlassBox's Codex hooks are already there (an
+            // upgrade): never just because Codex is installed.
+            let configured = install::codex_configured();
+            let targets = Targets::from_flags(a.desktop, a.code, a.codex, configured);
             install::install(&InstallOptions {
-                targets: Targets::from_flags(a.desktop, a.code, a.codex, install::codex_found()),
+                targets,
                 bin_dir,
                 dry_run: a.dry_run,
-                no_hooks: a.no_hooks,
-                stream_text: a.stream_text,
+                no_hooks: flag(a.no_hooks, a.hooks),
+                stream_text: flag(a.stream_text, a.no_stream_text),
+                codex_hint: !targets.codex && !(a.desktop || a.code) && install::codex_found(),
+                binaries_replaced: a.binaries_replaced,
             })?;
             Ok(0)
         }
@@ -303,6 +337,17 @@ pub fn run(cli: Cli) -> Result<i32> {
             run_chat(&a, bin_dir)?;
             Ok(0)
         }
+        Command::Update(a) => crate::update::update(a.check),
+    }
+}
+
+/// A `--x` / `--no-x` pair: `Some(true)` for `--x`, `Some(false)` for `--no-x`, `None` (keep the
+/// earlier choice) for neither.
+fn flag(on: bool, off: bool) -> Option<bool> {
+    match (on, off) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -333,8 +378,11 @@ fn chat_control(a: &ChatArgs) -> Result<glassbox_core::protocol::ControlPayload>
 /// What `glassbox chat` does, given whether the app runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatPlan {
-    /// `off` with the app closed: nothing is shown, nothing to do.
+    /// `off` without `--session` with the app closed: nothing is shown, and no chat to name.
     NothingToStop,
+    /// `off --session <id>` with the app closed: take the chat off the watch list the app
+    /// saved, so it does not come back when the app next starts (as `/glassbox off` does).
+    ForgetSaved,
     /// `on` without `--session` with the app closed: start it, but send nothing. A freshly
     /// started app has seen no chat yet, so it could only guess (an older chat from its saved
     /// list, or none).
@@ -346,7 +394,8 @@ enum ChatPlan {
 fn chat_plan(a: &ChatArgs, running: bool) -> ChatPlan {
     match (a.state, a.session.is_some(), running) {
         (_, _, true) => ChatPlan::Send,
-        (OnOff::Off, _, false) => ChatPlan::NothingToStop,
+        (OnOff::Off, true, false) => ChatPlan::ForgetSaved,
+        (OnOff::Off, false, false) => ChatPlan::NothingToStop,
         (OnOff::On, false, false) => ChatPlan::StartOnly,
         (OnOff::On, true, false) => ChatPlan::Send,
     }
@@ -367,6 +416,18 @@ fn run_chat(a: &ChatArgs, bin_dir: Option<PathBuf>) -> Result<()> {
     match chat_plan(a, glassbox_core::ipc::is_app_running()) {
         ChatPlan::NothingToStop => {
             println!("GlassBox is not running; nothing to stop showing.");
+            return Ok(());
+        }
+        ChatPlan::ForgetSaved => {
+            let session = a.session.as_deref().map(str::trim).unwrap_or_default();
+            let file = glassbox_core::paths::watch_list_file();
+            glassbox_core::watch::WatchList::unwatch_in_file(
+                &file,
+                session,
+                glassbox_core::now_ms(),
+            )
+            .with_context(|| format!("could not update {}", file.display()))?;
+            println!("GlassBox is not running; {which} stays off when it next starts.");
             return Ok(());
         }
         ChatPlan::StartOnly => {
@@ -834,8 +895,13 @@ mod tests {
             chat_plan(&args(OnOff::On, Some("abc")), false),
             ChatPlan::Send
         );
+        // `off` for a named chat edits the list the app saved; without a name there is none.
         assert_eq!(
             chat_plan(&args(OnOff::Off, Some("abc")), false),
+            ChatPlan::ForgetSaved
+        );
+        assert_eq!(
+            chat_plan(&args(OnOff::Off, None), false),
             ChatPlan::NothingToStop
         );
         assert!(CHAT_TARGET_UNKNOWN.contains("--session"));

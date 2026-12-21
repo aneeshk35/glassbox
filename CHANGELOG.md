@@ -6,12 +6,203 @@ All notable changes to GlassBox are documented here. The format follows
 
 ## [0.3.2] - Unreleased
 
+This release fixes the issues found in a full audit of 0.3.1. Read **Upgrade notes** first:
+a few defaults changed.
+
+### Upgrade notes
+
+- **Global hotkeys now default to Ctrl+Alt+Shift+H/G/P/R** (Ctrl+Option+Shift on macOS). The old
+  Ctrl+Alt+letter combinations swallowed AltGr characters such as `]` on Czech, Slovak, Croatian
+  and Hungarian keyboards. Change or turn off each one under `[hotkeys]` in `config.toml`
+  (Settings > Shortcuts has the switches); set `toggle_hud = "Ctrl+Alt+H"` and so on to keep the
+  old keys.
+- **Usage meter users: copy the setup snippet from Settings > Usage again.** The receiver now
+  requires a per-install key, sent by Claude Code through `OTEL_EXPORTER_OTLP_HEADERS`; requests
+  without it are refused.
+- **Claude Code users: re-run `glassbox install`.** GlassBox's prompt hook is now synchronous
+  (10 s timeout), so `/glassbox on` reports what really happened and a cold start is not cut off.
+- **Codex is opt-in.** The installers and `glassbox install` set up Codex only with `-Codex` /
+  `--codex` (an existing Codex setup is still updated on upgrade).
+- **The GlassBox MCP server no longer starts the app on its own** in Claude Code; set
+  `GLASSBOX_AUTOLAUNCH=1` in the server's env to get that back. Claude Desktop entries written by
+  `glassbox install` and the `.mcpb` extension set it, so Desktop keeps starting the app.
+- **Secrets are masked by default** (API keys, tokens, private keys, secret-looking `KEY=value`
+  lines and `.env` values) everywhere GlassBox shows text; turn it off with
+  `[privacy] redact_secrets = false`.
+- macOS/Linux: the app's socket moved to `/run/user/<uid>/glassbox/` or `/tmp/glassbox-<uid>/`;
+  hooks and MCP servers still find an app started by an older version.
+
+### Security
+
+- **Network shares and devices are never re-read.** After an agent edits a file, GlassBox no
+  longer re-reads it when the path is a network share or device (`\\host\share`, `\\?\UNC\...`,
+  `\\.\...`, CON/NUL), so a prompt-injected agent can no longer make Windows connect to an outside
+  host and offer your NTLM credentials. A mapped network drive (`Z:`) still looks local; see
+  docs/SECURITY.md.
+- **Previews are isolated.** Each live preview runs on its own localhost port and token, so a
+  preview page can no longer read your project folder or other chats' previews. Hidden files
+  (`.env`, `.git`) are refused through symlinks, junctions and Windows short names. On Linux the
+  browser gets a one-time preview link instead of the token on the command line.
+- **Usage receiver key.** The optional OTLP usage receiver requires a per-install key and says so
+  when another program holds port 4318.
+- **Private data folder on macOS and Linux.** Folders are 0700 and files 0600, and an older,
+  readable folder is tightened at start.
+- **Secrets are masked** everywhere GlassBox shows text, including the HUD (see Upgrade notes).
+- **The MCP server no longer steers Claude.** Its instructions only describe the tools; they no
+  longer tell Claude in every session that you are watching a HUD and should stream code to it.
+- Releases use least-privilege tokens and SHA-pinned actions; the README explains how to verify
+  downloads with `SHA256SUMS.txt`.
+- A proxied MCP server can no longer fake glassbox-proxy's start, exit or dropped events by
+  printing them. Windows packaging no longer passes a PFX signing password on signtool's command
+  line.
+- Secrets are also masked in the Research panel (URLs, queries, answers, link titles, browser
+  steps), in chat titles and first prompts (also as saved in the watch list), in `.env` edits that
+  change only a value, and in multi-line quoted `.env` values such as private keys. An upper-case
+  `KEY=value` written with a tight `=` is masked wherever it appears (diff lines, a second env
+  prefix, `--from-literal=KEY=...`, dotted tokens such as SendGrid keys), as are upper-case secret
+  keys in YAML maps (`POSTGRES_PASSWORD: ...`) and `setx` / `SetEnvironmentVariable`. Ordinary
+  code such as `const API_KEY = process.env.API_KEY;`, `cfg.API_KEY=x`, `f(SECRET_KEY=secret_key)`
+  and `TokenKind::Ident` is left alone, and a stray quote in a `.env` file no longer masks the
+  output after it.
+
 ### Fixed
 
+- **Copy, paste and links work in the shipped build.** Copy buttons, the C key and Ctrl+V use the
+  system clipboard, and links in the Research panel and feed replies open in your browser: the
+  release build had been compiled without both. A CI check now fails if these features go missing.
+- **Screen readers** (NVDA, Narrator, VoiceOver, Orca) can read GlassBox's controls; accessibility
+  stays idle until an assistive technology connects.
+- **Chat status is right more often.** "Needs you" stays on while a permission prompt is open even
+  if parallel tools or subagents keep reporting, and a chat that went silent during a prompt stops
+  being urgent after 10 minutes. Interrupting a turn while a tool runs (Esc in Claude Code, an
+  aborted Codex turn) ends it as interrupted instead of "Working" then "Quiet". A turn that ends
+  on a no-match grep/diff/test no longer shows a red Error.
+- Codex: a running shell command whose own output prints `Exit code: 2` is no longer shown as
+  failed. A subagent no longer comes back to life and gets counted twice when one of its hooks
+  arrives late; Codewhale tool calls without an id show once and stop spinning. DeepSeek Harness
+  edits show their +N -M counts, and a failed edit is taken back in the file panel.
+- `/glassbox on` and `/glassbox off` in Claude Code answer with what really happened (shown, app
+  still starting, could not start, app busy) instead of always claiming success. `glassbox chat
+  off --session <id>` with the app closed keeps the chat off at the next start. Codex replies no
+  longer point at `config.toml`, and the app's hints mention `$glassbox on`.
+- Proxy: the "server exited" event is no longer lost after a burst of output; a tool call whose
+  response is too large to mirror (over 8 MiB) or dropped while GlassBox is busy ends with
+  "response too large to show" instead of spinning; and when `glassbox-proxy` is killed outright,
+  GlassBox ends its session and fails its pending calls.
+- After GlassBox restarts, a chat's 3D scene comes back in full on its next GlassBox tool call,
+  and one chat resending its scene no longer erases other chats' scenes.
+- macOS/Linux: Claude Desktop's GlassBox tools reach the same app as Claude Code instead of
+  starting a second window (the socket path now depends only on your user id).
+- A panic in a tool handler, normaliser or history backfill in a release build no longer crashes
+  the MCP server or the app: the call returns an error or the line is dropped.
+- **Performance.** GlassBox no longer redraws for events from chats you aren't watching; timeline
+  playback advances step by step instead of rebuilding from the start; very large Claude Code
+  transcripts and Codex rollouts load only their recent part, and finding a Codex chat's log no
+  longer pauses live events; the watch list is saved off the UI thread and only when it changed.
+- **Memory caps add up within the 160 MB active budget**: 80 MiB in total for history, per-chat
+  views and the clear-undo copy (down from about 250 MiB), and a written file's content is held
+  once instead of once per copy.
+- Clear dialog: Enter on a focused Cancel no longer clears. Leaving the HUD restores a maximized
+  or fullscreen window, and starting in HUD keeps the saved window size. Esc closes the topmost
+  menu or dialog before it leaves fullscreen. Feed keys (J/K/Enter/E/[ ]/End) work without
+  hovering, and panels can be popped out and docked from the keyboard.
+- On Wayland, GlassBox says global hotkeys are unavailable (they work while its window has focus)
+  instead of reporting success, never turns on HUD click-through, and disables Keep on top with an
+  explanation.
+- macOS and Linux show times in local time instead of UTC. Shortcut labels on macOS say Option and
+  Cmd.
+- `glassbox install` no longer drops a working Claude Code MCP registration when `claude mcp add`
+  fails, no longer duplicates the GlassBox plugin's hooks or the `.mcpb` extension's server, and
+  repoints servers wrapped by a moved install. Re-running the installer keeps earlier choices
+  (`--stream-text` until `--no-stream-text`, `--no-hooks` until `--hooks`). Codewhale hooks work
+  from install paths containing `( ) & ^ @`.
+- Uninstall no longer deletes GlassBox while an agent's config still points at it (it stops if
+  config cleanup fails; `-Force`/`--force` overrides), no longer kills Claude Desktop's wrapped
+  MCP servers, and removes only GlassBox's exact hook commands.
+- Windows: installed files no longer carry the downloaded-file mark, and a relative `-InstallDir`
+  is saved to PATH as an absolute path. macOS: GlassBox.app is kept in one place and updated in
+  place, with current Gatekeeper (Open Anyway) instructions.
+- `config.toml` accepts `graphics = "gl"`; the Graphics hint says Auto uses Vulkan on Linux.
 - **`glassbox install` finds Claude Code's native install.** When `claude` is not on `PATH`,
   `install`, `uninstall` and `doctor` also look in `~/.local/bin`, where Claude's native installer
   puts it without always adding it to `PATH`, so the GlassBox tools get registered with Claude
   Code instead of only printing the command to run.
+- Needs-you clears when you answer a permission prompt while the main agent and subagents run
+  tools in parallel: the wait attaches to the call whose tool and input the prompt shows, and a
+  subagent's prompt no longer waits for the whole subagent to finish.
+- Replayed transcripts: a failed command whose output only mentions "interrupted by user" (a grep
+  match, say) no longer ends the turn as stopped, and a long chat read from its end no longer
+  pulls in each subagent's whole transcript when the tail starts on an undated line.
+- Rebuilding the scene after the app restarts no longer shows a false `remove: unknown id` error.
+- Settings > Usage says how many usage requests arrived without this install's key (a setup copied
+  before 0.3.2) instead of "no data yet", and the first one raises a one-time notice.
+- macOS: a pinned window or the HUD can go full-screen again (F11, the toolbar, or leaving the HUD
+  into a full-screen window), and stays on top after it leaves full-screen.
+- Settings > Shortcuts tells apart shortcuts that never reach GlassBox: "taken by another app",
+  "duplicate of <action>: does nothing", and Win/Super shortcuts on Windows and Linux that work
+  only system-wide. A duplicate shortcut no longer fires both actions.
+- `glassbox install --desktop` leaves Claude Desktop with exactly one working GlassBox server: it
+  removes `mcpServers.glassbox` when the `.mcpb` extension is confirmed enabled (the config is
+  backed up first) and otherwise adds or repoints it, and `glassbox doctor` gives the same
+  verdict. It also replaces an outdated user-scope Claude Code registration even when the current
+  folder has its own `glassbox` entry. On macOS, wrapped servers no longer flip between the
+  `~/.local/bin` proxy link and the app-bundle proxy.
+- macOS `install.sh`: updating GlassBox.app swaps the new app in by renames, so a failed update
+  keeps the old app working; `--from-source` installs to `~/Applications` (or `--app-dir`) and no
+  longer overwrites a release app in `/Applications`. The installers' closing steps point to the
+  ones `glassbox install` printed, so they no longer contradict it, and an upgrade says to restart
+  Claude Desktop when it runs GlassBox's server.
+- Windows installer: an account without a Start menu or Startup folder (a service account, a CI
+  runner) gets a warning and no shortcut, instead of the install stopping with an error.
+
+### Changed
+
+- Windows release binaries include the C runtime, so they no longer need the Visual C++
+  redistributable. Linux release binaries are built against glibc 2.34 (Ubuntu 22.04, Debian 12,
+  RHEL 9 and newer). macOS and Linux builds are labelled experimental in release notes.
+- Releases run the full CI suite first (including Intel macOS, the minimum Rust version and the
+  install/uninstall scripts on all three OSes) and check that the tag matches the version. Release
+  notes come from this changelog.
+- HUD mode is described as a translucent overlay; click-through is an opt-in setting.
+- The installers finish with the steps that make a chat show up (`/glassbox on` in Claude Code; in
+  Codex, trust GlassBox's hooks once and type `$glassbox on`), using full paths when `glassbox` is
+  not on PATH. Onboarding's "Play the demo" copies a command that works off PATH, and a missing
+  binary tells release users to re-run the installer rather than cargo.
+- The README is a short landing page with a screenshot and a 3-step quick start; install options,
+  the usage guide, troubleshooting and build notes moved to `docs/INSTALL.md`, `docs/USAGE.md`,
+  `docs/TROUBLESHOOTING.md` and `docs/DEVELOPMENT.md`.
+- Preview server: at most 8 folders are served at once (was 16), and a folder unused for 30
+  minutes is closed when another opens, which cuts idle threads (each served folder costs six).
+- Release downloads include every page of `docs/`, the screenshot and `CHANGELOG.md`, so the
+  README's links work offline; the Linux tarball's binaries are started on Ubuntu 22.04 before a
+  release.
+- CI runs on pushes to `main` and on pull requests (no longer twice for a PR branch). Release
+  binaries are built without a restored build cache, in a Linux container pinned by digest;
+  Dependabot keeps the pinned actions current. Security reports go through GitHub's private
+  vulnerability reporting.
+
+### Added
+
+- `[hotkeys]` in `config.toml` and Settings > Shortcuts: change or turn off each global hotkey, or
+  all of them.
+- Installers: a Windows Start menu entry, and on every platform an optional start-at-login switch
+  (`-Autostart` / `--autostart`) so Needs-you alerts keep working after a reboot. The uninstaller
+  is kept next to the binaries. GlassBox has its app icon in the macOS bundle, the Linux desktop
+  entry and `glassbox-app.exe`.
+- `glassbox update --check` asks GitHub for the latest release when you run it (nothing is checked
+  automatically). `glassbox doctor` warns when installed binaries, the app included, come from
+  different releases, and when the running app was started from another release.
+- macOS: a pinned window or the HUD shows on every Space and beside full-screen apps.
+- `scripts/measure-ram.sh` measures memory on macOS and Linux, and a weekly RAM workflow runs it
+  and the Windows script on CI.
+- Tests: GPU rendering tests print `skipped: no adapter` instead of passing silently
+  (`GLASSBOX_REQUIRE_GPU=1` makes them fail); UI renders must not be blank; the main window's
+  accessible controls are checked at several window shapes; the opt-in MCP auto-launch has an
+  end-to-end test against a stand-in app. API docs build with rustdoc `-D warnings`.
+- Release archives and Claude Desktop extensions include `THIRD_PARTY_LICENSES.md`, the licenses
+  of the bundled crates and fonts (generated by `scripts/third-party-licenses.sh`; CI checks it
+  matches `Cargo.lock`).
+- `CONTRIBUTING.md`, a code of conduct, a bug report form and a pull request checklist.
 
 ## [0.3.1] - 2026-12-18
 

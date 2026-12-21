@@ -58,7 +58,10 @@ pub fn native_claude(dir: &Path) -> Option<PathBuf> {
 /// Where [`find_claude`] looks, for messages when it finds nothing.
 pub const CLAUDE_NOT_FOUND: &str = "`claude` is not on PATH or in ~/.local/bin";
 
-/// [`find_on_path`] with an explicit `PATH` value.
+/// [`find_on_path`] with an explicit `PATH` value. Empty and relative entries (`.`,
+/// `node_modules\.bin`) are skipped: they resolve against the current folder, which may be a
+/// repository just cloned, and GlassBox must not run a `claude` script shipped there (the same
+/// rule as `glassbox-mcp`'s app lookup; see docs/SECURITY.md).
 pub fn find_in(path_var: &OsStr, name: &str) -> Option<PathBuf> {
     let exts: Vec<String> = if cfg!(windows) {
         let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
@@ -71,7 +74,7 @@ pub fn find_in(path_var: &OsStr, name: &str) -> Option<PathBuf> {
         vec![String::new()]
     };
     for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
         for ext in &exts {
@@ -141,7 +144,22 @@ pub fn run_with_timeout(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<RunOutput> {
-    let mut child = Command::new(program)
+    run_with_timeout_in(program, args, envs, timeout, None)
+}
+
+/// [`run_with_timeout`] in the working folder `cwd` (else this process's own).
+pub fn run_with_timeout_in(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    cwd: Option<&Path>,
+) -> Result<RunOutput> {
+    let mut command = Command::new(program);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .args(args)
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
@@ -228,12 +246,20 @@ pub fn display_command(program: &str, args: &[String]) -> String {
 /// Runs `claude` with `args`. `GLASSBOX_AUTOLAUNCH=0` is set so that a health check of the
 /// GlassBox MCP server (which `claude mcp get` performs) does not pop up the app.
 pub fn run_claude(claude: &Path, args: &[String]) -> Result<RunOutput> {
+    run_claude_in(claude, args, None)
+}
+
+/// [`run_claude`] in the working folder `cwd`. Claude Code reads local- and project-scope MCP
+/// servers from the folder it runs in, so `claude mcp get` run in an empty folder shows the
+/// user-scope entry rather than a project's own `glassbox`.
+pub fn run_claude_in(claude: &Path, args: &[String], cwd: Option<&Path>) -> Result<RunOutput> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_with_timeout(
+    run_with_timeout_in(
         claude,
         &refs,
         &[("GLASSBOX_AUTOLAUNCH", "0")],
         CLAUDE_TIMEOUT,
+        cwd,
     )
 }
 
@@ -258,6 +284,41 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        assert_eq!(find_in(&path, "claude"), Some(f));
+    }
+
+    #[test]
+    fn path_lookup_skips_relative_entries() {
+        // A relative PATH entry resolves against the current folder; a `claude` there is never
+        // run. The test's current folder is the crate, so plant the file under it by a relative
+        // path and check only the absolute form finds it.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let name = if cfg!(windows) {
+            "claude.cmd"
+        } else {
+            "claude"
+        };
+        let f = dir.path().join(name);
+        std::fs::write(&f, "echo").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rel = dir
+            .path()
+            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+            .to_path_buf();
+        assert!(rel.is_relative());
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            cwd.join(&rel).join(name).is_file(),
+            "tests run in the crate folder"
+        );
+        let path = std::env::join_paths([rel.clone(), PathBuf::from(".")]).unwrap();
+        assert_eq!(find_in(&path, "claude"), None);
+        let path = std::env::join_paths([rel, dir.path().to_path_buf()]).unwrap();
         assert_eq!(find_in(&path, "claude"), Some(f));
     }
 

@@ -14,3 +14,7 @@ Thumbs.db
 
 # Claude Code agent worktrees
 .claude/worktrees/
+.claude/settings.local.json
+
+# Local-only working notes (audit reports), kept out of the public repo
+private/

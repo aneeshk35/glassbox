@@ -13,3 +13,6 @@
 *.gif binary
 *.ttf binary
 *.otf binary
+
+# Generated: see scripts/third-party-licenses.sh.
+THIRD_PARTY_LICENSES.md linguist-generated=true eol=lf

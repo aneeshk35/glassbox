@@ -23,7 +23,7 @@
     "mcp_config": {
       "command": "${__dirname}/server/glassbox-mcp",
       "args": [],
-      "env": {},
+      "env": {"GLASSBOX_AUTOLAUNCH": "1"},
       "platform_overrides": {
         "win32": {
           "command": "${__dirname}/server/glassbox-mcp.exe"

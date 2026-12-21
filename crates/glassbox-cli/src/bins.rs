@@ -65,10 +65,37 @@ impl BinDir {
             Ok(p)
         } else {
             anyhow::bail!(
-                "{} not found at {}. Build all binaries (`cargo build --release`) or pass --bin-dir <dir with the GlassBox binaries>",
+                "{} not found at {}. {}",
                 name,
-                p.display()
+                p.display(),
+                self.missing_advice()
             )
+        }
+    }
+
+    /// Whether this is a Cargo build directory (`target/debug`, `target/release`, or the same
+    /// under a target triple or `CARGO_TARGET_DIR`): Cargo marks its target directory with a
+    /// `CACHEDIR.TAG` file.
+    pub fn is_cargo_build(&self) -> bool {
+        self.0
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|d| d.join("CACHEDIR.TAG").is_file())
+    }
+
+    /// How to get missing binaries back: build them in a source checkout, otherwise run the
+    /// installer from the release download again (the release has no `scripts/` folder and no
+    /// Rust toolchain is assumed).
+    pub fn missing_advice(&self) -> &'static str {
+        if self.is_cargo_build() {
+            "Build all binaries (`cargo build --release`) or pass --bin-dir <dir with the GlassBox binaries>."
+        } else if cfg!(windows) {
+            "Reinstall GlassBox: run install.ps1 from the release zip again (security software may \
+             have quarantined the file), or pass --bin-dir <dir with the GlassBox binaries>."
+        } else {
+            "Reinstall GlassBox: run install.sh from the release download again (security software \
+             may have quarantined the file), or pass --bin-dir <dir with the GlassBox binaries>."
         }
     }
 }
@@ -112,5 +139,38 @@ mod tests {
         let p = d.path(MCP);
         assert!(p.to_string_lossy().contains("glassbox-mcp"));
         assert!(d.require(MCP).is_err());
+    }
+
+    #[test]
+    fn missing_binary_advice_fits_the_install() {
+        let root = tempfile::tempdir().unwrap();
+        // A release install: no Cargo around, so no cargo advice.
+        let installed = BinDir::new(&root.path().join("GlassBox").join("bin")).unwrap();
+        assert!(!installed.is_cargo_build());
+        let err = format!("{:#}", installed.require(APP).unwrap_err());
+        assert!(err.contains("Reinstall GlassBox"), "{err}");
+        assert!(!err.contains("cargo") && !err.contains("scripts/"), "{err}");
+        // A source build: Cargo tags its target directory.
+        let target = root.path().join("target");
+        for dir in [
+            target.join("release"),
+            target.join("x86_64-unknown-linux-gnu").join("debug"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        for dir in [
+            target.join("release"),
+            target.join("x86_64-unknown-linux-gnu").join("debug"),
+        ] {
+            let built = BinDir::new(&dir).unwrap();
+            assert!(built.is_cargo_build(), "{}", dir.display());
+            let err = format!("{:#}", built.require(APP).unwrap_err());
+            assert!(err.contains("cargo build --release"), "{err}");
+        }
     }
 }

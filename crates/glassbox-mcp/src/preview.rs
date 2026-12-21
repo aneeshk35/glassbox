@@ -121,7 +121,9 @@ pub fn write_all(root: &Path, files: &[PlannedFile]) -> Result<(), (Vec<String>,
 }
 
 fn prepare_root(root: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(root)
+    // Private on macOS and Linux (0700, and the data folder above it too): the pages Claude
+    // writes are nobody else's to read.
+    glassbox_core::paths::create_private_dir_all(root)
         .map_err(|e| format!("cannot create preview directory {}: {e}", root.display()))?;
     let meta = fs::symlink_metadata(root)
         .map_err(|e| format!("cannot inspect preview directory {}: {e}", root.display()))?;
@@ -131,8 +133,37 @@ fn prepare_root(root: &Path) -> Result<PathBuf, String> {
             root.display()
         ));
     }
+    make_private(root)
+        .map_err(|e| format!("cannot restrict preview directory {}: {e}", root.display()))?;
     fs::canonicalize(root)
         .map_err(|e| format!("cannot resolve preview directory {}: {e}", root.display()))
+}
+
+/// On Unix, sets the project folder and the sandbox above it (`<data dir>/preview`) to 0700 when
+/// they are more open, e.g. created by an older version under umask 022. A sandbox owned by
+/// someone else is left alone; the project folder must be ours.
+#[cfg(unix)]
+fn make_private(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let restrict = |dir: &Path| -> io::Result<()> {
+        let mode = fs::metadata(dir)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
+        }
+        Ok(())
+    };
+    if let Some(sandbox) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = restrict(sandbox);
+    }
+    restrict(root)
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn make_private(_root: &Path) -> io::Result<()> {
+    // Windows: the data directory is under %LOCALAPPDATA%, which only the user (plus SYSTEM and
+    // administrators) can read.
+    Ok(())
 }
 
 fn write_one(root: &Path, canonical_root: &Path, f: &PlannedFile) -> Result<(), String> {
@@ -389,6 +420,29 @@ mod tests {
         let p = plan(args(&[("a.html", "x")])).unwrap();
         assert!(write_all(&root.join("link"), &p.files).is_err());
         assert!(!outside.join("a.html").exists());
+    }
+
+    /// The sandbox and project folders are owner-only on Unix, also when an older version left
+    /// them readable.
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox = tmp.path().join("data").join("preview");
+        let p = plan(args(&[("index.html", "x")])).unwrap();
+        write_all(&sandbox.join("demo"), &p.files).unwrap();
+        let mode = |d: &Path| fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&sandbox), 0o700);
+        assert_eq!(mode(&sandbox.join("demo")), 0o700);
+
+        // Left 0755 by an older version: tightened on the next write.
+        fs::set_permissions(&sandbox, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(sandbox.join("old")).unwrap();
+        fs::set_permissions(sandbox.join("old"), fs::Permissions::from_mode(0o755)).unwrap();
+        write_all(&sandbox.join("old"), &p.files).unwrap();
+        assert_eq!(mode(&sandbox), 0o700);
+        assert_eq!(mode(&sandbox.join("old")), 0o700);
     }
 
     #[cfg(unix)]

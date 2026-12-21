@@ -65,7 +65,7 @@ const LOCAL_TLDS: [&str; 20] = [
 
 /// Whether GlassBox may ask `host` for its icon: a lowercase DNS name of at least two labels
 /// (letters, digits and inner hyphens, at most 63 characters each), not an IP address and not a
-/// local or internal name ([`LOCAL_TLDS`]: `localhost`, `.local`, `.internal`, `.lan`,
+/// local or internal name (`LOCAL_TLDS`: `localhost`, `.local`, `.internal`, `.lan`,
 /// `.corp`, `.intranet`, `.localdomain`, `.home.arpa`, `.test`...). The name alone proves
 /// nothing about where it leads: the fetcher also checks its addresses ([`public_addresses`]).
 pub fn fetchable_host(host: &str) -> bool {

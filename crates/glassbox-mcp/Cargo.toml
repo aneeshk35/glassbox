@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish.workspace = true
 
 [dependencies]
 glassbox-core.workspace = true
@@ -19,3 +20,9 @@ crossbeam-channel.workspace = true
 
 [lints]
 workspace = true
+
+# Has its own `main`: the test executable doubles as the fake app that auto-launch starts.
+[[test]]
+name = "autolaunch"
+path = "tests/autolaunch.rs"
+harness = false

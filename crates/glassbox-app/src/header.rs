@@ -28,7 +28,7 @@ use glassbox_core::normalize::truncate_chars;
 pub use crate::actions::UiAction;
 use crate::app::human_count;
 use crate::glance::{self, Glance};
-use crate::hotkeys::HotkeyAction;
+use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{self, Class, FrameCtx};
 use crate::settings::QualitySetting;
 use crate::settings_ui::{Os, SettingsSection, zen_key};
@@ -72,6 +72,9 @@ pub struct HeaderInfo<'a> {
     pub overview: bool,
     /// Zen mode: no 3D scene.
     pub zen: bool,
+    /// The shortcuts (their keys, for tooltips) and whether the session is Wayland, where the
+    /// window cannot be kept on top.
+    pub hotkeys: &'a Hotkeys,
 }
 
 /// A chat the session picker offers (one of [`crate::chats::Chats::list`]).
@@ -1713,6 +1716,9 @@ fn toolbar_width(painter: &egui::Painter, info: &HeaderInfo) -> f32 {
 
 /// Adds the shortcut keys to a tooltip, as key caps.
 fn shortcut_keys(ui: &mut egui::Ui, keys: &[&str]) {
+    if keys.is_empty() {
+        return;
+    }
     let start = ui.cursor().min;
     let y = start.y + theme::CHIP_H / 2.0 + 2.0;
     let mut x = start.x;
@@ -1725,10 +1731,22 @@ fn shortcut_keys(ui: &mut egui::Ui, keys: &[&str]) {
     ui.allocate_space(vec2(x - start.x, theme::CHIP_H + 4.0));
 }
 
-/// The keys of a global shortcut ("Ctrl+Alt+G" → ["Ctrl", "Alt", "G"]).
-fn keys_of(action: HotkeyAction) -> Vec<&'static str> {
-    action.binding().split('+').collect()
+/// The keys of a shortcut as configured, named for this OS (none when it is turned off).
+fn keys_of(info: &HeaderInfo, action: HotkeyAction) -> Vec<&'static str> {
+    info.hotkeys.keys(action)
 }
+
+/// The pin button's tooltip: Wayland has no keep-on-top (winit ignores the window level there).
+fn pin_tip(wayland: bool) -> &'static str {
+    if wayland {
+        "Keep on top: not available on Wayland"
+    } else {
+        "Keep on top"
+    }
+}
+
+/// The HUD button's tooltip: click-through is a setting, off by default.
+pub const HUD_TIP: &str = "HUD: small translucent overlay";
 
 /// The zen button's tooltip.
 pub const ZEN_TIP: &str = "Zen mode: no 3D scene";
@@ -1737,21 +1755,22 @@ fn zen_keys(os: Os) -> Vec<&'static str> {
     zen_key(os).split('+').collect()
 }
 
-/// The toolbar: [Pin][HUD][Zen] | [Preview] [⋯], right-aligned.
+/// The toolbar: `[Pin][HUD][Zen] | [Preview] [⋯]`, right-aligned.
 fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
-    let pin = theme::icon_button(ui, icon::PUSH_PIN, info.pinned, true, "Keep on top")
-        .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(HotkeyAction::TogglePin)));
+    let wayland = info.hotkeys.wayland();
+    let pin = theme::icon_button(
+        ui,
+        icon::PUSH_PIN,
+        info.pinned && !wayland,
+        !wayland,
+        pin_tip(wayland),
+    )
+    .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(info, HotkeyAction::TogglePin)));
     if pin.clicked() {
         actions.push(UiAction::Hotkey(HotkeyAction::TogglePin));
     }
-    let hud = theme::icon_button(
-        ui,
-        icon::PICTURE_IN_PICTURE,
-        info.hud,
-        true,
-        "HUD: translucent click-through overlay",
-    )
-    .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(HotkeyAction::ToggleHud)));
+    let hud = theme::icon_button(ui, icon::PICTURE_IN_PICTURE, info.hud, true, HUD_TIP)
+        .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(info, HotkeyAction::ToggleHud)));
     if hud.clicked() {
         actions.push(UiAction::Hotkey(HotkeyAction::ToggleHud));
     }
@@ -1779,7 +1798,7 @@ fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
             theme::icon_button(ui, icon::BROWSER, false, info.preview_available, tip)
         }
     }
-    .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(HotkeyAction::OpenPreview)));
+    .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(info, HotkeyAction::OpenPreview)));
     if preview.clicked() {
         actions.push(UiAction::Hotkey(HotkeyAction::OpenPreview));
     }
@@ -1850,13 +1869,14 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
         .clicked()
     };
     if folded {
+        let wayland = info.hotkeys.wayland();
         if item(
             ui,
             icon::PUSH_PIN,
             *theme::DIM,
-            "Keep on top",
-            info.pinned,
-            true,
+            pin_tip(wayland),
+            info.pinned && !wayland,
+            !wayland,
         ) {
             actions.push(UiAction::Hotkey(HotkeyAction::TogglePin));
         }
@@ -2041,8 +2061,13 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_keys_split() {
-        assert_eq!(keys_of(HotkeyAction::Reset), ["Ctrl", "Alt", "R"]);
+    fn pin_says_when_wayland_cannot_keep_on_top() {
+        assert_eq!(pin_tip(false), "Keep on top");
+        assert!(pin_tip(true).contains("Wayland"));
+        assert!(
+            !HUD_TIP.contains("click-through"),
+            "click-through is off by default"
+        );
     }
 
     use glassbox_core::event::{Event, EventKind, Origin};

@@ -1,7 +1,7 @@
 //! Splits a byte stream into lines for mirroring, with bounded memory.
 //!
-//! The pass-through never waits for a line to complete; the splitter only observes the chunks
-//! after they were forwarded. Lines longer than the cap are not buffered: their length is counted
+//! The pass-through never waits for a line to complete; the splitter only observes each chunk
+//! as it is forwarded. Lines longer than the cap are not buffered: their length is counted
 //! and a short head is kept, and they are reported as [`Piece::Oversized`].
 
 /// Default cap on one mirrored line (8 MiB).

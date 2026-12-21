@@ -9,8 +9,9 @@
 //!     "command": "\"<abs path>/glassbox-hook\" --client codex", "timeout": 5, "async": true}]}]}}
 //! ```
 //!
-//! * **command.** Codex runs a hook command through the shell (`cmd /C` on Windows, `sh -c`
-//!   elsewhere); the quoted absolute path works in both. The string is the same on every
+//! * **command.** Codex runs a hook command through the shell (`cmd /C "<command>"` on Windows,
+//!   the whole line in quotes, which cmd strips; `sh -c` elsewhere); the quoted absolute path
+//!   works in both, even from a folder whose name holds `( ) & ^ @` (a test runs it so). The string is the same on every
 //!   install, so Codex's trust (keyed by file, event, group and handler index, and the handler's
 //!   hash) holds across re-installs.
 //! * **async.** Observational events run in the background. `UserPromptSubmit` is synchronous
@@ -131,9 +132,13 @@ pub fn handler(event: &CodexEvent, hook_path: &str) -> Value {
     Value::Object(h)
 }
 
-/// True if a handler belongs to GlassBox.
+/// True if a handler belongs to GlassBox: its command is exactly GlassBox's (the hook's path,
+/// quoted, then `--client codex`; see [`crate::hooks::is_hook_command`]).
 pub fn is_glassbox_handler(handler: &Value) -> bool {
-    crate::hooks::is_glassbox_handler(handler)
+    handler
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| crate::hooks::is_hook_command(c, CLIENT_ARGS))
 }
 
 /// Installs GlassBox's hooks into a Codex `hooks.json` document. An event whose GlassBox handler
@@ -201,7 +206,7 @@ pub fn install_hooks(doc: &mut Value, hook_path: &str) -> Result<usize> {
 /// Removes every GlassBox handler from a Codex `hooks.json` document (see
 /// [`crate::hooks::remove_hooks`], whose rules it shares). Returns the number removed.
 pub fn remove_hooks(doc: &mut Value) -> usize {
-    crate::hooks::remove_hooks(doc)
+    crate::hooks::remove_hooks_with(doc, is_glassbox_handler)
 }
 
 /// Where GlassBox's handler of an event is in `hooks.json`: its group and handler index.
@@ -396,8 +401,8 @@ impl StaleTrust {
 
     /// Writes it to `path` (its folder made if needed).
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            glassbox_core::paths::create_private_dir_all(dir)?;
         }
         let stale: Vec<Value> = self
             .entries

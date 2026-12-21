@@ -83,7 +83,7 @@ const SECRET_NAMES: [&str; 6] = [
 /// the agent's: never to an app the user starts. Matched: `ANTHROPIC_*`, `CLAUDE*` (`CLAUDECODE`, `CLAUDE_CODE_*`), `OPENAI_*`,
 /// `CODEX_*`, `DEEPSEEK_*`, `AZURE_OPENAI_*`, any `*_API_KEY`, `*_TOKEN`, `*_SECRET` or
 /// `*_ACCESS_KEY`, and the AWS / Google credential variables. Kept: GlassBox's own `GLASSBOX_*`
-/// (test overrides) and the paths in [`KEEP_VARS`] (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+/// (test overrides) and the paths in `KEEP_VARS` (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
 /// `CLAUDE_CODE_GIT_BASH_PATH`).
 pub fn is_agent_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -110,7 +110,7 @@ pub fn own_agent_secret_vars() -> Vec<OsString> {
 }
 
 /// Whether `names` (an environment's variable names) include one only an agent sets
-/// ([`AGENT_MARKERS`], compared without case).
+/// (`AGENT_MARKERS`, compared without case).
 pub fn names_show_agent(names: impl IntoIterator<Item = OsString>) -> bool {
     names.into_iter().any(|n| {
         n.to_str()
@@ -177,7 +177,7 @@ pub fn scrub_agent_env(cmd: &mut Command) -> &mut Command {
 /// would keep the write end of the caller's output pipes open, so whoever reads them (Claude
 /// Code waiting for a hook, a Bash tool running `glassbox chat on`) would not see the end of the
 /// output until the app exits. The standard handles are marked not inheritable for the spawn (see
-/// [`std_handles::NotInherited`]). On Unix the null stdio replaces them and std opens every other
+/// `std_handles::NotInherited`). On Unix the null stdio replaces them and std opens every other
 /// descriptor close-on-exec.
 pub fn spawn_detached(exe: &Path, args: &[&str], env: ChildEnv) -> io::Result<u32> {
     #[cfg(windows)]

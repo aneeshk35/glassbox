@@ -9,12 +9,14 @@ disable-model-invocation: true
 
 glassbox-chat: $ARGUMENTS session=${CLAUDE_SESSION_ID}
 
-GlassBox already handled this command outside the conversation. There is nothing for you to do.
+GlassBox handles this command outside the conversation. There is nothing for you to do but answer.
+
+GlassBox's hook reports what happened in a note added to this message: a line that starts with `GlassBox:`.
 
 Reply with exactly one short line, then stop:
 
-- If the word after `glassbox-chat:` above is `on`, or there is none, reply: GlassBox is now showing this chat.
-- If it is `off`, reply: GlassBox stopped showing this chat.
-- If it is anything else, reply: Use /glassbox on or /glassbox off.
+- If the word after `glassbox-chat:` above is anything other than `on` or `off` (and not empty), reply: Use /glassbox on or /glassbox off.
+- Otherwise, if the note is there, reply with that line exactly as it is written, success or error. Never say GlassBox is showing or stopped showing this chat unless the note says so.
+- If there is no note, reply: GlassBox did not report back. If its window does not show this chat, run `glassbox doctor` in a terminal (a chat started before GlassBox was installed must be restarted).
 
 Do not call any tools, run commands, read files or explain GlassBox. Do not continue any earlier task in this reply.

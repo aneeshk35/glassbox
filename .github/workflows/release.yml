@@ -4,18 +4,23 @@ on:
   push:
     tags: ['v*']
 
+# Read-only by default. Only the publish job gets write access, so a compromised action or build
+# script in a build job cannot create or change releases.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
+# Third-party actions are pinned to full commit SHAs (the comment names the tag or branch).
 jobs:
   preflight:
     name: Release metadata
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: No placeholder repository URLs
         # The plugin and .mcpb manifests are shown to users (Claude Desktop's extension page, the
         # plugin marketplace) and the README's install commands use the same repository.
@@ -24,20 +29,65 @@ jobs:
             echo "::error::Placeholder repository 'your-org/glassbox' found (listed above). Set the real repository before releasing."
             exit 1
           fi
+      - name: Tag matches the workspace, manifest and CHANGELOG versions
+        # The package scripts name the assets after the Cargo.toml version and write it into the
+        # .mcpb manifest; a tag on an un-bumped commit would publish 'v0.3.2' with 0.3.1 inside.
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys, tomllib
+
+          tag = os.environ["TAG"]
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+          errors = []
+          if tag != f"v{version}":
+              errors.append(f"tag {tag} does not match the workspace version {version} (expected v{version})")
+          for path in ("packaging/claude-code-plugin/.claude-plugin/plugin.json",
+                       "packaging/mcpb/manifest.json"):
+              with open(path, encoding="utf-8") as f:
+                  found = json.load(f).get("version")
+              if found != version:
+                  errors.append(f"{path} has version {found!r}, the workspace has {version}")
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              newest = next((l.strip() for l in f
+                             if l.startswith("## [") and not l.rstrip().endswith("Unreleased")), "")
+          if not newest.startswith(f"## [{version}]"):
+              errors.append(f"newest released CHANGELOG entry is {newest!r}, not {version}")
+          for e in errors:
+              print(f"::error::{e}")
+          if errors:
+              sys.exit(1)
+          print(f"{tag}: Cargo.toml, plugin.json, manifest.json and CHANGELOG.md all say {version}")
+          EOF
+
+  # The full CI suite (fmt, clippy, tests on Windows/macOS/Linux, macOS x86_64, MSRV, the install
+  # and uninstall scripts, packaging files) runs against the tagged commit before anything is
+  # built for release.
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
   macos:
     name: macOS (universal dmg + mcpb)
-    needs: preflight
+    needs: [preflight, ci]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2.9.3
+      # No rust-cache here: release binaries always come from a clean build, so a cache written by
+      # another run cannot end up in what users download.
       - name: Package
         run: bash scripts/package-macos.sh
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos
           path: |
@@ -47,16 +97,25 @@ jobs:
 
   windows:
     name: Windows (zip + mcpb)
-    needs: preflight
+    needs: [preflight, ci]
     runs-on: windows-latest
+    env:
+      # Static C runtime, so the exes start without the Visual C++ redistributable.
+      # package-windows.ps1 sets it too, and fails if any exe still imports VCRUNTIME*.dll.
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      # No rust-cache here: release binaries always come from a clean build, so a cache written by
+      # another run cannot end up in what users download.
       - name: Package
         shell: pwsh
         run: ./scripts/package-windows.ps1
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows
           path: |
@@ -65,24 +124,79 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: Linux (tar.gz)
-    needs: preflight
+    name: Linux (tar.gz, glibc 2.34+)
+    needs: [preflight, ci]
     runs-on: ubuntu-latest
+    # Built against Ubuntu 22.04's glibc rather than ubuntu-latest's, so the binaries also start on
+    # Ubuntu 22.04, Debian 12 and RHEL 9 (glibc 2.34). The last step enforces GLIBC_MAX.
+    # Pinned by digest (ubuntu:22.04). To refresh it, look up the current digest of the tag, e.g.
+    # `docker buildx imagetools inspect ubuntu:22.04`.
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    env:
+      GLIBC_MAX: '2.34'
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
-      - name: Install Linux system dependencies
+      - name: Install build dependencies
+        # Same libraries as CI (winit/eframe X11 + Wayland, wgpu Vulkan/GL loaders, global-hotkey),
+        # plus what the bare container lacks: a C toolchain, curl for rustup, git for checkout.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential binutils pkg-config \
             libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      # No rust-cache here: release binaries always come from a clean build, so a cache written by
+      # another run cannot end up in what users download.
       - name: Package
         run: bash scripts/package-linux.sh
-      - uses: actions/upload-artifact@v7.0.2
+      - name: Binaries need glibc ${{ env.GLIBC_MAX }} or older
+        run: |
+          fail=0
+          for n in glassbox glassbox-app glassbox-mcp glassbox-proxy glassbox-hook; do
+            f="${CARGO_TARGET_DIR:-target}/release/$n"
+            need="$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)" || true
+            if [[ -z "$need" ]]; then
+              echo "::error::found no GLIBC symbol versions in $f (objdump -T failed?)"
+              fail=1
+              continue
+            fi
+            echo "$n: highest glibc symbol version $need"
+            if [[ "$(printf '%s\n%s\n' "$need" "$GLIBC_MAX" | sort -V | tail -n 1)" != "$GLIBC_MAX" ]]; then
+              echo "::error::$n needs glibc $need, newer than GLIBC_MAX=$GLIBC_MAX; it would not start on older supported distros"
+              fail=1
+            fi
+          done
+          exit "$fail"
+      - name: Packaged binaries start on Ubuntu 22.04
+        # Runs the binaries from the tarball users download (not target/), in this glibc 2.35
+        # container. --version returns before any window, log or IPC code, so no display is needed.
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          tarballs=(dist/GlassBox-*-linux-*.tar.gz)
+          [[ ${#tarballs[@]} -eq 1 && -f "${tarballs[0]}" ]] || { echo "::error::expected one Linux tarball in dist/"; exit 1; }
+          smoke="$RUNNER_TEMP/linux-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          tar -xzf "${tarballs[0]}" -C "$smoke"
+          pkg="$(find "$smoke" -mindepth 1 -maxdepth 1 -type d)"
+          for f in install.sh uninstall.sh README.md LICENSE THIRD_PARTY_LICENSES.md docs/INSTALL.md docs/USAGE.md docs/TROUBLESHOOTING.md; do
+            [[ -f "$pkg/$f" ]] || { echo "::error::$f missing from the Linux tarball"; exit 1; }
+          done
+          for n in glassbox glassbox-app glassbox-proxy glassbox-hook; do
+            out="$("$pkg/bin/$n" --version)"
+            echo "$out"
+            [[ "$out" == *"$version"* ]] || { echo "::error::$n --version printed '$out', not version $version"; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux
           path: dist/*.tar.gz
@@ -92,9 +206,15 @@ jobs:
     name: GitHub release
     needs: [macos, windows, linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write     # create the release and upload its assets
+      id-token: write     # sign the build provenance attestation (Sigstore)
+      attestations: write # store the attestation
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
@@ -104,9 +224,41 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v3.0.5
+      - name: Build provenance attestation
+        # Attestations need a public repository (or GitHub Enterprise Cloud for private ones).
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
+      - name: Release notes
+        env:
+          REPO: ${{ github.repository }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          {
+            echo '> [!NOTE]'
+            echo '> **The macOS and Linux builds are experimental.** CI runs the test suite on macOS (Apple Silicon'
+            echo '> and Intel) and Linux (Ubuntu). The Linux release binaries are built on Ubuntu 22.04, checked to'
+            echo '> need glibc 2.34 or older, and started (`--version`) there; the app window itself has not yet'
+            echo '> been run on real macOS or Linux machines by the authors. Windows is the tested platform.'
+            echo '> Please report problems.'
+            echo
+            echo '**Verify a download:** `sha256sum -c SHA256SUMS.txt --ignore-missing` (macOS: `shasum -a 256 -c`,'
+            echo 'Windows: compare `Get-FileHash <file>` with the line in `SHA256SUMS.txt`).'
+            if [[ "$VISIBILITY" == public ]]; then
+              echo "Build provenance: \`gh attestation verify <file> --repo $REPO\`."
+            fi
+            echo
+            # The version's CHANGELOG section (fails the release if it has none).
+            scripts/release-notes.sh "${GITHUB_REF_NAME}"
+          } > notes.md
+          cat notes.md
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*
-          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body_path: notes.md
+          generate_release_notes: false
           draft: false
+          # Tags with a suffix (v0.4.0-rc.1) are prereleases.
           prerelease: ${{ contains(github.ref_name, '-') }}

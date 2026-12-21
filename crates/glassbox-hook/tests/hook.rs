@@ -269,7 +269,13 @@ fn glassbox_on_is_forwarded_to_a_running_app() {
     let raw = serde_json::to_vec(&payload).expect("encode");
     let (pid, out, _) = run_hook(raw, &[], &[]);
     assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
+    // Claude Code gets what happened as context for the `glassbox` skill's answer.
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("context reply");
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                      "additionalContext": "GlassBox: showing this chat"}})
+    );
     let got = wait_for(pid, 1, Duration::from_secs(5));
     assert_eq!(got.len(), 1);
     // `/glassbox on` also says where the chat runs (for "Jump to chat").
@@ -303,7 +309,12 @@ fn glassbox_on_without_app_and_launch_off_returns_fast() {
         &[],
     );
     assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
+    // The skill relays the real reason, not a success.
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("context reply");
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("context");
+    assert!(context.contains("GLASSBOX_HOOK_NO_LAUNCH=1"), "{context}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("app not reachable"), "{err}");
     // The debug line proves the hook took the no-launch path, which neither starts the app nor
@@ -353,6 +364,13 @@ fn glassbox_off_with_no_app_takes_the_chat_off_the_saved_list() {
         &[],
     );
     assert_eq!(out.status.code(), Some(0));
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("context reply");
+    assert!(
+        reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|c| c.contains("stays off")),
+        "{reply}"
+    );
     let left = glassbox_core::watch::WatchList::load(&file, glassbox_core::now_ms());
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!left.contains("chat-off"), "the chat turned off is gone");
@@ -394,7 +412,7 @@ fn codex_events_are_stamped_and_its_command_is_blocked() {
     let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
     assert_eq!(
         reply,
-        json!({"decision": "block", "reason": "GlassBox: watching this chat (turn Codex on under [providers] in GlassBox's config.toml if it does not appear)"})
+        json!({"decision": "block", "reason": "GlassBox: watching this chat"})
     );
     let got = wait_for(pid, 1, Duration::from_secs(5));
     assert_eq!(got.len(), 1);
@@ -424,7 +442,11 @@ fn codex_events_are_stamped_and_its_command_is_blocked() {
     );
     assert_eq!(out.status.code(), Some(0));
     let reply: Value = serde_json::from_slice(&out.stdout).expect("block reply");
-    assert_eq!(reply["reason"], "GlassBox: stopped watching this chat");
+    // Remembered as off in the (temporary) saved list, so it stays off at the next start.
+    assert_eq!(
+        reply["reason"],
+        "GlassBox: stopped showing this chat (the app is not running; the chat stays off when it starts)"
+    );
     assert!(took < Duration::from_secs(30), "hung: {took:?}");
 
     // Claude Code's hook (no `--client`) never writes stdout, even for a Codex-looking prompt.
@@ -517,9 +539,11 @@ fn dsh_glassbox_on_turns_the_chat_on_and_blocks_the_prompt() {
 }
 
 /// dsh runs its hooks one at a time and waits for each, so with no app the hook must return in
-/// milliseconds, not wait out its send deadline. The first run warms the binary up (a freshly
-/// linked one can be slowed by a virus scan); the fastest of three timed runs is compared with
-/// the 2 s deadline the hook is given: a hook that waited for the app could not beat it.
+/// milliseconds, not wait out its 2 s send deadline. Each timed run is paired with a run of
+/// `--version`, which measures what merely starting the binary costs right now (a freshly linked
+/// binary can be slowed by a virus scan, a loaded machine slows every start), and the hook may
+/// take at most 1 s more than that. A hook that waited for the app takes 2 s more, so the
+/// check is not fooled by a slow machine and cannot be passed by a hook that waits.
 #[test]
 fn dsh_hook_without_the_app_returns_in_milliseconds() {
     sink();
@@ -527,23 +551,32 @@ fn dsh_hook_without_the_app_returns_in_milliseconds() {
                          "tool_name": "read", "tool_input": {"path": "/w/a"}});
     let raw = serde_json::to_vec(&payload).expect("encode");
     let nowhere = unique_endpoint("dsh-fast");
+    let envs = [
+        (ENV_SOCKET, nowhere.as_str()),
+        ("GLASSBOX_HOOK_TIMEOUT_MS", "2000"),
+    ];
     let run = || {
-        let (_, out, took) = run_hook(
-            raw.clone(),
-            &[
-                (ENV_SOCKET, nowhere.as_str()),
-                ("GLASSBOX_HOOK_TIMEOUT_MS", "2000"),
-            ],
-            &["--client", "dsh"],
-        );
+        let (_, out, took) = run_hook(raw.clone(), &envs, &["--client", "dsh"]);
+        assert_eq!(out.status.code(), Some(0));
+        took
+    };
+    let start_only = || {
+        let (_, out, took) = run_hook(Vec::new(), &envs, &["--version"]);
         assert_eq!(out.status.code(), Some(0));
         took
     };
     run();
-    let fastest = (0..3).map(|_| run()).min().expect("three runs");
+    start_only();
+    let extra = (0..3)
+        .map(|_| {
+            let base = start_only();
+            run().saturating_sub(base)
+        })
+        .min()
+        .expect("three runs");
     assert!(
-        fastest < Duration::from_millis(1500),
-        "the hook waited for an app that is not there: {fastest:?}"
+        extra < Duration::from_millis(1000),
+        "the hook waited for an app that is not there: {extra:?} over a bare start"
     );
 }
 

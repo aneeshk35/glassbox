@@ -1,32 +1,50 @@
 //! Localhost preview server for files Claude writes (MCP `preview_write` sandboxes) and, on user
 //! request, a Claude Code session's working directory.
 //!
-//! URL scheme: `http://127.0.0.1:<port>/t/<token>/<root-id>/<path>` where `<token>` is 128 random
-//! bits (hex) generated per app run.
+//! Every root gets its **own listener on its own random loopback port** and its own 128-bit token,
+//! so each root is a separate browser origin (`http://127.0.0.1:<port>`). A page from one root
+//! cannot read another root (another chat's preview, or a project folder served on request): the
+//! same-origin policy blocks it, and it would not know the other root's token anyway.
+//!
+//! URL scheme: `http://127.0.0.1:<port>/t/<token>/<path>`.
 //!
 //! Security:
-//! * bound to `127.0.0.1` only, on a random port;
-//! * requests whose `Host` header is not `127.0.0.1:<port>` / `localhost:<port>` are rejected
-//!   (DNS-rebinding defence);
+//! * bound to `127.0.0.1` only, on random ports;
+//! * requests whose `Host` header is not `127.0.0.1:<port>` / `localhost:<port>` of that root's
+//!   own port are rejected (DNS-rebinding defence);
 //! * a wrong or missing token is a plain 404;
 //! * only `GET` / `HEAD`;
-//! * paths are percent-decoded, `..` / backslashes / drive prefixes are rejected, the result is
-//!   canonicalised and must stay inside the canonical root (no symlink escape);
+//! * paths are percent-decoded; `..`, backslashes, drive prefixes, hidden components (`.env`,
+//!   `.git`) and Windows 8.3 short names (`ENV~1`, `GIT~1`) are rejected; the result is
+//!   canonicalised, must stay inside the canonical root (no symlink escape) and every component of
+//!   the canonical path below the root is checked again (no symlink, junction or short-name route
+//!   to a hidden file);
 //! * no directory listings (`index.html` is served for directories);
 //! * files above [`MAX_SERVE_BYTES`] are refused;
 //! * `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`
 //!   (the token must not leak to third-party sites through `Referer`).
 //!
-//! Live reload: HTML responses get a small script that listens on
-//! `/t/<token>/__events?root=<id>` (Server-Sent Events) and reloads when the root's generation
-//! changes. Regular requests are served by a pool of [`WORKERS`] threads; each SSE client gets its
-//! own thread (at most [`MAX_SSE_CLIENTS`]) so long-lived streams never starve the pool.
+//! Opening a page: on Linux and the BSDs the browser is started with a one-time launch link
+//! (`/l/<code>`, see [`PreviewServer::browser_url`]) instead of the tokenised URL, because a
+//! process's command line is readable by other local users there. The first request for the code
+//! redirects to the real URL and spends it.
+//!
+//! Live reload: HTML responses get a small script that listens on `/__events/<token>`
+//! (Server-Sent Events) and reloads when the root's generation changes. Each root's listener
+//! hands its requests to one shared pool of [`WORKERS`] threads; each SSE client gets its own
+//! thread (at most [`MAX_SSE_CLIENTS`]) so long-lived streams never starve the pool.
+//!
+//! Cost: a root's listener is a `tiny_http` server, which keeps an accept thread and four
+//! connection threads of its own, plus the root's acceptor here: six idle threads and a port per
+//! root. So at most [`MAX_ROOTS`] roots are open, and adding one first closes those idle for
+//! [`ROOT_IDLE`] (no request and no live-reload page open); the app registers a root again (on a
+//! new port) whenever it opens it.
 
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -35,42 +53,105 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 pub const MAX_SERVE_BYTES: u64 = 32 * 1024 * 1024;
 /// Most concurrent live-reload (SSE) connections.
 pub const MAX_SSE_CLIENTS: usize = 16;
-/// Request worker threads.
+/// Request worker threads (shared by every root).
 pub const WORKERS: usize = 4;
 /// Queued requests waiting for a worker before new ones get `503`.
 pub const REQUEST_QUEUE: usize = 64;
 /// Interval between SSE keep-alive comments.
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
-/// Most roots the server tracks (oldest dropped first).
-pub const MAX_ROOTS: usize = 64;
+/// Most roots the server tracks (oldest dropped first, closing its port). Each root has its own
+/// listener and six idle threads (see the module docs), so this stays small.
+pub const MAX_ROOTS: usize = 8;
+/// A root with no request and no live-reload stream for this long is closed when another root is
+/// added (see [`Shared::add_root_with`]).
+pub const ROOT_IDLE: Duration = Duration::from_secs(30 * 60);
+/// How long a one-time launch link stays valid.
+pub const LAUNCH_TTL: Duration = Duration::from_secs(60);
+/// Most unspent launch links kept per root.
+const MAX_LAUNCHES: usize = 8;
 
-/// One served directory.
+/// A root's listener: dropping it ends its acceptor thread and closes the port.
+struct Listener {
+    server: Arc<Server>,
+    stop: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.server.unblock();
+    }
+}
+
+/// A one-time launch link: `/l/<code>` redirects once to `target`.
+#[derive(Debug)]
+struct Launch {
+    code: String,
+    target: String,
+    created: Instant,
+}
+
+/// One served directory, with its own port and token.
 #[derive(Debug)]
 struct RootEntry {
     id: String,
     /// Canonical directory path.
     dir: PathBuf,
+    token: String,
+    port: u16,
     generation: u64,
     subscribers: Vec<Sender<u64>>,
+    /// Live-reload streams open on this root (each holds a [`RootStream`] on it).
+    streams: Arc<AtomicUsize>,
+    /// When the root was registered, last registered again, or last asked for anything.
+    last_used: Instant,
+    launches: Vec<Launch>,
+    /// `None` in unit tests that route requests without a socket.
+    _listener: Option<Listener>,
+}
+
+impl RootEntry {
+    /// True if nothing used the root for [`ROOT_IDLE`] and no page listens for its reloads.
+    fn idle(&self, now: Instant) -> bool {
+        self.streams.load(Ordering::SeqCst) == 0
+            && now.saturating_duration_since(self.last_used) >= ROOT_IDLE
+    }
+}
+
+/// What a request needs to know about its root.
+#[derive(Debug, Clone)]
+struct RootView {
+    dir: PathBuf,
+    token: String,
+    port: u16,
+    generation: u64,
 }
 
 /// State shared between the server threads and the app.
 #[derive(Debug)]
 pub struct Shared {
-    token: String,
-    port: u16,
     roots: Mutex<Vec<RootEntry>>,
     next_root: AtomicUsize,
     sse_active: AtomicUsize,
     stopping: AtomicBool,
 }
 
+impl Default for Shared {
+    fn default() -> Self {
+        Shared::new()
+    }
+}
+
 impl Shared {
-    /// Creates the shared state for a server on `port` with `token`.
-    pub fn new(token: String, port: u16) -> Shared {
+    /// Empty state (no roots).
+    pub fn new() -> Shared {
         Shared {
-            token,
-            port,
             roots: Mutex::new(Vec::new()),
             next_root: AtomicUsize::new(1),
             sse_active: AtomicUsize::new(0),
@@ -84,9 +165,16 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Registers `dir` (must be an existing directory) and returns its root id. Registering the
-    /// same directory twice returns the same id.
-    pub fn add_root(&self, dir: &Path) -> io::Result<String> {
+    /// Registers `dir` (must be an existing directory) at `now` and returns its root id.
+    /// Registering the same directory twice returns the same id. `bind` gets the new id and
+    /// returns the root's token, port and listener. A new root first closes the roots that are
+    /// [idle](ROOT_IDLE), then the oldest beyond [`MAX_ROOTS`].
+    fn add_root_with(
+        &self,
+        dir: &Path,
+        now: Instant,
+        bind: impl FnOnce(&str) -> io::Result<(String, u16, Option<Listener>)>,
+    ) -> io::Result<String> {
         let canonical = dir.canonicalize()?;
         if !canonical.is_dir() {
             return Err(io::Error::new(
@@ -94,20 +182,40 @@ impl Shared {
                 "preview root is not a directory",
             ));
         }
-        let mut roots = self.roots();
-        if let Some(r) = roots.iter().find(|r| r.dir == canonical) {
-            return Ok(r.id.clone());
+        let evicted;
+        let id;
+        {
+            let mut roots = self.roots();
+            if let Some(r) = roots.iter_mut().find(|r| r.dir == canonical) {
+                r.last_used = now;
+                return Ok(r.id.clone());
+            }
+            id = format!("r{}", self.next_root.fetch_add(1, Ordering::Relaxed));
+            let (token, port, listener) = bind(&id)?;
+            let (idle, mut kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *roots)
+                .into_iter()
+                .partition(|r| r.idle(now));
+            kept.push(RootEntry {
+                id: id.clone(),
+                dir: canonical,
+                token,
+                port,
+                generation: 1,
+                subscribers: Vec::new(),
+                streams: Arc::new(AtomicUsize::new(0)),
+                last_used: now,
+                launches: Vec::new(),
+                _listener: listener,
+            });
+            let excess = kept.len().saturating_sub(MAX_ROOTS);
+            evicted = idle
+                .into_iter()
+                .chain(kept.drain(..excess))
+                .collect::<Vec<_>>();
+            *roots = kept;
         }
-        let id = format!("r{}", self.next_root.fetch_add(1, Ordering::Relaxed));
-        roots.push(RootEntry {
-            id: id.clone(),
-            dir: canonical,
-            generation: 1,
-            subscribers: Vec::new(),
-        });
-        if roots.len() > MAX_ROOTS {
-            roots.remove(0);
-        }
+        // Dropping an evicted root closes its port and ends its live-reload streams.
+        drop(evicted);
         Ok(id)
     }
 
@@ -122,50 +230,104 @@ impl Shared {
         }
     }
 
-    fn root_info(&self, root_id: &str) -> Option<(PathBuf, u64)> {
-        self.roots()
-            .iter()
-            .find(|r| r.id == root_id)
-            .map(|r| (r.dir.clone(), r.generation))
+    /// What a request on `root_id` needs; notes the root as used.
+    fn view(&self, root_id: &str) -> Option<RootView> {
+        self.roots().iter_mut().find(|r| r.id == root_id).map(|r| {
+            r.last_used = Instant::now();
+            RootView {
+                dir: r.dir.clone(),
+                token: r.token.clone(),
+                port: r.port,
+                generation: r.generation,
+            }
+        })
     }
 
-    fn subscribe(&self, root_id: &str) -> Option<(Receiver<u64>, u64)> {
+    /// A live-reload stream on `root_id`: its generations, the current one, and its place in
+    /// the root's count of open streams (given back when dropped).
+    fn subscribe(&self, root_id: &str) -> Option<(Receiver<u64>, u64, RootStream)> {
         let mut roots = self.roots();
         let r = roots.iter_mut().find(|r| r.id == root_id)?;
         let (tx, rx) = bounded(4);
         r.subscribers.push(tx);
-        Some((rx, r.generation))
+        r.streams.fetch_add(1, Ordering::SeqCst);
+        Some((rx, r.generation, RootStream(Arc::clone(&r.streams))))
     }
 
-    /// URL of `entry` (a relative path, `/`-separated) inside a root.
-    pub fn url(&self, root_id: &str, entry: &str) -> String {
-        let path: Vec<String> = entry
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .map(percent_encode_segment)
-            .collect();
-        format!(
-            "http://127.0.0.1:{}/t/{}/{}/{}",
-            self.port,
-            self.token,
-            root_id,
-            path.join("/")
-        )
+    /// Port of the most recently registered root, if any.
+    pub fn latest_port(&self) -> Option<u16> {
+        self.roots().last().map(|r| r.port)
     }
 
-    fn host_ok(&self, host: Option<&str>) -> bool {
-        let Some(host) = host else { return false };
-        let host = host.trim();
-        let a = format!("127.0.0.1:{}", self.port);
-        let b = format!("localhost:{}", self.port);
-        host.eq_ignore_ascii_case(&a) || host.eq_ignore_ascii_case(&b)
+    /// URL of `entry` (a relative path, `/`-separated) inside a root; `None` for an unknown root.
+    pub fn url(&self, root_id: &str, entry: &str) -> Option<String> {
+        let roots = self.roots();
+        let r = roots.iter().find(|r| r.id == root_id)?;
+        Some(format!(
+            "http://127.0.0.1:{}{}",
+            r.port,
+            token_path(&r.token, entry)
+        ))
     }
+
+    /// A one-time link that redirects to `entry` inside a root: the URL contains no token, and
+    /// the code is spent by its first use or after [`LAUNCH_TTL`].
+    pub fn launch_url(&self, root_id: &str, entry: &str) -> Option<String> {
+        let mut roots = self.roots();
+        let r = roots.iter_mut().find(|r| r.id == root_id)?;
+        let now = Instant::now();
+        r.launches
+            .retain(|l| now.duration_since(l.created) < LAUNCH_TTL);
+        if r.launches.len() >= MAX_LAUNCHES {
+            r.launches.remove(0);
+        }
+        let code = random_token();
+        r.launches.push(Launch {
+            code: code.clone(),
+            target: token_path(&r.token, entry),
+            created: now,
+        });
+        Some(format!("http://127.0.0.1:{}/l/{code}", r.port))
+    }
+
+    /// Spends a launch code; returns where it leads.
+    fn redeem(&self, root_id: &str, code: &str) -> Option<String> {
+        let mut roots = self.roots();
+        let r = roots.iter_mut().find(|r| r.id == root_id)?;
+        let now = Instant::now();
+        r.launches
+            .retain(|l| now.duration_since(l.created) < LAUNCH_TTL);
+        let i = r
+            .launches
+            .iter()
+            .position(|l| constant_time_eq(l.code.as_bytes(), code.as_bytes()))?;
+        Some(r.launches.remove(i).target)
+    }
+}
+
+/// `/t/<token>/<entry, percent-encoded>`.
+fn token_path(token: &str, entry: &str) -> String {
+    let path: Vec<String> = entry
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(percent_encode_segment)
+        .collect();
+    format!("/t/{token}/{}", path.join("/"))
+}
+
+fn host_ok(port: u16, host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    let host = host.trim();
+    let a = format!("127.0.0.1:{port}");
+    let b = format!("localhost:{port}");
+    host.eq_ignore_ascii_case(&a) || host.eq_ignore_ascii_case(&b)
 }
 
 /// What a request resolves to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
-    /// Serve this file (canonical path inside the root). `html` carries the live-reload info.
+    /// Serve this file (canonical path inside the root). `reload` carries the live-reload info
+    /// (token, generation) for HTML.
     File {
         path: PathBuf,
         content_type: &'static str,
@@ -173,53 +335,66 @@ pub enum Route {
     },
     /// Redirect a directory URL to its `/`-terminated form.
     Redirect(String),
-    /// Live-reload event stream for a root.
-    Events(String),
+    /// A spent launch link: `303 See Other` to the real URL.
+    Launch(String),
+    /// Live-reload event stream for the root.
+    Events,
     /// An error status with a short message.
     Error(u16, &'static str),
 }
 
-/// Resolves a request. Pure apart from filesystem lookups; never panics on hostile input.
-pub fn route(shared: &Shared, method: &Method, url: &str, host: Option<&str>) -> Route {
-    if !shared.host_ok(host) {
+/// Resolves a request that arrived on `root_id`'s listener. Pure apart from filesystem lookups
+/// and spending launch codes; never panics on hostile input.
+pub fn route(
+    shared: &Shared,
+    root_id: &str,
+    method: &Method,
+    url: &str,
+    host: Option<&str>,
+) -> Route {
+    let Some(root) = shared.view(root_id) else {
+        return Route::Error(404, "not found");
+    };
+    if !host_ok(root.port, host) {
         return Route::Error(403, "forbidden host");
     }
     if !matches!(method, Method::Get | Method::Head) {
         return Route::Error(405, "method not allowed");
     }
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    let Some(rest) = path.strip_prefix("/t/") else {
-        return Route::Error(404, "not found");
-    };
-    let (token, rest) = rest.split_once('/').unwrap_or((rest, ""));
-    if !constant_time_eq(token.as_bytes(), shared.token.as_bytes()) {
-        return Route::Error(404, "not found");
+    let (path, _query) = url.split_once('?').unwrap_or((url, ""));
+    if let Some(code) = path.strip_prefix("/l/") {
+        return match shared.redeem(root_id, code) {
+            Some(target) => Route::Launch(target),
+            None => Route::Error(
+                404,
+                "this preview link has expired or was already used; open the preview from GlassBox again",
+            ),
+        };
     }
-    if rest == "__events" {
-        let root = query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("root="))
-            .unwrap_or("");
-        return if shared.root_info(root).is_some() {
-            Route::Events(root.to_string())
+    if let Some(token) = path.strip_prefix("/__events/") {
+        return if constant_time_eq(token.as_bytes(), root.token.as_bytes()) {
+            Route::Events
         } else {
             Route::Error(404, "not found")
         };
     }
-    let (root_id, rel) = rest.split_once('/').unwrap_or((rest, ""));
-    let Some((root_dir, generation)) = shared.root_info(root_id) else {
+    let Some(rest) = path.strip_prefix("/t/") else {
         return Route::Error(404, "not found");
     };
-    if rest.len() == root_id.len() {
-        // `/t/<token>/<root>` without a trailing slash: relative links would break.
+    let (token, rel) = rest.split_once('/').unwrap_or((rest, ""));
+    if !constant_time_eq(token.as_bytes(), root.token.as_bytes()) {
+        return Route::Error(404, "not found");
+    }
+    if rest.len() == token.len() {
+        // `/t/<token>` without a trailing slash: relative links would break.
         return Route::Redirect(format!("{path}/"));
     }
-    match resolve_in_root(&root_dir, rel) {
+    match resolve_in_root(&root.dir, rel) {
         Ok(Resolved::File(p)) => {
             let content_type = content_type_for(&p);
             let reload = content_type
                 .starts_with("text/html")
-                .then(|| (root_id.to_string(), generation));
+                .then(|| (root.token.clone(), root.generation));
             Route::File {
                 path: p,
                 content_type,
@@ -243,6 +418,46 @@ enum Resolved {
     DirNeedsSlash,
 }
 
+/// Whether a file name looks like a Windows 8.3 short name (`GIT~1`, `ENV~1`, `PROGRA~2.TXT`):
+/// up to 8 characters, a `~` followed by digits, an optional extension of up to 3. Such a name can
+/// be an alias of a hidden long name (`.git`, `.env`), so it is never accepted in a URL.
+pub fn looks_like_short_name(name: &str) -> bool {
+    let (base, ext) = match name.rfind('.') {
+        Some(i) => (&name[..i], &name[i + 1..]),
+        None => (name, ""),
+    };
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return false;
+    }
+    base.rfind('~').is_some_and(|t| {
+        let digits = &base[t + 1..];
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// A name that is never served: hidden (`.env`, `.git`) or a possible short-name alias of one.
+fn forbidden_name(name: &str) -> bool {
+    name.starts_with('.') || looks_like_short_name(name)
+}
+
+/// Checks the part of the canonical `path` below `root`: it must exist (be inside the root) and
+/// none of its components may be hidden. Catches symlinks, junctions and short names that resolve
+/// to `.env` / `.git` inside the root.
+fn check_canonical(root: &Path, path: &Path) -> Result<(), u16> {
+    let rel = path.strip_prefix(root).map_err(|_| 403u16)?;
+    for c in rel.components() {
+        match c {
+            Component::Normal(name) => {
+                if forbidden_name(&name.to_string_lossy()) {
+                    return Err(404);
+                }
+            }
+            _ => return Err(403),
+        }
+    }
+    Ok(())
+}
+
 /// Maps a URL path (relative to a root) to a canonical file inside `root` (canonical).
 fn resolve_in_root(root: &Path, rel: &str) -> Result<Resolved, u16> {
     let decoded = percent_decode(rel).ok_or(404u16)?;
@@ -256,16 +471,16 @@ fn resolve_in_root(root: &Path, rel: &str) -> Result<Resolved, u16> {
         }
         // Hidden files and folders (`.env`, `.git/`, `.ssh/`...) are never served: when the
         // preview root is a whole project folder, they hold secrets a previewed page's scripts
-        // could otherwise fetch.
-        if seg.starts_with('.') {
+        // could otherwise fetch. Short names are refused too: `ENV~1` may be `.env`.
+        if forbidden_name(seg) {
             return Err(404);
         }
         candidate.push(seg);
     }
     let canonical = candidate.canonicalize().map_err(|_| 404u16)?;
-    if !canonical.starts_with(root) {
-        return Err(403);
-    }
+    // The canonical path is checked again: a symlink or junction inside the root may point at a
+    // hidden folder, or outside the root.
+    check_canonical(root, &canonical)?;
     let meta = std::fs::metadata(&canonical).map_err(|_| 404u16)?;
     if meta.is_dir() {
         if !rel.is_empty() && !rel.ends_with('/') {
@@ -275,9 +490,7 @@ fn resolve_in_root(root: &Path, rel: &str) -> Result<Resolved, u16> {
             .join("index.html")
             .canonicalize()
             .map_err(|_| 404u16)?;
-        if !index.starts_with(root) {
-            return Err(403);
-        }
+        check_canonical(root, &index)?;
         if !std::fs::metadata(&index)
             .map(|m| m.is_file())
             .unwrap_or(false)
@@ -382,10 +595,10 @@ pub fn content_type_for(path: &Path) -> &'static str {
 }
 
 /// The live-reload script injected into HTML responses.
-pub fn reload_script(token: &str, root_id: &str, generation: u64) -> String {
+pub fn reload_script(token: &str, generation: u64) -> String {
     format!(
         "<script>(function(){{try{{var g=\"{generation}\";\
-var es=new EventSource(\"/t/{token}/__events?root={root_id}\");\
+var es=new EventSource(\"/__events/{token}\");\
 es.onmessage=function(e){{if(e.data!==g){{es.close();location.reload();}}}};\
 }}catch(_){{}}}})();</script>"
     )
@@ -457,82 +670,107 @@ impl Read for SseReader {
     }
 }
 
-/// The running server. Dropping it stops accepting requests and ends live-reload streams.
+/// A request tagged with the root whose listener received it.
+type Job = (String, Request);
+
+/// The running server. Dropping it closes every root's port and ends live-reload streams.
 pub struct PreviewServer {
     shared: Arc<Shared>,
-    server: Arc<Server>,
+    jobs: Sender<Job>,
 }
 
 impl PreviewServer {
-    /// Binds `127.0.0.1:0` and starts the acceptor and worker threads.
+    /// Starts the worker threads. Roots (each with its own `127.0.0.1` port) are added with
+    /// [`PreviewServer::add_root`].
     pub fn start() -> io::Result<PreviewServer> {
-        let server = Server::http("127.0.0.1:0").map_err(io::Error::other)?;
-        let port = server
-            .server_addr()
-            .to_ip()
-            .map(|a| a.port())
-            .ok_or_else(|| io::Error::other("preview server has no IP address"))?;
-        let shared = Arc::new(Shared::new(random_token(), port));
-        let server = Arc::new(server);
-
-        let (tx, rx) = bounded::<Request>(REQUEST_QUEUE);
+        let shared = Arc::new(Shared::new());
+        let (tx, rx) = bounded::<Job>(REQUEST_QUEUE);
         for i in 0..WORKERS {
             let rx = rx.clone();
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name(format!("glassbox-preview-{i}"))
                 .spawn(move || {
-                    while let Ok(req) = rx.recv() {
-                        handle(&shared, req);
+                    while let Ok((root_id, req)) = rx.recv() {
+                        handle(&shared, &root_id, req);
                     }
                 })?;
         }
-        let acc_server = Arc::clone(&server);
-        let acc_shared = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("glassbox-preview-accept".into())
-            .spawn(move || accept_loop(&acc_server, &acc_shared, &tx))?;
-        log::info!("preview server on http://127.0.0.1:{port}/");
-        Ok(PreviewServer { shared, server })
+        Ok(PreviewServer { shared, jobs: tx })
     }
 
-    /// Port the server listens on.
-    pub fn port(&self) -> u16 {
-        self.shared.port
+    /// Registers `dir` and returns its root id, binding a new `127.0.0.1:0` listener (a separate
+    /// browser origin) for it. Registering the same directory twice returns the same id.
+    pub fn add_root(&self, dir: &Path) -> io::Result<String> {
+        self.shared.add_root_with(dir, Instant::now(), |id| {
+            let server = Arc::new(Server::http("127.0.0.1:0").map_err(io::Error::other)?);
+            let port = server
+                .server_addr()
+                .to_ip()
+                .map(|a| a.port())
+                .ok_or_else(|| io::Error::other("preview server has no IP address"))?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let (srv, st, jobs, root_id) = (
+                Arc::clone(&server),
+                Arc::clone(&stop),
+                self.jobs.clone(),
+                id.to_string(),
+            );
+            std::thread::Builder::new()
+                .name("glassbox-preview-accept".into())
+                .spawn(move || accept_loop(&srv, &st, &root_id, &jobs))?;
+            log::info!("preview root {id} on http://127.0.0.1:{port}/");
+            Ok((random_token(), port, Some(Listener { server, stop })))
+        })
+    }
+
+    /// Port of the most recently registered root, if any.
+    pub fn port(&self) -> Option<u16> {
+        self.shared.latest_port()
     }
 
     /// Shared state (roots, URLs).
     pub fn shared(&self) -> &Shared {
         &self.shared
     }
+
+    /// The URL to hand to the browser for `entry` in a root. On Linux and the BSDs, where other
+    /// local users can read a process's command line (`/proc/<pid>/cmdline`), this is a one-time
+    /// launch link without the token ([`Shared::launch_url`]); elsewhere it is the page's URL.
+    pub fn browser_url(&self, root_id: &str, entry: &str) -> Option<String> {
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            self.shared.launch_url(root_id, entry)
+        } else {
+            self.shared.url(root_id, entry)
+        }
+    }
 }
 
 impl Drop for PreviewServer {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        // End every SSE stream: dropping the senders makes the readers hit EOF.
-        for r in self.shared.roots().iter_mut() {
-            r.subscribers.clear();
-        }
-        self.server.unblock();
+        // Dropping the roots closes their listeners and ends every SSE stream (the readers hit
+        // EOF once their senders are gone).
+        let roots = std::mem::take(&mut *self.shared.roots());
+        drop(roots);
     }
 }
 
-fn accept_loop(server: &Server, shared: &Shared, tx: &Sender<Request>) {
+fn accept_loop(server: &Server, stop: &AtomicBool, root_id: &str, jobs: &Sender<Job>) {
     loop {
-        if shared.stopping.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
             return;
         }
         match server.recv() {
-            Ok(req) => match tx.try_send(req) {
+            Ok(req) => match jobs.try_send((root_id.to_string(), req)) {
                 Ok(()) => {}
-                Err(TrySendError::Full(req)) => {
+                Err(TrySendError::Full((_, req))) => {
                     let _ = req.respond(text_response(503, "busy"));
                 }
                 Err(TrySendError::Disconnected(_)) => return,
             },
             Err(e) => {
-                if shared.stopping.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
                     return;
                 }
                 log::debug!("preview accept error: {e}");
@@ -577,27 +815,30 @@ fn host_header(req: &Request) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-fn handle(shared: &Arc<Shared>, req: Request) {
+fn redirect(req: Request, code: u16, to: &str) -> io::Result<()> {
+    let mut resp = text_response(code, "moved");
+    if let Some(h) = header("Location", to) {
+        resp.add_header(h);
+    }
+    req.respond(resp)
+}
+
+fn handle(shared: &Arc<Shared>, root_id: &str, req: Request) {
     let host = host_header(&req);
-    let r = route(shared, req.method(), req.url(), host.as_deref());
+    let r = route(shared, root_id, req.method(), req.url(), host.as_deref());
     let result = match r {
         Route::Error(code, msg) => req.respond(text_response(code, msg)),
-        Route::Redirect(to) => {
-            let mut resp = text_response(301, "moved");
-            if let Some(h) = header("Location", &to) {
-                resp.add_header(h);
-            }
-            req.respond(resp)
-        }
-        Route::Events(root_id) => {
-            start_sse(shared, req, &root_id);
+        Route::Redirect(to) => redirect(req, 301, &to),
+        Route::Launch(to) => redirect(req, 303, &to),
+        Route::Events => {
+            start_sse(shared, req, root_id);
             Ok(())
         }
         Route::File {
             path,
             content_type,
             reload,
-        } => serve_file(shared, req, &path, content_type, reload),
+        } => serve_file(req, &path, content_type, reload),
     };
     if let Err(e) = result {
         log::debug!("preview response failed: {e}");
@@ -605,7 +846,6 @@ fn handle(shared: &Arc<Shared>, req: Request) {
 }
 
 fn serve_file(
-    shared: &Shared,
     req: Request,
     path: &Path,
     content_type: &'static str,
@@ -619,11 +859,10 @@ fn serve_file(
     if len > MAX_SERVE_BYTES {
         return req.respond(text_response(413, "file too large"));
     }
-    if let Some((root_id, generation)) = reload {
+    if let Some((token, generation)) = reload {
         let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
         file.take(MAX_SERVE_BYTES).read_to_end(&mut bytes)?;
-        let body =
-            inject_before_body_end(&bytes, &reload_script(&shared.token, &root_id, generation));
+        let body = inject_before_body_end(&bytes, &reload_script(&token, generation));
         let n = body.len();
         return req.respond(Response::new(
             StatusCode(200),
@@ -643,6 +882,15 @@ fn serve_file(
     ))
 }
 
+/// Guard decrementing a root's count of live-reload streams when its stream ends (or never
+/// started), so the root can be closed once idle.
+struct RootStream(Arc<AtomicUsize>);
+impl Drop for RootStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Guard decrementing the SSE client count when a stream ends.
 struct SseSlot<'a>(&'a AtomicUsize);
 impl Drop for SseSlot<'_> {
@@ -658,7 +906,7 @@ fn start_sse(shared: &Arc<Shared>, req: Request, root_id: &str) {
         let _ = req.respond(text_response(503, "too many live-reload clients"));
         return;
     }
-    let Some((rx, generation)) = shared.subscribe(root_id) else {
+    let Some((rx, generation, streams)) = shared.subscribe(root_id) else {
         shared.sse_active.fetch_sub(1, Ordering::SeqCst);
         let _ = req.respond(text_response(404, "not found"));
         return;
@@ -668,6 +916,7 @@ fn start_sse(shared: &Arc<Shared>, req: Request, root_id: &str) {
         .name("glassbox-preview-sse".into())
         .spawn(move || {
             let _slot = SseSlot(&shared2.sse_active);
+            let _stream = streams;
             let is_head = *req.method() == Method::Head;
             let mut w = req.into_writer();
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
@@ -692,6 +941,7 @@ X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
             }
         });
     if spawned.is_err() {
+        // The closure was dropped with the error, and with it the stream's count on the root.
         shared.sse_active.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -732,6 +982,16 @@ mod tests {
     use super::*;
     use std::net::TcpStream;
 
+    const PORT: u16 = 4321;
+    const HOST: Option<&str> = Some("127.0.0.1:4321");
+
+    /// Registers `dir` without a socket, with token `tok` on [`PORT`].
+    fn add(shared: &Shared, dir: &Path, token: &str, port: u16) -> String {
+        shared
+            .add_root_with(dir, Instant::now(), |_| Ok((token.to_string(), port, None)))
+            .unwrap()
+    }
+
     fn setup() -> (tempfile::TempDir, Shared, String) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("site");
@@ -741,21 +1001,19 @@ mod tests {
         std::fs::write(root.join("sub").join("index.html"), "<p>sub</p>").unwrap();
         std::fs::write(root.join("a b.txt"), "space").unwrap();
         std::fs::write(dir.path().join("secret.txt"), "secret").unwrap();
-        let shared = Shared::new("tok".into(), 4321);
-        let id = shared.add_root(&root).unwrap();
+        let shared = Shared::new();
+        let id = add(&shared, &root, "tok", PORT);
         (dir, shared, id)
     }
 
-    const HOST: Option<&str> = Some("127.0.0.1:4321");
-
-    fn get(shared: &Shared, url: &str) -> Route {
-        route(shared, &Method::Get, url, HOST)
+    fn get(shared: &Shared, id: &str, url: &str) -> Route {
+        route(shared, id, &Method::Get, url, HOST)
     }
 
     #[test]
     fn serves_files_and_index() {
         let (_d, s, id) = setup();
-        match get(&s, &format!("/t/tok/{id}/app.js")) {
+        match get(&s, &id, "/t/tok/app.js") {
             Route::File {
                 content_type,
                 reload,
@@ -766,27 +1024,24 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        match get(&s, &format!("/t/tok/{id}/")) {
+        match get(&s, &id, "/t/tok/") {
             Route::File { path, reload, .. } => {
                 assert!(path.ends_with("index.html"));
-                assert_eq!(reload, Some((id.clone(), 1)));
+                assert_eq!(reload, Some(("tok".to_string(), 1)));
             }
             other => panic!("unexpected {other:?}"),
         }
         assert!(matches!(
-            get(&s, &format!("/t/tok/{id}/a%20b.txt?x=1")),
+            get(&s, &id, "/t/tok/a%20b.txt?x=1"),
             Route::File { .. }
         ));
         assert_eq!(
-            get(&s, &format!("/t/tok/{id}/sub")),
-            Route::Redirect(format!("/t/tok/{id}/sub/"))
+            get(&s, &id, "/t/tok/sub"),
+            Route::Redirect("/t/tok/sub/".into())
         );
-        assert_eq!(
-            get(&s, &format!("/t/tok/{id}")),
-            Route::Redirect(format!("/t/tok/{id}/"))
-        );
+        assert_eq!(get(&s, &id, "/t/tok"), Route::Redirect("/t/tok/".into()));
         assert!(matches!(
-            get(&s, &format!("/t/tok/{id}/missing.txt")),
+            get(&s, &id, "/t/tok/missing.txt"),
             Route::Error(404, _)
         ));
     }
@@ -805,7 +1060,7 @@ mod tests {
             "%00",
             "%zz",
         ] {
-            let r = get(&s, &format!("/t/tok/{id}/{p}"));
+            let r = get(&s, &id, &format!("/t/tok/{p}"));
             assert!(
                 matches!(r, Route::Error(403 | 404, _)),
                 "{p} resolved to {r:?}"
@@ -814,22 +1069,80 @@ mod tests {
     }
 
     #[test]
-    fn hides_dotfiles() {
+    fn hides_dotfiles_and_short_names() {
         let (d, s, id) = setup();
         let root = d.path().join("site");
         std::fs::write(root.join(".env"), "API_KEY=secret").unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]").unwrap();
-        for p in [".env", "%2Eenv", ".git/config", "sub/../.env", ".git/"] {
-            let r = get(&s, &format!("/t/tok/{id}/{p}"));
+        for p in [
+            ".env",
+            "%2Eenv",
+            ".git/config",
+            "sub/../.env",
+            ".git/",
+            // Windows 8.3 aliases of `.env` / `.git`, whether or not this volume has them.
+            "ENV~1",
+            "env~1",
+            "GIT~1/config",
+            "GIT%7E1/config",
+        ] {
+            let r = get(&s, &id, &format!("/t/tok/{p}"));
             assert!(
                 matches!(r, Route::Error(403 | 404, _)),
                 "{p} resolved to {r:?}"
             );
         }
         // Ordinary files next to them are still served.
-        let r = get(&s, &format!("/t/tok/{id}/app.js"));
+        let r = get(&s, &id, "/t/tok/app.js");
         assert!(!matches!(r, Route::Error(..)), "app.js: {r:?}");
+    }
+
+    #[test]
+    fn short_name_shapes() {
+        for n in ["GIT~1", "ENV~1", "PROGRA~2.TXT", "a~10", "~1", "SSH~1.d"] {
+            assert!(looks_like_short_name(n), "{n}");
+        }
+        for n in [
+            "index.html",
+            "a~b",
+            "file~",
+            "backup~1.json5",
+            "longername~1",
+            "x~1y",
+            ".env",
+            "~",
+        ] {
+            assert!(!looks_like_short_name(n), "{n}");
+        }
+    }
+
+    /// A link inside the root that points at a hidden folder (or file) inside the root is
+    /// refused: the canonical path is checked, not only the URL.
+    #[test]
+    fn rejects_links_to_hidden_entries() {
+        let (d, s, id) = setup();
+        let root = d.path().join("site");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git").join("config"), "[remote]").unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=secret").unwrap();
+        if make_dir_link(&root.join(".git"), &root.join("gitlink")) {
+            for p in ["gitlink/config", "gitlink/"] {
+                let r = get(&s, &id, &format!("/t/tok/{p}"));
+                assert!(matches!(r, Route::Error(404, _)), "{p} resolved to {r:?}");
+            }
+        } else {
+            eprintln!("directory link creation not permitted; skipping that part");
+        }
+        if make_file_link(&root.join(".env"), &root.join("env.txt")) {
+            let r = get(&s, &id, "/t/tok/env.txt");
+            assert!(
+                matches!(r, Route::Error(404, _)),
+                "env.txt resolved to {r:?}"
+            );
+        } else {
+            eprintln!("symlink creation not permitted; skipping that part");
+        }
     }
 
     #[test]
@@ -837,76 +1150,257 @@ mod tests {
         let (d, s, id) = setup();
         let link = d.path().join("site").join("escape.txt");
         let target = d.path().join("secret.txt");
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
-        #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_file(&target, &link).is_ok();
-        if !made {
+        if !make_file_link(&target, &link) {
             // Creating symlinks needs Developer Mode or admin rights on Windows.
             eprintln!("symlink creation not permitted; skipping");
             return;
         }
         assert!(matches!(
-            get(&s, &format!("/t/tok/{id}/escape.txt")),
+            get(&s, &id, "/t/tok/escape.txt"),
             Route::Error(403, _)
         ));
+    }
+
+    #[cfg(unix)]
+    fn make_file_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_file_link(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        // Symlinks need a privilege; a junction does not and must be refused just the same.
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     }
 
     #[test]
     fn host_token_and_method_checks() {
         let (_d, s, id) = setup();
-        let url = format!("/t/tok/{id}/app.js");
+        let url = "/t/tok/app.js";
         assert!(matches!(
-            route(&s, &Method::Get, &url, Some("evil.com:4321")),
+            route(&s, &id, &Method::Get, url, Some("evil.com:4321")),
             Route::Error(403, _)
         ));
         assert!(matches!(
-            route(&s, &Method::Get, &url, Some("127.0.0.1:9999")),
+            route(&s, &id, &Method::Get, url, Some("127.0.0.1:9999")),
             Route::Error(403, _)
         ));
         assert!(matches!(
-            route(&s, &Method::Get, &url, None),
+            route(&s, &id, &Method::Get, url, None),
             Route::Error(403, _)
         ));
         assert!(matches!(
-            route(&s, &Method::Get, &url, Some("LOCALHOST:4321")),
+            route(&s, &id, &Method::Get, url, Some("LOCALHOST:4321")),
             Route::File { .. }
         ));
         assert!(matches!(
-            route(&s, &Method::Head, &url, HOST),
+            route(&s, &id, &Method::Head, url, HOST),
             Route::File { .. }
         ));
         assert!(matches!(
-            route(&s, &Method::Post, &url, HOST),
+            route(&s, &id, &Method::Post, url, HOST),
             Route::Error(405, _)
         ));
         assert!(matches!(
-            get(&s, &format!("/t/bad/{id}/app.js")),
+            get(&s, &id, "/t/bad/app.js"),
             Route::Error(404, _)
         ));
+        assert!(matches!(get(&s, &id, "/t/to/app.js"), Route::Error(404, _)));
         assert!(matches!(
-            get(&s, &format!("/t/to/{id}/app.js")),
+            get(&s, "r999", "/t/tok/app.js"),
             Route::Error(404, _)
         ));
+        assert!(matches!(get(&s, &id, "/"), Route::Error(404, _)));
+        assert_eq!(get(&s, &id, "/__events/tok"), Route::Events);
         assert!(matches!(
-            get(&s, "/t/tok/r999/app.js"),
-            Route::Error(404, _)
-        ));
-        assert!(matches!(get(&s, "/"), Route::Error(404, _)));
-        assert_eq!(
-            get(&s, &format!("/t/tok/__events?root={id}")),
-            Route::Events(id.clone())
-        );
-        assert!(matches!(
-            get(&s, "/t/tok/__events?root=nope"),
+            get(&s, &id, "/__events/nope"),
             Route::Error(404, _)
         ));
     }
 
+    /// Each root is its own origin: its own port (checked through `Host`) and its own token, so a
+    /// page from one root can name neither the other root's origin nor its token.
+    #[test]
+    fn roots_are_isolated_from_each_other() {
+        let (d, s, a) = setup();
+        let other = d.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("data.json"), "{}").unwrap();
+        let b = add(&s, &other, "tok2", 4322);
+        assert_ne!(a, b);
+        let host_b = Some("127.0.0.1:4322");
+        assert!(matches!(
+            route(&s, &b, &Method::Get, "/t/tok2/data.json", host_b),
+            Route::File { .. }
+        ));
+        // Root A's token does not open root B, and root B's port does not serve root A.
+        assert!(matches!(
+            route(&s, &b, &Method::Get, "/t/tok/data.json", host_b),
+            Route::Error(404, _)
+        ));
+        assert!(matches!(
+            route(&s, &b, &Method::Get, "/t/tok/app.js", host_b),
+            Route::Error(404, _)
+        ));
+        assert!(matches!(
+            route(&s, &a, &Method::Get, "/t/tok2/data.json", HOST),
+            Route::Error(404, _)
+        ));
+        // A request reaching B's listener with A's Host header is refused.
+        assert!(matches!(
+            route(&s, &b, &Method::Get, "/t/tok2/data.json", HOST),
+            Route::Error(403, _)
+        ));
+        assert_eq!(
+            s.url(&b, "data.json").unwrap(),
+            "http://127.0.0.1:4322/t/tok2/data.json"
+        );
+        assert_eq!(s.latest_port(), Some(4322));
+        // Re-registering returns the same root.
+        assert_eq!(add(&s, &other, "ignored", 1), b);
+    }
+
+    #[test]
+    fn old_roots_are_evicted() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Shared::new();
+        let mut ids = Vec::new();
+        for i in 0..=MAX_ROOTS {
+            let dir = d.path().join(format!("p{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            ids.push(add(
+                &s,
+                &dir,
+                &format!("t{i}"),
+                5000 + u16::try_from(i).unwrap(),
+            ));
+        }
+        assert!(s.url(&ids[0], "x").is_none(), "the oldest root is gone");
+        assert!(s.url(&ids[MAX_ROOTS], "x").is_some());
+    }
+
+    #[test]
+    fn idle_roots_close_when_another_is_added() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let p = d.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let s = Shared::new();
+        let t0 = Instant::now();
+        let at = |s: &Shared, name: &str, now: Instant| {
+            s.add_root_with(&dir(name), now, |_| Ok(("tok".into(), 4400, None)))
+                .unwrap()
+        };
+        let idle = at(&s, "idle", t0);
+        let watched = at(&s, "watched", t0);
+        let asked = at(&s, "asked", t0);
+        // A page listens for reloads on one; another gets a request a little later.
+        let (_rx, _, stream) = s.subscribe(&watched).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(matches!(
+            route(&s, &asked, &Method::Get, "/", Some("127.0.0.1:4400")),
+            Route::Error(404, _)
+        ));
+        // Re-registering a root counts as using it.
+        assert_eq!(at(&s, "idle", t0), idle);
+
+        // Still within the idle time: nothing closes.
+        let fresh = at(&s, "fresh", t0 + ROOT_IDLE - Duration::from_secs(1));
+        assert!(s.url(&idle, "x").is_some());
+
+        // Past it: the unused root closes; the watched and the recently asked ones stay.
+        let late = t0 + ROOT_IDLE + Duration::from_millis(10);
+        let newest = at(&s, "newest", late);
+        assert!(s.url(&idle, "x").is_none(), "idle root closed");
+        assert!(
+            s.url(&watched, "x").is_some(),
+            "a live-reload page keeps it"
+        );
+        assert!(s.url(&asked, "x").is_some(), "a request keeps it");
+        assert!(s.url(&fresh, "x").is_some());
+        assert!(s.url(&newest, "x").is_some());
+
+        // Once the page is gone, the watched root is idle too.
+        drop(stream);
+        at(&s, "later", late + ROOT_IDLE);
+        assert!(s.url(&watched, "x").is_none());
+        assert!(s.url(&asked, "x").is_none());
+        assert!(s.url(&fresh, "x").is_none());
+        // Opening a closed root again registers it anew.
+        let again = at(&s, "idle", late + ROOT_IDLE);
+        assert_ne!(again, idle);
+        assert!(s.url(&again, "x").is_some());
+    }
+
+    #[test]
+    fn launch_links_work_once() {
+        let (_d, s, id) = setup();
+        let link = s.launch_url(&id, "sub/index.html").unwrap();
+        assert!(link.starts_with("http://127.0.0.1:4321/l/"), "{link}");
+        assert!(
+            !link.contains("tok"),
+            "the launch link carries no token: {link}"
+        );
+        let path = link.trim_start_matches("http://127.0.0.1:4321");
+        assert_eq!(
+            get(&s, &id, path),
+            Route::Launch("/t/tok/sub/index.html".into())
+        );
+        // Spent.
+        assert!(matches!(get(&s, &id, path), Route::Error(404, _)));
+        assert!(matches!(get(&s, &id, "/l/"), Route::Error(404, _)));
+        assert!(matches!(get(&s, &id, "/l/0123"), Route::Error(404, _)));
+        // A code only works on its own root.
+        let d2 = tempfile::tempdir().unwrap();
+        let b = add(&s, d2.path(), "tokb", 4322);
+        let link = s.launch_url(&id, "index.html").unwrap();
+        let path = link.trim_start_matches("http://127.0.0.1:4321");
+        assert!(matches!(
+            route(&s, &b, &Method::Get, path, Some("127.0.0.1:4322")),
+            Route::Error(404, _)
+        ));
+        assert_eq!(
+            get(&s, &id, path),
+            Route::Launch("/t/tok/index.html".into())
+        );
+        // Expired codes are refused.
+        let link = s.launch_url(&id, "index.html").unwrap();
+        for r in s.roots().iter_mut() {
+            for l in &mut r.launches {
+                l.created = Instant::now().checked_sub(LAUNCH_TTL).unwrap();
+            }
+        }
+        let path = link.trim_start_matches("http://127.0.0.1:4321");
+        assert!(matches!(get(&s, &id, path), Route::Error(404, _)));
+    }
+
     #[test]
     fn html_injection() {
-        let script = reload_script("tok", "r1", 7);
-        assert!(script.contains("/t/tok/__events?root=r1"));
+        let script = reload_script("tok", 7);
+        assert!(script.contains("/__events/tok"));
         assert!(script.contains("\"7\""));
         let out = inject_before_body_end(b"<html><body>x</BODY></html>", "<s/>");
         assert_eq!(out, b"<html><body>x<s/></BODY></html>");
@@ -934,12 +1428,15 @@ mod tests {
 
     #[test]
     fn url_encoding_and_decoding() {
-        let s = Shared::new("t".into(), 1);
+        let d = tempfile::tempdir().unwrap();
+        let s = Shared::new();
+        let id = add(&s, d.path(), "t", 1);
         assert_eq!(
-            s.url("r1", "dir/a b.html"),
-            "http://127.0.0.1:1/t/t/r1/dir/a%20b.html"
+            s.url(&id, "dir/a b.html").unwrap(),
+            "http://127.0.0.1:1/t/t/dir/a%20b.html"
         );
-        assert_eq!(s.url("r1", "./x\\y"), "http://127.0.0.1:1/t/t/r1/x/y");
+        assert_eq!(s.url(&id, "./x\\y").unwrap(), "http://127.0.0.1:1/t/t/x/y");
+        assert!(s.url("nope", "x").is_none());
         assert_eq!(percent_decode("a%20b%2F"), Some("a b/".into()));
         assert_eq!(percent_decode("%"), None);
         assert_eq!(percent_decode("%ff"), None);
@@ -964,19 +1461,36 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    fn get_raw(port: u16, path: &str) -> String {
+        http(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+    }
+
     #[test]
     fn end_to_end_server() {
         let (d, _s, _id) = setup();
-        let server = PreviewServer::start().unwrap();
-        let port = server.port();
-        let id = server.shared().add_root(&d.path().join("site")).unwrap();
-        let url = server.shared().url(&id, "index.html");
-        let path = url.trim_start_matches(&format!("http://127.0.0.1:{port}"));
+        let other = d.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("data.json"), "{\"a\":1}").unwrap();
 
-        let resp = http(
-            port,
-            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
-        );
+        let server = PreviewServer::start().unwrap();
+        assert_eq!(server.port(), None);
+        let id = server.add_root(&d.path().join("site")).unwrap();
+        let url = server.shared().url(&id, "index.html").unwrap();
+        let port: u16 = url
+            .trim_start_matches("http://127.0.0.1:")
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(server.port(), Some(port));
+        let path = url.trim_start_matches(&format!("http://127.0.0.1:{port}"));
+        let token = path.split('/').nth(2).unwrap().to_string();
+
+        let resp = get_raw(port, path);
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("EventSource"));
         assert!(
@@ -992,13 +1506,36 @@ mod tests {
         );
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
 
+        // A second root gets its own port and token; neither reaches the other.
+        let id2 = server.add_root(&other).unwrap();
+        let url2 = server.shared().url(&id2, "data.json").unwrap();
+        let port2: u16 = url2
+            .trim_start_matches("http://127.0.0.1:")
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(port, port2, "each root is its own origin");
+        let path2 = url2.trim_start_matches(&format!("http://127.0.0.1:{port2}"));
+        assert!(!path2.contains(&token), "each root has its own token");
+        assert!(get_raw(port2, path2).starts_with("HTTP/1.1 200"));
+        assert!(get_raw(port, path2).starts_with("HTTP/1.1 404"));
+        assert!(get_raw(port2, path).starts_with("HTTP/1.1 404"));
+
+        // Launch links redirect once.
+        let link = server.shared().launch_url(&id, "index.html").unwrap();
+        let lpath = link.trim_start_matches(&format!("http://127.0.0.1:{port}"));
+        let resp = get_raw(port, lpath);
+        assert!(resp.starts_with("HTTP/1.1 303"), "{resp}");
+        assert!(resp.contains(&format!("/t/{token}/index.html")), "{resp}");
+        assert!(get_raw(port, lpath).starts_with("HTTP/1.1 404"));
+
         // Live reload: connect, read the initial generation, bump, expect the new one.
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let token = path.split('/').nth(2).unwrap();
         s.write_all(
-            format!("GET /t/{token}/__events?root={id} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n")
-                .as_bytes(),
+            format!("GET /__events/{token} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
         )
         .unwrap();
         let mut got = String::new();

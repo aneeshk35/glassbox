@@ -38,6 +38,11 @@ pub const POP_OUT: &str = "Pop out";
 /// The menu entry (and the button's tooltip) that docks a popped-out panel back.
 pub const DOCK_BACK: &str = "Dock back in";
 
+/// The accessible name of `p`'s title row, which opens its menu (Enter or Space).
+pub fn panel_menu_label(p: PanelId) -> String {
+    format!("{} panel menu", p.title())
+}
+
 /// Width of the window-edge drop strips, points.
 const EDGE_W: f32 = 22.0;
 /// A compass button's size, and how far its arms reach from the centre.
@@ -448,8 +453,9 @@ impl Docking {
     }
 
     /// The title row of the slot at `rect` showing `active`: a drag handle and a right-click
-    /// menu (in a panel's own window, only the menu). Call before the slot's chrome so its tabs
-    /// stay clickable on top.
+    /// menu (in a panel's own window, only the menu). From the keyboard, Tab reaches the title
+    /// row and Enter or Space opens the same menu. Call before the slot's chrome so its tabs stay
+    /// clickable on top.
     pub fn header(&mut self, ui: &mut egui::Ui, rect: Rect, active: PanelId, prefs: &Prefs) {
         if !self.enabled || rect.height() < theme::TITLE_H {
             return;
@@ -458,10 +464,12 @@ impl Docking {
         let id = ui.make_persistent_id(("gb_dock_header", active));
         if prefs.is_popped(active) {
             let resp = ui.interact(title, id, Sense::click());
+            self.keyboard_menu(ui, &resp, active, prefs);
             resp.container_context_menu(|ui| self.menu(ui, active, prefs));
             return;
         }
         let resp = ui.interact(title, id, Sense::click_and_drag());
+        self.keyboard_menu(ui, &resp, active, prefs);
         if resp.drag_started() {
             self.drag = Some(Drag {
                 panel: active,
@@ -474,6 +482,25 @@ impl Docking {
         resp.container_context_menu(|ui| {
             self.menu(ui, active, prefs);
         });
+    }
+
+    /// The panel menu of `p`'s title row `resp` from the keyboard (egui opens context menus only
+    /// with the secondary button): Enter or Space while the title row has the keyboard focus
+    /// opens it under the row. Names the row for screen readers.
+    fn keyboard_menu(&mut self, ui: &egui::Ui, resp: &egui::Response, p: PanelId, prefs: &Prefs) {
+        let name = panel_menu_label(p);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        let menu = resp.id.with("keyboard_menu");
+        if resp.has_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
+        {
+            egui::Popup::open_id(ui.ctx(), menu);
+        }
+        egui::Popup::menu(resp)
+            .id(menu)
+            .open_memory(None)
+            .accessible_name(name)
+            .show(|ui| self.menu(ui, p, prefs));
     }
 
     /// The right-click menu of `p`: its size, where it docks and popping it out (in its own

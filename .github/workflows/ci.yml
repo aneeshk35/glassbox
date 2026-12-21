@@ -2,13 +2,19 @@ name: CI
 
 on:
   push:
+    # Only main: other branches are checked by their pull request, so a PR branch is not built
+    # twice. Tags are left out: release.yml runs this whole workflow on the tagged commit
+    # (workflow_call) before it builds anything.
+    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # github.workflow keeps a run called from release.yml ("Release") out of a push run's group.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -24,14 +30,17 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7.0.1
-
-      # Pinned by design: dtolnay/rust-toolchain selects the toolchain from the ref.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      # Actions are pinned to full commit SHAs; the comment names the tag or branch.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # winit / eframe (X11 + Wayland), wgpu (Vulkan/GL loaders) and global-hotkey (X11).
       # mesa-vulkan-drivers provides lavapipe, a software Vulkan device for the offscreen UI tests.
@@ -49,17 +58,29 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
+      # The test build cannot see these (dev-dependencies add eframe features; tests unwind).
+      - name: Shipped build keeps clipboard, links, accesskit and panic unwinding
+        shell: bash
+        run: bash scripts/check-release-features.sh
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # A missing adapter fails the rendering tests rather than skipping them where one is known
+      # to exist: WARP on Windows, lavapipe (mesa-vulkan-drivers, above) on Linux. macOS runners
+      # are left out: their Metal device is not guaranteed, so there the tests may skip.
       - name: cargo test
+        env:
+          GLASSBOX_REQUIRE_GPU: ${{ runner.os != 'macOS' && '1' || '' }}
         run: cargo test --workspace
 
   packaging:
     name: Packaging files
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Shell scripts parse and pass shellcheck
         run: |
@@ -78,14 +99,34 @@ jobs:
           if ($failed) { exit 1 }
 
       - name: JSON manifests parse
+        # Every file is checked and any failure fails the step (a `cmd && echo ok` loop would only
+        # report the last file's result).
         run: |
+          failed=0
           for f in packaging/mcpb/manifest.json \
                    packaging/claude-code-plugin/.claude-plugin/plugin.json \
                    packaging/claude-code-plugin/hooks/hooks.json \
                    packaging/claude-code-plugin/.mcp.json \
                    .claude-plugin/marketplace.json; do
-            python3 -m json.tool "$f" > /dev/null && echo "ok $f"
+            if python3 -m json.tool "$f" > /dev/null; then
+              echo "ok $f"
+            else
+              echo "::error file=$f::$f is not valid JSON"
+              failed=1
+            fi
           done
+          exit "$failed"
+
+      - name: THIRD_PARTY_LICENSES.md matches Cargo.lock
+        # The release archives ship this file. Regenerate it with scripts/third-party-licenses.sh
+        # after any dependency change; the hash in its first line names the Cargo.lock it covers.
+        run: |
+          # Same pipeline as scripts/third-party-licenses.sh (GlassBox's own versions left out).
+          want="$(tr -d '\r' < Cargo.lock | sed '/^name = "glassbox-/{n;d;}' | sha256sum | cut -d' ' -f1)"
+          if ! head -n 1 THIRD_PARTY_LICENSES.md | grep -q "Cargo.lock sha256 $want"; then
+            echo "::error file=THIRD_PARTY_LICENSES.md::generated from a different Cargo.lock; run bash scripts/third-party-licenses.sh"
+            exit 1
+          fi
 
       - name: No placeholder repository URLs
         # Warns on ordinary pushes; the release workflow refuses to build a tag until it is fixed.
@@ -96,3 +137,247 @@ jobs:
 
       - name: Info.plist is well-formed XML
         run: python3 -c "import plistlib,sys; plistlib.load(open('packaging/macos/Info.plist','rb'))"
+
+  # The release's universal macOS binary includes an x86_64 slice; build and test it natively.
+  macos-x86_64:
+    name: Rust (macOS x86_64)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  # The declared minimum Rust version (rust-version in Cargo.toml) still builds everything.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version
+        id: msrv
+        run: |
+          v="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          [[ -n "$v" ]] || { echo "::error::no rust-version in Cargo.toml"; exit 1; }
+          echo "rust-version $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+      - name: cargo check
+        run: cargo check --workspace --all-targets --locked
+
+  # Runs install.* and uninstall.* the way a user would, from a release-like layout (the binaries in
+  # ./bin), with every location they touch redirected into a sandbox under RUNNER_TEMP: home,
+  # Claude Desktop/Code and Codex configs, data dir, install dir. Checks what each one did.
+  install-scripts:
+    name: Install scripts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: install.ps1 / uninstall.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $Names = 'glassbox', 'glassbox-app', 'glassbox-mcp', 'glassbox-proxy', 'glassbox-hook'
+          $Sb = Join-Path $env:RUNNER_TEMP 'gb-sandbox'
+          $Pkg = Join-Path $Sb 'pkg'
+          New-Item -ItemType Directory -Force -Path (Join-Path $Pkg 'bin') | Out-Null
+          foreach ($n in $Names) { Copy-Item "target\debug\$n.exe" (Join-Path $Pkg 'bin') }
+
+          $env:USERPROFILE = Join-Path $Sb 'home'
+          $env:HOME = $env:USERPROFILE
+          $env:APPDATA = Join-Path $Sb 'appdata'
+          $env:LOCALAPPDATA = Join-Path $Sb 'localappdata'
+          # The directories crate ignores LOCALAPPDATA on Windows; point the data dir where
+          # uninstall.ps1 -RemoveData looks for it.
+          $env:GLASSBOX_DATA_DIR = Join-Path $env:LOCALAPPDATA 'GlassBox\GlassBox\data'
+          $env:CLAUDE_CONFIG_DIR = Join-Path $Sb 'claude'
+          $env:CODEX_HOME = Join-Path $Sb 'codex'
+          $env:GLASSBOX_AGENTS_DIR = Join-Path $Sb 'agents'
+          $env:GLASSBOX_CLAUDE_BIN_DIR = Join-Path $Sb 'claude-bin'
+          $env:DSH_HOME = Join-Path $Sb 'dsh'
+          $env:GLASSBOX_CODEWHALE_CONFIG = Join-Path $Sb 'codewhale\config.toml'
+          $env:GLASSBOX_AUTOLAUNCH = '0'
+          $Desktop = Join-Path $Sb 'claude-desktop\claude_desktop_config.json'
+          $env:GLASSBOX_CLAUDE_DESKTOP_CONFIG = $Desktop
+          foreach ($d in $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:CODEX_HOME, $env:GLASSBOX_CLAUDE_BIN_DIR, (Split-Path $Desktop)) {
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
+          Set-Content -LiteralPath $Desktop -Value '{"mcpServers":{"other":{"command":"other-server","args":[]}}}'
+          $Settings = Join-Path $env:CLAUDE_CONFIG_DIR 'settings.json'
+          $Skill = Join-Path $env:CLAUDE_CONFIG_DIR 'skills\glassbox\SKILL.md'
+          $CodexHooks = Join-Path $env:CODEX_HOME 'hooks.json'
+          $InstallDir = Join-Path $Sb 'install\bin'
+
+          function Assert-True([bool]$Ok, [string]$What) {
+            if (-not $Ok) { throw "check failed: $What" }
+            Write-Host "ok: $What"
+          }
+          function Test-FileHas([string]$Path, [string]$Text) {
+            (Test-Path -LiteralPath $Path) -and "$(Get-Content -LiteralPath $Path -Raw)".Contains($Text)
+          }
+          function Test-UserPathHas([string]$Dir) {
+            $raw = (Get-Item -Path 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+            @("$raw" -split ';' | Where-Object { $_.TrimEnd('\') -ieq $Dir.TrimEnd('\') }).Count -gt 0
+          }
+
+          Push-Location $Pkg
+          try {
+            # Twice: a fresh install with Codex, then an upgrade over it without the flag (an
+            # upgrade keeps an existing Codex setup).
+            foreach ($pass in 1, 2) {
+              Write-Host "::group::install.ps1 (pass $pass)"
+              $CodexFlag = @{}
+              if ($pass -eq 1) { $CodexFlag['Codex'] = $true }
+              & "$env:GITHUB_WORKSPACE\scripts\install.ps1" -InstallDir $InstallDir -AddToPath @CodexFlag
+              Write-Host '::endgroup::'
+            }
+          }
+          finally { Pop-Location }
+
+          foreach ($n in $Names) { Assert-True (Test-Path -LiteralPath (Join-Path $InstallDir "$n.exe")) "$n.exe installed" }
+          & (Join-Path $InstallDir 'glassbox.exe') --version
+          Assert-True ($LASTEXITCODE -eq 0) 'glassbox --version runs'
+          $desk = Get-Content -LiteralPath $Desktop -Raw | ConvertFrom-Json
+          Assert-True ($desk.mcpServers.glassbox.command -eq (Join-Path $InstallDir 'glassbox-mcp.exe')) 'Claude Desktop runs the installed glassbox-mcp'
+          Assert-True ($null -ne $desk.mcpServers.other) 'other Claude Desktop servers kept'
+          Assert-True (Test-FileHas $Settings 'glassbox-hook') 'Claude Code hooks added'
+          Assert-True (Test-Path -LiteralPath $Skill) '/glassbox skill written'
+          Assert-True (Test-FileHas $CodexHooks 'glassbox-hook') 'Codex hooks added'
+          Assert-True (Test-UserPathHas $InstallDir) 'install dir on the user PATH'
+
+          Write-Host '::group::uninstall.ps1'
+          & "$env:GITHUB_WORKSPACE\scripts\uninstall.ps1" -InstallDir $InstallDir -RemoveData
+          Write-Host '::endgroup::'
+
+          Assert-True (-not (Test-Path -LiteralPath $InstallDir)) 'install dir removed'
+          $desk = Get-Content -LiteralPath $Desktop -Raw | ConvertFrom-Json
+          Assert-True ($null -eq $desk.mcpServers.PSObject.Properties['glassbox']) 'Claude Desktop entry removed'
+          Assert-True ($null -ne $desk.mcpServers.other) 'other Claude Desktop servers still kept'
+          Assert-True (-not (Test-FileHas $Settings 'glassbox-hook')) 'Claude Code hooks removed'
+          Assert-True (-not (Test-Path -LiteralPath $Skill)) '/glassbox skill removed'
+          Assert-True (-not (Test-FileHas $CodexHooks 'glassbox-hook')) 'Codex hooks removed'
+          Assert-True (-not (Test-UserPathHas $InstallDir)) 'install dir off the user PATH'
+          Assert-True (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'GlassBox'))) 'data dir removed (-RemoveData)'
+
+      - name: install.sh / uninstall.sh
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          names=(glassbox glassbox-app glassbox-mcp glassbox-proxy glassbox-hook)
+          sb="$RUNNER_TEMP/gb-sandbox"
+          mkdir -p "$sb/pkg/bin"
+          for n in "${names[@]}"; do cp "target/debug/$n" "$sb/pkg/bin/"; done
+
+          export HOME="$sb/home"
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+          export CLAUDE_CONFIG_DIR="$sb/claude" CODEX_HOME="$sb/codex" GLASSBOX_AGENTS_DIR="$sb/agents"
+          export GLASSBOX_CLAUDE_BIN_DIR="$sb/claude-bin" DSH_HOME="$sb/dsh"
+          export GLASSBOX_CODEWHALE_CONFIG="$sb/codewhale/config.toml" GLASSBOX_AUTOLAUNCH=0
+          export GLASSBOX_CLAUDE_DESKTOP_CONFIG="$sb/claude-desktop/claude_desktop_config.json"
+          mkdir -p "$HOME" "$CODEX_HOME" "$GLASSBOX_CLAUDE_BIN_DIR" "$(dirname "$GLASSBOX_CLAUDE_DESKTOP_CONFIG")"
+          echo '{"mcpServers":{"other":{"command":"other-server","args":[]}}}' > "$GLASSBOX_CLAUDE_DESKTOP_CONFIG"
+          settings="$CLAUDE_CONFIG_DIR/settings.json"
+          skill="$CLAUDE_CONFIG_DIR/skills/glassbox/SKILL.md"
+          codex_hooks="$CODEX_HOME/hooks.json"
+          bin="$sb/install/bin"
+          app_dir="$sb/install/Applications"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            exe_dir="$app_dir/GlassBox.app/Contents/MacOS"
+            data_dir="$HOME/Library/Application Support/dev.GlassBox.GlassBox"
+          else
+            exe_dir="$bin"
+            data_dir="$XDG_DATA_HOME/glassbox"
+          fi
+
+          check() { local what="$1"; shift; if "$@"; then echo "ok: $what"; else echo "::error::check failed: $what"; exit 1; fi; }
+          has() { [[ -f "$1" ]] && grep -qF -- "$2" "$1"; }
+          lacks() { ! has "$@"; }
+
+          # Twice: a fresh install, then an upgrade over it. Run from the sandbox so the script
+          # finds the binaries in ./bin, as in the release archive.
+          # Pass 1 connects Codex; pass 2 (an upgrade without the flag) must keep it.
+          for pass in 1 2; do
+            echo "::group::install.sh (pass $pass)"
+            # ${a[@]+"${a[@]}"}: macOS' bash 3.2 treats "${a[@]}" of an empty array as unbound
+            # under set -u.
+            codex_flag=(); if [ "$pass" = 1 ]; then codex_flag=(--codex); fi
+            (cd "$sb/pkg" && "$GITHUB_WORKSPACE/scripts/install.sh" --bin-dir "$bin" --app-dir "$app_dir" ${codex_flag[@]+"${codex_flag[@]}"})
+            echo "::endgroup::"
+          done
+
+          for n in "${names[@]}"; do
+            check "$n installed" test -x "$exe_dir/$n"
+            check "$n on the bin dir" test -x "$bin/$n"
+          done
+          check "glassbox --version runs" "$bin/glassbox" --version
+          check "Claude Desktop runs the installed glassbox-mcp" has "$GLASSBOX_CLAUDE_DESKTOP_CONFIG" "$exe_dir/glassbox-mcp"
+          check "other Claude Desktop servers kept" has "$GLASSBOX_CLAUDE_DESKTOP_CONFIG" '"other"'
+          check "Claude Code hooks added" has "$settings" glassbox-hook
+          check "/glassbox skill written" test -f "$skill"
+          check "Codex hooks added" has "$codex_hooks" glassbox-hook
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            check "GlassBox.app assembled" test -f "$app_dir/GlassBox.app/Contents/Info.plist"
+          else
+            check "desktop entry added" test -f "$XDG_DATA_HOME/applications/glassbox.desktop"
+          fi
+
+          echo "::group::uninstall.sh"
+          "$GITHUB_WORKSPACE/scripts/uninstall.sh" --bin-dir "$bin" --app-dir "$app_dir" --remove-data
+          echo "::endgroup::"
+
+          for n in "${names[@]}"; do
+            check "$n removed from the bin dir" test ! -e "$bin/$n" -a ! -L "$bin/$n"
+          done
+          check "GlassBox.app removed" test ! -e "$app_dir/GlassBox.app"
+          check "desktop entry removed" test ! -e "$XDG_DATA_HOME/applications/glassbox.desktop"
+          check "Claude Desktop entry removed" lacks "$GLASSBOX_CLAUDE_DESKTOP_CONFIG" glassbox-mcp
+          check "other Claude Desktop servers still kept" has "$GLASSBOX_CLAUDE_DESKTOP_CONFIG" '"other"'
+          check "Claude Code hooks removed" lacks "$settings" glassbox-hook
+          check "/glassbox skill removed" test ! -e "$skill"
+          check "Codex hooks removed" lacks "$codex_hooks" glassbox-hook
+          check "data dir removed (--remove-data)" test ! -e "$data_dir"

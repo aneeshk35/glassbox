@@ -1522,7 +1522,7 @@ mod tests {
             1,
             EventKind::FileWrite {
                 path: "src/a.rs".into(),
-                content: old,
+                content: old.into(),
                 language: "rust".into(),
                 preview_root: None,
             },

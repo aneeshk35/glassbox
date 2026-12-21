@@ -71,7 +71,8 @@ const EDGE_SCROLL_W: f32 = 24.0;
 /// How far one pointer move near an edge scrolls the chips.
 const EDGE_SCROLL_STEP: f32 = 12.0;
 /// The "+" menu's hint.
-pub const ADD_HINT: &str = "Type /glassbox on in a Claude Code chat to add it";
+pub const ADD_HINT: &str =
+    "Type /glassbox on in a Claude Code chat, or $glassbox on in Codex, to add it";
 /// The heading of the Codex chats found on disk in the "+" menu.
 pub const CODEX_HEADING: &str = "Recent Codex chats";
 /// What the "+" menu says while it looks for them.
@@ -79,7 +80,8 @@ pub const CODEX_LOOKING: &str = "Looking for Codex chats\u{2026}";
 /// The tip of a Codex chat found on disk.
 const CODEX_TIP: &str = "Turn this chat on, as $glassbox on does";
 /// The hint for users of the GlassBox plugin, whose command has the plugin's name.
-pub const ADD_HINT_PLUGIN: &str = "Type /glassbox:glassbox on in a Claude Code chat to add it";
+pub const ADD_HINT_PLUGIN: &str =
+    "Type /glassbox:glassbox on in a Claude Code chat, or $glassbox on in Codex, to add it";
 /// The rename box's label (and its text field's accessible name).
 pub const NICKNAME: &str = "Nickname";
 
@@ -270,7 +272,7 @@ impl StripState {
         t < self.hold_until
     }
 
-    /// Works out the order to draw `rows` in (see [`Self::drawn`]): by `mode`, pinned chats
+    /// Works out the order to draw `rows` in (see `drawn`): by `mode`, pinned chats
     /// first; or the one held while the pointer is over the strip (`hold`), chats new since
     /// appended and chats gone dropped. Allocates only when a chat comes or goes.
     pub fn arrange(&mut self, rows: &[ChatRow], hold: bool, mode: ChatOrder) {

@@ -236,7 +236,8 @@ fn claude_code_session_flow() {
     assert!(matches!(
         kinds(&hook(&mut n, "stop.json"))[..],
         [EventKind::TurnEnd {
-            stop_hook_active: false
+            stop_hook_active: false,
+            interrupted: false,
         }]
     ));
 

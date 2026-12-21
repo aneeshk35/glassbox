@@ -2,8 +2,12 @@
 # Builds the macOS release artifacts (run on macOS with Xcode command line tools):
 #
 #   dist/GlassBox.app                               universal (arm64 + x86_64), ad-hoc signed
-#   dist/GlassBox-<version>-macos-universal.dmg     the app, an Applications symlink, install.sh
-#   dist/glassbox-<version>-macos.mcpb              Claude Desktop extension (MCP server only)
+#   dist/GlassBox-<version>-macos-universal.dmg     the app, an Applications symlink, install.sh,
+#                                                   uninstall.sh, README.md, LICENSE,
+#                                                   THIRD_PARTY_LICENSES.md, CHANGELOG.md,
+#                                                   docs/*.md and docs/images
+#   dist/glassbox-<version>-macos.mcpb              Claude Desktop extension (MCP server, LICENSE,
+#                                                   THIRD_PARTY_LICENSES.md)
 #
 # Usage: scripts/package-macos.sh [--skip-build]
 set -euo pipefail
@@ -15,7 +19,7 @@ SKIP_BUILD=0
 [[ "${1:-}" == "--skip-build" ]] && SKIP_BUILD=1
 
 [[ "$(uname -s)" == Darwin ]] || { echo "error: package-macos.sh must run on macOS" >&2; exit 1; }
-for tool in lipo codesign hdiutil zip; do
+for tool in lipo codesign hdiutil zip iconutil; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: '$tool' not found" >&2; exit 1; }
 done
 
@@ -64,14 +68,22 @@ for n in "${NAMES[@]}"; do
   cp "$UNIVERSAL/$n" "$APP/Contents/MacOS/$n"
 done
 sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
-if [[ -f packaging/macos/GlassBox.icns ]]; then
-  cp packaging/macos/GlassBox.icns "$APP/Contents/Resources/GlassBox.icns"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist"
-fi
+# The app icon: the PNGs in packaging/icons (drawn by the app's own icon code, see
+# crates/glassbox-app/src/attention/app_icons.rs) as an iconset, then GlassBox.icns.
+ICONSET="$DIST/GlassBox.iconset"
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+for s in 16 32 128 256 512; do
+  cp "packaging/icons/glassbox-$s.png" "$ICONSET/icon_${s}x${s}.png"
+  cp "packaging/icons/glassbox-$((s * 2)).png" "$ICONSET/icon_${s}x${s}@2x.png"
+done
+iconutil --convert icns --output "$APP/Contents/Resources/GlassBox.icns" "$ICONSET"
+rm -rf "$ICONSET"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string GlassBox" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# Ad-hoc signature: required for arm64 binaries to run; not notarized (see README).
+# Ad-hoc signature: required for arm64 binaries to run; not notarized (see docs/INSTALL.md).
 codesign --force --deep -s - "$APP"
 codesign --verify --deep --strict "$APP"
 
@@ -84,7 +96,12 @@ cp -R "$APP" "$STAGE/GlassBox.app"
 ln -s /Applications "$STAGE/Applications"
 cp scripts/install.sh scripts/uninstall.sh "$STAGE/"
 chmod 0755 "$STAGE/install.sh" "$STAGE/uninstall.sh"
-cp README.md LICENSE "$STAGE/"
+cp README.md LICENSE THIRD_PARTY_LICENSES.md CHANGELOG.md "$STAGE/"
+# The docs the README links to (every docs/*.md and the screenshot), in docs/ as in the repository
+# so the README's links work from the mounted image.
+mkdir -p "$STAGE/docs/images"
+cp docs/*.md "$STAGE/docs/"
+cp docs/images/* "$STAGE/docs/images/"
 hdiutil create -volname "GlassBox $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 rm -rf "$STAGE"
 
@@ -98,7 +115,9 @@ sed -e "s/\"version\": \"[^\"]*\"/\"version\": \"$VERSION\"/" \
     packaging/mcpb/manifest.json > "$MCPB_STAGE/manifest.json"
 cp "$UNIVERSAL/glassbox-mcp" "$MCPB_STAGE/server/glassbox-mcp"
 codesign --force -s - "$MCPB_STAGE/server/glassbox-mcp"
-(cd "$MCPB_STAGE" && zip -X -r "$MCPB" manifest.json server)
+# The license notices travel with the binary.
+cp LICENSE THIRD_PARTY_LICENSES.md "$MCPB_STAGE/"
+(cd "$MCPB_STAGE" && zip -X -r "$MCPB" manifest.json server LICENSE THIRD_PARTY_LICENSES.md)
 rm -rf "$MCPB_STAGE"
 
 echo

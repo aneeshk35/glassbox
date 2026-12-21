@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "glassbox-app"
@@ -41,6 +42,12 @@ png = "0.18.1"
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
 
+# macOS and Linux: timestamps in local time, from the system zone (TZ or /etc/localtime) read in
+# safe Rust. Already in the tree through env_logger; tz-system and tzdb-zoneinfo add no crates on
+# Unix.
+[target.'cfg(unix)'.dependencies]
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+
 # Linux: the StatusNotifierItem tray over D-Bus (ksni), so no GTK is linked.
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
@@ -58,6 +65,10 @@ tauri-winrt-notification = "0.8"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSResponder", "NSRunningApplication", "NSScreen", "NSSound", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
+# A pinned window or HUD on every Space (spaces.rs): the versions egui-winit already uses, whose
+# NSWindow collection-behaviour setters are safe. No new crates.
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow"] }
 
 [dev-dependencies]
 tempfile.workspace = true

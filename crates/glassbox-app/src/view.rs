@@ -275,16 +275,25 @@ impl ViewState {
         self.focus_panel = Some(PanelId::Research);
     }
 
-    /// Keeps the replay model in step with the timeline's cursor over `live`.
+    /// Keeps the replay model in step with the timeline's cursor over `live`. Moving forward
+    /// (playback, dragging right) applies only the events in between; the model is rebuilt from
+    /// the start of the log only when the cursor moves back, or when the cached model cannot be
+    /// advanced (another chat's model, a clear, evicted events).
     pub fn sync_replay(&mut self, live: &Model) {
-        match self.timeline.replay_seq {
-            Some(seq) => {
-                if self.replay_cache.as_ref().is_none_or(|(s, _)| *s != seq) {
-                    self.replay_cache = Some((seq, live.replay_until(seq)));
-                }
+        let Some(seq) = self.timeline.replay_seq else {
+            self.replay_cache = None;
+            return;
+        };
+        if let Some((at, model)) = self.replay_cache.as_mut() {
+            if *at == seq {
+                return;
             }
-            None => self.replay_cache = None,
+            if *at < seq && live.replay_advance(model, seq) {
+                *at = seq;
+                return;
+            }
         }
+        self.replay_cache = Some((seq, live.replay_until(seq)));
     }
 
     /// Leaves the replay.
@@ -636,6 +645,12 @@ pub fn view_ui(
                     );
                 } else {
                     activity.friendly_errors = cx.research.friendly_errors;
+                    // Its keys work wherever the pointer is when this view takes the window's
+                    // keys and nothing (a dialog, a menu) owns them.
+                    activity.keys_ok = cx.keys
+                        && !cx.dialog_open
+                        && !egui::Popup::is_any_open(&ctx)
+                        && ctx.memory(|m| m.top_modal_layer().is_none());
                     activity.ui(
                         ui,
                         content,
@@ -845,6 +860,33 @@ mod tests {
             }
         }
         model
+    }
+
+    #[test]
+    fn replay_steps_forward_and_back_match_a_full_rebuild() {
+        let live = demo_model("replay");
+        let seqs: Vec<u64> = live.events().iter().map(|e| e.seq).collect();
+        assert!(seqs.len() > 4, "the demo has a log to play");
+        let mut v = ViewState::new(ViewId::MAIN, true);
+        v.show_chat(Some(SessionKey::new("replay")), &live);
+        // Play forward one event at a time, jump back, then forward again past the end.
+        let mut path: Vec<u64> = seqs.clone();
+        path.push(seqs[1]);
+        path.extend([seqs[seqs.len() / 2], live.last_seq() + 5]);
+        for seq in path {
+            v.timeline.replay_seq = Some(seq);
+            v.sync_replay(&live);
+            let (at, got) = v.replay_cache.as_ref().expect("a replay");
+            assert_eq!(*at, seq);
+            let want = live.replay_until(seq);
+            assert_eq!(got.events(), want.events(), "events at {seq}");
+            assert_eq!(got.tool_calls(), want.tool_calls(), "tool calls at {seq}");
+            assert_eq!(got.files(), want.files(), "files at {seq}");
+            assert_eq!(got.sessions(), want.sessions(), "sessions at {seq}");
+        }
+        v.go_live();
+        v.sync_replay(&live);
+        assert!(v.replay_cache.is_none());
     }
 
     #[test]

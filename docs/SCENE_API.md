@@ -32,7 +32,8 @@ Unknown extra fields inside an op are ignored.
 
 `glassbox-mcp` keeps its own copy of the scene. If the app is not running (or restarts), the
 scene is still built and is sent to the app as a snapshot on the next GlassBox tool call after
-the app is reachable again.
+the app is reachable again. The snapshot replaces only this chat's objects; objects another chat
+built stay.
 
 ## Conventions
 

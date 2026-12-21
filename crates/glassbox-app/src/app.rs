@@ -19,7 +19,7 @@ use glassbox_core::ipc::{IpcServer, ServerStats};
 use glassbox_core::layout::PanelId;
 use glassbox_core::loopwatch::Thresholds;
 use glassbox_core::model::{
-    DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind,
+    DEFAULT_CAPACITY, DONE_FADES_AFTER_MS, IMPLICIT_SETTLE_MS, Model, RunKind, SPIN_LIMIT_MS,
 };
 use glassbox_core::normalize::truncate_chars;
 use glassbox_core::provider::Provider;
@@ -75,9 +75,24 @@ const UNDO_CLEAR_FOR: Duration = motion::NOTICE_TTL.saturating_add(Duration::fro
 /// How long a clear can be undone at most: a toast whose timer stays paused (waiting while the
 /// window shows no toasts, as in HUD mode) then goes with the copy, which can be large.
 const UNDO_CLEAR_MAX_FOR: Duration = Duration::from_secs(60);
-/// Largest model (event log plus file contents) a clear keeps a copy of for undo; clearing a
-/// bigger one asks first instead.
-const UNDO_CLEAR_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Largest model (event log, file contents, transcript and terminal text) a clear keeps a copy
+/// of for undo; clearing a bigger one asks first instead.
+const UNDO_CLEAR_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// The most payload bytes (event logs, file contents, transcript and terminal text) the byte caps
+/// let the app hold at once, counting every copy as if none were shared: the global model, every
+/// live chat shard at its own caps, and a clear's undo copy. Replays while the timeline is
+/// scrubbed come on top (see "Memory caps" in `docs/PERFORMANCE.md`).
+pub(crate) const PAYLOAD_CEILING_BYTES: usize = glassbox_core::model::payload_limit(
+    glassbox_core::model::MAX_RETAINED_EVENT_BYTES,
+    glassbox_core::model::MAX_RETAINED_FILE_BYTES,
+) + crate::chats::MAX_LIVE_SHARDS
+    * crate::chats::SHARD_PAYLOAD_BYTES
+    + UNDO_CLEAR_MAX_BYTES;
+/// What the active memory budget (160 MB) leaves for [`PAYLOAD_CEILING_BYTES`]: the app uses about
+/// 60 MB with every demo played (little payload), and 16 MB stays spare for allocator slack and
+/// the smaller derived state bounded by counts. 80 MiB is 83.9 MB.
+const PAYLOAD_BUDGET_BYTES: usize = 80 * 1024 * 1024;
+const _: () = assert!(PAYLOAD_CEILING_BYTES <= PAYLOAD_BUDGET_BYTES);
 /// Most loop alerts remembered with their chat, to take back when it is turned off.
 const MAX_LOOP_TOASTS: usize = 8;
 /// Width of the attention glow's edge stroke around the window.
@@ -96,14 +111,22 @@ const RESTORE_MIN_SIZE: Vec2 = vec2(360.0, 260.0);
 const DRAG_SETTLE: Duration = Duration::from_millis(150);
 /// The smallest window in HUD mode (below the capsule, so the capsule's size always applies).
 const HUD_MIN_INNER_SIZE: Vec2 = vec2(120.0, 40.0);
+/// After leaving HUD mode, how long the window's geometry is not noted for the next start: the
+/// platform is still moving it back, and the capsule's (or a size on the way) must not be kept as
+/// the main window's.
+const GEOM_SETTLE: Duration = Duration::from_millis(600);
 
 /// Where the window was before it became the HUD, to go back there when it leaves.
 #[derive(Clone, Copy, Debug)]
 struct RestoreGeom {
     /// Outer position (unknown on some platforms).
     pos: Option<Pos2>,
-    /// Inner size.
-    size: Vec2,
+    /// Inner size (unknown on some platforms).
+    size: Option<Vec2>,
+    /// It was maximized (its normal geometry is the one noted in `state.json`).
+    maximized: bool,
+    /// It was fullscreen.
+    fullscreen: bool,
 }
 
 /// A HUD drag in progress (the OS moves the window).
@@ -149,7 +172,11 @@ pub struct StartOptions {
 
 /// The IPC server started by `main` before the window exists, so a producer that saw the
 /// endpoint (the hook that started the app, a second app handing over) is taken at once: its
-/// envelopes wait in the queue until the app drains it, and the UI is woken from when it is up.
+/// envelopes wait in the queue until the ingest thread drains it.
+///
+/// The server never wakes the UI itself: the ingest thread does, once per batch and only when
+/// the batch changed something shown (an event of a chat turned on, a chat seen for the first
+/// time, a focus request). Hook traffic from chats that are not shown costs the UI no frames.
 pub struct EarlyIpc {
     endpoint: String,
     stats: Arc<ServerStats>,
@@ -157,7 +184,6 @@ pub struct EarlyIpc {
         crossbeam_channel::Sender<glassbox_core::protocol::Envelope>,
         crossbeam_channel::Receiver<glassbox_core::protocol::Envelope>,
     ),
-    wake: Arc<std::sync::OnceLock<Waker>>,
 }
 
 impl EarlyIpc {
@@ -166,20 +192,13 @@ impl EarlyIpc {
         let endpoint = server.endpoint().to_string();
         let stats = server.stats();
         let queue = crate::ingest::envelope_queue();
-        let wake: Arc<std::sync::OnceLock<Waker>> = Arc::default();
-        let slot = Arc::clone(&wake);
         server
-            .spawn(queue.0.clone(), move || {
-                if let Some(w) = slot.get() {
-                    w();
-                }
-            })
+            .spawn(queue.0.clone(), || {})
             .map_err(|e| format!("IPC thread failed: {e}"))?;
         Ok(EarlyIpc {
             endpoint,
             stats,
             queue,
-            wake,
         })
     }
 }
@@ -295,9 +314,19 @@ pub struct GlassBoxApp {
     transparent_surface: bool,
     headless: bool,
     window_alpha: crate::window_alpha::WindowAlpha,
+    /// macOS: the window on every Space while pinned or in HUD mode.
+    spaces: crate::spaces::Spaces,
+    /// A `Fullscreen(true)` held back until the window left every Space (macOS, see
+    /// [`Self::send`]).
+    fullscreen_pending: bool,
+    /// macOS: leaving full-screen drops the window level, raised again here (see
+    /// [`crate::spaces::Relevel`]).
+    relevel: crate::spaces::Relevel,
     viewport: Option<Viewport>,
     gpu_name: String,
     hotkeys: Hotkeys,
+    /// A Wayland limit (keep on top, HUD docking) was explained this run: said once.
+    wayland_told: bool,
     /// The tray icon and its menu (none in headless renders and tests).
     tray: Tray,
     /// Native notifications and the chime, and the OS for "Jump to chat" (disabled in headless
@@ -314,6 +343,10 @@ pub struct GlassBoxApp {
     otel: Option<OtelReceiver>,
     /// Why the usage receiver could not start.
     otel_error: Option<String>,
+    /// The notice about telemetry sent without this install's key was raised (once a run).
+    otel_keyless_noticed: bool,
+    /// The usage receiver's per-install secret, loaded on first use (see [`crate::otel`]).
+    usage_key: Option<String>,
     /// The main window's view: its panels and all they remember.
     main: ViewState,
     /// Chats in windows of their own.
@@ -371,6 +404,11 @@ pub struct GlassBoxApp {
     hud_applied: bool,
     /// Where the window was before HUD mode.
     restore_geom: Option<RestoreGeom>,
+    /// The window opened as the HUD (`--hud`, `hud.start_in_hud`): it never was the main window,
+    /// so leaving goes to the geometry noted at the last run instead.
+    hud_at_start: bool,
+    /// Until when the main window's geometry is not noted (it is still coming back from HUD).
+    geom_settle_until: Option<Instant>,
     /// The HUD window's size and position as last sent.
     hud_geom_sent: Option<(Vec2, Option<Pos2>)>,
     /// The HUD card is expanded (the pointer rested on the capsule).
@@ -470,6 +508,8 @@ impl GlassBoxApp {
             }
         });
 
+        // Before the ingest thread normalises its first event.
+        glassbox_core::redact::set_enabled(opts.settings.redact_secrets);
         let read_files = Arc::new(AtomicBool::new(opts.settings.read_files_from_disk));
         // The chats turned on in earlier runs.
         let watched = opts
@@ -482,8 +522,8 @@ impl GlassBoxApp {
         gate.set_auto_watch(opts.settings.auto_watch_new);
         let (early_queue, ipc) = match opts.ipc {
             Ok(early) => {
-                // Envelopes that came before the UI are drained with the first frame.
-                let _ = early.wake.set(Arc::clone(&wake));
+                // Envelopes that came before the UI are handled by the ingest thread, which
+                // wakes the UI for what they show.
                 (
                     Some(early.queue),
                     IpcStatus {
@@ -525,10 +565,17 @@ impl GlassBoxApp {
             None => (None, "no GPU render state".to_string()),
         };
 
+        // Wayland ignores global hotkeys, window levels, positions and focus requests.
+        let wayland = !opts.headless && crate::hotkeys::is_wayland(cc);
+        if wayland {
+            log::info!(
+                "Wayland session: no global hotkeys, keep-on-top, HUD docking or focus requests"
+            );
+        }
         let hotkeys = if opts.headless {
             Hotkeys::disabled()
         } else {
-            Hotkeys::register(Arc::clone(&wake))
+            Hotkeys::register(Arc::clone(&wake), &opts.settings, wayland)
         };
         let mut toasts = Toasts::default();
         for e in &hotkeys.errors {
@@ -615,9 +662,13 @@ impl GlassBoxApp {
             transparent_surface: opts.transparent_surface,
             headless: opts.headless,
             window_alpha: crate::window_alpha::WindowAlpha::default(),
+            spaces: crate::spaces::Spaces::default(),
+            fullscreen_pending: false,
+            relevel: crate::spaces::Relevel::default(),
             viewport,
             gpu_name,
             hotkeys,
+            wayland_told: false,
             tray,
             notifier: crate::notify::Notifier::new(desk),
             notify_buf: Vec::new(),
@@ -628,6 +679,8 @@ impl GlassBoxApp {
             last_preview_gen: 0,
             otel: None,
             otel_error: None,
+            otel_keyless_noticed: false,
+            usage_key: None,
             stats: FrameStats::new(),
             toasts,
             settings_ui: SettingsUiState::default(),
@@ -648,6 +701,8 @@ impl GlassBoxApp {
             passthrough: false,
             hud_applied: false,
             restore_geom: None,
+            hud_at_start: opts.hud,
+            geom_settle_until: None,
             hud_geom_sent: None,
             hud_expanded: false,
             hud_hover_since: None,
@@ -782,10 +837,13 @@ impl GlassBoxApp {
         let new = &self.settings;
         self.read_files
             .store(new.read_files_from_disk, Ordering::Relaxed);
+        glassbox_core::redact::set_enabled(new.redact_secrets);
         if new.chats != old.chats {
             self.chats.set_mode(new.chats);
         }
         new.apply_providers(self.chats.gate());
+        self.apply_hotkeys();
+        let new = &self.settings;
         if new.quality != old.quality {
             self.quality = new.quality;
         }
@@ -831,6 +889,13 @@ impl GlassBoxApp {
 
     /// Sends a window command (recorded in tests, which have no window).
     fn send(&mut self, ctx: &egui::Context, cmd: ViewportCommand) {
+        // macOS: a window on every Space (pinned, or the HUD) cannot go full-screen; hold the
+        // command until the next logic pass has taken the flags off (see `crate::spaces`).
+        if matches!(cmd, ViewportCommand::Fullscreen(true)) && self.spaces.holds_fullscreen_back() {
+            self.fullscreen_pending = true;
+            ctx.request_repaint();
+            return;
+        }
         #[cfg(test)]
         self.test_commands.push(cmd.clone());
         ctx.send_viewport_cmd(cmd);
@@ -841,10 +906,22 @@ impl GlassBoxApp {
         self.hud = on;
         self.sync_hud(ctx);
         if on && self.settings.hud_click_through && !self.hotkeys.hud_escape_available() {
+            let why = match self.hotkeys.label(HotkeyAction::ToggleHud) {
+                Some(k) if self.hotkeys.wayland() => {
+                    format!("{k} cannot work system-wide on Wayland")
+                }
+                Some(k) => format!("the {k} hotkey is unavailable"),
+                None => "the HUD hotkey is off".to_string(),
+            };
             self.notice(
-                "HUD without click-through: the Ctrl+Alt+H hotkey is unavailable, so the window stays clickable",
+                format!("HUD without click-through: {why}, so the window stays clickable"),
                 Level::Warning,
                 Some(NoticeAction::ChangeShortcut),
+            );
+        }
+        if on {
+            self.tell_wayland_once(
+                "On Wayland the HUD cannot stay on top or dock in a corner: the compositor places it",
             );
         }
         self.sync_passthrough(ctx);
@@ -877,6 +954,53 @@ impl GlassBoxApp {
                 rect: Rect::from_min_size(Pos2::ZERO, m),
                 origin_known: false,
             })
+    }
+
+    /// Leaving HUD mode: the window goes back to where it was, maximized or fullscreen as it
+    /// was. A maximized or fullscreen window (or one that opened as the HUD) has no normal
+    /// geometry of its own: it goes back to the one last noted for the next start (`state.json`),
+    /// so un-maximizing it later finds its old size.
+    fn leave_hud_geometry(&mut self, ctx: &egui::Context) {
+        let geom = self.restore_geom.take();
+        let maximized = geom.is_some_and(|g| g.maximized);
+        let fullscreen = geom.is_some_and(|g| g.fullscreen);
+        let noted = match geom {
+            Some(g) if !g.maximized && !g.fullscreen && g.size.is_some() => None,
+            _ => self.ui_state.state().windows.main.clone(),
+        };
+        if let Some(noted) = noted {
+            let noted = crate::ui_state::MainWindow {
+                maximized: geom.map_or(noted.maximized, |_| maximized),
+                ..noted
+            };
+            let monitors = self.place.monitors();
+            for cmd in crate::place::restore_commands(
+                &noted,
+                ctx.pixels_per_point(),
+                ctx.zoom_factor(),
+                monitors.as_deref(),
+            ) {
+                self.send(ctx, cmd);
+            }
+        } else {
+            let size = geom
+                .and_then(|g| g.size)
+                .map_or(DEFAULT_INNER_SIZE, |s| s.max(RESTORE_MIN_SIZE));
+            self.send(ctx, ViewportCommand::InnerSize(size));
+            if let Some(p) = geom.and_then(|g| g.pos) {
+                self.send(ctx, ViewportCommand::OuterPosition(p));
+            }
+            if maximized {
+                self.send(ctx, ViewportCommand::Maximized(true));
+            }
+        }
+        if fullscreen {
+            self.send(ctx, ViewportCommand::Fullscreen(true));
+        }
+        // Noted again once it is back (a frame then, so it is noted even when nothing moves).
+        let at = self.now().0 + GEOM_SETTLE;
+        self.geom_settle_until = Some(at);
+        self.clock.want(at, Class::Indicator);
     }
 
     /// The window's outer rect in global points, when the platform reports it.
@@ -951,10 +1075,17 @@ impl GlassBoxApp {
                     )
                 });
                 let outer = self.outer_rect(ctx);
-                self.restore_geom = inner.or(outer).map(|r| RestoreGeom {
-                    pos: outer.map(|o| o.min),
-                    size: r.size(),
-                });
+                // A window that opened as the HUD has no geometry of its own to go back to.
+                self.restore_geom = if std::mem::take(&mut self.hud_at_start) {
+                    None
+                } else {
+                    Some(RestoreGeom {
+                        pos: outer.map(|o| o.min),
+                        size: inner.or(outer).map(|r| r.size()),
+                        maximized,
+                        fullscreen,
+                    })
+                };
                 // Where the monitor is is unknown and the window is not on the one assumed: keep
                 // it where it is rather than send it to another monitor.
                 self.hud_free = self.hud_area(ctx).is_some_and(|a| {
@@ -978,12 +1109,7 @@ impl GlassBoxApp {
                 };
                 self.send(ctx, ViewportCommand::WindowLevel(level));
                 self.send(ctx, ViewportCommand::MinInnerSize(MIN_INNER_SIZE));
-                let geom = self.restore_geom.take();
-                let size = geom.map_or(DEFAULT_INNER_SIZE, |g| g.size.max(RESTORE_MIN_SIZE));
-                self.send(ctx, ViewportCommand::InnerSize(size));
-                if let Some(p) = geom.and_then(|g| g.pos) {
-                    self.send(ctx, ViewportCommand::OuterPosition(p));
-                }
+                self.leave_hud_geometry(ctx);
             }
         }
         if !self.hud || self.hud_drag.is_some() {
@@ -1130,7 +1256,32 @@ impl GlassBoxApp {
         }
     }
 
+    /// Explains a Wayland limit, once a run (nothing elsewhere).
+    fn tell_wayland_once(&mut self, text: &str) {
+        if self.hotkeys.wayland() && !self.wayland_told {
+            self.wayland_told = true;
+            self.notice(text, Level::Warning, None);
+        }
+    }
+
+    /// Takes the shortcuts of the settings after an edit: registers again what changed and
+    /// reports what failed (HUD click-through follows on the next frame).
+    fn apply_hotkeys(&mut self) {
+        for e in self.hotkeys.apply(&self.settings) {
+            self.notice(
+                format!("hotkey: {e}"),
+                Level::Warning,
+                Some(NoticeAction::ChangeShortcut),
+            );
+        }
+    }
+
     fn set_pinned(&mut self, ctx: &egui::Context, on: bool) {
+        if on {
+            self.tell_wayland_once(
+                "Keep on top is not available on Wayland: the compositor decides which window is on top",
+            );
+        }
         self.pinned = on;
         self.settings.pinned = on;
         self.mark_settings_dirty();
@@ -1142,11 +1293,52 @@ impl GlassBoxApp {
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
     }
 
+    /// The usage receiver's per-install secret: `usage-receiver.key` next to the config file,
+    /// created on first use. If it cannot be stored, a key for this run only.
+    fn usage_key(&mut self) -> String {
+        if let Some(k) = &self.usage_key {
+            return k.clone();
+        }
+        let dir = self
+            .config
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(glassbox_core::paths::data_dir, Path::to_path_buf);
+        let key = crate::otel::load_or_create_key(&dir).unwrap_or_else(|e| {
+            log::warn!("usage receiver key not stored ({e}); using one for this run");
+            crate::preview::random_token()
+        });
+        self.usage_key = Some(key.clone());
+        key
+    }
+
+    /// Raises, once a run, a notice that telemetry reaches the usage receiver without this
+    /// install's key (an exporter set up before the key existed), pointing at Settings > Usage
+    /// where the new setup is. The receiver wakes the UI only for the first such request.
+    fn note_keyless_usage(&mut self) {
+        let keyless = self
+            .otel
+            .as_ref()
+            .map_or(0, |o| o.stats().unauthorized.load(Ordering::Relaxed));
+        if keyless_notice_due(self.otel_keyless_noticed, keyless) {
+            self.otel_keyless_noticed = true;
+            self.notice(
+                "usage receiver: Claude Code's telemetry arrives without this install's key and \
+                 is ignored; copy the new setup from Settings > Usage",
+                Level::Warning,
+                Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
+            );
+        }
+    }
+
     fn set_usage_receiver(&mut self, on: bool) {
         if on && self.otel.is_none() {
             let w = Arc::clone(&self.wake);
+            let key = self.usage_key();
             match OtelReceiver::start(
                 crate::otel::DEFAULT_ADDR,
+                key,
                 self.ingest.envelopes.clone(),
                 Arc::new(move || w()),
             ) {
@@ -1156,12 +1348,13 @@ impl GlassBoxApp {
                     self.reply("usage receiver listening on 127.0.0.1:4318");
                 }
                 Err(e) => {
-                    self.otel_error = Some(e.to_string());
+                    let text = crate::otel::bind_error_text(&e);
                     self.notice(
-                        format!("usage receiver: cannot bind 127.0.0.1:4318: {e}"),
+                        format!("usage receiver: cannot listen on 127.0.0.1:4318: {text}"),
                         Level::Error,
                         Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
                     );
+                    self.otel_error = Some(text);
                 }
             }
         } else if !on {
@@ -1314,33 +1507,39 @@ impl GlassBoxApp {
                     .font(theme::caption())
                     .color(theme::FAINT),
             );
-            // Not the Enter that activated what opened the dialog (egui leaves it unconsumed).
+            ui.add_space(10.0);
+            let cancel_id = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clear =
+                        egui::Button::new(egui::RichText::new("Clear").color(theme::BG).strong())
+                            .fill(theme::ERR)
+                            .min_size(vec2(72.0, theme::CONTROL_H));
+                    if ui.add(clear).clicked() {
+                        confirm = true;
+                    }
+                    let resp =
+                        ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, theme::CONTROL_H)));
+                    if resp.clicked() {
+                        cancel = true;
+                    }
+                    resp.id
+                })
+                .inner;
+            // Enter clears, unless it is meant for a focused Cancel (egui turns that Enter into
+            // a click on it). Not the Enter that activated what opened the dialog either (egui
+            // leaves it unconsumed).
             if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !ui.memory(|m| m.has_focus(cancel_id))
                 && ui.ctx().cumulative_pass_nr() > self.clear_opened_pass
             {
                 confirm = true;
             }
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let clear =
-                    egui::Button::new(egui::RichText::new("Clear").color(theme::BG).strong())
-                        .fill(theme::ERR)
-                        .min_size(vec2(72.0, theme::CONTROL_H));
-                if ui.add(clear).clicked() {
-                    confirm = true;
-                }
-                if ui
-                    .add(egui::Button::new("Cancel").min_size(vec2(72.0, theme::CONTROL_H)))
-                    .clicked()
-                {
-                    cancel = true;
-                }
-            });
         });
-        if confirm {
-            self.confirm_clear();
-        } else if cancel || modal.should_close() {
+        // Cancel (or Esc, or a click outside) always wins: it never clears.
+        if cancel || modal.should_close() {
             self.clear_confirm = false;
+        } else if confirm {
+            self.confirm_clear();
         }
     }
 
@@ -1556,7 +1755,8 @@ impl GlassBoxApp {
     }
 
     /// When (Unix ms) the glance changes on its own with no event and no timer: a done or error
-    /// state fades to idle, and a settling implicit turn reads as done.
+    /// state fades to idle, a wait for the user nothing is heard of lapses (its ticker may not
+    /// run, say in the tray), and a settling implicit turn reads as done.
     fn glance_changes_at(&self) -> Option<u64> {
         let at = |g: &Glance, model: &Model| {
             let v = &g.view;
@@ -1564,6 +1764,10 @@ impl GlassBoxApp {
                 RunKind::Done | RunKind::Error => {
                     Some(v.since_ms.saturating_add(DONE_FADES_AFTER_MS))
                 }
+                RunKind::NeedsYou => model
+                    .sessions()
+                    .get(&v.session)
+                    .map(|s| s.last_ms.saturating_add(SPIN_LIMIT_MS)),
                 RunKind::Working if g.settling => model
                     .sessions()
                     .get(&v.session)
@@ -1671,7 +1875,7 @@ impl GlassBoxApp {
             return None;
         }
         let server = self.ensure_preview()?;
-        match server.shared().add_root(Path::new(root)) {
+        match server.add_root(Path::new(root)) {
             Ok(id) => {
                 if reload {
                     server.shared().notify(&id);
@@ -1711,7 +1915,11 @@ impl GlassBoxApp {
         if let Some(p) = self.model.preview().cloned() {
             if let Some(id) = self.register_preview_root(&p.root, false) {
                 let entry = p.entry.unwrap_or_else(|| "index.html".into());
-                if let Some(url) = self.preview.as_ref().map(|s| s.shared().url(&id, &entry)) {
+                if let Some(url) = self
+                    .preview
+                    .as_ref()
+                    .and_then(|s| s.browser_url(&id, &entry))
+                {
                     self.open_url(url);
                 }
             }
@@ -1730,10 +1938,11 @@ impl GlassBoxApp {
         let Some(server) = self.ensure_preview() else {
             return;
         };
-        match server.shared().add_root(&dir) {
+        match server.add_root(&dir) {
             Ok(id) => {
-                let url = server.shared().url(&id, &entry);
-                self.open_url(url);
+                if let Some(url) = server.browser_url(&id, &entry) {
+                    self.open_url(url);
+                }
             }
             Err(e) => self.notice(
                 format!("cannot serve {}: {e}", truncate_chars(&cwd, 120)),
@@ -1779,7 +1988,7 @@ impl GlassBoxApp {
         match action {
             UiAction::ToggleFullscreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+                self.send(ctx, ViewportCommand::Fullscreen(!on));
             }
             UiAction::Hotkey(a) => self.apply_action(ctx, a),
             UiAction::CycleQuality => self.set_quality(self.quality.next()),
@@ -2419,13 +2628,19 @@ impl GlassBoxApp {
             && let Some(id) = self.register_preview_root(&req.root, false)
         {
             let entry = req.entry.unwrap_or_else(|| "index.html".into());
-            if let Some(url) = self.preview.as_ref().map(|s| s.shared().url(&id, &entry)) {
+            if let Some(url) = self
+                .preview
+                .as_ref()
+                .and_then(|s| s.browser_url(&id, &entry))
+            {
                 self.open_url(url);
             }
         }
 
         // Replay cache.
         self.main.sync_replay(self.chats.main_model(&self.model));
+
+        self.note_keyless_usage();
 
         if let Some(t) = self.settings_dirty {
             if now.duration_since(t) >= SAVE_DEBOUNCE {
@@ -2494,17 +2709,53 @@ impl GlassBoxApp {
             self.note_work_area(crate::window_alpha::work_area(frame));
         }
         self.pump(ctx);
+        if let Some(frame) = frame {
+            // After `pump`, which may pin, unpin or enter HUD mode. Not while full-screen, or
+            // about to be: an auxiliary window cannot go full-screen.
+            let fullscreen =
+                self.fullscreen_pending || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            self.spaces
+                .apply(frame, self.pinned || self.hud, fullscreen);
+        }
+        if std::mem::take(&mut self.fullscreen_pending) {
+            // The flags are off now (or could not be changed, where waiting would not help).
+            #[cfg(test)]
+            self.test_commands.push(ViewportCommand::Fullscreen(true));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
         self.update_live_state(ctx, frame);
         let (now, now_ms) = self.now();
         let hovered = self.update_hud_pointer(ctx, now);
         self.sync_hud(ctx);
+        self.relevel_after_fullscreen(ctx);
         self.update_hud_alpha(hovered, now_ms);
         self.sync_passthrough(ctx);
         // A window that is hidden gets no `ui` pass: hand the wants to egui now.
         self.clock.flush(ctx);
     }
 
-    fn local_shortcuts(&mut self, ctx: &egui::Context) {
+    /// macOS: winit puts the window at the normal level whenever it enters or leaves native
+    /// full-screen, and nothing puts the level back. A window kept on top (pinned, or the HUD)
+    /// that just left full-screen is raised again here, and once more when the exit animation
+    /// is surely over ([`crate::spaces::Relevel`]).
+    fn relevel_after_fullscreen(&mut self, ctx: &egui::Context) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let now = self.now().0;
+        if self.relevel.step(fullscreen, self.pinned || self.hud, now) {
+            self.send(ctx, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
+        // Wants are forgotten each frame: re-stated until the second send.
+        if let Some(at) = self.relevel.again_at() {
+            self.clock.want(at, Class::Indicator);
+        }
+    }
+
+    /// The window's own shortcuts. Returns whether an Esc pressed this frame may leave
+    /// fullscreen (see [`Self::esc_leaves_fullscreen`]).
+    fn local_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         use egui::gui_zoom::kb_shortcuts;
         let (f11, esc, fullscreen) = ctx.input(|i| {
             (
@@ -2513,15 +2764,26 @@ impl GlassBoxApp {
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        // Esc cancels a tile's or a panel's drag first (see `overview` and `dock_ui`), or a chip's
-        // drag or rename, then clears a selection (the feed's keys); only then does it leave
+        // Esc closes the topmost thing first: it cancels a tile's or a panel's drag (see
+        // `overview` and `dock_ui`) or a chip's drag or rename, closes a menu, a dialog or the
+        // overview, leaves a text field, clears a selection (the feed's keys). Only an Esc
+        // nothing was open for (as of the last frame), and that nothing took this frame, leaves
         // fullscreen.
         let esc = esc && !self.strip.owns_escape();
         let dragging = self.overview_state.busy() || self.main.docking.dragging();
-        if f11 || (esc && fullscreen && !dragging && self.main.selected.is_none()) {
+        let esc_free = esc
+            && fullscreen
+            && !dragging
+            && self.main.selected.is_none()
+            && !self.overview
+            && !self.dialog_open()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && !ctx.text_edit_focused();
+        if f11 {
             self.send(ctx, ViewportCommand::Fullscreen(!fullscreen));
         }
-        // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets.
+        // Zoom: Ctrl+= / Ctrl+- step, Ctrl+0 resets (Cmd on macOS).
         let zoom = ctx.input_mut(|i| {
             if i.consume_shortcut(&kb_shortcuts::ZOOM_RESET) {
                 Some(None)
@@ -2555,28 +2817,19 @@ impl GlassBoxApp {
         if zen {
             self.set_zen(!self.settings.zen);
         }
-        let pressed: Vec<HotkeyAction> = ctx.input(|i| {
-            if !(i.modifiers.ctrl || i.modifiers.command) || !i.modifiers.alt {
-                return Vec::new();
-            }
-            HotkeyAction::ALL
-                .into_iter()
-                .filter(|a| {
-                    let key = match a {
-                        HotkeyAction::TogglePin => egui::Key::G,
-                        HotkeyAction::ToggleHud => egui::Key::H,
-                        HotkeyAction::OpenPreview => egui::Key::P,
-                        HotkeyAction::Reset => egui::Key::R,
-                    };
-                    i.key_pressed(key)
-                })
-                .collect()
-        });
+        // A shortcut registered system-wide arrives through `pump`; the others work here.
+        let pressed = ctx.input(|i| self.hotkeys.pressed_in_window(i));
         for a in pressed {
-            // When the global hotkey is registered the OS delivers it there; avoid double toggles.
-            if !self.hotkeys.is_registered(a) {
-                self.apply_action(ctx, a);
-            }
+            self.apply_action(ctx, a);
+        }
+        esc_free && !f11
+    }
+
+    /// At the end of the frame: an Esc that `esc_free` (from [`Self::local_shortcuts`]) let
+    /// through, and that nothing consumed since, leaves fullscreen.
+    fn esc_leaves_fullscreen(&mut self, ctx: &egui::Context, esc_free: bool) {
+        if esc_free && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.send(ctx, ViewportCommand::Fullscreen(false));
         }
     }
 
@@ -2730,7 +2983,7 @@ impl GlassBoxApp {
                 .otel
                 .as_ref()
                 .map(|o| (o.port(), o.stats().accepted.load(Ordering::Relaxed))),
-            preview_port: self.preview.as_ref().map(PreviewServer::port),
+            preview_port: self.preview.as_ref().and_then(PreviewServer::port),
             notice: self.toasts.status_line(),
             opacity: self.panel_opacity(),
         }
@@ -2806,6 +3059,13 @@ impl GlassBoxApp {
             // Noted again once it is there.
             return;
         }
+        // Not while it comes back from HUD mode (the capsule's geometry is not the window's).
+        if let Some(until) = self.geom_settle_until {
+            if now < until {
+                return;
+            }
+            self.geom_settle_until = None;
+        }
         let prev = self.ui_state.state().windows.main.as_ref();
         if let Some(w) =
             ctx.input(|i| crate::place::capture(i.viewport(), i.pixels_per_point, prev))
@@ -2826,7 +3086,14 @@ impl GlassBoxApp {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
+        // Only an open window shows the setup snippet (and so needs the key).
+        let usage_key = if self.settings_ui.open {
+            self.usage_key()
+        } else {
+            String::new()
+        };
         let cx = SettingsCx {
+            usage_key: &usage_key,
             follow: self.main.code.follow,
             hotkeys: &self.hotkeys,
             endpoint: &self.ipc.endpoint,
@@ -2837,6 +3104,7 @@ impl GlassBoxApp {
             usage: match &self.otel {
                 Some(o) => UsageReceiver::Listening {
                     batches: o.stats().accepted.load(Ordering::Relaxed),
+                    keyless: o.stats().unauthorized.load(Ordering::Relaxed),
                 },
                 None if self.settings.usage_receiver_enabled => UsageReceiver::Failed {
                     error: self.otel_error.as_deref(),
@@ -2858,10 +3126,12 @@ impl GlassBoxApp {
                 SettingsAction::Changed => {
                     self.read_files
                         .store(self.settings.read_files_from_disk, Ordering::Relaxed);
+                    glassbox_core::redact::set_enabled(self.settings.redact_secrets);
                     self.settings = self.settings.clone().sanitized();
                     self.chats.set_mode(self.settings.chats);
                     // As an edit of `[providers]` in config.toml does (`adopt_settings`).
                     self.settings.apply_providers(self.chats.gate());
+                    self.apply_hotkeys();
                     self.mark_settings_dirty();
                 }
                 SettingsAction::Follow(f) => {
@@ -2932,6 +3202,12 @@ fn wants_passthrough(hud: bool, click_through: bool, escape: bool, dialog: bool)
     hud && click_through && escape && !dialog
 }
 
+/// True when the notice about keyless telemetry should be raised now: `keyless` requests were
+/// turned away and it was not raised yet this run.
+fn keyless_notice_due(noticed: bool, keyless: u64) -> bool {
+    !noticed && keyless > 0
+}
+
 /// True when a screen `logical_width` points wide at `ui_scale` deserves the zoom hint.
 fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
     logical_width > ZOOM_HINT_WIDTH && ui_scale < ZOOM_HINT_SCALE
@@ -2940,7 +3216,10 @@ fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
 /// What keeping a copy of `model` for an undo costs: its events and its files' content.
 fn clear_bytes(model: &Model) -> usize {
     let files: usize = model.files().values().map(|f| f.content.len()).sum();
-    model.retained_bytes().saturating_add(files)
+    model
+        .retained_bytes()
+        .saturating_add(files)
+        .saturating_add(model.derived_text_bytes())
 }
 
 /// Pushes `events` (already shown live) onto `model`. A preview they asked to open was opened
@@ -3000,7 +3279,7 @@ impl eframe::App for GlassBoxApp {
             .min(0.25);
         self.last_frame_at = Some(now);
         self.stats.frame(now);
-        self.local_shortcuts(&ctx);
+        let esc_free = self.local_shortcuts(&ctx);
         let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
         self.apply_appearance();
         self.sync_zen(frame);
@@ -3216,7 +3495,7 @@ impl eframe::App for GlassBoxApp {
                 replaying: replay_seq.is_some(),
                 preview_available: self.model.preview().is_some()
                     || session_cwd(live, self.main.session.as_ref()).is_some(),
-                preview_port: self.preview.as_ref().map(PreviewServer::port),
+                preview_port: self.preview.as_ref().and_then(PreviewServer::port),
                 now_ms,
                 opacity,
                 fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
@@ -3227,6 +3506,7 @@ impl eframe::App for GlassBoxApp {
                 chats: &pick,
                 overview: overview_on,
                 zen: self.settings.zen,
+                hotkeys: &self.hotkeys,
             };
             // The window's chrome asks on behalf of its view; the view's panels get the view's
             // own selection (see `view_ui`).
@@ -3532,6 +3812,7 @@ impl eframe::App for GlassBoxApp {
         self.settings_window(&ctx);
         self.layout_changes(&ctx, now);
         self.clear_dialog(&ctx);
+        self.esc_leaves_fullscreen(&ctx, esc_free);
         // A dialog opened (or closed) this frame, or the replay changed what the HUD shows:
         // the HUD window takes its new size now (nothing is sent when it has it).
         self.sync_hud(&ctx);
@@ -3591,6 +3872,27 @@ impl GlassBoxApp {
     /// commands (recorded, see [`Self::test_viewport_commands`]).
     pub(crate) fn test_set_hud(&mut self, on: bool) {
         self.hud = on;
+    }
+
+    /// Test hook: keeps the window on top or stops, as the pin button does.
+    pub(crate) fn test_set_pinned(&mut self, ctx: &egui::Context, on: bool) {
+        self.set_pinned(ctx, on);
+    }
+
+    /// Test hook: as if the window had opened as the HUD (`--hud`, `hud.start_in_hud`).
+    pub(crate) fn test_start_as_hud(&mut self) {
+        self.hud = true;
+        self.hud_at_start = true;
+    }
+
+    /// Test hook: notes `w` as the main window's geometry for the next start.
+    pub(crate) fn test_note_main_window(&mut self, w: crate::ui_state::MainWindow) {
+        self.ui_state.set_main_window(Instant::now(), w);
+    }
+
+    /// Test hook: the main window's geometry noted for the next start.
+    pub(crate) fn test_noted_main_window(&self) -> Option<&crate::ui_state::MainWindow> {
+        self.ui_state.state().windows.main.as_ref()
     }
 
     /// Test hook: the HUD window commands sent so far.
@@ -3961,6 +4263,14 @@ mod tests {
         assert_eq!(tier(900.0, MIN_INNER_SIZE.y), Tier::Ticker);
         // Leaving HUD mode never restores a window too small for the full app.
         assert_eq!(tier(RESTORE_MIN_SIZE.x, RESTORE_MIN_SIZE.y), Tier::Full);
+    }
+
+    #[test]
+    fn keyless_telemetry_is_noticed_once() {
+        assert!(!keyless_notice_due(false, 0));
+        assert!(keyless_notice_due(false, 1));
+        assert!(!keyless_notice_due(true, 1));
+        assert!(!keyless_notice_due(true, 50));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Claude Desktop `claude_desktop_config.json` edits: registering the GlassBox MCP server and
 //! wrapping / unwrapping other stdio MCP servers with `glassbox-proxy`.
 //!
-//! Every function here is pure: it takes the parsed config as a [`Value`] and reports what it
-//! changed. File I/O is done by [`crate::jsonfile::edit_json_file`].
+//! Every function here takes the parsed config as a [`Value`] and reports what it changed; file
+//! I/O is done by [`crate::jsonfile::edit_json_file`]. The only reads of the file system are
+//! [`same_binary`] (does a wrapped server's proxy path name this install's proxy?) and
+//! [`glassbox_extensions`].
 
 use std::path::{Path, PathBuf};
 
@@ -62,14 +64,21 @@ pub fn select_targets(candidates: &[PathBuf], create: bool, force_first: bool) -
         .collect()
 }
 
-/// The `mcpServers.glassbox` entry for an MCP server binary at `mcp_path`.
+/// The environment variable that lets the GlassBox MCP server start the app on a tool call.
+pub const ENV_AUTOLAUNCH: &str = "GLASSBOX_AUTOLAUNCH";
+
+/// The `mcpServers.glassbox` entry for an MCP server binary at `mcp_path`. Claude Desktop has no
+/// per-chat "GlassBox on" switch, and Claude only calls GlassBox's tools when asked, so the entry
+/// lets a tool call start the app (`GLASSBOX_AUTOLAUNCH=1`); Claude Code sessions do not.
 pub fn glassbox_server_entry(mcp_path: &str) -> Value {
-    json!({"command": mcp_path, "args": [], "env": {}})
+    json!({"command": mcp_path, "args": [], "env": {ENV_AUTOLAUNCH: "1"}})
 }
 
 /// Registers (or updates) `mcpServers.glassbox`. An existing entry keeps its position, its `env`
-/// object (users may set e.g. `GLASSBOX_AUTOLAUNCH`) and any extra keys; `command` and `args` are
-/// replaced. Returns whether anything changed.
+/// object (users may set e.g. `GLASSBOX_AUTOLAUNCH=0`) and any extra keys; `command` and `args` are
+/// replaced. An entry from before auto-launch became opt-in (no `GLASSBOX_AUTOLAUNCH`, which then
+/// meant "launch") gets `GLASSBOX_AUTOLAUNCH=1`, so it keeps starting the app. Returns whether
+/// anything changed.
 pub fn set_glassbox_server(cfg: &mut Value, mcp_path: &str) -> Result<bool> {
     let servers = object_entry(cfg, MCP_SERVERS)?;
     let desired = glassbox_server_entry(mcp_path);
@@ -80,6 +89,11 @@ pub fn set_glassbox_server(cfg: &mut Value, mcp_path: &str) -> Result<bool> {
             e.insert("args".into(), json!([]));
             if !e.get("env").is_some_and(Value::is_object) {
                 e.insert("env".into(), json!({}));
+            }
+            if let Some(Value::Object(env)) = e.get_mut("env")
+                && !env.contains_key(ENV_AUTOLAUNCH)
+            {
+                env.insert(ENV_AUTOLAUNCH.into(), json!("1"));
             }
             Value::Object(e)
         }
@@ -108,6 +122,9 @@ pub enum WrapStatus {
     Wrapped,
     /// Already runs through `glassbox-proxy`; left alone.
     AlreadyWrapped,
+    /// Ran through a `glassbox-proxy` elsewhere (an older or moved install); now runs through
+    /// this one. The old path is given.
+    Repointed(String),
     /// No server of that name.
     NotFound,
     /// The GlassBox server itself is never wrapped.
@@ -124,6 +141,7 @@ impl WrapStatus {
         match self {
             WrapStatus::Wrapped => "wrapped".into(),
             WrapStatus::AlreadyWrapped => "already wrapped".into(),
+            WrapStatus::Repointed(old) => format!("already wrapped; proxy updated (was {old})"),
             WrapStatus::NotFound => "not found".into(),
             WrapStatus::IsGlassbox => "skipped (GlassBox's own server)".into(),
             WrapStatus::Remote => {
@@ -208,7 +226,11 @@ pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus 
         return WrapStatus::Invalid("no \"command\"".into());
     };
     if bins::command_is(&command, bins::PROXY) {
-        return WrapStatus::AlreadyWrapped;
+        if same_binary(&command, proxy_path) {
+            return WrapStatus::AlreadyWrapped;
+        }
+        entry.insert("command".into(), json!(proxy_path));
+        return WrapStatus::Repointed(command);
     }
     if name == SERVER_NAME || bins::command_is(&command, bins::MCP) {
         return WrapStatus::IsGlassbox;
@@ -227,6 +249,45 @@ pub fn wrap_server(cfg: &mut Value, name: &str, proxy_path: &str) -> WrapStatus 
     entry.insert("command".into(), json!(proxy_path));
     entry.insert("args".into(), Value::Array(new_args));
     WrapStatus::Wrapped
+}
+
+/// True when the commands `a` and `b` name the same binary: the same string, or two paths that
+/// resolve to the same file (on macOS `~/.local/bin/glassbox-proxy` is a symlink into the app
+/// bundle, and a wrap from a terminal and one from the app must not keep swapping the two). A
+/// path that does not resolve (a deleted install) is the same only as itself.
+pub fn same_binary(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Points every wrapped server that runs a `glassbox-proxy` other than `proxy_path` (one from an
+/// older or moved install, or one that is gone) at `proxy_path`, keeping everything else. A proxy
+/// path that resolves to the same file as `proxy_path` (a symlink to it) is left alone. Returns
+/// the names changed.
+pub fn repoint_wrapped(cfg: &mut Value, proxy_path: &str) -> Vec<String> {
+    let mut changed = Vec::new();
+    for name in server_names(cfg) {
+        let wrapped_elsewhere = cfg
+            .get(MCP_SERVERS)
+            .and_then(|s| s.get(&name))
+            .and_then(|e| e.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| bins::command_is(c, bins::PROXY) && !same_binary(c, proxy_path));
+        if wrapped_elsewhere
+            && matches!(
+                wrap_server(cfg, &name, proxy_path),
+                WrapStatus::Repointed(_)
+            )
+        {
+            changed.push(name);
+        }
+    }
+    changed
 }
 
 /// Decodes a wrapped server's original command line from the proxy `args`.
@@ -418,6 +479,11 @@ pub struct InstalledExtension {
     pub id: String,
     /// False only when Claude Desktop's settings for it say `"isEnabled": false`.
     pub enabled: bool,
+    /// True only when the extension is positively known to run: Claude Desktop's settings
+    /// file for it exists and says `"isEnabled": true`, and the server binary its manifest
+    /// names (`server.entry_point`) is in the extension directory. A folder left behind by a
+    /// removed extension, or one Claude Desktop never wrote settings for, is not confirmed.
+    pub confirmed: bool,
 }
 
 /// Finds GlassBox `.mcpb` extensions installed for the Claude Desktop whose config file is
@@ -445,15 +511,49 @@ pub fn glassbox_extensions(config_file: &Path) -> Vec<InstalledExtension> {
             let settings = config_dir
                 .join(EXTENSION_SETTINGS_DIR)
                 .join(format!("{id}.json"));
-            let enabled = crate::jsonfile::read_doc(&settings)
+            let is_enabled = crate::jsonfile::read_doc(&settings)
                 .ok()
-                .and_then(|d| d.value.get("isEnabled").and_then(Value::as_bool))
-                .unwrap_or(true);
-            Some(InstalledExtension { dir, id, enabled })
+                .filter(|d| d.existed)
+                .and_then(|d| d.value.get("isEnabled").and_then(Value::as_bool));
+            let enabled = is_enabled.unwrap_or(true);
+            let confirmed = is_enabled == Some(true) && entry_point_present(&dir, &manifest.value);
+            Some(InstalledExtension {
+                dir,
+                id,
+                enabled,
+                confirmed,
+            })
         })
         .collect();
     found.sort_by(|a, b| a.id.cmp(&b.id));
     found
+}
+
+/// The GlassBox extension that decides how Claude Desktop (config file `config_file`) gets its
+/// GlassBox server: a confirmed one if there is any (it runs, so it is the server), else the
+/// first enabled one (perhaps a folder left behind: its state cannot be verified). `None` when
+/// no extension is installed, or all are disabled. `glassbox install` and `glassbox doctor`
+/// both decide from this, so they agree.
+pub fn serving_extension(config_file: &Path) -> Option<InstalledExtension> {
+    let found = glassbox_extensions(config_file);
+    let confirmed = found.iter().position(|e| e.confirmed);
+    let pick = confirmed.or_else(|| found.iter().position(|e| e.enabled))?;
+    found.into_iter().nth(pick)
+}
+
+/// Whether the server binary an extension's manifest names (`server.entry_point`, relative to
+/// the extension directory; `.exe` added on Windows) is a file in `dir`.
+fn entry_point_present(dir: &Path, manifest: &Value) -> bool {
+    let Some(entry) = manifest
+        .get("server")
+        .and_then(|s| s.get("entry_point"))
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty())
+    else {
+        return false;
+    };
+    let path = dir.join(entry);
+    path.is_file() || PathBuf::from(format!("{}.exe", path.display())).is_file()
 }
 
 #[cfg(test)]
@@ -461,6 +561,23 @@ mod tests {
     use super::*;
 
     const PROXY: &str = r"C:\Program Files\GlassBox\glassbox-proxy.exe";
+
+    #[test]
+    fn new_and_old_entries_may_start_the_app() {
+        let mut cfg = json!({});
+        assert!(set_glassbox_server(&mut cfg, "/g/glassbox-mcp").unwrap());
+        assert_eq!(
+            cfg["mcpServers"]["glassbox"]["env"],
+            json!({"GLASSBOX_AUTOLAUNCH": "1"})
+        );
+        // An entry written before auto-launch became opt-in keeps launching the app.
+        let mut cfg = json!({"mcpServers": {"glassbox": {"command": "/g/glassbox-mcp", "args": [], "env": {"K": "v"}}}});
+        assert!(set_glassbox_server(&mut cfg, "/g/glassbox-mcp").unwrap());
+        assert_eq!(
+            cfg["mcpServers"]["glassbox"]["env"],
+            json!({"K": "v", "GLASSBOX_AUTOLAUNCH": "1"})
+        );
+    }
 
     #[test]
     fn set_preserves_order_and_env() {
@@ -520,9 +637,105 @@ mod tests {
             wrap_server(&mut cfg, "blender", PROXY),
             WrapStatus::AlreadyWrapped
         );
+        // Installed elsewhere since: wrapping again points it at the new proxy.
+        let moved = r"D:\GlassBox\glassbox-proxy.exe";
+        assert_eq!(
+            wrap_server(&mut cfg, "blender", moved),
+            WrapStatus::Repointed(PROXY.into())
+        );
+        assert_eq!(cfg["mcpServers"]["blender"]["command"], moved);
+        assert_eq!(
+            cfg["mcpServers"]["blender"]["args"],
+            json!(["--name", "blender", "--", "uvx", "blender-mcp"])
+        );
         assert_eq!(unwrap_server(&mut cfg, "blender"), UnwrapStatus::Unwrapped);
         assert_eq!(cfg, original);
         assert_eq!(unwrap_server(&mut cfg, "blender"), UnwrapStatus::NotWrapped);
+    }
+
+    #[test]
+    fn install_repoints_servers_wrapped_by_another_install() {
+        let mut cfg = json!({"mcpServers": {
+            "glassbox": {"command": "/old/glassbox-mcp", "args": []},
+            "a": {"command": "/old/glassbox-proxy", "args": ["--name", "a", "--", "uvx", "a"]},
+            "b": {"command": PROXY, "args": ["--name", "b", "--", "npx", "b"]},
+            "c": {"command": "uvx", "args": ["c"]},
+            "r": {"url": "https://example.invalid/mcp"}
+        }});
+        let before = cfg.clone();
+        assert_eq!(repoint_wrapped(&mut cfg, PROXY), ["a"]);
+        assert_eq!(cfg["mcpServers"]["a"]["command"], PROXY);
+        assert_eq!(
+            cfg["mcpServers"]["a"]["args"],
+            before["mcpServers"]["a"]["args"]
+        );
+        for unchanged in ["glassbox", "b", "c", "r"] {
+            assert_eq!(
+                cfg["mcpServers"][unchanged],
+                before["mcpServers"][unchanged]
+            );
+        }
+        assert!(repoint_wrapped(&mut cfg, PROXY).is_empty());
+        assert!(repoint_wrapped(&mut json!({}), PROXY).is_empty());
+    }
+
+    #[test]
+    fn a_proxy_path_to_the_same_file_is_not_repointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("glassbox-proxy{}", std::env::consts::EXE_SUFFIX);
+        let real = dir.path().join("app").join(&name);
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "proxy").unwrap();
+        let real = real.to_string_lossy().into_owned();
+        let wrapped = |command: &str| json!({"mcpServers": {"a": {"command": command, "args": ["--name", "a", "--", "uvx", "a"]}}});
+
+        // The same path spelled another way (`dir/./app/...`) resolves to the same file.
+        let dotted = dir.path().join(".").join("app").join(&name);
+        let dotted = dotted.to_string_lossy().into_owned();
+        assert!(same_binary(&dotted, &real));
+        let mut cfg = wrapped(&dotted);
+        assert!(repoint_wrapped(&mut cfg, &real).is_empty());
+        assert_eq!(
+            wrap_server(&mut cfg, "a", &real),
+            WrapStatus::AlreadyWrapped
+        );
+        assert_eq!(cfg, wrapped(&dotted));
+
+        // A proxy that is gone, or another file: repointed.
+        let gone = dir.path().join("old").join(&name);
+        let gone = gone.to_string_lossy().into_owned();
+        assert!(!same_binary(&gone, &real));
+        let mut cfg = wrapped(&gone);
+        assert_eq!(repoint_wrapped(&mut cfg, &real), ["a"]);
+        assert_eq!(cfg, wrapped(&real));
+        let other = dir.path().join("other").join(&name);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "proxy").unwrap();
+        let other = other.to_string_lossy().into_owned();
+        assert!(!same_binary(&other, &real));
+        let mut cfg = wrapped(&other);
+        assert_eq!(repoint_wrapped(&mut cfg, &real), ["a"]);
+
+        // macOS: `~/.local/bin/glassbox-proxy` is a symlink into the app bundle. A server wrapped
+        // through either stays as it is when the other one installs.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("bin").join(&name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let link = link.to_string_lossy().into_owned();
+            assert!(same_binary(&link, &real) && same_binary(&real, &link));
+            let mut cfg = wrapped(&link);
+            assert!(repoint_wrapped(&mut cfg, &real).is_empty());
+            assert_eq!(cfg, wrapped(&link));
+            let mut cfg = wrapped(&real);
+            assert!(repoint_wrapped(&mut cfg, &link).is_empty());
+            assert_eq!(
+                wrap_server(&mut cfg, "a", &link),
+                WrapStatus::AlreadyWrapped
+            );
+            assert_eq!(cfg, wrapped(&real));
+        }
     }
 
     #[test]
@@ -655,6 +868,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "local.mcpb.glassbox");
         assert!(found[0].enabled);
+        // No settings file and no server binary: counted, but not confirmed.
+        assert!(!found[0].confirmed);
         let settings = dir.path().join(EXTENSION_SETTINGS_DIR);
         std::fs::create_dir_all(&settings).unwrap();
         std::fs::write(
@@ -663,5 +878,64 @@ mod tests {
         )
         .unwrap();
         assert!(!glassbox_extensions(&cfg)[0].enabled);
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+
+        // Enabled in the settings, but the manifest names no server binary, or it is missing.
+        std::fs::write(
+            settings.join("local.mcpb.glassbox.json"),
+            r#"{"isEnabled": true}"#,
+        )
+        .unwrap();
+        assert!(glassbox_extensions(&cfg)[0].enabled);
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+        std::fs::write(
+            ext.join("local.mcpb.glassbox").join("manifest.json"),
+            r#"{"name": "glassbox", "server": {"entry_point": "server/glassbox-mcp"}}"#,
+        )
+        .unwrap();
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+        // The binary is there (`.exe` as Claude Desktop unpacks it on Windows): confirmed.
+        let server = ext.join("local.mcpb.glassbox").join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::write(server.join("glassbox-mcp.exe"), "").unwrap();
+        assert!(glassbox_extensions(&cfg)[0].confirmed);
+        std::fs::remove_file(server.join("glassbox-mcp.exe")).unwrap();
+        std::fs::write(server.join("glassbox-mcp"), "").unwrap();
+        assert!(glassbox_extensions(&cfg)[0].confirmed);
+        // A settings file without a boolean `isEnabled` is not a confirmation.
+        std::fs::write(settings.join("local.mcpb.glassbox.json"), r#"{}"#).unwrap();
+        assert!(glassbox_extensions(&cfg)[0].enabled);
+        assert!(!glassbox_extensions(&cfg)[0].confirmed);
+    }
+
+    #[test]
+    fn a_confirmed_extension_wins_over_a_leftover_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("claude_desktop_config.json");
+        assert_eq!(serving_extension(&cfg), None);
+        let ext = dir.path().join(EXTENSIONS_DIR);
+        let settings = dir.path().join(EXTENSION_SETTINGS_DIR);
+        std::fs::create_dir_all(&settings).unwrap();
+        // "a.old" sorts first: a folder left behind (no settings, no server binary).
+        // "b.new" is enabled in the settings and has its server binary.
+        for id in ["a.old", "b.new"] {
+            std::fs::create_dir_all(ext.join(id).join("server")).unwrap();
+            std::fs::write(
+                ext.join(id).join("manifest.json"),
+                r#"{"name": "glassbox", "server": {"entry_point": "server/glassbox-mcp"}}"#,
+            )
+            .unwrap();
+        }
+        assert_eq!(serving_extension(&cfg).unwrap().id, "a.old");
+        assert!(!serving_extension(&cfg).unwrap().confirmed);
+        std::fs::write(settings.join("b.new.json"), r#"{"isEnabled": true}"#).unwrap();
+        std::fs::write(ext.join("b.new").join("server").join("glassbox-mcp"), "").unwrap();
+        let e = serving_extension(&cfg).unwrap();
+        assert_eq!(e.id, "b.new");
+        assert!(e.confirmed);
+        // Disabled extensions never serve.
+        std::fs::write(settings.join("a.old.json"), r#"{"isEnabled": false}"#).unwrap();
+        std::fs::write(settings.join("b.new.json"), r#"{"isEnabled": false}"#).unwrap();
+        assert_eq!(serving_extension(&cfg), None);
     }
 }

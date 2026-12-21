@@ -110,6 +110,38 @@ fn path_exists(cmd: &str) -> bool {
     Path::new(cmd).is_file()
 }
 
+/// What the running app reported in [`glassbox_core::paths::app_version_file`] (`None`: no
+/// file), compared with this CLI's `version`; true when it is from another release.
+fn running_app_version(reported: Option<&str>, version: &str) -> (Check, bool) {
+    use crate::update::parse_version;
+    let reported = reported
+        .and_then(|t| t.lines().next())
+        .map(str::trim)
+        .filter(|v| parse_version(v).is_some());
+    match reported {
+        Some(v) if parse_version(v) == parse_version(version) => (
+            check(Level::Ok, format!("running app is version {v}")),
+            false,
+        ),
+        Some(v) => (
+            check(
+                Level::Warn,
+                format!(
+                    "the running app is version {v}, this glassbox is {version}: it is still running from another release"
+                ),
+            ),
+            true,
+        ),
+        None => (
+            check(
+                Level::Info,
+                "the running app did not report its version (apps from GlassBox 0.3.1 and earlier do not)",
+            ),
+            false,
+        ),
+    }
+}
+
 /// Runs every check. `run_claude` controls whether `claude mcp get` is executed.
 pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
     let mut r = Report::default();
@@ -132,9 +164,48 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         }
     }
     if missing_bins {
-        r.advise(
-            "Reinstall GlassBox (scripts/install.ps1 or scripts/install.sh) so all five binaries sit in one directory, or pass --bin-dir.",
-        );
+        r.advise(format!(
+            "All five binaries must sit in one directory. {}",
+            bin_dir.missing_advice()
+        ));
+    }
+    // Versions, offline: the binaries that answer `--version` at once must match this CLI. The
+    // app does too: `glassbox-app --version` prints and exits before any window or IPC code.
+    {
+        let mut mixed = false;
+        let mut checks = Vec::new();
+        for name in [bins::CLI, bins::APP, bins::HOOK, bins::PROXY] {
+            let p = bin_dir.path(name);
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(v) = crate::update::binary_version(&p)
+                && crate::update::parse_version(&v)
+                    != crate::update::parse_version(crate::update::VERSION)
+            {
+                mixed = true;
+                checks.push(check(
+                    Level::Warn,
+                    format!(
+                        "{name} is version {v}, this glassbox is {}: the binaries come from different releases",
+                        crate::update::VERSION
+                    ),
+                ));
+            }
+        }
+        checks.push(check(
+            Level::Info,
+            format!(
+                "version {} (`glassbox update --check` asks GitHub for a newer release; GlassBox never checks by itself)",
+                crate::update::VERSION
+            ),
+        ));
+        r.sections[0].1.extend(checks);
+        if mixed {
+            r.advise(
+                "Run the installer of one GlassBox release again so every binary (and the app) is from that release.",
+            );
+        }
     }
 
     // App.
@@ -145,6 +216,15 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
         s.push(check(Level::Info, format!("endpoint: {endpoint}")));
         if running {
             s.push(check(Level::Ok, "app is running and accepting events"));
+            let file = glassbox_core::paths::app_version_file();
+            let reported = std::fs::read_to_string(file).ok();
+            let (c, stale) = running_app_version(reported.as_deref(), crate::update::VERSION);
+            s.push(c);
+            if stale {
+                r.advise(
+                    "Quit the running GlassBox app and start it again (`glassbox launch`) so the app in use is the installed release.",
+                );
+            }
         } else {
             s.push(check(
                 Level::Warn,
@@ -176,11 +256,20 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
             }
         }
         for e in &extensions {
-            if e.enabled {
+            if e.confirmed {
                 desktop_extension = true;
                 s.push(check(
                     Level::Ok,
                     format!("GlassBox extension (.mcpb) installed: {}", e.dir.display()),
+                ));
+            } else if e.enabled {
+                // A folder Claude Desktop left behind looks the same: it may not run at all.
+                s.push(check(
+                    Level::Info,
+                    format!(
+                        "GlassBox extension (.mcpb) folder found, but Claude Desktop's settings do not confirm it is enabled and complete: {}",
+                        e.dir.display()
+                    ),
                 ));
             } else {
                 s.push(check(
@@ -221,21 +310,33 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                 }
                 Ok(doc) => {
                     s.push(check(Level::Info, format!("{}", c.display())));
+                    // The same choice `glassbox install` makes for this config: only an
+                    // extension Claude Desktop confirms it runs replaces mcpServers.glassbox.
+                    let serving = desktop::serving_extension(c);
+                    let confirmed_ext = serving.as_ref().is_some_and(|e| e.confirmed);
+                    let unconfirmed_ext = serving.as_ref().is_some_and(|e| !e.confirmed);
                     match desktop::glassbox_command(&doc.value) {
-                        None if desktop_extension => {
+                        None if confirmed_ext => {
                             s.push(check(
                                 Level::Info,
                                 "  no mcpServers.glassbox entry (the GlassBox extension provides the server)",
                             ));
                         }
                         None => {
-                            s.push(check(Level::Warn, "  GlassBox MCP server not registered"));
+                            s.push(check(
+                                Level::Warn,
+                                if unconfirmed_ext {
+                                    "  GlassBox MCP server not registered (the GlassBox extension folder is not confirmed to run, so it may provide none)"
+                                } else {
+                                    "  GlassBox MCP server not registered"
+                                },
+                            ));
                             desktop_advice.push(
                                 "Run `glassbox install --desktop`, then restart Claude Desktop."
                                     .into(),
                             );
                         }
-                        Some(cmd) if desktop_extension => {
+                        Some(cmd) if confirmed_ext => {
                             desktop_registered |= path_exists(&cmd);
                             s.push(check(
                                 Level::Warn,
@@ -251,6 +352,12 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                         Some(cmd) if path_exists(&cmd) => {
                             desktop_registered = true;
                             s.push(check(Level::Ok, format!("  glassbox -> {cmd}")));
+                            if unconfirmed_ext {
+                                s.push(check(
+                                    Level::Info,
+                                    "  kept as the GlassBox server: the GlassBox extension folder is not confirmed to run (if every tool call shows twice, remove the extension in Claude Desktop -> Settings -> Extensions)",
+                                ));
+                            }
                         }
                         Some(cmd) => {
                             s.push(check(
@@ -285,7 +392,7 @@ pub fn diagnose(bin_dir: &BinDir, run_claude: bool) -> Report {
                                 ),
                             ));
                             desktop_advice.push(
-                                "Run `glassbox unwrap --all` then `glassbox wrap --all` to repoint wrapped servers at the current glassbox-proxy."
+                                "Run `glassbox wrap --all` (or `glassbox install --desktop`) to repoint wrapped servers at the current glassbox-proxy."
                                     .into(),
                             );
                         }
@@ -667,11 +774,14 @@ fn check_codex(r: &mut Report) -> bool {
     let (slots, commands) = codex::hook_slots(&doc.value);
     let present = slots.iter().filter(|(_, slot)| slot.is_some()).count();
     if present == 0 {
+        // Codex is set up only when asked: not having it is a choice, not a problem.
         s.push(check(
-            Level::Warn,
-            format!("GlassBox hooks not installed ({})", file.display()),
+            Level::Info,
+            format!(
+                "Codex found, GlassBox not set up for it ({}); `glassbox install --codex` shows Codex chats too",
+                file.display()
+            ),
         ));
-        advice.push("Run `glassbox install --codex` to show Codex chats in GlassBox.".into());
     } else {
         let missing: Vec<&str> = slots
             .iter()
@@ -844,6 +954,27 @@ mod tests {
             stale,
             disabled,
             untrusted,
+        }
+    }
+
+    #[test]
+    fn running_app_version_is_compared() {
+        let (c, stale) = running_app_version(Some("0.3.2\n"), "0.3.2");
+        assert_eq!((c.level, stale), (Level::Ok, false));
+        assert!(c.message.contains("0.3.2"), "{}", c.message);
+
+        let (c, stale) = running_app_version(Some("0.3.1\n"), "0.3.2");
+        assert_eq!((c.level, stale), (Level::Warn, true));
+        assert!(
+            c.message.contains("0.3.1") && c.message.contains("0.3.2"),
+            "{}",
+            c.message
+        );
+
+        // Missing or unreadable: unknown, never a false alarm.
+        for reported in [None, Some(""), Some("garbage\n")] {
+            let (c, stale) = running_app_version(reported, "0.3.2");
+            assert_eq!((c.level, stale), (Level::Info, false), "{reported:?}");
         }
     }
 

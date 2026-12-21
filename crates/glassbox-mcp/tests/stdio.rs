@@ -110,7 +110,9 @@ impl McpChild {
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(status.success(), "exit status {status}");
-                assert!(start.elapsed() < Duration::from_secs(3), "slow exit");
+                // The exit flush is bounded to 300 ms; this only catches an exit that waits out a
+                // multi-second timeout, with room for a loaded machine.
+                assert!(start.elapsed() < Duration::from_secs(5), "slow exit");
                 return;
             }
             if start.elapsed() > TIMEOUT {

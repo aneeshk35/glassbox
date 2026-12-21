@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{CornerRadius, Sense, Stroke, vec2};
 use glassbox_core::provider::Provider;
 
-use crate::hotkeys::{HotkeyAction, Hotkeys};
+use crate::hotkeys::{Binding, HotkeyAction, Hotkeys, Status};
 use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
 use crate::settings::{
@@ -83,6 +83,8 @@ pub struct SettingsCx<'a> {
     pub notices: &'a crate::toasts::Toasts,
     /// The usage receiver's state.
     pub usage: UsageReceiver<'a>,
+    /// The usage receiver's per-install secret, for the setup snippet (empty while closed).
+    pub usage_key: &'a str,
     /// Events received in the last second.
     pub ev_per_s: usize,
     /// GlassBox's memory use, bytes.
@@ -98,6 +100,8 @@ pub enum UsageReceiver<'a> {
     Listening {
         /// Batches received.
         batches: u64,
+        /// Requests turned away for a missing or wrong key (a setup from before the key).
+        keyless: u64,
     },
     /// Turned on, but the port could not be opened.
     Failed {
@@ -260,8 +264,9 @@ pub(crate) fn zen_label(os: Os) -> &'static str {
 pub fn chats_hint(c: ChatsSetting) -> &'static str {
     match c {
         ChatsSetting::TurnedOn => {
-            "Type /glassbox on in a Claude Code chat to show it, /glassbox off to stop. \
-             Claude Desktop, wrapped MCP servers, demos and replays always show."
+            "Type /glassbox on in a Claude Code chat to show it, /glassbox off to stop (in \
+             Codex: $glassbox on, $glassbox off). Claude Desktop, wrapped MCP servers, demos \
+             and replays always show."
         }
         ChatsSetting::Every => {
             "Every Claude Code chat shows as it works. /glassbox off hides a chat until it says \
@@ -373,6 +378,16 @@ pub fn settings_window(
                             .checkbox(
                                 &mut settings.read_files_from_disk,
                                 "Read edited files from disk to show them in full (up to 2 MiB)",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.redact_secrets,
+                                "Hide secrets (API keys, tokens, private keys, .env values)",
+                            )
+                            .on_hover_text(
+                                "Masks them as they arrive, so they never show on screen. \
+                                 Turning this off applies to new activity only.",
                             )
                             .changed();
                         egui::ComboBox::from_label("Reduce motion")
@@ -517,13 +532,12 @@ pub fn settings_window(
                                 "Click-through (clicks reach the windows below)",
                             )
                             .changed();
-                        if settings.hud_click_through {
+                        hint(ui, &click_through_hint(settings, cx.hotkeys));
+                        if cx.hotkeys.wayland() {
                             hint(
                                 ui,
-                                &format!(
-                                    "Leave the HUD with {} while it ignores the mouse.",
-                                    HotkeyAction::ToggleHud.binding()
-                                ),
+                                "On Wayland the HUD cannot stay on top or dock in a corner: the \
+                                 compositor places windows.",
                             );
                         }
                     });
@@ -545,7 +559,8 @@ pub fn settings_window(
                             });
                         hint(
                             ui,
-                            "Auto uses OpenGL on Windows and Linux (lowest memory) and Metal on macOS.",
+                            "Auto uses OpenGL on Windows (lowest memory), Metal on macOS and Vulkan on Linux \
+                             (OpenGL if Vulkan is missing).",
                         );
                     });
 
@@ -597,7 +612,7 @@ pub fn settings_window(
                         }
                         receiver_status(ui, cx.usage);
                         ui.add_space(4.0);
-                        telemetry_setup(ui, clock);
+                        telemetry_setup(ui, clock, cx.usage_key);
                     });
 
                     heading(
@@ -606,7 +621,9 @@ pub fn settings_window(
                         "Shortcuts",
                         at(SettingsSection::Hotkeys),
                     );
-                    group(ui, |ui| shortcuts(ui, cx.hotkeys));
+                    group(ui, |ui| {
+                        changed |= shortcuts(ui, settings, cx.hotkeys, cx.settings_path);
+                    });
 
                     heading(
                         ui,
@@ -688,48 +705,77 @@ fn vitals(cx: &SettingsCx) -> String {
     format!("GlassBox: {}", parts.join(" \u{b7} "))
 }
 
-/// The usage receiver's status line: a dot and what it is doing.
-fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
+/// What the usage receiver's status line says about requests that lacked this install's key.
+fn keyless_text(keyless: u64) -> String {
+    let n = if keyless == 1 {
+        "1 request".to_owned()
+    } else {
+        format!("{keyless} requests")
+    };
+    format!("{n} without this install's key \u{b7} copy the new setup below")
+}
+
+/// The usage receiver's status line: its dot's colour, its text's colour and its text.
+fn receiver_line(state: UsageReceiver) -> (egui::Color32, egui::Color32, String) {
     /// Characters of the bind error shown.
-    const MAX_ERROR_CHARS: usize = 160;
-    let (dot, color, text) = match state {
+    const MAX_ERROR_CHARS: usize = 320;
+    match state {
         UsageReceiver::Off => (
-            theme::FAINT_DECOR,
-            theme::FAINT,
+            *theme::FAINT_DECOR,
+            *theme::FAINT,
             "Off: turn the receiver on to see what Claude Code spends".to_owned(),
         ),
-        UsageReceiver::Listening { batches: 0 } => (
-            theme::INFO,
-            theme::DIM,
+        // Telemetry arrives but is turned away: an exporter set up before the key existed.
+        UsageReceiver::Listening {
+            batches: 0,
+            keyless: k @ 1..,
+        } => (
+            *theme::WARN,
+            *theme::WARN,
+            format!("Listening on {DEFAULT_ADDR} \u{b7} {}", keyless_text(k)),
+        ),
+        UsageReceiver::Listening {
+            batches: 0,
+            keyless: 0,
+        } => (
+            *theme::INFO,
+            *theme::DIM,
             format!("Listening on {DEFAULT_ADDR} \u{b7} no data yet"),
         ),
-        UsageReceiver::Listening { batches: 1 } => (
-            theme::OK,
-            theme::TEXT,
-            "Receiving \u{b7} 1 batch".to_owned(),
-        ),
-        UsageReceiver::Listening { batches } => (
-            theme::OK,
-            theme::TEXT,
-            format!("Receiving \u{b7} {batches} batches"),
-        ),
+        UsageReceiver::Listening { batches, keyless } => {
+            let mut text = if batches == 1 {
+                "Receiving \u{b7} 1 batch".to_owned()
+            } else {
+                format!("Receiving \u{b7} {batches} batches")
+            };
+            if keyless > 0 {
+                text.push_str(" \u{b7} ");
+                text.push_str(&keyless_text(keyless));
+            }
+            (*theme::OK, *theme::TEXT, text)
+        }
         UsageReceiver::Failed { error: Some(e) } => (
-            theme::ERR,
-            theme::ERR,
+            *theme::ERR,
+            *theme::ERR,
             format!(
                 "Cannot listen on {DEFAULT_ADDR}: {}",
                 glassbox_core::normalize::truncate_chars(e, MAX_ERROR_CHARS)
             ),
         ),
         UsageReceiver::Failed { error: None } => (
-            theme::ERR,
-            theme::ERR,
+            *theme::ERR,
+            *theme::ERR,
             format!(
                 "Cannot listen on {DEFAULT_ADDR}: another program may be using the port (see \
                  Diagnostics)"
             ),
         ),
-    };
+    }
+}
+
+/// The usage receiver's status line: a dot and what it is doing.
+fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
+    let (dot, color, text) = receiver_line(state);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 3.5, dot);
@@ -744,13 +790,23 @@ fn receiver_status(ui: &mut egui::Ui, state: UsageReceiver) {
     });
 }
 
-/// Environment that points Claude Code's telemetry at the usage receiver (as in [`crate::otel`]).
-const TELEMETRY_ENV: [(&str, &str); 4] = [
-    ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
-    ("OTEL_LOGS_EXPORTER", "otlp"),
-    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
-    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
-];
+/// Environment that points Claude Code's telemetry at the usage receiver (as in [`crate::otel`]),
+/// including the header with this install's secret `key`.
+fn telemetry_env(key: &str) -> [(&'static str, String); 5] {
+    [
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1".into()),
+        ("OTEL_LOGS_EXPORTER", "otlp".into()),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json".into()),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "http://127.0.0.1:4318".into(),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            format!("{}={key}", crate::otel::KEY_HEADER),
+        ),
+    ]
+}
 
 /// Opacity of the setup snippet's sideways scroll bar at rest.
 const SNIPPET_BAR_OPACITY: f32 = 0.3;
@@ -793,12 +849,13 @@ impl SetupTarget {
         }
     }
 
-    /// The text to copy: commands that set [`TELEMETRY_ENV`] for this shell, or an `env` object
+    /// The text to copy: commands that set [`telemetry_env`] for this shell, or an `env` object
     /// for `~/.claude/settings.json`. cmd quotes each `set` so no space before `&&` ends up in a
     /// value.
-    fn snippet(self) -> String {
+    fn snippet(self, key: &str) -> String {
+        let env = telemetry_env(key);
         let each = |f: fn(&str, &str) -> String| -> Vec<String> {
-            TELEMETRY_ENV.iter().map(|(k, v)| f(k, v)).collect()
+            env.iter().map(|(k, v)| f(k, v)).collect()
         };
         match self {
             SetupTarget::PowerShell => each(|k, v| format!("$env:{k}='{v}'")).join("; "),
@@ -813,9 +870,10 @@ impl SetupTarget {
 
     /// The snippet as shown: one statement per line, so the block never wraps inside a token.
     /// Each line works when pasted on its own, as do the lines together.
-    fn display(self) -> String {
+    fn display(self, key: &str) -> String {
+        let env = telemetry_env(key);
         let each = |f: fn(&str, &str) -> String| -> Vec<String> {
-            TELEMETRY_ENV.iter().map(|(k, v)| f(k, v)).collect()
+            env.iter().map(|(k, v)| f(k, v)).collect()
         };
         match self {
             SetupTarget::PowerShell => each(|k, v| format!("$env:{k}='{v}'")).join("\n"),
@@ -823,7 +881,7 @@ impl SetupTarget {
             SetupTarget::Bash => {
                 format!("export {}", each(|k, v| format!("{k}={v}")).join(" \\\n  "))
             }
-            SetupTarget::SettingsJson => self.snippet(),
+            SetupTarget::SettingsJson => self.snippet(key),
         }
     }
 
@@ -841,11 +899,14 @@ impl SetupTarget {
 
 /// The telemetry setup: a tab per shell (and settings.json), each with its snippet and a copy
 /// button that reads "Copied" for [`COPIED_FOR`].
-fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
+fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock, key: &str) {
     ui.label(
-        egui::RichText::new("Then start Claude Code with telemetry on:")
-            .size(theme::FONT_SMALL)
-            .color(theme::DIM),
+        egui::RichText::new(
+            "Then start Claude Code with telemetry on. The key is this install's secret: the \
+             receiver refuses telemetry without it.",
+        )
+        .size(theme::FONT_SMALL)
+        .color(theme::DIM),
     );
     let tab_id = egui::Id::unique("settings_telemetry_tab");
     let copied_id = egui::Id::unique("settings_telemetry_copied");
@@ -859,7 +920,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
         }
     });
     ui.data_mut(|d| d.insert_temp(tab_id, target));
-    let snippet = target.snippet();
+    let snippet = target.snippet(key);
     egui::Frame::new()
         .fill(*theme::BG)
         .stroke(Stroke::new(1.0, theme::BORDER))
@@ -880,7 +941,7 @@ fn telemetry_setup(ui: &mut egui::Ui, clock: &mut AnimClock) {
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(target.display())
+                            egui::RichText::new(target.display(key))
                                 .font(theme::mono())
                                 .color(theme::TEXT),
                         )
@@ -1046,7 +1107,7 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
             )
             .step_by(0.05)
             .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-            .text("Zoom (Ctrl+= / Ctrl+- / Ctrl+0)"),
+            .text(format!("Zoom ({})", zoom_keys(Os::CURRENT))),
         )
         .changed();
     changed
@@ -1188,8 +1249,66 @@ fn color_row(
     changed
 }
 
-/// The hotkey table.
-fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
+/// The zoom keys on `os` (egui's Command modifier: Cmd on macOS, Ctrl elsewhere).
+pub(crate) fn zoom_keys(os: Os) -> &'static str {
+    match os {
+        Os::Mac => "Cmd+= / Cmd+- / Cmd+0",
+        _ => "Ctrl+= / Ctrl+- / Ctrl+0",
+    }
+}
+
+/// What the HUD click-through checkbox needs, under it (#31: it is off by default; #39: it
+/// needs the HUD shortcut to work system-wide, which Wayland does not allow).
+fn click_through_hint(settings: &Settings, hotkeys: &Hotkeys) -> String {
+    let leave = hotkeys.label(HotkeyAction::ToggleHud);
+    match (leave, hotkeys.hud_escape_available()) {
+        (Some(k), true) => {
+            format!("The HUD ignores the mouse; leave it with {k}. Off by default.")
+        }
+        _ if !settings.hud_click_through => {
+            "Off by default. It needs the HUD shortcut to work system-wide, which it does not \
+             now (see Shortcuts)."
+                .into()
+        }
+        _ => "Not active: the HUD shortcut does not work system-wide (see Shortcuts), so the \
+              HUD stays clickable."
+            .into(),
+    }
+}
+
+/// What a shortcut's row says about it, after its description (`None`: works system-wide).
+fn status_text(status: &Status) -> Option<String> {
+    match status {
+        Status::Global => None,
+        Status::Off => Some("off".into()),
+        Status::InWindow(_) => Some("in GlassBox only".into()),
+        Status::SystemWideOnly(_) => Some(format!(
+            "does nothing: {} works only system-wide",
+            if Os::CURRENT == Os::Linux {
+                "Super"
+            } else {
+                "Win"
+            }
+        )),
+        Status::Taken(_) => Some("taken by another app".into()),
+        Status::Duplicate(a) => Some(format!("duplicate of {}: does nothing", a.config_key())),
+    }
+}
+
+/// Why a shortcut stands as it does, for the tooltip of its status (`None`: nothing to add).
+fn status_why(status: &Status) -> Option<&str> {
+    match status {
+        Status::InWindow(why) | Status::SystemWideOnly(why) | Status::Taken(why) => Some(why),
+        Status::Global | Status::Off | Status::Duplicate(_) => None,
+    }
+}
+
+/// The shortcuts: system-wide on or off, each window toggle's on or off (back on, it takes its
+/// default keys), and how to pick other keys (`[hotkeys]` in `config.toml`). Returns whether the
+/// settings changed.
+fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path: &Path) -> bool {
+    let os = Os::CURRENT;
+    let mut changed = false;
     let key = |ui: &mut egui::Ui, k: &str| {
         ui.label(
             egui::RichText::new(k)
@@ -1198,39 +1317,115 @@ fn shortcuts(ui: &mut egui::Ui, hotkeys: &Hotkeys) {
                 .color(theme::ACCENT),
         );
     };
+    changed |= ui
+        .checkbox(&mut settings.hotkeys_enabled, "System-wide shortcuts")
+        .changed();
+    hint(
+        ui,
+        "On, they work while another app has focus; off, only while GlassBox has it.",
+    );
+    if hotkeys.wayland() {
+        hint(
+            ui,
+            "Wayland has no system-wide shortcuts: they work while GlassBox has focus, and HUD \
+             click-through stays off.",
+        );
+    }
     egui::Grid::new("hotkeys_grid")
-        .num_columns(2)
+        .num_columns(3)
         .spacing([16.0, 6.0])
         .show(ui, |ui| {
             for a in HotkeyAction::ALL {
-                key(ui, a.binding());
-                let state = if hotkeys.is_registered(a) {
-                    ""
-                } else {
-                    "  (unavailable)"
-                };
-                ui.label(format!("{}{state}", a.description()));
+                let binding = a.binding_mut(settings);
+                let mut on = binding.0.is_some();
+                if ui.checkbox(&mut on, a.description()).changed() {
+                    *binding = if on {
+                        Binding::default_for(a)
+                    } else {
+                        Binding(None)
+                    };
+                    changed = true;
+                }
+                match binding.0 {
+                    Some(c) => key(ui, &c.label(os)),
+                    None => {
+                        ui.label("");
+                    }
+                }
+                let status = hotkeys.status(a);
+                match status_text(status) {
+                    Some(t) => {
+                        // A shortcut that does nothing is a warning, not a fact.
+                        let color = if matches!(status, Status::Off) || status.works() {
+                            theme::FAINT
+                        } else {
+                            theme::WARN
+                        };
+                        let label =
+                            ui.label(egui::RichText::new(t).size(theme::FONT_SMALL).color(color));
+                        if let Some(why) = status_why(status) {
+                            label.on_hover_text(why);
+                        }
+                    }
+                    None => {
+                        ui.label("");
+                    }
+                }
                 ui.end_row();
             }
-            key(ui, "F11");
             ui.label("Fullscreen (Esc leaves it)");
+            key(ui, "F11");
             ui.end_row();
-            key(ui, "Ctrl+= / Ctrl+- / Ctrl+0");
             ui.label("Zoom in, out, reset");
+            key(ui, zoom_keys(os));
             ui.end_row();
-            key(ui, zen_key(Os::CURRENT));
             ui.label("Zen mode (no 3D scene)");
+            key(ui, zen_key(os));
             ui.end_row();
         });
     hint(
         ui,
-        "Ctrl+Alt shortcuts work system-wide, even when GlassBox is not focused.",
+        &format!(
+            "Other keys: edit [hotkeys] in {} (for example toggle_hud = \"{}\", or \"off\"). \
+             Edits apply while GlassBox runs.",
+            path.display(),
+            HotkeyAction::ToggleHud.default_chord()
+        ),
     );
+    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_line_counts_requests_without_the_key() {
+        let line =
+            |batches, keyless| receiver_line(UsageReceiver::Listening { batches, keyless }).2;
+        assert!(line(0, 0).ends_with("no data yet"), "{}", line(0, 0));
+        // An exporter set up before the key: telemetry arrives but is turned away. Not "no data
+        // yet", and the user is told what to do.
+        let (dot, _, text) = receiver_line(UsageReceiver::Listening {
+            batches: 0,
+            keyless: 3,
+        });
+        assert_eq!(dot, *theme::WARN);
+        assert!(!text.contains("no data yet"), "{text}");
+        assert!(
+            text.contains("3 requests without this install's key"),
+            "{text}"
+        );
+        assert!(text.contains("copy the new setup"), "{text}");
+        assert!(line(0, 1).contains("1 request without"), "{}", line(0, 1));
+        // Data flows, but something else still sends keyless: both are said.
+        assert_eq!(line(2, 0), "Receiving \u{b7} 2 batches");
+        let both = line(1, 4);
+        assert!(
+            both.starts_with("Receiving \u{b7} 1 batch \u{b7} 4 requests"),
+            "{both}"
+        );
+    }
 
     #[test]
     fn platform_caveats_name_what_each_os_lacks() {
@@ -1273,6 +1468,48 @@ mod tests {
     }
 
     #[test]
+    fn zoom_keys_name_cmd_on_macos() {
+        // #32: egui's zoom shortcuts use the Command modifier (Cmd on macOS).
+        assert_eq!(zoom_keys(Os::Mac), "Cmd+= / Cmd+- / Cmd+0");
+        for os in [Os::Windows, Os::Linux, Os::Other] {
+            assert_eq!(zoom_keys(os), "Ctrl+= / Ctrl+- / Ctrl+0");
+        }
+    }
+
+    #[test]
+    fn click_through_hint_says_when_it_cannot_work() {
+        // No system-wide HUD shortcut (headless here, like Wayland): the hint says click-through
+        // cannot be used, on or off.
+        let hotkeys = Hotkeys::disabled();
+        let mut s = Settings::default();
+        assert!(click_through_hint(&s, &hotkeys).contains("Off by default"));
+        s.hud_click_through = true;
+        assert!(click_through_hint(&s, &hotkeys).contains("stays clickable"));
+        // With it, the hint names the keys that leave the HUD.
+        let mut hotkeys = Hotkeys::disabled();
+        hotkeys.fake_global(HotkeyAction::ToggleHud);
+        let k = HotkeyAction::ToggleHud.default_chord().label(Os::CURRENT);
+        assert!(click_through_hint(&s, &hotkeys).contains(&format!("leave it with {k}")));
+        assert_eq!(status_text(&Status::Global), None);
+        assert_eq!(status_text(&Status::Off).as_deref(), Some("off"));
+        // A shortcut that never reaches GlassBox is not called "in GlassBox only".
+        assert_eq!(
+            status_text(&Status::Taken("x".into())).as_deref(),
+            Some("taken by another app")
+        );
+        assert_eq!(
+            status_text(&Status::Duplicate(HotkeyAction::ToggleHud)).as_deref(),
+            Some("duplicate of toggle_hud: does nothing")
+        );
+        let logo = status_text(&Status::SystemWideOnly("x".into())).unwrap();
+        assert!(logo.contains("works only system-wide"), "{logo}");
+        assert_eq!(
+            status_text(&Status::InWindow("x".into())).as_deref(),
+            Some("in GlassBox only")
+        );
+    }
+
+    #[test]
     fn durations_read_naturally() {
         assert_eq!(fmt_secs(0.0), "0 s");
         assert_eq!(fmt_secs(45.0), "45 s");
@@ -1294,78 +1531,94 @@ mod tests {
 
     #[test]
     fn setup_snippets_match_the_receiver() {
+        const K: &str = "k1";
         assert_eq!(
-            SetupTarget::PowerShell.snippet(),
+            SetupTarget::PowerShell.snippet(K),
             "$env:CLAUDE_CODE_ENABLE_TELEMETRY='1'; $env:OTEL_LOGS_EXPORTER='otlp'; \
              $env:OTEL_EXPORTER_OTLP_PROTOCOL='http/json'; \
-             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'"
+             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'; \
+             $env:OTEL_EXPORTER_OTLP_HEADERS='x-glassbox-key=k1'"
         );
         assert_eq!(
-            SetupTarget::Cmd.snippet(),
+            SetupTarget::Cmd.snippet(K),
             "set \"CLAUDE_CODE_ENABLE_TELEMETRY=1\" && set \"OTEL_LOGS_EXPORTER=otlp\" && \
              set \"OTEL_EXPORTER_OTLP_PROTOCOL=http/json\" && \
-             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\""
+             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\" && \
+             set \"OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1\""
         );
         assert_eq!(
-            SetupTarget::Bash.snippet(),
+            SetupTarget::Bash.snippet(K),
             "export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp \
              OTEL_EXPORTER_OTLP_PROTOCOL=http/json \
-             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318"
+             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+             OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1"
         );
         let json: serde_json::Value =
-            serde_json::from_str(&SetupTarget::SettingsJson.snippet()).expect("valid JSON");
-        // The four variables are the ones the receiver's docs name, with the same values.
+            serde_json::from_str(&SetupTarget::SettingsJson.snippet(K)).expect("valid JSON");
+        // The variables are the ones the receiver's docs name, with the same values (the key
+        // stands in for `<key>` there).
         let docs = include_str!("otel.rs");
-        for (k, v) in TELEMETRY_ENV {
+        for (k, v) in telemetry_env(K) {
+            let documented = v.replace(K, "<key>");
             assert!(
-                docs.contains(&format!("{k}={v}")),
+                docs.contains(&format!("{k}={documented}")),
                 "{k} is in otel.rs's docs"
             );
-            assert_eq!(json["env"][k], v, "settings.json sets {k}");
+            assert_eq!(json["env"][k], v.as_str(), "settings.json sets {k}");
             for t in SetupTarget::ALL {
-                assert!(t.snippet().contains(k), "{} sets {k}", t.label());
+                assert!(t.snippet(K).contains(k), "{} sets {k}", t.label());
             }
         }
         assert_eq!(
-            TELEMETRY_ENV[3].1,
+            telemetry_env(K)[3].1,
             format!("http://{DEFAULT_ADDR}"),
             "the endpoint is the receiver's address"
         );
-        assert_eq!(json["env"].as_object().map(serde_json::Map::len), Some(4));
+        assert_eq!(
+            telemetry_env(K)[4].1,
+            format!("{}={K}", crate::otel::KEY_HEADER),
+            "the header the receiver checks"
+        );
+        assert_eq!(json["env"].as_object().map(serde_json::Map::len), Some(5));
     }
 
     #[test]
     fn setup_display_has_one_statement_per_line() {
+        const K: &str = "k1";
         assert_eq!(
-            SetupTarget::PowerShell.display(),
+            SetupTarget::PowerShell.display(K),
             "$env:CLAUDE_CODE_ENABLE_TELEMETRY='1'\n$env:OTEL_LOGS_EXPORTER='otlp'\n\
              $env:OTEL_EXPORTER_OTLP_PROTOCOL='http/json'\n\
-             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'"
+             $env:OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318'\n\
+             $env:OTEL_EXPORTER_OTLP_HEADERS='x-glassbox-key=k1'"
         );
         assert_eq!(
-            SetupTarget::Cmd.display(),
+            SetupTarget::Cmd.display(K),
             "set \"CLAUDE_CODE_ENABLE_TELEMETRY=1\"\nset \"OTEL_LOGS_EXPORTER=otlp\"\n\
              set \"OTEL_EXPORTER_OTLP_PROTOCOL=http/json\"\n\
-             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\""
+             set \"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\"\n\
+             set \"OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1\""
         );
         assert_eq!(
-            SetupTarget::Bash.display(),
+            SetupTarget::Bash.display(K),
             "export CLAUDE_CODE_ENABLE_TELEMETRY=1 \\\n  OTEL_LOGS_EXPORTER=otlp \\\n  \
              OTEL_EXPORTER_OTLP_PROTOCOL=http/json \\\n  \
-             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318"
+             OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \\\n  \
+             OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=k1"
         );
         assert_eq!(
-            SetupTarget::SettingsJson.display(),
-            SetupTarget::SettingsJson.snippet()
+            SetupTarget::SettingsJson.display(K),
+            SetupTarget::SettingsJson.snippet(K)
         );
         // Each shown line sets one variable (and the copy is still one line).
+        let env = telemetry_env(K);
         for t in [SetupTarget::PowerShell, SetupTarget::Cmd, SetupTarget::Bash] {
-            let shown = t.display();
-            assert_eq!(shown.lines().count(), TELEMETRY_ENV.len(), "{}", t.label());
-            for ((k, _), line) in TELEMETRY_ENV.iter().zip(shown.lines()) {
+            let shown = t.display(K);
+            assert_eq!(shown.lines().count(), env.len(), "{}", t.label());
+            for ((k, _), line) in env.iter().zip(shown.lines()) {
                 assert!(line.contains(k), "{}: {line}", t.label());
             }
-            assert_eq!(t.snippet().lines().count(), 1);
+            assert_eq!(t.snippet(K).lines().count(), 1);
         }
     }
 }

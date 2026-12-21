@@ -24,8 +24,10 @@ pub struct PumpReport {
 /// Copies `reader` to `writer` until EOF (or a read error), flushing after every chunk so nothing
 /// waits for a newline or a full buffer. Bytes are forwarded exactly as read.
 ///
-/// If `mirror` is given, the stream is also split into lines and offered to the mirror after the
-/// chunk was forwarded; mirroring never delays forwarding.
+/// If `mirror` is given, the stream is also split into lines and the lines a chunk completes are
+/// offered to the mirror just before the chunk is forwarded. Offering never blocks (splitting a
+/// chunk takes microseconds), and it means a request is always queued for mirroring before the
+/// peer can see it, so its response can never be mirrored ahead of it.
 ///
 /// If the destination fails, the source is still drained to EOF (so the peer never blocks on a
 /// full pipe) and the bytes are discarded. `writer` is dropped when the pump returns, which closes
@@ -47,6 +49,11 @@ pub fn pump<R: Read, W: Write>(
         };
         let chunk = &buf[..n];
         report.read += n as u64;
+        if let (Some(splitter), Some((m, dir))) = (splitter.as_mut(), mirror) {
+            splitter.push(chunk, &mut |piece| {
+                m.offer(dir, piece);
+            });
+        }
         if !report.write_failed {
             if writer
                 .write_all(chunk)
@@ -57,11 +64,6 @@ pub fn pump<R: Read, W: Write>(
             } else {
                 report.write_failed = true;
             }
-        }
-        if let (Some(splitter), Some((m, dir))) = (splitter.as_mut(), mirror) {
-            splitter.push(chunk, &mut |piece| {
-                m.offer(dir, piece);
-            });
         }
     }
     if let (Some(splitter), Some((m, dir))) = (splitter.as_mut(), mirror) {

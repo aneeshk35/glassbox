@@ -20,7 +20,7 @@ use interprocess::local_socket::{
     ConnectOptions, GenericFilePath, GenericNamespaced, ListenerOptions, Name, Stream, prelude::*,
 };
 
-use crate::paths::{Endpoint, ipc_endpoint, ipc_endpoint_overridden};
+use crate::paths::{Endpoint, ipc_endpoint, ipc_endpoint_candidates, ipc_endpoint_overridden};
 use crate::protocol::{Envelope, MAX_FRAME_BYTES};
 
 /// Most simultaneous producer connections the app serves; extra connections are closed at once.
@@ -38,8 +38,28 @@ fn name_for(ep: &Endpoint) -> io::Result<Name<'_>> {
 /// The connection is only returned once the server is known to run as the current user (Windows:
 /// the pipe is owned by the current user's SID; Unix: the peer's effective uid matches). A pipe or
 /// socket held by anyone else fails with [`io::ErrorKind::PermissionDenied`] and nothing is sent.
+///
+/// Every endpoint of [`ipc_endpoint_candidates`] is tried in order (each with `timeout`), so a
+/// producer also reaches an app that an older GlassBox started elsewhere. On failure the error is
+/// the first endpoint's: only the one the app binds can make [`app_status`] report
+/// [`AppStatus::Foreign`].
 pub fn connect(timeout: Duration) -> io::Result<Stream> {
-    connect_to(&ipc_endpoint(), timeout)
+    connect_any(&ipc_endpoint_candidates(), timeout)
+}
+
+/// [`connect_to`] the first of `endpoints` that answers, or the first one's error.
+fn connect_any(endpoints: &[Endpoint], timeout: Duration) -> io::Result<Stream> {
+    let mut first_err = None;
+    for ep in endpoints {
+        match connect_to(ep, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPC endpoint to try")))
 }
 
 /// [`connect`] to an explicit endpoint.
@@ -169,12 +189,20 @@ pub struct BackgroundSender {
     dropped: Arc<AtomicU64>,
     /// Envelopes accepted by the queue whose write (or drop) has not finished yet.
     in_flight: Arc<AtomicUsize>,
+    /// Connections the worker has opened so far.
+    connections: Arc<AtomicU64>,
+    /// Sequence number of the next envelope enqueued.
+    next_seq: Arc<AtomicU64>,
+    /// Envelopes with a lower sequence number are dropped instead of written
+    /// ([`BackgroundSender::discard_queued`]).
+    discard_below: Arc<AtomicU64>,
 }
 
 /// One queued envelope and, for [`BackgroundSender::send_tracked`], where to report its fate.
 struct Queued {
     env: Envelope,
     done: Option<Sender<bool>>,
+    seq: u64,
 }
 
 /// Reports whether one envelope sent with [`BackgroundSender::send_tracked`] was written.
@@ -221,9 +249,13 @@ impl BackgroundSender {
         let (tx, rx) = bounded::<Queued>(capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicU64::new(0));
+        let discard_below = Arc::new(AtomicU64::new(0));
         let worker = Worker {
             dropped: Arc::clone(&dropped),
             in_flight: Arc::clone(&in_flight),
+            connections: Arc::clone(&connections),
+            discard_below: Arc::clone(&discard_below),
         };
         let _ = std::thread::Builder::new()
             .name("glassbox-bg-send".into())
@@ -232,33 +264,33 @@ impl BackgroundSender {
             tx,
             dropped,
             in_flight,
+            connections,
+            next_seq: Arc::new(AtomicU64::new(0)),
+            discard_below,
         }
     }
 
     /// Enqueues an envelope. Returns `false` (and counts a drop) if the queue is full or the worker
     /// is gone. Never blocks.
     pub fn send(&self, env: Envelope) -> bool {
-        self.enqueue(Queued { env, done: None })
+        self.enqueue(env, None)
     }
 
     /// Like [`BackgroundSender::send`], but returns a [`Ticket`] that tells whether this very
     /// envelope was written. `None` means it was dropped at once (queue full or worker gone).
     pub fn send_tracked(&self, env: Envelope) -> Option<Ticket> {
         let (done_tx, done_rx) = bounded::<bool>(1);
-        self.enqueue(Queued {
-            env,
-            done: Some(done_tx),
-        })
-        .then(|| Ticket {
+        self.enqueue(env, Some(done_tx)).then(|| Ticket {
             rx: done_rx,
             outcome: std::cell::Cell::new(None),
         })
     }
 
-    fn enqueue(&self, item: Queued) -> bool {
+    fn enqueue(&self, env: Envelope, done: Option<Sender<bool>>) -> bool {
         // Count before queueing so `flush` can never observe the item as finished early.
         self.in_flight.fetch_add(1, Ordering::SeqCst);
-        match self.tx.try_send(item) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        match self.tx.try_send(Queued { env, done, seq }) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -268,9 +300,27 @@ impl BackgroundSender {
         }
     }
 
+    /// Drops every envelope enqueued so far that the worker has not started writing yet: they
+    /// are counted as dropped and their tickets report `Some(false)`. Envelopes enqueued later are
+    /// written as usual, so a producer about to exit can put its last envelope ahead of a backlog
+    /// (at most the one envelope being written right now still goes first).
+    pub fn discard_queued(&self) {
+        let upto = self.next_seq.load(Ordering::SeqCst);
+        self.discard_below.fetch_max(upto, Ordering::SeqCst);
+    }
+
     /// Number of envelopes dropped so far (queue full, app unreachable or write failure).
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Number of connections the worker has opened so far. A count above 1 means the worker
+    /// reconnected, typically because the app restarted, and a restarted app has lost whatever
+    /// state earlier envelopes built (e.g. a scene), even though no envelope was dropped. The count
+    /// is updated before the outcome of the envelope that needed the connection is reported on
+    /// its [`Ticket`].
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// Waits up to `timeout` until every envelope accepted so far has been written to the app (or
@@ -294,6 +344,8 @@ impl BackgroundSender {
 struct Worker {
     dropped: Arc<AtomicU64>,
     in_flight: Arc<AtomicUsize>,
+    connections: Arc<AtomicU64>,
+    discard_below: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -306,9 +358,22 @@ impl Worker {
                 return None;
             }
             *last_attempt = Some(Instant::now());
-            connector().ok()
+            let conn = connector().ok();
+            if conn.is_some() {
+                self.connections.fetch_add(1, Ordering::SeqCst);
+            }
+            conn
         };
-        while let Ok(Queued { env, done }) = rx.recv() {
+        while let Ok(Queued { env, done, seq }) = rx.recv() {
+            if seq < self.discard_below.load(Ordering::SeqCst) {
+                drop(env);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                if let Some(done) = done {
+                    let _ = done.try_send(false);
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
             let line = env.encode_line();
             drop(env);
             let mut written = false;
@@ -432,8 +497,9 @@ impl IpcServer {
 
     /// Runs the accept loop on a new thread. Each connection gets its own reader thread. Decoded
     /// envelopes go to `tx` with `try_send`, so a slow consumer causes drops, never back-pressure on
-    /// producers. `on_envelope` is called after each successful delivery (the app uses it to wake
-    /// the UI thread). Connections from other users are closed unread.
+    /// producers. `on_envelope` is called after each successful delivery (the app passes a no-op:
+    /// its ingest thread wakes the UI only for envelopes that change what is shown). Connections
+    /// from other users are closed unread.
     pub fn spawn(
         self,
         tx: Sender<Envelope>,
@@ -554,6 +620,68 @@ fn acquire_bind_lock(socket: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+/// Most proxy processes tracked on one connection (a proxy uses one connection; this only bounds
+/// a misbehaving producer).
+const MAX_PROXIES_PER_CONNECTION: usize = 16;
+/// How long delivering a synthetic exit event may wait for room in the app's queue.
+const LOST_EXIT_WAIT: Duration = Duration::from_millis(500);
+
+/// The proxy processes ((server, pid)) that sent envelopes on one connection and have not sent
+/// their exit event yet. When the connection closes without it (the proxy was killed outright),
+/// [`ProxyWatch::lost`] makes one for each, so the app ends their sessions and pending calls.
+#[derive(Default)]
+struct ProxyWatch {
+    live: Vec<(Option<String>, u32)>,
+}
+
+impl ProxyWatch {
+    /// The proxy process `env` comes from, and whether it is its exit event. `None` for other
+    /// producers.
+    fn identify(env: &Envelope) -> Option<(Option<String>, u32, bool)> {
+        (env.src == crate::protocol::Source::Proxy).then(|| {
+            let exit = env
+                .payload
+                .get("glassbox_proxy_event")
+                .and_then(serde_json::Value::as_str)
+                == Some("exit");
+            (env.server.clone(), env.pid, exit)
+        })
+    }
+
+    /// Notes an envelope from proxy (`server`, `pid`); `delivered` says whether it reached the
+    /// app's queue. A delivered exit event ends the watch; anything else starts it.
+    fn note(&mut self, (server, pid, exit): (Option<String>, u32, bool), delivered: bool) {
+        let pos = self
+            .live
+            .iter()
+            .position(|(s, p)| *p == pid && *s == server);
+        match pos {
+            Some(i) if exit && delivered => {
+                self.live.swap_remove(i);
+            }
+            None if !(exit && delivered) && self.live.len() < MAX_PROXIES_PER_CONNECTION => {
+                self.live.push((server, pid));
+            }
+            _ => {}
+        }
+    }
+
+    /// Exit events (`{"glassbox_proxy_event":"exit","code":null,"lost":true}`) for every proxy
+    /// that did not send its own.
+    fn lost(self) -> impl Iterator<Item = Envelope> {
+        self.live.into_iter().map(|(server, pid)| {
+            let mut env = Envelope::new(
+                crate::protocol::Source::Proxy,
+                serde_json::json!({"glassbox_proxy_event": "exit", "code": null, "lost": true}),
+            );
+            env.server = server;
+            env.pid = pid;
+            env.dir = Some(crate::protocol::Direction::ServerToClient);
+            env
+        })
+    }
+}
+
 fn serve_connection(
     stream: Stream,
     tx: &Sender<Envelope>,
@@ -562,19 +690,27 @@ fn serve_connection(
 ) {
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
     let mut buf = Vec::with_capacity(8 * 1024);
+    let mut proxies = ProxyWatch::default();
     loop {
         match read_frame(&mut reader, &mut buf, MAX_FRAME_BYTES) {
             Ok(Frame::Line) => match Envelope::decode_line(&buf) {
-                Ok(env) => match tx.try_send(env) {
-                    Ok(()) => {
-                        stats.received.fetch_add(1, Ordering::Relaxed);
-                        wake();
+                Ok(env) => {
+                    let proxy = ProxyWatch::identify(&env);
+                    let sent = tx.try_send(env);
+                    if let Some(proxy) = proxy {
+                        proxies.note(proxy, sent.is_ok());
                     }
-                    Err(TrySendError::Full(_)) => {
-                        stats.rejected.fetch_add(1, Ordering::Relaxed);
+                    match sent {
+                        Ok(()) => {
+                            stats.received.fetch_add(1, Ordering::Relaxed);
+                            wake();
+                        }
+                        Err(TrySendError::Full(_)) => {
+                            stats.rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Disconnected(_)) => return,
                     }
-                    Err(TrySendError::Disconnected(_)) => return,
-                },
+                }
                 Err(crate::protocol::ProtocolError::Empty) => {}
                 Err(e) => {
                     log::debug!("ipc frame rejected: {e}");
@@ -584,7 +720,16 @@ fn serve_connection(
             Ok(Frame::TooLarge) => {
                 stats.rejected.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(Frame::Eof) | Err(_) => return,
+            Ok(Frame::Eof) | Err(_) => {
+                for env in proxies.lost() {
+                    if tx.send_timeout(env, LOST_EXIT_WAIT).is_err() {
+                        break;
+                    }
+                    stats.received.fetch_add(1, Ordering::Relaxed);
+                    wake();
+                }
+                return;
+            }
         }
         // Do not let one huge frame pin memory for the lifetime of a long-lived connection.
         if buf.capacity() > 1024 * 1024 {
@@ -724,7 +869,72 @@ mod tests {
             let got = rx.recv_timeout(Duration::from_secs(2)).expect("tracked");
             assert_eq!(got.src, Source::Mcp);
             assert_eq!(bg.dropped(), 0);
+
+            // A proxy whose connection closes without its exit event (killed outright) gets one
+            // made for it; a proxy that sent its own does not.
+            let proxy = |pid: u32, payload: serde_json::Value| {
+                let mut e = Envelope::new(Source::Proxy, payload);
+                e.server = Some("srv".into());
+                e.pid = pid;
+                e
+            };
+            let start = json!({"glassbox_proxy_event":"start","command":"x"});
+            let exit = json!({"glassbox_proxy_event":"exit","code":0});
+            send_blocking(
+                &[
+                    proxy(7001, start.clone()),
+                    proxy(7002, start),
+                    proxy(7001, json!({"jsonrpc":"2.0","id":1,"method":"tools/call"})),
+                    proxy(7002, exit.clone()),
+                ],
+                Duration::from_secs(2),
+            )
+            .expect("send");
+            let mut got = Vec::new();
+            for _ in 0..5 {
+                got.push(
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("proxy envelope"),
+                );
+            }
+            assert_eq!(got[3].payload, exit);
+            let lost = &got[4];
+            assert_eq!(lost.src, Source::Proxy);
+            assert_eq!(lost.pid, 7001);
+            assert_eq!(lost.server.as_deref(), Some("srv"));
+            assert_eq!(
+                lost.payload,
+                json!({"glassbox_proxy_event":"exit","code":null,"lost":true})
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "only the proxy without an exit event gets one"
+            );
         });
+    }
+
+    #[test]
+    fn proxy_watch_tracks_exit_events() {
+        let mut w = ProxyWatch::default();
+        let id = |pid: u32, exit: bool| (Some("s".to_string()), pid, exit);
+        w.note(id(1, false), true);
+        w.note(id(1, false), false);
+        w.note(id(2, false), true);
+        // An exit event that the app's queue refused does not count.
+        w.note(id(2, true), false);
+        w.note(id(3, false), true);
+        w.note(id(3, true), true);
+        // A lone exit event (the proxy's other envelopes went elsewhere) needs nothing.
+        w.note(id(4, true), true);
+        let mut lost: Vec<u32> = w.lost().map(|e| e.pid).collect();
+        lost.sort_unstable();
+        assert_eq!(lost, vec![1, 2]);
+
+        let mut w = ProxyWatch::default();
+        for pid in 0..100 {
+            w.note(id(pid, false), true);
+        }
+        assert_eq!(w.lost().count(), MAX_PROXIES_PER_CONNECTION);
     }
 
     #[test]
@@ -735,6 +945,9 @@ mod tests {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::new(AtomicU64::new(0)),
+            next_seq: Arc::new(AtomicU64::new(0)),
+            discard_below: Arc::new(AtomicU64::new(0)),
         };
         let first = bg
             .send_tracked(Envelope::new(Source::Mcp, json!(1)))
@@ -843,6 +1056,68 @@ mod tests {
         assert!(bg.flush(Duration::from_secs(5)));
         assert_eq!(lines(&buf), 1, "the envelope survives the reconnect");
         assert_eq!(bg.dropped(), 0);
+        // No drop, but the reconnect is visible, so a producer can tell the app may have
+        // restarted (and lost its state).
+        assert_eq!(bg.connections(), 2);
+    }
+
+    #[test]
+    fn connections_count_only_successful_connects() {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let good = MemWriter {
+            buf: Arc::clone(&buf),
+            delay: Duration::ZERO,
+            fail: false,
+        };
+        let bg = BackgroundSender::spawn_with(8, move || Ok(good.clone()));
+        assert_eq!(bg.connections(), 0, "connects lazily");
+        for k in 0..3 {
+            let t = bg
+                .send_tracked(Envelope::new(Source::Mcp, json!(k)))
+                .expect("queued");
+            assert_eq!(t.wait(Duration::from_secs(5)), Some(true));
+        }
+        assert_eq!(bg.connections(), 1, "one connection is reused");
+
+        let refused = BackgroundSender::spawn_with(8, || -> io::Result<MemWriter> {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        let t = refused
+            .send_tracked(Envelope::new(Source::Mcp, json!(1)))
+            .expect("queued");
+        assert_eq!(t.wait(Duration::from_secs(5)), Some(false));
+        assert_eq!(refused.connections(), 0);
+    }
+
+    #[test]
+    fn discard_queued_lets_a_last_envelope_jump_the_backlog() {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let w = MemWriter {
+            buf: Arc::clone(&buf),
+            delay: Duration::from_millis(200),
+            fail: false,
+        };
+        let bg = BackgroundSender::spawn_with(16, move || Ok(w.clone()));
+        let backlog: Vec<Ticket> = (0..10)
+            .map(|k| {
+                bg.send_tracked(Envelope::new(Source::Proxy, json!(k)))
+                    .expect("queued")
+            })
+            .collect();
+        bg.discard_queued();
+        let last = bg
+            .send_tracked(Envelope::new(Source::Proxy, json!("exit")))
+            .expect("queued");
+        assert_eq!(last.wait(Duration::from_secs(30)), Some(true));
+        // At most the envelope the worker had already taken was written before it.
+        let written = backlog
+            .iter()
+            .filter(|t| t.wait(Duration::ZERO) == Some(true))
+            .count();
+        assert!(written <= 1, "{written} backlog envelopes written");
+        assert_eq!(lines(&buf), written + 1);
+        assert_eq!(bg.dropped(), (10 - written) as u64);
+        assert!(bg.flush(Duration::from_secs(5)));
     }
 
     #[test]
@@ -856,6 +1131,39 @@ mod tests {
         assert_eq!(ticket.wait(Duration::from_secs(5)), Some(false));
         assert!(bg.flush(Duration::from_secs(5)));
         assert_eq!(bg.dropped(), 1);
+    }
+
+    /// A producer reaches an app listening on a later candidate (an older app's endpoint) when
+    /// the first one has nothing behind it; with nothing anywhere it gets the first one's error.
+    #[test]
+    fn connect_falls_back_to_later_endpoints() {
+        let unique = format!(
+            "glassbox-test-any-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| {
+            if cfg!(windows) {
+                Endpoint::Namespaced(format!("{unique}-{name}"))
+            } else {
+                Endpoint::File(dir.path().join(format!("{name}.sock")))
+            }
+        };
+        let (missing, old) = (ep("new"), ep("old"));
+        let listener = listener_options(&old)
+            .expect("options")
+            .create_sync()
+            .expect("listen");
+        let accept = std::thread::spawn(move || listener.accept().map(|_| ()));
+        // Kept open until the accept returned: a pipe client that disconnects before the
+        // server's accept runs leaves that accept waiting for the next client.
+        let stream =
+            connect_any(&[missing.clone(), old], Duration::from_secs(2)).expect("fallback");
+        let _ = accept.join();
+        drop(stream);
+        assert!(connect_any(&[missing.clone(), ep("none")], Duration::from_millis(200)).is_err());
+        assert!(connect_any(&[], Duration::from_millis(200)).is_err());
     }
 
     #[test]

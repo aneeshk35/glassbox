@@ -864,15 +864,19 @@ fn receipt(turn: &Turn, input: &ReceiptInput<'_>) -> Option<Receipt> {
     })
 }
 
-/// How a finished turn ended: by its latest finished call (of `calls`, indices into the model's
-/// calls), when the turn's last call failed (`Turn::last_error`). A failure that is not loud
-/// ([`FailInfo`]) counts as done, an interrupted call as stopped.
+/// How a finished turn ended: stopped when the user interrupted it (`Turn::interrupted`), else by
+/// its latest finished call (of `calls`, indices into the model's calls), when the turn's last
+/// call failed (`Turn::last_error`). A failure that is not loud ([`FailInfo`]) counts as done, an
+/// interrupted call as stopped.
 fn turn_outcome(
     turn: &Turn,
     model: &Model,
     calls: &[usize],
     fails: &HashMap<usize, FailInfo>,
 ) -> Outcome {
+    if turn.interrupted {
+        return Outcome::Stopped;
+    }
     if turn.last_error.is_none() {
         return Outcome::Done;
     }
@@ -1198,10 +1202,41 @@ fn local_hms(ms: u64) -> Option<(u16, u16, u16, u16)> {
     ))
 }
 
+/// macOS and Linux: the system zone (`TZ`, else `/etc/localtime`), with the daylight saving rule
+/// of that date. jiff reads the zone file itself, so there is no `localtime_r` (and none of its
+/// races with `setenv`); it caches the zone and notices when it changes.
+#[cfg(unix)]
+fn local_hms(ms: u64) -> Option<(u16, u16, u16, u16)> {
+    let tz = jiff::tz::TimeZone::try_system().ok()?;
+    local_hms_in(ms, &tz)
+}
+
+/// [`local_hms`] in a given zone.
+#[cfg(unix)]
+fn local_hms_in(ms: u64, tz: &jiff::tz::TimeZone) -> Option<(u16, u16, u16, u16)> {
+    let ts = jiff::Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
+    hms_at_offset(ms, tz.to_offset(ts).seconds())
+}
+
 /// Elsewhere the tooltip shows UTC.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn local_hms(_ms: u64) -> Option<(u16, u16, u16, u16)> {
     None
+}
+
+/// (hour, minute, second, millisecond) of a Unix timestamp in ms at a UTC offset in seconds.
+#[cfg(any(unix, test))]
+fn hms_at_offset(ms: u64, offset_s: i32) -> Option<(u16, u16, u16, u16)> {
+    let local_ms = i64::try_from(ms)
+        .ok()?
+        .checked_add(i64::from(offset_s) * 1000)?;
+    let day_ms = local_ms.rem_euclid(86_400_000);
+    Some((
+        u16::try_from(day_ms / 3_600_000).ok()?,
+        u16::try_from((day_ms / 60_000) % 60).ok()?,
+        u16::try_from((day_ms / 1000) % 60).ok()?,
+        u16::try_from(day_ms % 1000).ok()?,
+    ))
 }
 
 /// Wall-clock time of day (UTC) of a Unix timestamp in ms, e.g. `14:03:27.120 UTC`.
@@ -1545,7 +1580,7 @@ pub struct ActivityView {
     pitches: HashMap<u64, f32>,
     /// The tool rows drawn last frame, top to bottom, with their tops: what `j` / `k` walk.
     tool_rows: Vec<(String, f32)>,
-    /// The feed's keys apply (it is under the pointer or fills the window), as of the last draw.
+    /// The feed's keys apply ([`nav_allowed`]), as of the last draw.
     hot: bool,
     /// Call to scroll into view without centring it (a keyboard selection).
     scroll_near: Option<String>,
@@ -1557,6 +1592,10 @@ pub struct ActivityView {
     /// Failed web searches and page reads name their failure in plain English on their chips
     /// (`research.friendly_errors`), as the Research panel does. Set by the view each frame.
     pub friendly_errors: bool,
+    /// The view of this feed takes its window's keys, and no dialog, menu or popup owns them:
+    /// the feed's keys then apply wherever the pointer is (while no widget has the keyboard
+    /// focus). Set by the view each frame.
+    pub keys_ok: bool,
 }
 
 /// The live tail: whether the feed follows the live edge, what arrived while it did not, and the
@@ -2282,7 +2321,7 @@ impl ActivityView {
         // The live tail: paused or following, and what landed since the last frame.
         let live = replay.is_none();
         let now = fx.clock.now();
-        self.hot = nav_allowed(ui, content);
+        self.hot = nav_allowed(ui, content, self.keys_ok);
         let hovered = ui.rect_contains_pointer(content);
         let mut paused = live && self.pause_state(hovered, fx);
         if paused && self.hot && resume_key(ui) {
@@ -2437,14 +2476,14 @@ impl ActivityView {
             return;
         }
 
-        if let Some(forward) = nav_key(ui, content, egui::Key::E)
+        if let Some(forward) = nav_key(ui, content, self.keys_ok, egui::Key::E)
             && let Some((_, id)) = self.next_failed(forward)
         {
             let id = id.clone();
             self.cursor = Some(id.clone());
             self.jump_to(&id);
         }
-        if let Some(forward) = bracket_key(ui, content)
+        if let Some(forward) = bracket_key(ui, content, self.keys_ok)
             && let Some(y) = self.next_header(forward)
         {
             self.scroll_set = Some(y);
@@ -2863,7 +2902,8 @@ impl ActivityView {
     /// top of the view when nothing is selected), `Enter` / `O` open the call's file or command,
     /// `C` copies its command, path or input, `Esc` clears it. Never while a text field has the
     /// keyboard or `blocked` (a dialog, Settings or a popup is open and owns them); without a
-    /// selection only while the feed is under the pointer (or fills the window) this frame.
+    /// selection only while the feed takes the keys this frame ([`nav_allowed`]: under the
+    /// pointer, filling the window, or its view has the window's keys and no widget has focus).
     pub fn selection_keys(
         &mut self,
         ctx: &egui::Context,
@@ -4594,16 +4634,18 @@ fn merge_ticks(ys: impl Iterator<Item = f32>, gap: f32) -> Vec<(f32, f32)> {
     out
 }
 
-/// Whether feed keys apply: no text field has focus and the pointer is over the feed or the feed
-/// fills most of the window.
-fn nav_allowed(ui: &egui::Ui, content: Rect) -> bool {
+/// Whether feed keys apply: no text field has focus, and the pointer is over the feed, the feed
+/// fills most of the window, or the feed's view takes the window's keys (`keys_ok`, see
+/// [`ActivityView::keys_ok`]) and no widget has the keyboard focus (a focused button keeps its
+/// Enter, Space and arrows).
+fn nav_allowed(ui: &egui::Ui, content: Rect, keys_ok: bool) -> bool {
     let ctx = ui.ctx();
     if ctx.egui_wants_keyboard_input() {
         return false;
     }
     let screen = ctx.content_rect();
     let sole = content.width() >= screen.width() * 0.8 && content.height() >= screen.height() * 0.5;
-    sole || ui.rect_contains_pointer(content)
+    sole || ui.rect_contains_pointer(content) || (keys_ok && ctx.memory(|m| m.focused().is_none()))
 }
 
 /// Where the feed follows what happens now: the offset that shows the newest card's newest rows
@@ -4740,8 +4782,8 @@ fn fade_band(p: &egui::Painter, rect: Rect, solid_bottom: bool) {
 }
 
 /// `]` (forward) or `[` (back), Shift or not ([`nav_allowed`]).
-fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
-    if !nav_allowed(ui, content) {
+fn bracket_key(ui: &egui::Ui, content: Rect, keys_ok: bool) -> Option<bool> {
+    if !nav_allowed(ui, content, keys_ok) {
         return None;
     }
     ui.ctx().input_mut(|i| {
@@ -4759,8 +4801,8 @@ fn bracket_key(ui: &egui::Ui, content: Rect) -> Option<bool> {
 }
 
 /// `key` (forward) or `Shift+key` (back) ([`nav_allowed`]).
-fn nav_key(ui: &egui::Ui, content: Rect, key: egui::Key) -> Option<bool> {
-    if !nav_allowed(ui, content) {
+fn nav_key(ui: &egui::Ui, content: Rect, keys_ok: bool, key: egui::Key) -> Option<bool> {
+    if !nav_allowed(ui, content, keys_ok) {
         return None;
     }
     ui.ctx().input_mut(|i| {
@@ -4844,8 +4886,8 @@ struct BannerOut {
     dismiss: bool,
 }
 
-/// The pinned doom-loop banner: amber wash, a triangle, the message and [Show failures]
-/// [Dismiss] buttons (an × when narrow).
+/// The pinned doom-loop banner: amber wash, a triangle, the message and `[Show failures]`
+/// `[Dismiss]` buttons (an × when narrow).
 fn loop_banner(ui: &mut egui::Ui, rect: Rect, text: &BannerText, failures_only: bool) -> BannerOut {
     let p = ui.painter_at(rect);
     p.rect_filled(
@@ -6065,6 +6107,36 @@ mod tests {
     }
 
     #[test]
+    fn local_time_at_fixed_offsets() {
+        // 2023-11-14 22:13:20.123 UTC.
+        let ms = 1_700_000_000_123;
+        assert_eq!(hms_at_offset(ms, 0), Some((22, 13, 20, 123)));
+        assert_eq!(hms_at_offset(ms, -8 * 3600), Some((14, 13, 20, 123)));
+        // Past midnight, and half-hour zones.
+        assert_eq!(hms_at_offset(ms, 5 * 3600 + 1800), Some((3, 43, 20, 123)));
+        assert_eq!(
+            hms_at_offset(0, -3600),
+            Some((23, 0, 0, 0)),
+            "before the epoch"
+        );
+        assert_eq!(hms_at_offset(u64::MAX, 0), None);
+    }
+
+    /// macOS and Linux read the zone through jiff, with the daylight saving rule of the date.
+    #[cfg(unix)]
+    #[test]
+    fn unix_local_time_follows_the_zone_rules() {
+        let tz = jiff::tz::TimeZone::posix("PST8PDT,M3.2.0,M11.1.0").unwrap();
+        // 2023-11-14 22:13:20 UTC is winter (UTC-8); 2023-07-01 12:00:00 UTC is summer (UTC-7).
+        assert_eq!(
+            local_hms_in(1_700_000_000_123, &tz),
+            Some((14, 13, 20, 123))
+        );
+        assert_eq!(local_hms_in(1_688_212_800_000, &tz), Some((5, 0, 0, 0)));
+        assert_eq!(local_hms_in(u64::MAX, &tz), None);
+    }
+
+    #[test]
     fn duration_tooltip() {
         assert_eq!(
             duration_tip("Bash", 14_200, Some(1_800)),
@@ -6451,6 +6523,7 @@ mod tests {
             ts,
             EventKind::TurnEnd {
                 stop_hook_active: false,
+                interrupted: false,
             },
         )
     }
@@ -7147,6 +7220,39 @@ mod tests {
         let r = c.receipt.as_ref().expect("receipt");
         assert_eq!((c.failed, r.outcome), (1, Outcome::Failed));
         assert!(r.line().starts_with("Failed after"), "{}", r.line());
+    }
+
+    /// A turn the user interrupted reads as stopped, whatever its last call did.
+    #[test]
+    fn an_interrupted_turns_receipt_says_stopped() {
+        let mut m = Model::new(1_000);
+        m.push(prompt(1_000, "fetch"));
+        m.push(ev(1_100, call("w", "WebFetch", json!({"url": "x"}))));
+        m.push(ev(41_000, end("w", "WebFetch", false, "Interrupted", 10)));
+        m.push(ev(
+            41_000,
+            EventKind::TurnEnd {
+                stop_hook_active: false,
+                interrupted: true,
+            },
+        ));
+        let turns = feed_turns(&m, None);
+        assert!(turns[0].interrupted);
+        let built = build_feed(&m, None, &turns, true);
+        let c = make_cards(
+            &m,
+            None,
+            &turns,
+            &built.items,
+            &HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .into_iter()
+        .next()
+        .expect("card");
+        let r = c.receipt.as_ref().expect("receipt");
+        assert_eq!(r.outcome, Outcome::Stopped);
+        assert!(r.line().starts_with("Stopped after 0:40"), "{}", r.line());
     }
 
     #[test]
