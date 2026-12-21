@@ -248,4 +248,6 @@ be told apart from a local drive and is still read; turn off "Read edited files 
 
 ## Reporting a vulnerability
 
-Please open a private security advisory on the GitHub repository rather than a public issue.
+Please report it privately through
+[GitHub's private vulnerability reporting](https://github.com/aneeshk35/glassbox/security/advisories/new)
+rather than in a public issue.

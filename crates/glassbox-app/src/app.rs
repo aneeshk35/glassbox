@@ -565,7 +565,7 @@ impl GlassBoxApp {
             None => (None, "no GPU render state".to_string()),
         };
 
-        // Wayland ignores global hotkeys, window levels, positions and focus requests (#39).
+        // Wayland ignores global hotkeys, window levels, positions and focus requests.
         let wayland = !opts.headless && crate::hotkeys::is_wayland(cc);
         if wayland {
             log::info!(

@@ -68,6 +68,11 @@ Release packaging: `scripts/package-windows.ps1`, `scripts/package-macos.sh` (un
 `.app`, `.dmg`, `.mcpb`) and `scripts/package-linux.sh`, all writing to `dist/`. Tagging `v*`
 runs them in CI and publishes a GitHub release.
 
+Every archive ships `THIRD_PARTY_LICENSES.md`, the licenses of the crates and fonts compiled in.
+After changing dependencies (anything that changes `Cargo.lock`), regenerate it with
+`bash scripts/third-party-licenses.sh` (needs `cargo install cargo-about --locked --features cli`).
+CI fails when the file was generated from a different `Cargo.lock`.
+
 ## Project layout
 
 ```

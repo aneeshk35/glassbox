@@ -4,7 +4,7 @@
 #   dist/GlassBox-<version>-linux-<arch>.tar.gz
 #     GlassBox-<version>-linux-<arch>/bin/{glassbox,glassbox-app,glassbox-mcp,glassbox-proxy,glassbox-hook}
 #     GlassBox-<version>-linux-<arch>/icons/glassbox-<size>.png   (the desktop entry's icon)
-#     GlassBox-<version>-linux-<arch>/{install.sh,uninstall.sh,README.md,LICENSE,CHANGELOG.md}
+#     GlassBox-<version>-linux-<arch>/{install.sh,uninstall.sh,README.md,LICENSE,THIRD_PARTY_LICENSES.md,CHANGELOG.md}
 #     GlassBox-<version>-linux-<arch>/docs/*.md and docs/images/   (the README links them)
 #
 # Usage: scripts/package-linux.sh [--skip-build]
@@ -44,7 +44,7 @@ done
 mkdir -p "$STAGE/icons"
 install -m 0644 packaging/icons/glassbox-*.png "$STAGE/icons/"
 install -m 0755 scripts/install.sh scripts/uninstall.sh "$STAGE/"
-install -m 0644 README.md LICENSE CHANGELOG.md "$STAGE/"
+install -m 0644 README.md LICENSE THIRD_PARTY_LICENSES.md CHANGELOG.md "$STAGE/"
 # The docs the README links to (every docs/*.md and the screenshot), in docs/ as in the repository
 # so the README's links work from the unpacked archive.
 mkdir -p "$STAGE/docs/images"

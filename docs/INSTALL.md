@@ -17,10 +17,6 @@ for problems, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 - [What `glassbox install` sets up in Claude Desktop](#what-glassbox-install-sets-up-in-claude-desktop)
 - [Wrapping other MCP servers](#wrapping-other-mcp-servers)
 
-> **The GitHub repository is private for now.** Until it is public, the releases page, the
-> `git clone` command and the Claude Code plugin marketplace below work only for accounts that
-> have been given access; ask the maintainer for access or for a build.
-
 ## Platform status
 
 - **Windows 11:** built and tested (the full test suite passes, clippy is clean) and run on a real

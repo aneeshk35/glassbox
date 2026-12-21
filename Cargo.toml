@@ -26,6 +26,8 @@ rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/aneeshk35/glassbox"
 authors = ["GlassBox contributors"]
+# Not published to crates.io: the crates ship together as the GlassBox app.
+publish = false
 
 [workspace.dependencies]
 glassbox-core = { path = "crates/glassbox-core" }

@@ -1745,7 +1745,7 @@ fn pin_tip(wayland: bool) -> &'static str {
     }
 }
 
-/// The HUD button's tooltip: click-through is a setting, off by default (#31).
+/// The HUD button's tooltip: click-through is a setting, off by default.
 pub const HUD_TIP: &str = "HUD: small translucent overlay";
 
 /// The zen button's tooltip.

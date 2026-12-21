@@ -6701,7 +6701,7 @@ mod tests {
 
     #[test]
     fn diffstat_survives_truncated_inputs() {
-        let path = "C:\\Users\\someone\\OneDrive\\Desktop\\visualizer\\crates\\glassbox-core\\src\\model.rs";
+        let path = "C:\\Users\\someone\\src\\projects\\glassbox-checkout\\crates\\glassbox-core\\src\\model.rs";
         assert!(path.len() > 64);
         let mut m = Model::default();
         m.push(ev(0, "s", prompt("p")));

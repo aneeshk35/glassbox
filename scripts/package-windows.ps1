@@ -4,9 +4,11 @@
 
 .DESCRIPTION
     dist\GlassBox-<version>-windows-x64.zip   the five .exe files, install.ps1, uninstall.ps1,
-                                              README.md, LICENSE, CHANGELOG.md and docs\*.md +
-                                              docs\images (the README links to them)
-    dist\glassbox-<version>-windows.mcpb      Claude Desktop extension (MCP server only)
+                                              README.md, LICENSE, THIRD_PARTY_LICENSES.md,
+                                              CHANGELOG.md and docs\*.md + docs\images (the
+                                              README links to them)
+    dist\glassbox-<version>-windows.mcpb      Claude Desktop extension (MCP server, LICENSE,
+                                              THIRD_PARTY_LICENSES.md)
 
     Zip entries are written with forward slashes (Windows PowerShell 5.1's Compress-Archive
     writes backslashes, which other unzip tools mis-read).
@@ -242,6 +244,7 @@ Copy-Item -LiteralPath (Join-Path $Root 'scripts\install.ps1') -Destination $Sta
 Copy-Item -LiteralPath (Join-Path $Root 'scripts\uninstall.ps1') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'README.md') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination $Stage
+Copy-Item -LiteralPath (Join-Path $Root 'THIRD_PARTY_LICENSES.md') -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root 'CHANGELOG.md') -Destination $Stage
 # The docs the README links to (every docs\*.md and the screenshot), in docs\ as in the repository
 # so the README's links work from the unpacked zip.
@@ -266,6 +269,9 @@ $Manifest = $Manifest.Replace('"entry_point": "server/glassbox-mcp"', '"entry_po
 [System.IO.File]::WriteAllText((Join-Path $McpbStage 'manifest.json'), $Manifest, (New-Object System.Text.UTF8Encoding($false)))
 # From the zip's staging copy, so the extension carries the same (signed, when signing) binary.
 Copy-Item -LiteralPath (Join-Path $Stage 'glassbox-mcp.exe') -Destination (Join-Path $McpbStage 'server')
+# The license notices travel with the binary.
+Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination $McpbStage
+Copy-Item -LiteralPath (Join-Path $Root 'THIRD_PARTY_LICENSES.md') -Destination $McpbStage
 Remove-Item -LiteralPath $Stage -Recurse -Force
 $McpbPath = Join-Path $Dist "glassbox-$Version-windows.mcpb"
 New-ZipFromDirectory $McpbStage $McpbPath

@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    # Tags are left out: release.yml runs this whole workflow on the tagged commit (workflow_call)
-    # before it builds anything.
-    branches: ['**']
+    # Only main: other branches are checked by their pull request, so a PR branch is not built
+    # twice. Tags are left out: release.yml runs this whole workflow on the tagged commit
+    # (workflow_call) before it builds anything.
+    branches: [main]
   pull_request:
   workflow_call:
 
@@ -115,6 +116,17 @@ jobs:
             fi
           done
           exit "$failed"
+
+      - name: THIRD_PARTY_LICENSES.md matches Cargo.lock
+        # The release archives ship this file. Regenerate it with scripts/third-party-licenses.sh
+        # after any dependency change; the hash in its first line names the Cargo.lock it covers.
+        run: |
+          # Same pipeline as scripts/third-party-licenses.sh (GlassBox's own versions left out).
+          want="$(tr -d '\r' < Cargo.lock | sed '/^name = "glassbox-/{n;d;}' | sha256sum | cut -d' ' -f1)"
+          if ! head -n 1 THIRD_PARTY_LICENSES.md | grep -q "Cargo.lock sha256 $want"; then
+            echo "::error file=THIRD_PARTY_LICENSES.md::generated from a different Cargo.lock; run bash scripts/third-party-licenses.sh"
+            exit 1
+          fi
 
       - name: No placeholder repository URLs
         # Warns on ordinary pushes; the release workflow refuses to build a tag until it is fixed.

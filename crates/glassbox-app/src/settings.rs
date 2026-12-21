@@ -453,7 +453,7 @@ pub struct Settings {
 
     // Preferences new in `config.toml` (0.3). The appearance and chat order ones apply; the
     // others are read, kept and written now, and what they do arrives with the feature that owns
-    // them (see `docs/proposals/v0.3.md`).
+    // them.
     /// Light, dark or follow the OS.
     pub theme: ThemeSetting,
     /// Accent colour.

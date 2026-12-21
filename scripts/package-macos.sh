@@ -3,9 +3,11 @@
 #
 #   dist/GlassBox.app                               universal (arm64 + x86_64), ad-hoc signed
 #   dist/GlassBox-<version>-macos-universal.dmg     the app, an Applications symlink, install.sh,
-#                                                   uninstall.sh, README.md, LICENSE, CHANGELOG.md,
+#                                                   uninstall.sh, README.md, LICENSE,
+#                                                   THIRD_PARTY_LICENSES.md, CHANGELOG.md,
 #                                                   docs/*.md and docs/images
-#   dist/glassbox-<version>-macos.mcpb              Claude Desktop extension (MCP server only)
+#   dist/glassbox-<version>-macos.mcpb              Claude Desktop extension (MCP server, LICENSE,
+#                                                   THIRD_PARTY_LICENSES.md)
 #
 # Usage: scripts/package-macos.sh [--skip-build]
 set -euo pipefail
@@ -94,7 +96,7 @@ cp -R "$APP" "$STAGE/GlassBox.app"
 ln -s /Applications "$STAGE/Applications"
 cp scripts/install.sh scripts/uninstall.sh "$STAGE/"
 chmod 0755 "$STAGE/install.sh" "$STAGE/uninstall.sh"
-cp README.md LICENSE CHANGELOG.md "$STAGE/"
+cp README.md LICENSE THIRD_PARTY_LICENSES.md CHANGELOG.md "$STAGE/"
 # The docs the README links to (every docs/*.md and the screenshot), in docs/ as in the repository
 # so the README's links work from the mounted image.
 mkdir -p "$STAGE/docs/images"
@@ -113,7 +115,9 @@ sed -e "s/\"version\": \"[^\"]*\"/\"version\": \"$VERSION\"/" \
     packaging/mcpb/manifest.json > "$MCPB_STAGE/manifest.json"
 cp "$UNIVERSAL/glassbox-mcp" "$MCPB_STAGE/server/glassbox-mcp"
 codesign --force -s - "$MCPB_STAGE/server/glassbox-mcp"
-(cd "$MCPB_STAGE" && zip -X -r "$MCPB" manifest.json server)
+# The license notices travel with the binary.
+cp LICENSE THIRD_PARTY_LICENSES.md "$MCPB_STAGE/"
+(cd "$MCPB_STAGE" && zip -X -r "$MCPB" manifest.json server LICENSE THIRD_PARTY_LICENSES.md)
 rm -rf "$MCPB_STAGE"
 
 echo

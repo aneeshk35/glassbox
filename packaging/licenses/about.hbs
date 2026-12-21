@@ -1,0 +1,24 @@
+# Third-party licenses
+
+GlassBox is MIT licensed (see `LICENSE`). Its binaries include the open-source Rust crates and
+fonts listed below, under the licenses that follow.
+
+## Licenses used
+
+{{#each overview}}
+- {{name}}: {{count}} crate(s)
+{{/each}}
+
+{{#each licenses}}
+## {{name}}
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}

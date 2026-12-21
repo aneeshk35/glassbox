@@ -11,7 +11,7 @@ entirely on your machine, and never slows the agent down.
 
 <!-- Rendered offscreen by the UI tests (no window opens): GLASSBOX_UI_SNAPSHOT_DIR=<dir>
      cargo test -p glassbox-app renders_every_window_shape, then desktop_1440x900.png.
-     TODO(#67): a short GIF of the demo playing. -->
+     TODO: a short GIF of the demo playing. -->
 
 ## Quick start in 3 steps
 
@@ -25,10 +25,6 @@ entirely on your machine, and never slows the agent down.
    shows only the chats you turn on. In Codex (installed with `-Codex` / `--codex`, or later
    with `glassbox install --codex`), trust GlassBox's hooks once (Settings > Hooks, or `/hooks`),
    then type `$glassbox on`.
-
-> **The GitHub repository is private for now.** Until it is public, the releases page, the
-> `git clone` command and the Claude Code plugin marketplace work only for accounts that
-> have been given access; ask the maintainer for access or for a build.
 
 ## Contents
 
@@ -248,4 +244,8 @@ More problems, undoing an install by hand, and every environment variable:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The release builds include open-source Rust crates and the Inter
+and JetBrains Mono fonts (SIL Open Font License 1.1); their licenses are in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
