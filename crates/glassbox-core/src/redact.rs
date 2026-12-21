@@ -2261,34 +2261,47 @@ mod tests {
 
     #[test]
     fn large_outputs_scan_in_linear_time() {
-        // Inputs built to trip a naive scanner into quadratic work.
-        let worst = [
-            "sk-".repeat(200_000),
-            "a.".repeat(300_000),
-            "password='x ".repeat(50_000),
-            "eyJ".repeat(200_000),
-            "x://".repeat(150_000),
-            "  12\t- export TOKEN=a.b ".repeat(50_000),
-            "abc123old\n".repeat(100_000),
-            "K=\"-----BEGIN PRIVATE KEY-----\nab==\n\"\n".repeat(50_000),
-            "A=1 TOKEN=a.b ".repeat(50_000),
-            "--x=TOKEN=a.b ".repeat(50_000),
-            format!("X=1{}TOKEN=a", " ".repeat(500_000)),
-            "f(\n  TOKEN=abc,".repeat(50_000),
-            "setx /M TOKEN abc ".repeat(50_000),
-            "  TOKEN: abc\n".repeat(50_000),
-            "K=\"open\nline\n".repeat(50_000),
-        ];
-        let t = std::time::Instant::now();
-        for w in &worst {
-            let _ = redact(w);
-            let _ = redact_env_file(w);
-            let _ = redact_env_snippet(w);
+        // Inputs built to trip a naive scanner into quadratic work, at `k` times a base size.
+        fn worst(k: usize) -> [String; 15] {
+            [
+                "sk-".repeat(100_000 * k),
+                "a.".repeat(150_000 * k),
+                "password='x ".repeat(25_000 * k),
+                "eyJ".repeat(100_000 * k),
+                "x://".repeat(75_000 * k),
+                "  12\t- export TOKEN=a.b ".repeat(25_000 * k),
+                "abc123old\n".repeat(50_000 * k),
+                "K=\"-----BEGIN PRIVATE KEY-----\nab==\n\"\n".repeat(25_000 * k),
+                "A=1 TOKEN=a.b ".repeat(25_000 * k),
+                "--x=TOKEN=a.b ".repeat(25_000 * k),
+                format!("X=1{}TOKEN=a", " ".repeat(250_000 * k)),
+                "f(\n  TOKEN=abc,".repeat(25_000 * k),
+                "setx /M TOKEN abc ".repeat(25_000 * k),
+                "  TOKEN: abc\n".repeat(25_000 * k),
+                "K=\"open\nline\n".repeat(25_000 * k),
+            ]
         }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
+        fn scan(input: &str) -> std::time::Duration {
+            let t = std::time::Instant::now();
+            let _ = redact(input);
+            let _ = redact_env_file(input);
+            let _ = redact_env_snippet(input);
             t.elapsed()
-        );
+        }
+        // Compared by growth, not against a fixed time, so a slow or busy CI machine does not
+        // fail it: 4x the input takes about 4x as long when linear and 16x when quadratic. The
+        // small size is timed twice (the faster run counts) to damp scheduler noise.
+        let (small, large) = (worst(1), worst(4));
+        for (i, (s, l)) in small.iter().zip(&large).enumerate() {
+            let base = scan(s)
+                .min(scan(s))
+                .max(std::time::Duration::from_micros(200));
+            let big = scan(l);
+            let ratio = big.as_secs_f64() / base.as_secs_f64();
+            assert!(
+                ratio < 10.0,
+                "input {i}: 4x the input took {ratio:.1}x as long ({base:?} -> {big:?})"
+            );
+        }
     }
 }
