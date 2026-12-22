@@ -2577,6 +2577,43 @@ fn is_wrapper(text: &str) -> bool {
     wrapper_tag(text).is_some_and(|tag| text.contains(&format!("</{tag}>")))
 }
 
+/// Elements Claude Code sends the agent as a prompt of its own, which no person types.
+const OWN_PROMPT_TAGS: [&str; 5] = [
+    "task-notification",
+    "system-reminder",
+    "local-command-caveat",
+    "local-command-stdout",
+    "local-command-stderr",
+];
+
+/// What Claude Code writes after a background task's notice.
+const NOTICE_TRAILERS: [&str; 2] = ["Read the output file", "Full transcript available at"];
+
+/// Whether `prompt` (of a live `UserPromptSubmit`) is Claude Code's own message to the agent, not
+/// something a person typed: nothing but such elements (`OWN_PROMPT_TAGS`), or a background
+/// task's notice (`<task-notification>…`) and where to read its output. Stricter than what a
+/// transcript line is read with, which also says where its prompt came from: any other tag may
+/// be a person's.
+pub fn is_own_prompt(prompt: &str) -> bool {
+    let mut rest = prompt.trim();
+    loop {
+        let Some(tag) = wrapper_tag(rest).filter(|t| OWN_PROMPT_TAGS.contains(t)) else {
+            return false;
+        };
+        let close = format!("</{tag}>");
+        let Some(at) = rest.find(&close) else {
+            return false;
+        };
+        let after = rest[at + close.len()..].trim_start();
+        let trailer =
+            tag == "task-notification" && NOTICE_TRAILERS.iter().any(|t| after.starts_with(t));
+        if trailer || after.is_empty() {
+            return true;
+        }
+        rest = after;
+    }
+}
+
 /// The tag of the element `text` starts with, if it is a plain lowercase tag (`<name>`, two
 /// characters or more).
 fn wrapper_tag(text: &str) -> Option<&str> {

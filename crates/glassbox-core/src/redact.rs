@@ -151,6 +151,7 @@ pub fn redact_event(kind: &mut EventKind, env_context: bool) {
         EventKind::McpMessage { summary, .. } => redact_string(summary),
         EventKind::SessionStart { .. }
         | EventKind::SessionEnd { .. }
+        | EventKind::Resumed
         | EventKind::Scene { .. }
         | EventKind::SubagentStart { .. }
         | EventKind::SubagentStop { .. }

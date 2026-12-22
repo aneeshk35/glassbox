@@ -34,6 +34,7 @@ use crate::chat_cmd::{self, ChatCmd};
 use crate::protocol::{Envelope, Source};
 use crate::provider::{self, Provider};
 use crate::redact;
+use crate::transcript::is_own_prompt;
 
 /// Most chats on the watch list; the least recently active is dropped beyond it.
 pub const MAX_WATCHED: usize = 50;
@@ -124,7 +125,8 @@ pub fn chat_info(env: &Envelope) -> Option<ChatInfo<'_>> {
         transcript_path: path("transcript_path"),
         prompt: (event == "UserPromptSubmit")
             .then(|| text("prompt"))
-            .flatten(),
+            .flatten()
+            .filter(|p| !is_own_prompt(p)),
         in_subagent: text("agent_id").is_some(),
         provider,
         backend,
@@ -882,6 +884,12 @@ mod tests {
         let plain =
             hook(json!({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"fix it"}));
         assert_eq!(chat_command(&plain), None);
+        // Claude Code's own notices are nobody's prompt: they do not name a chat in the lists.
+        let notice = hook(
+            json!({"hook_event_name":"UserPromptSubmit","session_id":"s",
+            "prompt":"<task-notification>\n<task-id>t1</task-id>\n</task-notification>"}),
+        );
+        assert_eq!(chat_info(&notice).unwrap().prompt, None);
         // The skill's marker line counts only for the chat it names.
         let marker = |session: &str| {
             hook(

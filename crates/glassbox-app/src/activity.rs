@@ -1107,7 +1107,7 @@ pub fn columns_for(width: f32) -> Columns {
     }
 }
 
-/// Formats a duration compactly ("850 ms", "2.4 s", "3m 05s").
+/// Formats a duration compactly ("850 ms", "2.4 s", "3m 05s", "56h 07m").
 pub fn format_duration(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
@@ -1115,8 +1115,10 @@ pub fn format_duration(ms: u64) -> String {
         #[allow(clippy::cast_precision_loss)]
         let s = ms as f64 / 1000.0;
         format!("{s:.1} s")
-    } else {
+    } else if ms < 3_600_000 {
         format!("{}m {:02}s", ms / 60_000, (ms / 1000) % 60)
+    } else {
+        format!("{}h {:02}m", ms / 3_600_000, (ms / 60_000) % 60)
     }
 }
 
@@ -1510,6 +1512,10 @@ struct BodyHeights {
     pinned: Option<f32>,
 }
 
+/// The test results of ended turns, by the turn's card and its end (a turn can be reopened and end
+/// again).
+type TestsCache = HashMap<(u64, Option<u64>), Option<(TestSummary, String)>>;
+
 /// State of the activity panel.
 #[derive(Default)]
 pub struct ActivityView {
@@ -1539,7 +1545,7 @@ pub struct ActivityView {
     /// When each card's receipt first showed (it slides in once).
     receipt_seen: HashMap<u64, Instant>,
     /// Test summaries of finished turns, by card key (parsing output is not free).
-    tests_cache: HashMap<u64, Option<(TestSummary, String)>>,
+    tests_cache: TestsCache,
     md: MdCache,
     stats: ToolStats,
     problems: ProblemIndex,
@@ -3092,7 +3098,7 @@ fn make_cards(
     turns: &[&Turn],
     items: &[FeedItem],
     fails: &HashMap<usize, FailInfo>,
-    tests_cache: &mut HashMap<u64, Option<(TestSummary, String)>>,
+    tests_cache: &mut TestsCache,
 ) -> Vec<Card> {
     // Each session's turn starts, for "the next turn" and "the first turn".
     let mut starts: HashMap<&SessionKey, Vec<u64>> = HashMap::new();
@@ -3216,7 +3222,8 @@ fn make_cards(
                 let prompt = truncate_chars(prompt.trim(), MAX_PROMPT_CHARS);
                 let tests = if receipt_due(t) && t.end_ms.is_some() {
                     tests_cache
-                        .entry(key)
+                        // A call soon after its end reopens a turn: its next end counts anew.
+                        .entry((key, t.end_ms))
                         .or_insert_with(|| turn_tests(model, t))
                         .clone()
                 } else {
@@ -6091,6 +6098,9 @@ mod tests {
         assert_eq!(format_duration(850), "850 ms");
         assert_eq!(format_duration(2400), "2.4 s");
         assert_eq!(format_duration(185_000), "3m 05s");
+        assert_eq!(format_duration(3_599_999), "59m 59s");
+        assert_eq!(format_duration(3_600_000), "1h 00m");
+        assert_eq!(format_duration(202_029_000), "56h 07m");
         assert_eq!(compact_duration(850), "850ms");
         assert_eq!(compact_duration(1800), "1.8s");
         assert_eq!(compact_duration(185_000), "3m05s");
