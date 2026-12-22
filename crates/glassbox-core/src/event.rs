@@ -106,6 +106,10 @@ pub enum EventKind {
     SessionEnd { reason: Option<String> },
     /// The user submitted a prompt (Claude Code `UserPromptSubmit`).
     UserPrompt { text: String },
+    /// The agent was set to work again without a prompt from the user: Claude Code told it that a
+    /// background task ended (a `UserPromptSubmit` of its own, see
+    /// [`crate::transcript::is_own_prompt`]).
+    Resumed,
     /// Assistant prose (Claude Code `MessageDisplay` line batches or `Stop.last_assistant_message`).
     /// `message_id` groups the batches of one message; `final_` marks the last batch.
     AssistantText {
@@ -558,6 +562,7 @@ impl Event {
             EventKind::SessionStart { .. } => "session",
             EventKind::SessionEnd { .. } => "session end",
             EventKind::UserPrompt { .. } => "prompt",
+            EventKind::Resumed => "resumed",
             EventKind::AssistantText { .. } => "assistant",
             EventKind::ToolStart { tool, .. } | EventKind::ToolEnd { tool, .. } => tool,
             EventKind::FileWrite { .. } => "write",

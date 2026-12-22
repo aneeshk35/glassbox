@@ -4,6 +4,22 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - Unreleased
+
+### Fixed
+
+- Opening GlassBox while an agent works no longer lists some of its steps twice, with one of each
+  pair running forever and a "running" count that is too high.
+- A background task's notice from Claude Code (`<task-notification>`) is no longer shown as
+  something you typed. While GlassBox is open, what the agent does next is a turn of its own,
+  marked "Claude"; in a chat read back from its transcript it can still be part of the turn before.
+- Pressing Clear and then sending a prompt no longer risks losing that prompt from the chat.
+- An agent's last answer and its subagents are no longer counted or shown twice when GlassBox
+  opens just as the agent finishes.
+- Web searches in a Codex chat's log that have no id of their own are no longer mistaken for one
+  another, which could leave a new one out.
+- Times of an hour or more read `56h 07m`, not `3367m 09s`.
+
 ## [0.3.2] - 2026-12-21
 
 This release fixes the issues found in a full audit of 0.3.1. Read **Upgrade notes** first:

@@ -550,6 +550,32 @@ fn raw_items_and_completed_items_of_one_call_show_once() {
     assert_eq!(out[8].payload["tool_use_id"], "raw_2");
 }
 
+/// The history and the live tail are read by converters of their own: a search without an id is
+/// the same call for both, and never another search's.
+#[test]
+fn a_search_without_an_id_is_the_same_call_for_every_reader() {
+    let search = |sec, q: &str| {
+        line(
+            sec,
+            "response_item",
+            json!({"type": "web_search_call", "status": "completed",
+            "action": {"type": "search", "query": q}}),
+        )
+    };
+    let ids = |lines: &[String]| -> Vec<String> {
+        convert(lines)
+            .iter()
+            .filter(|e| e.payload["hook_event_name"] == "PreToolUse")
+            .map(|e| e.payload["tool_use_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let m = meta("s1", "openai");
+    let all = ids(&[m.clone(), search(1, "a"), search(2, "b")]);
+    assert_eq!(all.len(), 2);
+    assert_ne!(all[0], all[1]);
+    assert_eq!(ids(&[m, search(2, "b")]), all[1..]);
+}
+
 #[test]
 fn a_subagents_rollout_belongs_to_its_root_chat() {
     let lines = vec![

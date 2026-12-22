@@ -465,6 +465,8 @@ struct Shard {
     /// Live events its fill will not have (at most [`MAX_EARLY_EVENTS`], see
     /// [`Chats::apply_fill`]).
     early: Vec<Event>,
+    /// What its fill read from the transcript, while hooks of the same calls may still arrive.
+    late: Option<LateHooks>,
 }
 
 impl Shard {
@@ -475,6 +477,123 @@ impl Shard {
             loading: false,
             early_open: false,
             early: Vec::new(),
+            late: None,
+        }
+    }
+}
+
+/// How long after the newest event of a chat's history its hooks can still repeat that history.
+const LATE_HOOKS_MS: u64 = 60_000;
+
+/// A live prompt within this many ms of the same prompt in the history is that prompt, once the
+/// backfill is over. Shorter than [`transcript::BACKFILL_PROMPT_WINDOW_MS`]: from then on, the
+/// same words again ("go on") are more likely sent twice. A subagent announced this soon after its
+/// end in the history is that one too, not a new run.
+const LATE_REPEAT_MS: u64 = 5_000;
+
+/// Drops the live events that repeat what a chat's backfill read. The transcript is written
+/// before a call's hooks run, and those are asynchronous processes: a backfill can be over
+/// before the hooks of a call it read arrive, too late for the live events it buffers
+/// ([`glassbox_core::transcript::Backfill::dedupe`]) or missed ([`not_in_history`]). Such a call
+/// would be listed twice, one of the two running forever.
+struct LateHooks {
+    known: Known,
+    /// Events later than this repeat nothing.
+    until_ms: u64,
+    /// The time of the dropped call start: the changes its envelope carries go with it.
+    dropped_ms: Option<u64>,
+}
+
+impl LateHooks {
+    /// For a chat filled with `history`; `None` when it is empty.
+    fn new(history: &[Event]) -> Option<LateHooks> {
+        let newest = history.iter().map(|e| e.ts_ms).max()?;
+        // Older ones have had their hooks, and a long history is not held twice.
+        let recent = |e: &&Event| e.ts_ms.saturating_add(LATE_HOOKS_MS) >= newest;
+        Some(LateHooks {
+            known: Known::new(history.iter().filter(recent)),
+            until_ms: newest.saturating_add(LATE_HOOKS_MS),
+            dropped_ms: None,
+        })
+    }
+
+    /// Whether the live event `e` repeats the history.
+    fn repeats(&mut self, e: &Event) -> bool {
+        // A repeated event says nothing about the chat going on.
+        self.repeats_call_or_prompt(e) || self.repeats_said(e)
+    }
+
+    /// The chat went on with `e`: past the answer the history ends with, unless `e` came before it.
+    fn goes_on(&mut self, e: &Event) {
+        self.known.answer.take_if(|(_, at)| *at <= e.ts_ms);
+    }
+
+    /// Whether the live prompt `e` repeats one of the history, which it uses up: each is repeated
+    /// once, and the next one is new.
+    fn take_prompt(&mut self, e: &Event) -> bool {
+        let at = self.known.prompt_at(e, LATE_REPEAT_MS);
+        if let Some(i) = at {
+            self.known.prompts.remove(i);
+        }
+        at.is_some()
+    }
+
+    /// Whether `e` repeats what a chat's calls and prompts do not tell: the answer the history
+    /// ends with, which `Stop` says again (the same words are a new answer once the chat goes
+    /// on), a subagent that was over in it, which the live events announce again before their
+    /// first news of it, or a line of a log read twice ([`same_line`]).
+    fn repeats_said(&mut self, e: &Event) -> bool {
+        if same_line(&self.known.lines, e) {
+            return true;
+        }
+        match &e.kind {
+            EventKind::AssistantText {
+                message_id: None,
+                text,
+                ..
+            } if e.agent.is_none() => self
+                .known
+                .answer
+                .take()
+                .is_some_and(|(a, _)| a == text.trim()),
+            EventKind::SubagentStart { agent_id, .. } => self
+                .known
+                .over
+                .get(agent_id)
+                .is_some_and(|&end| e.ts_ms <= end.saturating_add(LATE_REPEAT_MS)),
+            EventKind::UserPrompt { .. } | EventKind::Resumed | EventKind::TurnEnd { .. } => {
+                self.goes_on(e);
+                false
+            }
+            EventKind::ToolStart { .. } if e.agent.is_none() => {
+                self.goes_on(e);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn repeats_call_or_prompt(&mut self, e: &Event) -> bool {
+        match &e.kind {
+            EventKind::ToolStart { .. } => {
+                let known = self.known.has(e, LATE_REPEAT_MS);
+                self.dropped_ms = known.then_some(e.ts_ms);
+                known
+            }
+            EventKind::ToolEnd { .. } => {
+                self.dropped_ms = None;
+                self.known.has(e, LATE_REPEAT_MS)
+            }
+            EventKind::UserPrompt { .. } => {
+                self.dropped_ms = None;
+                self.take_prompt(e)
+            }
+            EventKind::Command { id, .. } => self.known.starts.contains(id),
+            EventKind::CommandOutput { id, .. } => self.known.ends.contains(id),
+            EventKind::FileWrite { .. } | EventKind::FileEdit { .. } => {
+                self.dropped_ms == Some(e.ts_ms)
+            }
+            _ => false,
         }
     }
 }
@@ -648,6 +767,13 @@ impl Chats {
                 }
                 s.early.push(ev.clone());
             }
+            if s.late.as_ref().is_some_and(|l| ev.ts_ms > l.until_ms) {
+                s.late = None;
+            }
+            if s.late.as_mut().is_some_and(|l| l.repeats(&ev)) {
+                s.model.note_repeated(&ev);
+                return;
+            }
             let key = ev.session.clone();
             s.model.push(ev);
             self.keep_budget(&key);
@@ -660,9 +786,14 @@ impl Chats {
         if self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(Some(SHARD_IDLE_TICKS)) {
             return;
         }
-        // Built from the global model, which holds this event already.
-        let key = ev.session;
-        self.create_shard(key, global);
+        // Built from the global model, which holds this event already. Its backfill may not: the
+        // transcript can be read before the agent writes what its hook said.
+        self.create_shard(ev.session.clone(), global);
+        if let Some(s) = self.shards.get_mut(&ev.session)
+            && s.early_open
+        {
+            s.early.push(ev);
+        }
     }
 
     /// The model of `key`'s chat when it has a live shard.
@@ -832,7 +963,7 @@ impl Chats {
         let ShardFill {
             session,
             mut events,
-            live_at,
+            mut live_at,
             title,
             ok,
             ..
@@ -849,17 +980,34 @@ impl Chats {
             }
             return;
         }
+        live_at = live_at.min(events.len());
+        let cleared = self.cleared.0.get(&session).copied();
+        if let Some(at) = cleared {
+            // First, so that a live event is not taken for one that was cut.
+            live_at = events[..live_at].iter().filter(|e| e.ts_ms > at).count();
+            events.retain(|e| e.ts_ms > at);
+        }
+        let mut late = LateHooks::new(&events[..live_at]);
         let old = self.shards.remove(&session);
         if old.is_none() && self.shards.len() >= MAX_LIVE_SHARDS && !self.evict_one(None) {
             return;
         }
         if let Some(early) = old.as_ref().map(|s| &s.early).filter(|e| !e.is_empty()) {
-            let at = live_at.min(events.len());
-            let missing = not_in_history(&events[..at], early);
-            events.splice(at..at, missing);
+            let mut missing = not_in_history(&events[..live_at], early);
+            missing.retain(|e| cleared.is_none_or(|at| e.ts_ms > at));
+            events.splice(live_at..live_at, missing);
         }
-        if let Some(&at) = self.cleared.0.get(&session) {
-            events.retain(|e| e.ts_ms > at);
+        if let Some(late) = late.as_mut() {
+            // The global model took every live prompt so far: those are repeated already.
+            for e in global.events().iter().filter(|e| e.session == session) {
+                late.take_prompt(e);
+            }
+            // The live events that came meanwhile, whose calls and prompts are checked already.
+            let mut i = 0;
+            events.retain(|e| {
+                i += 1;
+                i <= live_at || !late.repeats_said(e)
+            });
         }
         let mut model = new_shard_model();
         // A view that drew the old shard (or the global model) sees the numbers go on, so
@@ -879,7 +1027,7 @@ impl Chats {
             session.clone(),
             Shard {
                 model,
-                used: tick,
+                late,
                 ..Shard::new(tick)
             },
         );
@@ -1555,38 +1703,118 @@ fn retired_session(g: &GateState, mode: ChatsSetting, off: u8, s: &Session) -> b
 /// The events of `early` (live events a backfill did not buffer) that `history` (what it read
 /// from the transcript) does not have: tool calls by id, prompts by text within
 /// [`transcript::BACKFILL_PROMPT_WINDOW_MS`], as [`glassbox_core::transcript::Backfill::dedupe`]
-/// does for the live events it buffered. An envelope's events share their time: one of them
+/// does for the live events it buffered, other lines of a log by [`same_line`]. An envelope's events share their time: one of them
 /// found drops them all (a tool's end takes its file write or command output along).
 fn not_in_history(history: &[Event], early: &[Event]) -> Vec<Event> {
-    let mut starts = HashSet::new();
-    let mut ends = HashSet::new();
-    let mut prompts = Vec::new();
-    for e in history {
-        match &e.kind {
-            EventKind::ToolStart { id, .. } => {
-                starts.insert(id.as_str());
-            }
-            EventKind::ToolEnd { id, .. } => {
-                ends.insert(id.as_str());
-            }
-            EventKind::UserPrompt { text } => prompts.push((text.trim(), e.ts_ms)),
-            _ => {}
-        }
-    }
-    let known = |e: &Event| match &e.kind {
-        EventKind::ToolStart { id, .. } => starts.contains(id.as_str()),
-        EventKind::ToolEnd { id, .. } => ends.contains(id.as_str()),
-        EventKind::UserPrompt { text } => prompts.iter().any(|(p, ts)| {
-            *p == text.trim() && ts.abs_diff(e.ts_ms) <= transcript::BACKFILL_PROMPT_WINDOW_MS
-        }),
-        _ => false,
-    };
+    let known = Known::new(history.iter());
     early
         .chunk_by(|a, b| a.ts_ms == b.ts_ms)
-        .filter(|envelope| !envelope.iter().any(known))
+        .filter(|envelope| {
+            !envelope
+                .iter()
+                .any(|e| known.has(e, transcript::BACKFILL_PROMPT_WINDOW_MS))
+        })
         .flatten()
+        .filter(|e| !same_line(&known.lines, e))
         .cloned()
         .collect()
+}
+
+/// Whether `lines` has the very line `e` was read from: some agents' live events come from the log
+/// their history does, with the line's own time. (A hook's text has the hook's time.)
+fn same_line(lines: &[Event], e: &Event) -> bool {
+    let same = |h: &Event| match (&h.kind, &e.kind) {
+        // Each reader numbers the messages itself.
+        (EventKind::AssistantText { text: a, .. }, EventKind::AssistantText { text: b, .. }) => {
+            a == b
+        }
+        (EventKind::Usage { .. }, EventKind::Usage { .. }) => h.kind == e.kind,
+        _ => false,
+    };
+    lines
+        .iter()
+        .any(|h| h.ts_ms == e.ts_ms && h.agent == e.agent && same(h))
+}
+
+/// The tool calls and prompts of a chat's history, to recognise them in its live events.
+struct Known {
+    /// Ids of the calls that started, and of those that ended.
+    starts: HashSet<String>,
+    ends: HashSet<String>,
+    /// The prompts (trimmed) and their times.
+    prompts: Vec<(String, u64)>,
+    /// The last thing the main agent said (trimmed), and when, if nothing followed it.
+    answer: Option<(String, u64)>,
+    /// The texts and token counts, for [`same_line`].
+    lines: Vec<Event>,
+    /// The subagents that ended, and when.
+    over: HashMap<String, u64>,
+}
+
+impl Known {
+    fn new<'e>(history: impl Iterator<Item = &'e Event>) -> Known {
+        let mut known = Known {
+            starts: HashSet::new(),
+            ends: HashSet::new(),
+            prompts: Vec::new(),
+            answer: None,
+            lines: Vec::new(),
+            over: HashMap::new(),
+        };
+        for e in history {
+            match &e.kind {
+                EventKind::AssistantText { text, .. } if e.agent.is_none() => {
+                    known.answer = Some((text.trim().to_string(), e.ts_ms));
+                }
+                EventKind::UserPrompt { .. } => known.answer = None,
+                EventKind::ToolStart { .. } if e.agent.is_none() => known.answer = None,
+                EventKind::SubagentStart { agent_id, .. } => {
+                    known.over.remove(agent_id);
+                }
+                EventKind::SubagentStop { agent_id } => {
+                    known.over.insert(agent_id.clone(), e.ts_ms);
+                }
+                _ => {}
+            }
+            match &e.kind {
+                EventKind::ToolStart { id, .. } => {
+                    known.starts.insert(id.clone());
+                }
+                EventKind::ToolEnd { id, .. } => {
+                    known.ends.insert(id.clone());
+                }
+                EventKind::UserPrompt { text } => {
+                    known.prompts.push((text.trim().to_string(), e.ts_ms));
+                }
+                EventKind::AssistantText { .. } | EventKind::Usage { .. } => {
+                    known.lines.push(e.clone());
+                }
+                _ => {}
+            }
+        }
+        known
+    }
+
+    /// Whether the history has `e`: a call's start or end by its id, a prompt by its text within
+    /// `prompt_ms`.
+    fn has(&self, e: &Event, prompt_ms: u64) -> bool {
+        match &e.kind {
+            EventKind::ToolStart { id, .. } => self.starts.contains(id),
+            EventKind::ToolEnd { id, .. } => self.ends.contains(id),
+            EventKind::UserPrompt { .. } => self.prompt_at(e, prompt_ms).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The index in `prompts` of the prompt `e` repeats: the same text within `prompt_ms`.
+    fn prompt_at(&self, e: &Event, prompt_ms: u64) -> Option<usize> {
+        let EventKind::UserPrompt { text } = &e.kind else {
+            return None;
+        };
+        self.prompts
+            .iter()
+            .position(|(p, ts)| p == text.trim() && ts.abs_diff(e.ts_ms) <= prompt_ms)
+    }
 }
 
 /// The last component of a folder path.
@@ -2211,6 +2439,378 @@ mod tests {
         chats.apply_fill(fill(&w, history, live), &mut global);
         let m = chats.model_for(&w).expect("shard");
         assert_eq!(kinds(m), ["start t0", "start t2"]);
+    }
+
+    /// GlassBox opened while the agent works: the transcript already has a call whose hooks
+    /// (separate, asynchronous processes) only arrive once the backfill is over.
+    #[test]
+    fn hooks_later_than_the_backfill_do_not_repeat_its_calls() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let command = |id: &str| EventKind::Command {
+            id: id.into(),
+            command: "make".into(),
+            description: None,
+        };
+        let history = vec![
+            ev_at("w", 10_000, said("Build it")),
+            // Running when the transcript was read...
+            ev_at("w", 11_000, start("t1")),
+            ev_at("w", 11_000, command("t1")),
+            // ...and one that was over.
+            ev_at("w", 11_100, start("t2")),
+            ev_at("w", 11_110, end("t2")),
+        ];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        for (ts, kind) in [
+            (10_050, said("Build it")),
+            (11_040, start("t1")),
+            (11_040, command("t1")),
+            // Its hook was slower to start than the call took.
+            (11_150, start("t2")),
+            (11_160, end("t2")),
+            (12_000, end("t1")),
+            // New: a call, and the same prompt sent again.
+            (13_000, start("t3")),
+            (30_000, said("Build it")),
+        ] {
+            feed(&mut chats, &mut global, ev_at("w", ts, kind));
+        }
+        let m = chats.model_for(&w).expect("shard");
+        let calls: Vec<_> = m
+            .tool_calls()
+            .iter()
+            .map(|t| (t.id.as_str(), t.ok))
+            .collect();
+        assert_eq!(
+            calls,
+            [("t1", Some(true)), ("t2", Some(true)), ("t3", None)]
+        );
+        assert_eq!(m.terminal().len(), 1);
+        assert_eq!(m.turns().len(), 2);
+        assert_eq!(m.turns()[0].tools, 3);
+        // The global model never had the history: it takes every hook.
+        assert_eq!(global.tool_calls().len(), 3);
+    }
+
+    #[test]
+    fn a_stop_later_than_the_backfill_does_not_repeat_the_answer() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let says = |id: Option<&str>| EventKind::AssistantText {
+            message_id: id.map(Into::into),
+            text: "All done.".into(),
+            final_: true,
+        };
+        let over = || EventKind::TurnEnd {
+            stop_hook_active: false,
+            interrupted: false,
+        };
+        let history = vec![
+            ev_at("w", 10_000, said("Build it")),
+            ev_at("w", 11_000, says(Some("m1"))),
+        ];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        for (ts, kind) in [
+            (11_050, says(None)),
+            (11_050, over()),
+            // The next prompt's answer is new, in the same words.
+            (20_000, said("Again")),
+            (21_000, says(None)),
+            (21_000, over()),
+        ] {
+            feed(&mut chats, &mut global, ev_at("w", ts, kind));
+        }
+        let m = chats.model_for(&w).expect("shard");
+        let said: Vec<_> = m.transcript().iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(said, ["Build it", "All done.", "Again", "All done."]);
+        assert_eq!(m.turns()[0].end_ms, Some(11_050));
+    }
+
+    fn answer(id: Option<&str>) -> EventKind {
+        EventKind::AssistantText {
+            message_id: id.map(Into::into),
+            text: "Done.".into(),
+            final_: true,
+        }
+    }
+
+    fn turn_end() -> EventKind {
+        EventKind::TurnEnd {
+            stop_hook_active: false,
+            interrupted: false,
+        }
+    }
+
+    fn texts(chats: &Chats, w: &SessionKey) -> Vec<String> {
+        let m = chats.model_for(w).expect("shard");
+        m.transcript().iter().map(|t| t.text.clone()).collect()
+    }
+
+    #[test]
+    fn an_answer_in_the_same_words_as_the_last_is_kept() {
+        let history = || {
+            vec![
+                ev_at("w", 10_000, said("One")),
+                ev_at("w", 11_000, answer(Some("m1"))),
+            ]
+        };
+        // The next prompt came while the backfill ran: before it buffered, and in its buffer.
+        for buffered in [false, true] {
+            let (mut chats, mut global, _cmds, w) = watched_rig();
+            let next = ev_at("w", 20_000, said("Two"));
+            let mut live = Vec::new();
+            if buffered {
+                assert!(chats.ensure_shard(&w, &global));
+                live.push(next);
+            } else {
+                feed(&mut chats, &mut global, next);
+            }
+            chats.apply_fill(fill(&w, history(), live), &mut global);
+            feed(&mut chats, &mut global, ev_at("w", 21_000, answer(None)));
+            feed(&mut chats, &mut global, ev_at("w", 21_000, turn_end()));
+            assert_eq!(texts(&chats, &w), ["One", "Done.", "Two", "Done."]);
+        }
+    }
+
+    #[test]
+    fn a_stop_during_the_backfill_or_after_a_subagents_call_does_not_repeat_the_answer() {
+        let history = || {
+            vec![
+                ev_at("w", 10_000, said("One")),
+                ev_at("w", 11_000, answer(Some("m1"))),
+            ]
+        };
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let live = vec![
+            ev_at("w", 11_050, answer(None)),
+            ev_at("w", 11_050, turn_end()),
+        ];
+        chats.apply_fill(fill(&w, history(), live), &mut global);
+        assert_eq!(texts(&chats, &w), ["One", "Done."]);
+        assert_eq!(
+            chats.model_for(&w).expect("shard").turns()[0].end_ms,
+            Some(11_050)
+        );
+
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        chats.apply_fill(fill(&w, history(), Vec::new()), &mut global);
+        let of_agent = Event {
+            agent: Some("a1".into()),
+            ..ev_at("w", 11_020, start("x"))
+        };
+        feed(&mut chats, &mut global, of_agent);
+        feed(&mut chats, &mut global, ev_at("w", 11_050, answer(None)));
+        assert_eq!(texts(&chats, &w), ["One", "Done."]);
+    }
+
+    #[test]
+    fn a_subagent_over_in_the_history_is_not_counted_again_by_its_late_hooks() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let begins = || EventKind::SubagentStart {
+            agent_id: "a1".into(),
+            agent_type: None,
+        };
+        let ends = || EventKind::SubagentStop {
+            agent_id: "a1".into(),
+        };
+        let history = vec![
+            ev_at("w", 10_000, said("One")),
+            ev_at("w", 11_000, begins()),
+            ev_at("w", 12_000, ends()),
+        ];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        let agents = |c: &Chats| c.model_for(&w).expect("shard").turns()[0].agents;
+        // The live events have not heard of it: its stop hook announces it first.
+        feed(&mut chats, &mut global, ev_at("w", 12_100, begins()));
+        feed(&mut chats, &mut global, ev_at("w", 12_100, ends()));
+        assert_eq!(agents(&chats), 1);
+        // Started again later, it is a new run.
+        feed(&mut chats, &mut global, ev_at("w", 30_000, begins()));
+        assert_eq!(agents(&chats), 2);
+    }
+
+    #[test]
+    fn a_dropped_end_still_answers_the_request_for_its_call() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let history = vec![
+            ev_at("w", 10_000, said("One")),
+            ev_at("w", 11_000, start("t1")),
+            ev_at("w", 13_000, end("t1")),
+        ];
+        let live = vec![ev_at(
+            "w",
+            11_100,
+            EventKind::Attention {
+                kind: glassbox_core::event::AttentionKind::Permission,
+                text: "Allow Read".into(),
+            },
+        )];
+        chats.apply_fill(fill(&w, history, live), &mut global);
+        let kind = |c: &Chats| c.model_for(&w).expect("shard").run_state(&w, 13_200).kind;
+        assert_eq!(kind(&chats), glassbox_core::model::RunKind::NeedsYou);
+        feed(&mut chats, &mut global, ev_at("w", 13_100, end("t1")));
+        assert_eq!(kind(&chats), glassbox_core::model::RunKind::Working);
+        assert_eq!(chats.model_for(&w).expect("shard").tool_calls().len(), 1);
+    }
+
+    /// "go on", Esc, "go on": the history has the first, whose hook is late.
+    #[test]
+    fn a_prompt_sent_twice_in_a_row_repeats_the_history_once() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let history = vec![ev_at("w", 10_000, said("go on"))];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        feed(&mut chats, &mut global, ev_at("w", 10_100, said("go on")));
+        feed(&mut chats, &mut global, ev_at("w", 13_000, said("go on")));
+        assert_eq!(texts(&chats, &w), ["go on", "go on"]);
+    }
+
+    /// The first copy's hook came before the fill was applied: the next one is new.
+    #[test]
+    fn a_prompt_sent_again_after_its_backfill_is_kept() {
+        for makes_the_shard in [true, false] {
+            let (mut chats, mut global, _cmds, w) = watched_rig();
+            let hook = ev_at("w", 10_050, said("go on"));
+            if makes_the_shard {
+                feed(&mut chats, &mut global, hook);
+            } else {
+                // Buffered, and dropped there: only the global model took it.
+                assert!(chats.ensure_shard(&w, &global));
+                global.push(hook);
+            }
+            let history = vec![ev_at("w", 10_000, said("go on"))];
+            chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+            feed(&mut chats, &mut global, ev_at("w", 13_000, said("go on")));
+            assert_eq!(texts(&chats, &w), ["go on", "go on"]);
+        }
+    }
+
+    /// Codex's live events are read from the log the history is.
+    #[test]
+    fn a_line_of_the_log_that_makes_a_shard_is_there_once() {
+        let usage = || EventKind::Usage {
+            model: Some("gpt-5".into()),
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cost_usd: 0.0,
+        };
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        // Each reader numbers the messages itself.
+        feed(
+            &mut chats,
+            &mut global,
+            ev_at("w", 20_000, answer(Some("codex-msg-7"))),
+        );
+        feed(&mut chats, &mut global, ev_at("w", 20_100, usage()));
+        // This one the history does not have.
+        feed(&mut chats, &mut global, ev_at("w", 20_200, usage()));
+        let history = vec![
+            ev_at("w", 20_000, answer(Some("codex-msg-1"))),
+            ev_at("w", 20_100, usage()),
+        ];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        assert_eq!(texts(&chats, &w), ["Done."]);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!(m.usage_between(0, u64::MAX, Some(&w)).requests, 2);
+    }
+
+    /// The tail of a Codex chat's log is read every second, so it can bring lines the backfill
+    /// read too: while that ran, and after.
+    #[test]
+    fn lines_of_the_log_read_again_after_the_history_are_there_once() {
+        let usage = || EventKind::Usage {
+            model: Some("gpt-5".into()),
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cost_usd: 0.0,
+        };
+        for buffered in [true, false] {
+            let (mut chats, mut global, _cmds, w) = watched_rig();
+            assert!(chats.ensure_shard(&w, &global));
+            let lines = |id: &str| {
+                vec![
+                    ev_at("w", 20_000, answer(Some(id))),
+                    ev_at("w", 20_100, usage()),
+                ]
+            };
+            let live = if buffered {
+                lines("codex-msg-7")
+            } else {
+                Vec::new()
+            };
+            chats.apply_fill(fill(&w, lines("codex-msg-1"), live), &mut global);
+            if !buffered {
+                for e in lines("codex-msg-7") {
+                    feed(&mut chats, &mut global, e);
+                }
+            }
+            assert_eq!(texts(&chats, &w), ["Done."]);
+            let m = chats.model_for(&w).expect("shard");
+            assert_eq!(m.usage_between(0, u64::MAX, Some(&w)).requests, 1);
+        }
+    }
+
+    #[test]
+    fn a_notice_older_than_the_answer_does_not_make_it_new() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        let history = vec![
+            ev_at("w", 10_000, said("One")),
+            ev_at("w", 15_000, answer(Some("m1"))),
+        ];
+        let live = vec![
+            ev_at("w", 12_000, EventKind::Resumed),
+            ev_at("w", 15_050, answer(None)),
+            ev_at("w", 15_050, turn_end()),
+        ];
+        chats.apply_fill(fill(&w, history, live), &mut global);
+        assert_eq!(texts(&chats, &w), ["One", "Done."]);
+    }
+
+    #[test]
+    fn the_event_that_makes_a_shard_outlives_its_backfill() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        // The transcript was read before the prompt's line was written.
+        feed(&mut chats, &mut global, ev_at("w", 20_000, said("New")));
+        let history = vec![ev_at("w", 10_000, said("Old"))];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        let prompts = |c: &Chats| -> Vec<String> {
+            let m = c.model_for(&w).expect("shard");
+            m.turns().iter().map(|t| t.prompt.clone()).collect()
+        };
+        assert_eq!(prompts(&chats), ["Old", "New"]);
+
+        // A command that makes the shard, and is in the transcript already, is there once.
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        let run = || EventKind::Command {
+            id: "t1".into(),
+            command: "make".into(),
+            description: None,
+        };
+        feed(&mut chats, &mut global, ev_at("w", 20_000, start("t1")));
+        feed(&mut chats, &mut global, ev_at("w", 20_000, run()));
+        let history = vec![ev_at("w", 19_950, start("t1")), ev_at("w", 19_950, run())];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!((m.tool_calls().len(), m.terminal().len()), (1, 1));
+    }
+
+    #[test]
+    fn a_hook_after_a_clear_is_not_taken_for_what_was_cleared() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        assert!(chats.ensure_shard(&w, &global));
+        chats.clear_history(&global, 10_050);
+        let history = vec![ev_at("w", 10_000, start("t1"))];
+        chats.apply_fill(fill(&w, history, Vec::new()), &mut global);
+        feed(&mut chats, &mut global, ev_at("w", 10_150, start("t1")));
+        assert_eq!(chats.model_for(&w).expect("shard").tool_calls().len(), 1);
     }
 
     #[test]

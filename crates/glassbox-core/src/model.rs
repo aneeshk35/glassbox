@@ -296,6 +296,9 @@ pub struct Turn {
     pub end_ms: Option<u64>,
     pub end_seq: Option<u64>,
     pub implicit: bool,
+    /// An implicit turn that a notice from the agent's own program opened
+    /// ([`EventKind::Resumed`]): it lasts until its `TurnEnd`, as one with a prompt does.
+    pub resumed: bool,
     /// Tool calls started and failed in the turn (subagents included).
     pub tools: u32,
     pub failed: u32,
@@ -385,6 +388,9 @@ pub struct Session {
     pub cwd: Option<String>,
     pub started_ms: u64,
     pub last_ms: u64,
+    /// As `last_ms`, but a `SessionStart` does not count: GlassBox announces a session it first
+    /// hears of right before the event it heard, which says nothing about a pause.
+    active_ms: u64,
     pub ended: bool,
     pub agents: Vec<AgentNode>,
     pub tool_count: u32,
@@ -1680,7 +1686,7 @@ impl Model {
             return;
         }
         // Activity time before this event, for the implicit-turn gap.
-        let prev_last = self.sessions.get(&ev.session).map(|s| s.last_ms);
+        let prev_last = self.sessions.get(&ev.session).map(|s| s.active_ms);
         self.touch_session(ev);
         match &ev.kind {
             EventKind::SessionStart {
@@ -1736,6 +1742,42 @@ impl Model {
                     clip_chars(text, MAX_TURN_PROMPT_CHARS),
                     false,
                 );
+            }
+            EventKind::Resumed => {
+                // A request still open (a background subagent's) stays what the session waits on.
+                let waits = self.keeps_wait(ev, None, ev.agent.as_deref(), false);
+                // Its own turn, as a prompt has, so the last one keeps its time and outcome. An open
+                // turn does not say that the main agent is still in it: a background subagent's
+                // call reopens one, `Stop` can come after the notice, and none comes for Esc. Only
+                // a call of the main agent's does, unless it waits for permission: the user refused
+                // it then, which no hook says.
+                let refused = !waits
+                    && self
+                        .sessions
+                        .get(&ev.session)
+                        .is_some_and(|s| matches!(s.state, RunState::NeedsYou { .. }));
+                let goes_on = !refused
+                    && self
+                        .current_turn(&ev.session)
+                        .is_some_and(|t| t.end_ms.is_none())
+                    && self.tool_calls.iter().rev().any(|t| {
+                        t.session == ev.session && t.agent.is_none() && t.is_running(ev.ts_ms)
+                    });
+                if goes_on {
+                    self.resume_working(ev, None, ev.agent.as_deref(), false);
+                } else {
+                    let state = self.sessions.get(&ev.session).map(|s| s.state.clone());
+                    self.open_turn(ev, prev_last, String::new(), true);
+                    if let Some(t) = self.turn_mut(&ev.session) {
+                        t.resumed = true;
+                    }
+                    if waits
+                        && let Some(state) = state
+                        && let Some(s) = self.sessions.get_mut(&ev.session)
+                    {
+                        s.state = state;
+                    }
+                }
             }
             EventKind::AssistantText {
                 message_id,
@@ -1949,14 +1991,20 @@ impl Model {
                 agent_id,
                 agent_type,
             } => {
+                // Announced again (by the live events after a backfill): the same subagent.
+                let mut running = false;
                 if let Some(s) = self.sessions.get_mut(&ev.session) {
+                    running = s
+                        .agents
+                        .iter()
+                        .any(|a| a.id == *agent_id && a.ended_ms.is_none());
                     let node = agent_node(s, agent_id, ev.ts_ms, ev.seq);
                     if agent_type.is_some() {
                         node.agent_type.clone_from(agent_type);
                     }
                     node.ended_ms = None;
                 }
-                if let Some(t) = self.turn_mut(&ev.session) {
+                if !running && let Some(t) = self.turn_mut(&ev.session) {
                     t.agents = t.agents.saturating_add(1);
                 }
                 self.resume_working(ev, None, Some(agent_id), false);
@@ -2105,6 +2153,7 @@ impl Model {
             end_ms: None,
             end_seq: None,
             implicit,
+            resumed: false,
             tools: 0,
             failed: 0,
             agents: 0,
@@ -2144,6 +2193,8 @@ impl Model {
                         RunState::Done { .. } | RunState::Idle | RunState::Error { .. }
                     ) || (t.implicit
                         && t.end_ms.is_none()
+                        // Its agent says when it ends: until then a pause is only a long thought.
+                        && !t.resumed
                         // The settle rule's own test: a call hung past the spin limit does not
                         // keep the turn open, or later calls would join a turn that reads done.
                         && (s.open_tools == 0 || !self.has_running_tool(&ev.session, ev.ts_ms))))
@@ -2414,6 +2465,14 @@ impl Model {
         }
     }
 
+    /// Notes the live event `ev`, which the model has already (read from the session's log) and is
+    /// not pushed again: a call's end still answers a permission prompt that came before it.
+    pub fn note_repeated(&mut self, ev: &Event) {
+        if let EventKind::ToolEnd { id, .. } = &ev.kind {
+            self.resume_working(ev, Some(id), ev.agent.as_deref(), true);
+        }
+    }
+
     /// Whether the session's wait on the user (a permission or idle prompt) outlasts `ev`, an
     /// event of `agent` (`None`: the main agent) about call `call`, if any (`end`: the call's
     /// end). The waiting call's own start or end answers it, and so do the waiting agent's next
@@ -2556,6 +2615,9 @@ impl Model {
     fn touch_session(&mut self, ev: &Event) {
         if let Some(s) = self.sessions.get_mut(&ev.session) {
             s.last_ms = s.last_ms.max(ev.ts_ms);
+            if !matches!(ev.kind, EventKind::SessionStart { .. }) {
+                s.active_ms = s.active_ms.max(ev.ts_ms);
+            }
             return;
         }
         let label = match ev.origin {
@@ -2585,6 +2647,7 @@ impl Model {
                 cwd: None,
                 started_ms: ev.ts_ms,
                 last_ms: ev.ts_ms,
+                active_ms: ev.ts_ms,
                 ended: false,
                 agents: Vec::new(),
                 tool_count: 0,
@@ -3579,7 +3642,7 @@ fn event_weight(ev: &Event) -> usize {
         EventKind::Usage { model, .. } => opt_len(model.as_ref()),
         EventKind::PreviewUpdate { root, entry, .. } => root.len() + opt_len(entry.as_ref()),
         EventKind::Attention { text, .. } => text.len(),
-        EventKind::TurnEnd { .. } | EventKind::Reset => 0,
+        EventKind::Resumed | EventKind::TurnEnd { .. } | EventKind::Reset => 0,
     };
     EVENT_OVERHEAD_BYTES + ev.session.0.len() + opt_len(ev.agent.as_ref()) + kind
 }
@@ -6082,6 +6145,212 @@ mod tests {
         assert!(RunKind::Working.urgency() > RunKind::Quiet.urgency());
         assert!(RunKind::Error.urgency() > RunKind::Working.urgency());
         assert!(RunKind::NeedsYou.urgency() > RunKind::Error.urgency());
+    }
+
+    #[test]
+    fn a_resumed_agent_works_in_a_turn_of_its_own() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("Run the tests in the background")));
+        m.push(ev(1_000, "s", tool_start("a")));
+        // While the turn runs, nothing changes.
+        m.push(ev(1_500, "s", EventKind::Resumed));
+        assert_eq!((m.turns().len(), m.turns()[0].tools), (1, 1));
+        assert_eq!(m.sessions()[&key("s")].open_tools, 1);
+        m.push(ev(2_000, "s", tool_end("a", false)));
+        m.push(ev(3_000, "s", turn_end()));
+        let first = m.turns()[0].clone();
+        assert_eq!(kind_at(&m, "s", 3_100), RunKind::Error);
+        // The task ended: it works again before any tool call, for this turn's time only, and
+        // the failure before is not this turn's.
+        m.push(ev(4_000, "s", EventKind::Resumed));
+        let v = m.run_state(&key("s"), 4_100);
+        assert_eq!((v.kind, v.since_ms), (RunKind::Working, 4_000));
+        m.push(ev(5_000, "s", turn_end()));
+        assert_eq!(kind_at(&m, "s", 5_100), RunKind::Done);
+        assert_eq!((m.turns().len(), &m.turns()[0]), (2, &first));
+        let t = &m.turns()[1];
+        assert!(t.implicit && t.prompt.is_empty());
+        assert_eq!((t.prompt_ts, t.end_ms), (4_000, Some(5_000)));
+        // Nothing the user said was added.
+        assert_eq!(m.transcript().len(), 1);
+    }
+
+    /// Esc sends no `Stop`, and the first live event of a chat read from its transcript comes
+    /// with a `SessionStart` of the same time.
+    #[test]
+    fn a_notice_long_after_an_interrupted_turn_does_not_join_it() {
+        let later = 2_000 + IMPLICIT_TURN_GAP_MS + 1;
+        for announced in [false, true] {
+            let mut m = Model::default();
+            m.push(ev(0, "s", prompt("p")));
+            m.push(ev(1_000, "s", tool_start("a")));
+            m.push(ev(2_000, "s", tool_end("a", true)));
+            if announced {
+                m.push(ev(
+                    later,
+                    "s",
+                    EventKind::SessionStart {
+                        cwd: None,
+                        label: "Claude Code".into(),
+                        transcript_path: None,
+                        provider: None,
+                        backend: None,
+                    },
+                ));
+            }
+            m.push(ev(later, "s", EventKind::Resumed));
+            assert_eq!(m.turns().len(), 2);
+            assert_eq!(m.turns()[0].end_ms, Some(2_000));
+            assert_eq!(m.run_state(&key("s"), later + 5).since_ms, later);
+        }
+    }
+
+    /// Claude says when its turns end: thinking for minutes does not split one.
+    #[test]
+    fn a_resumed_agent_that_thinks_long_stays_in_one_turn() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1_000, "s", turn_end()));
+        m.push(ev(2_000, "s", EventKind::Resumed));
+        let mut at = 2_000;
+        for id in ["a", "b"] {
+            at += IMPLICIT_TURN_GAP_MS + 1;
+            m.push(ev(at, "s", tool_start(id)));
+            m.push(ev(at + 10, "s", tool_end(id, true)));
+        }
+        m.push(ev(at + 20, "s", turn_end()));
+        assert_eq!(m.turns().len(), 2);
+        let t = &m.turns()[1];
+        assert_eq!((t.prompt_ts, t.tools, t.end_ms), (2_000, 2, Some(at + 20)));
+    }
+
+    #[test]
+    fn a_notice_beside_a_subagents_request_opens_a_turn_and_keeps_the_wait() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        let of_agent = |ts, kind| Event {
+            agent: Some("a1".into()),
+            ..ev(ts, "s", kind)
+        };
+        m.push(ev(
+            10,
+            "s",
+            EventKind::SubagentStart {
+                agent_id: "a1".into(),
+                agent_type: None,
+            },
+        ));
+        m.push(of_agent(500, tool_start("x")));
+        m.push(ev(1_000, "s", turn_end()));
+        m.push(of_agent(
+            2_000,
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Read".into(),
+            },
+        ));
+        assert_eq!(kind_at(&m, "s", 2_100), RunKind::NeedsYou);
+        m.push(ev(4_000, "s", EventKind::Resumed));
+        assert_eq!(kind_at(&m, "s", 4_100), RunKind::NeedsYou);
+        m.push(ev(5_000, "s", turn_end()));
+        let spans: Vec<_> = m.turns().iter().map(|t| (t.prompt_ts, t.end_ms)).collect();
+        assert_eq!(spans, [(0, Some(1_000)), (4_000, Some(5_000))]);
+    }
+
+    /// A background subagent works on after the main agent's turn ended, which reopens it; the
+    /// notice of its end follows at once.
+    #[test]
+    fn a_background_subagents_notice_opens_a_turn_of_its_own() {
+        let mut m = Model::default();
+        let of_agent = |ts, kind| Event {
+            agent: Some("a1".into()),
+            ..ev(ts, "s", kind)
+        };
+        m.push(ev(0, "s", prompt("p")));
+        m.push(of_agent(
+            10,
+            EventKind::SubagentStart {
+                agent_id: "a1".into(),
+                agent_type: None,
+            },
+        ));
+        m.push(ev(1_000, "s", turn_end()));
+        m.push(of_agent(1_200, tool_start("x")));
+        m.push(of_agent(9_000, tool_end("x", true)));
+        m.push(of_agent(
+            9_010,
+            EventKind::SubagentStop {
+                agent_id: "a1".into(),
+            },
+        ));
+        m.push(ev(9_020, "s", EventKind::Resumed));
+        m.push(ev(12_000, "s", tool_start("y")));
+        m.push(ev(12_100, "s", tool_end("y", true)));
+        m.push(ev(15_000, "s", turn_end()));
+        let turns: Vec<_> = m
+            .turns()
+            .iter()
+            .map(|t| (t.prompt_ts, t.tools, t.end_ms))
+            .collect();
+        assert_eq!(turns, [(0, 1, Some(9_010)), (9_020, 1, Some(15_000))]);
+    }
+
+    /// No hook says that the user refused a call: it still counts as running.
+    #[test]
+    fn a_notice_after_a_refused_request_opens_a_turn_of_its_own() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1_000, "s", tool_start("a")));
+        m.push(ev(
+            1_100,
+            "s",
+            EventKind::Attention {
+                kind: AttentionKind::Permission,
+                text: "Allow Read".into(),
+            },
+        ));
+        assert_eq!(kind_at(&m, "s", 1_200), RunKind::NeedsYou);
+        m.push(ev(300_000, "s", EventKind::Resumed));
+        assert_eq!(m.turns().len(), 2);
+        let v = m.run_state(&key("s"), 300_100);
+        assert_eq!((v.kind, v.since_ms), (RunKind::Working, 300_000));
+    }
+
+    /// `Stop` is an asynchronous hook: a notice that waited for the turn's end can overtake it.
+    #[test]
+    fn a_notice_that_overtakes_the_stop_opens_a_turn_of_its_own() {
+        let mut m = Model::default();
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1_000, "s", tool_start("a")));
+        m.push(ev(2_000, "s", tool_end("a", true)));
+        m.push(ev(3_000, "s", EventKind::Resumed));
+        m.push(ev(3_010, "s", turn_end()));
+        m.push(ev(5_000, "s", tool_start("b")));
+        assert_eq!(kind_at(&m, "s", 5_100), RunKind::Working);
+        let turns: Vec<_> = m.turns().iter().map(|t| (t.prompt_ts, t.tools)).collect();
+        assert_eq!(turns, [(0, 1), (3_000, 1)]);
+    }
+
+    #[test]
+    fn a_subagent_announced_again_counts_once() {
+        let mut m = Model::default();
+        let started = || EventKind::SubagentStart {
+            agent_id: "a1".into(),
+            agent_type: None,
+        };
+        m.push(ev(0, "s", prompt("p")));
+        m.push(ev(1, "s", started()));
+        m.push(ev(2, "s", started()));
+        assert_eq!(m.turns()[0].agents, 1);
+        m.push(ev(
+            3,
+            "s",
+            EventKind::SubagentStop {
+                agent_id: "a1".into(),
+            },
+        ));
+        m.push(ev(4, "s", started()));
+        assert_eq!(m.turns()[0].agents, 2);
     }
 
     #[test]

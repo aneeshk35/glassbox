@@ -88,6 +88,7 @@ use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Sourc
 use crate::provider::{self, Provider, ToolKind};
 use crate::redact;
 use crate::tool_detail;
+use crate::transcript::is_own_prompt;
 
 /// Reads a file from disk for the "show the whole file after an edit" feature. Returns `None` if
 /// the file is missing, unreadable, binary or larger than the reader's limit.
@@ -473,8 +474,12 @@ impl Normalizer {
             }
             "UserPromptSubmit" => {
                 if let Some(prompt) = str_field(obj, "prompt") {
-                    out.push(EventKind::UserPrompt {
-                        text: clip_bytes(prompt, MAX_TEXT_BYTES),
+                    out.push(if is_own_prompt(prompt) {
+                        EventKind::Resumed
+                    } else {
+                        EventKind::UserPrompt {
+                            text: clip_bytes(prompt, MAX_TEXT_BYTES),
+                        }
                     });
                 }
             }
@@ -2647,6 +2652,38 @@ mod tests {
             &ev[0].kind,
             EventKind::SessionStart { provider: None, .. }
         ));
+    }
+
+    #[test]
+    fn a_background_tasks_notice_is_not_a_prompt() {
+        let mut n = Normalizer::new();
+        let mut said = |text: &str| -> Vec<String> {
+            let p =
+                json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": text});
+            n.normalize(&env(Source::Hook, p))
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::UserPrompt { text } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        let notice = "<task-notification>\n<task-id>t1</task-id>\n</task-notification>";
+        assert!(said(notice).is_empty());
+        assert!(said(&format!("\n{notice}\nRead the output file.")).is_empty());
+        assert!(said("<system-reminder>\nbe brief\n</system-reminder>").is_empty());
+        // What a person types stays, tags and all.
+        for typed in [
+            "fix it",
+            "/review src/lib.rs",
+            "Why did I get <task-notification>x</task-notification>?",
+            "<task-notification>x</task-notification> why did I get this?",
+            "<my-card>not closed over</my-card>",
+            "<system-reminder>x</system-reminder> and fix the docs",
+            "<div>centre this</div>",
+        ] {
+            assert_eq!(said(typed), [typed]);
+        }
     }
 
     #[test]

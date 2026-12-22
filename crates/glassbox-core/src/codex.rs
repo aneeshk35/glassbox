@@ -1952,8 +1952,11 @@ impl Converter {
                 id.to_string()
             }
             None => {
-                self.next_id += 1;
-                format!("codex-ws-{}", self.next_id)
+                // From the search itself: the history and the live tail are read by converters of
+                // their own, which must name one search alike and two apart.
+                let mut h = DefaultHasher::new();
+                (self.last_ts, &self.agent, &key).hash(&mut h);
+                format!("codex-ws-{:016x}", h.finish())
             }
         };
         let n = steps.len();
