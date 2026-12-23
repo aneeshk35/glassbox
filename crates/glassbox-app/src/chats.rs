@@ -266,7 +266,7 @@ impl GateState {
     }
 
     /// Takes the save flags: (the list changed, only activity changed).
-    fn take_dirty(&mut self) -> (bool, bool) {
+    pub(crate) fn take_dirty(&mut self) -> (bool, bool) {
         let out = (self.watch_dirty, self.touch_dirty);
         self.watch_dirty = false;
         self.touch_dirty = false;
@@ -848,10 +848,13 @@ impl Chats {
         // Numbered after the global model, which a view may have drawn meanwhile: nothing it
         // caches by those numbers is taken for this history.
         shard.model.continue_after(global.last_seq());
+        // First its folder, which relative paths in the events are resolved against, then again
+        // for what the events say of its agent. Its `SessionStart` may be gone (cleared, or
+        // evicted from the log).
+        shard.model.adopt_agent(global, &key);
         for e in global.events().iter().filter(|e| e.session == key) {
             shard.model.push(e.clone());
         }
-        // Its `SessionStart` may be gone (cleared, or evicted from the log).
         shard.model.adopt_agent(global, &key);
         if let Some(t) = global.sessions().get(&key).and_then(|s| s.title.as_deref()) {
             shard.model.set_session_title(&key, Some(t));
@@ -1014,6 +1017,8 @@ impl Chats {
         // nothing it caches by them is taken for the new history.
         let floor = old.as_ref().map_or(0, |s| s.model.last_seq());
         model.continue_after(floor.max(global.last_seq()));
+        // Its folder first, as in `create_shard`.
+        model.adopt_agent(global, &session);
         for e in events {
             model.push(e);
         }
@@ -1158,6 +1163,7 @@ impl Chats {
             // The backfill on its way replaces it: no second one.
             if self.shards.len() < MAX_LIVE_SHARDS || self.evict_one(None) {
                 let mut shard = Shard::new(self.tick);
+                shard.model.adopt_agent(global, &key);
                 for e in global.events().iter().filter(|e| e.session == key) {
                     shard.model.push(e.clone());
                 }
@@ -2851,6 +2857,47 @@ mod tests {
             RunKind::NeedsYou
         );
         assert_eq!(r.keys(), ["beta"]);
+    }
+
+    /// Clear drops a chat's events, not its folder: the window's title and the chat's own view
+    /// still say it, and its tab keeps its name.
+    #[test]
+    fn a_clear_keeps_the_window_title_and_the_tabs_name() {
+        let mut r = Rig::new(ChatsSetting::TurnedOn);
+        let shop = SessionKey::new("shop");
+        r.prompt(Source::Hook, "shop", "/glassbox on");
+        r.chats.keep_shards([shop.clone()]);
+        r.prompt(Source::Hook, "shop", "Add a cart page");
+        r.ts += 1_000;
+        r.apply(UiMsg::Reset);
+        r.prompt(Source::Hook, "shop", "Now add dark mode");
+        let shown = r.chats.shown_keys(&r.global);
+        let g = crate::glance::build_among(&r.global, &shown, r.ts);
+        assert_eq!(
+            crate::glance::window_title(g.shown_kind(), &g.project, g.urgent),
+            "Working \u{b7} shop \u{2014} GlassBox"
+        );
+        let own = crate::glance::build(r.chats.main_model(&r.global), Some(&shop), r.ts);
+        assert_eq!(own.project, "shop");
+        assert_eq!(r.chats.list(&r.global, r.ts)[0].title, "Add a cart page");
+
+        // A shard built again resolves the paths of its patches against that folder too.
+        r.send(
+            Source::Hook,
+            "shop",
+            "PreToolUse",
+            json!({"tool_name": "apply_patch", "tool_use_id": "p1", "tool_input": {"command":
+                "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-a\n+b\n*** End Patch"}}),
+        );
+        let target = |m: &Model| m.tool("p1").and_then(|t| t.target_key.clone());
+        let want = target(&r.global).expect("a file");
+        assert!(want.contains("shop"), "{want}");
+        r.chats.shards.remove(&shop);
+        r.chats.ensure_shard(&shop, &r.global);
+        assert_eq!(
+            target(&r.chats.shards[&shop].model).as_deref(),
+            Some(want.as_str())
+        );
     }
 
     /// A chat auto-watch turns on gets a chip but never takes over the main view: neither the

@@ -4,7 +4,7 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.3] - Unreleased
+## [0.3.3] - 2026-12-23
 
 ### Fixed
 
@@ -19,6 +19,9 @@ All notable changes to GlassBox are documented here. The format follows
 - Web searches in a Codex chat's log that have no id of their own are no longer mistaken for one
   another, which could leave a new one out.
 - Times of an hour or more read `56h 07m`, not `3367m 09s`.
+- A chat turned on before its first message keeps that message as its name. Its tab went back to
+  the folder's name after a restart, until the chat was opened.
+- After Clear, the window title still says the chat's folder, not "Claude Code".
 
 ## [0.3.2] - 2026-12-21
 

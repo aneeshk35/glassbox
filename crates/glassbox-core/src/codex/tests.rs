@@ -710,7 +710,7 @@ fn backfill_reads_history_with_a_title() {
     assert_eq!(bf.cwd.as_deref(), Some("/w/app"));
     assert_eq!(bf.first_prompt.as_deref(), Some("fix the bug"));
     assert_eq!(bf.title, None);
-    assert_eq!(bf.display_title().as_deref(), Some("fix the bug"));
+    assert_eq!(bf.own_title().as_deref(), Some("fix the bug"));
     assert_eq!(bf.envelopes.len(), 21);
     assert!(
         bf.envelopes

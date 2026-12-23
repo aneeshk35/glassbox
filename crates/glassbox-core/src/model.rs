@@ -626,6 +626,15 @@ struct FileUndo {
     revision: u64,
 }
 
+/// What outlives a hook session's `SessionStart` (see [`Model::remembered`]).
+#[derive(Clone, Debug)]
+struct Remembered {
+    provider: Provider,
+    backend: Option<String>,
+    /// Its working directory, when known.
+    cwd: Option<String>,
+}
+
 /// Event store + derived state.
 #[derive(Clone)]
 pub struct Model {
@@ -654,10 +663,10 @@ pub struct Model {
     orphan_tool_ends: HashSet<(SessionKey, String)>,
     /// (session, id) of terminal entries created by an early `CommandOutput`.
     orphan_outputs: HashSet<(SessionKey, String)>,
-    /// The agents (provider, backend) of hook sessions whose `SessionStart` this model no longer
-    /// has (dropped by [`Model::clear`], or before a replay's first event): a session that comes
-    /// back without a new one keeps its agent. At most [`MAX_SESSIONS`].
-    remembered_agents: HashMap<SessionKey, (Provider, Option<String>)>,
+    /// The agents and folders of hook sessions whose `SessionStart` this model no longer has
+    /// (dropped by [`Model::clear`], or before a replay's first event): a session that comes back
+    /// without a new one keeps them. At most [`MAX_SESSIONS`].
+    remembered: HashMap<SessionKey, Remembered>,
     sessions: BTreeMap<SessionKey, Session>,
     tool_calls: VecDeque<ToolCall>,
     files: HashMap<String, FileState>,
@@ -797,7 +806,7 @@ impl Model {
             orphan_tool_ends: HashSet::new(),
             task_creates: HashMap::new(),
             orphan_outputs: HashSet::new(),
-            remembered_agents: HashMap::new(),
+            remembered: HashMap::new(),
             sessions: BTreeMap::new(),
             tool_calls: VecDeque::new(),
             files: HashMap::new(),
@@ -1036,31 +1045,48 @@ impl Model {
         match self.sessions.get(key) {
             Some(s) => s.provider.map(|p| (p, s.backend.as_deref())),
             None => self
-                .remembered_agents
+                .remembered
                 .get(key)
-                .map(|(p, b)| (*p, b.as_deref())),
+                .map(|r| (r.provider, r.backend.as_deref())),
         }
     }
 
-    /// Takes `from`'s agent of hook session `key` ([`Model::session_agent`]), for a model built
-    /// from part of a chat's events (a shard): its history may not say the backend, or start
-    /// after a clear without its `SessionStart`. A later `SessionStart` that names an agent
-    /// still wins.
+    /// The working directory of hook session `key`: its own, or the one remembered for it (see
+    /// [`Model::clear`]).
+    fn session_folder(&self, key: &SessionKey) -> Option<&str> {
+        match self.sessions.get(key) {
+            Some(s) => s.cwd.as_deref(),
+            None => self.remembered.get(key).and_then(|r| r.cwd.as_deref()),
+        }
+    }
+
+    /// Takes `from`'s agent of hook session `key` ([`Model::session_agent`]), and its folder when
+    /// this model has none, for a model built from part of a chat's events (a shard): its history
+    /// may not say the backend, or start after a clear without its `SessionStart`. A later
+    /// `SessionStart` that names them still wins.
     pub fn adopt_agent(&mut self, from: &Model, key: &SessionKey) {
         let Some((provider, backend)) = from.session_agent(key) else {
             return;
         };
         let backend = backend.map(str::to_string);
+        let cwd = from.session_folder(key).map(str::to_string);
         if let Some(s) = self.sessions.get_mut(key) {
             if s.provider.is_some() {
                 s.provider = Some(provider);
                 s.backend.clone_from(&backend);
             }
-        } else if self.remembered_agents.len() < MAX_SESSIONS
-            || self.remembered_agents.contains_key(key)
-        {
-            self.remembered_agents
-                .insert(key.clone(), (provider, backend));
+            if s.cwd.is_none() {
+                s.cwd = cwd;
+            }
+        } else if self.remembered.len() < MAX_SESSIONS || self.remembered.contains_key(key) {
+            self.remembered.insert(
+                key.clone(),
+                Remembered {
+                    provider,
+                    backend,
+                    cwd,
+                },
+            );
         }
     }
 
@@ -1501,7 +1527,7 @@ impl Model {
             source: self.log_id,
             pending_diffs: HashMap::new(),
         });
-        m.remembered_agents = self.known_agents();
+        m.remembered = self.known_sessions();
         let end = self.events.partition_point(|e| e.seq <= seq);
         for e in self.events.range(..end) {
             m.push_with_seq(e.clone());
@@ -1550,7 +1576,7 @@ impl Model {
         let start = self.events.partition_point(|e| e.seq <= from);
         let end = self.events.partition_point(|e| e.seq <= seq);
         if start < end {
-            base.remembered_agents = self.known_agents();
+            base.remembered = self.known_sessions();
         }
         for e in self.events.range(start..end.max(start)) {
             base.push_with_seq(e.clone());
@@ -1603,23 +1629,30 @@ impl Model {
     /// Drops all events and derived state. Sequence numbers keep increasing.
     pub fn clear(&mut self) {
         let next_seq = self.next_seq;
-        let agents = self.known_agents();
+        let remembered = self.known_sessions();
         let retired_rev = self.retired_rev.wrapping_add(1);
         *self = Model::with_limits(self.capacity, self.max_event_bytes, self.max_file_bytes);
         self.next_seq = next_seq;
         self.retired_rev = retired_rev;
-        self.remembered_agents = agents;
+        self.remembered = remembered;
     }
 
-    /// The agents of the hook sessions known (see [`Model::remembered_agents`]): those of the
-    /// sessions, then those remembered, at most [`MAX_SESSIONS`].
-    fn known_agents(&self) -> HashMap<SessionKey, (Provider, Option<String>)> {
-        let mut out: HashMap<SessionKey, (Provider, Option<String>)> = self
+    /// The agents and folders of the hook sessions known (see [`Model::remembered`]): those of
+    /// the sessions, then those remembered, at most [`MAX_SESSIONS`].
+    fn known_sessions(&self) -> HashMap<SessionKey, Remembered> {
+        let mut out: HashMap<SessionKey, Remembered> = self
             .sessions
             .values()
-            .filter_map(|s| Some((s.key.clone(), (s.provider?, s.backend.clone()))))
+            .filter_map(|s| {
+                let known = Remembered {
+                    provider: s.provider?,
+                    backend: s.backend.clone(),
+                    cwd: s.cwd.clone(),
+                };
+                Some((s.key.clone(), known))
+            })
             .collect();
-        for (k, v) in &self.remembered_agents {
+        for (k, v) in &self.remembered {
             if out.len() >= MAX_SESSIONS {
                 break;
             }
@@ -2627,10 +2660,11 @@ impl Model {
             Origin::Telemetry => "telemetry",
             Origin::Demo => "demo",
         };
-        let (provider, backend) = match self.remembered_agents.get(&ev.session) {
-            Some((p, b)) => (Some(*p), b.clone()),
+        let (provider, backend, cwd) = match self.remembered.get(&ev.session) {
+            Some(r) => (Some(r.provider), r.backend.clone(), r.cwd.clone()),
             None => (
                 (ev.origin == Origin::ClaudeCode).then_some(Provider::ClaudeCode),
+                None,
                 None,
             ),
         };
@@ -2644,7 +2678,7 @@ impl Model {
                 key: ev.session.clone(),
                 origin: ev.origin,
                 label: label.to_string(),
-                cwd: None,
+                cwd,
                 started_ms: ev.ts_ms,
                 last_ms: ev.ts_ms,
                 active_ms: ev.ts_ms,
@@ -4097,6 +4131,55 @@ mod tests {
         // Unknown sessions and non-agent ones change nothing.
         empty.adopt_agent(&m, &SessionKey::new("nobody"));
         assert_eq!(empty.session_agent(&SessionKey::new("nobody")), None);
+    }
+
+    /// Clear drops the `SessionStart` that said a chat's folder: the chat keeps it all the same,
+    /// so what is named after the folder (the window's title) stays, and relative paths resolve.
+    #[test]
+    fn sessions_keep_their_folder_through_a_clear_and_into_shards() {
+        let start = |cwd: Option<&str>| EventKind::SessionStart {
+            cwd: cwd.map(str::to_string),
+            label: "Claude Code".into(),
+            transcript_path: None,
+            provider: Some(Provider::ClaudeCode),
+            backend: None,
+        };
+        let prompt = || EventKind::UserPrompt { text: "hi".into() };
+        let key = SessionKey::new("x");
+        let folder = |m: &Model| m.sessions()[&key].cwd.clone();
+        let mut m = Model::new(100);
+        m.push(ev(1, "x", start(Some("/work/shop"))));
+        m.clear();
+        assert!(m.sessions().is_empty());
+        m.push(ev(2, "x", prompt()));
+        assert_eq!(folder(&m).as_deref(), Some("/work/shop"));
+        // Through two clears in a row, and in a replay of what came after.
+        m.clear();
+        m.clear();
+        m.push(ev(3, "x", prompt()));
+        assert_eq!(folder(&m).as_deref(), Some("/work/shop"));
+        let replay = m.replay_until(m.last_seq());
+        assert_eq!(folder(&replay).as_deref(), Some("/work/shop"));
+
+        // A shard takes it, whether or not it has an event of the chat yet.
+        let mut empty = Model::new(100);
+        empty.adopt_agent(&m, &key);
+        empty.push(ev(4, "x", prompt()));
+        assert_eq!(folder(&empty).as_deref(), Some("/work/shop"));
+        let mut shard = Model::new(100);
+        shard.push(ev(4, "x", prompt()));
+        assert_eq!(folder(&shard), None);
+        shard.adopt_agent(&m, &key);
+        assert_eq!(folder(&shard).as_deref(), Some("/work/shop"));
+        // Its own folder is kept, and a later start that says one wins.
+        let mut own = Model::new(100);
+        own.push(ev(4, "x", start(Some("/work/own"))));
+        own.adopt_agent(&m, &key);
+        assert_eq!(folder(&own).as_deref(), Some("/work/own"));
+        m.push(ev(5, "x", start(None)));
+        assert_eq!(folder(&m).as_deref(), Some("/work/shop"));
+        m.push(ev(6, "x", start(Some("/work/moved"))));
+        assert_eq!(folder(&m).as_deref(), Some("/work/moved"));
     }
 
     #[test]

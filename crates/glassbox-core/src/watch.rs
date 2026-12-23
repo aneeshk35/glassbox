@@ -34,7 +34,7 @@ use crate::chat_cmd::{self, ChatCmd};
 use crate::protocol::{Envelope, Source};
 use crate::provider::{self, Provider};
 use crate::redact;
-use crate::transcript::is_own_prompt;
+use crate::transcript::{is_own_prompt, strip_leading_wrappers};
 
 /// Most chats on the watch list; the least recently active is dropped beyond it.
 pub const MAX_WATCHED: usize = 50;
@@ -166,8 +166,8 @@ pub const LOG_KEY: &str = "glassbox_log";
 const PROMPT_TITLE_CHARS: usize = 80;
 
 /// The title a chat is shown under: its own title (`custom-title` / `agent-name` in the
-/// transcript) when it has one, else its first prompt (one line, at most 80 characters; chat
-/// commands are skipped), else the name of its folder.
+/// transcript) when it has one, else its first prompt (one line, at most 80 characters, without
+/// the context the agent put before it; chat commands are skipped), else the name of its folder.
 pub fn chat_title(
     explicit: Option<&str>,
     first_prompt: Option<&str>,
@@ -177,6 +177,7 @@ pub fn chat_title(
         return Some(clip_chars(t, MAX_TITLE_CHARS));
     }
     if let Some(p) = first_prompt
+        .map(|p| strip_leading_wrappers(p.trim_start()))
         .filter(|p| chat_cmd::parse_any(p).is_none())
         .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
     {
@@ -195,6 +196,12 @@ pub fn chat_title(
 
 fn clip_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+/// `title` as the watch list keeps it: trimmed, secrets masked, clipped. `None` when empty.
+fn kept_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    (!title.is_empty()).then(|| clip_chars(&redact::redact_title(title), MAX_TITLE_CHARS))
 }
 
 fn clip_opt(s: Option<&str>, max_bytes: usize) -> Option<String> {
@@ -458,14 +465,13 @@ impl WatchList {
             &mut e.transcript_path,
             clip_opt(transcript_path, MAX_PATH_BYTES),
         );
-        set(
-            &mut e.title,
-            title
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(|t| clip_chars(&redact::redact_title(t), MAX_TITLE_CHARS)),
-        );
+        set(&mut e.title, title.and_then(kept_title));
         changed
+    }
+
+    /// Whether `session` is watched and has no name of its own yet (it goes by its folder's).
+    pub fn is_unnamed(&self, session: &str) -> bool {
+        self.get(session).is_some_and(|e| e.title.is_none())
     }
 
     /// Records the coding agent of a watched chat, and its backend when `backend` names one (a
@@ -569,14 +575,16 @@ impl WatchList {
             {
                 continue;
             }
+            // 0.3.2 and older saved the folder's name as the title of a chat turned on before its
+            // first prompt: that is no name, and would be kept over the prompt.
+            let folder = chat_title(None, None, e.cwd.as_deref()).and_then(|f| kept_title(&f));
             list.entries.push(WatchEntry {
+                // A title saved before redaction knew it is masked now.
                 title: e
                     .title
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    // A title saved before redaction knew it, masked now.
-                    .map(|t| clip_chars(&redact::redact_title(t), MAX_TITLE_CHARS)),
+                    .and_then(kept_title)
+                    .filter(|t| Some(t) != folder.as_ref()),
                 cwd: clip_opt(e.cwd.as_deref(), MAX_PATH_BYTES),
                 transcript_path: clip_opt(e.transcript_path.as_deref(), MAX_PATH_BYTES),
                 last_seen_ms: e.last_seen_ms.max(e.since_ms),
@@ -940,12 +948,37 @@ mod tests {
             chat_title(None, None, Some(r"C:\Users\u\code\site")).as_deref(),
             Some("site")
         );
+        // What the agent put before the prompt is not what was typed.
+        let wrapped = "<system-reminder>\nctx\n</system-reminder>\n\nAdd a test";
+        assert_eq!(
+            chat_title(None, Some(wrapped), Some("/w")).as_deref(),
+            Some("Add a test")
+        );
         assert_eq!(chat_title(None, None, Some("/")), None);
         assert_eq!(chat_title(None, None, None), None);
         let long = "word ".repeat(40);
         let t = chat_title(None, Some(&long), None).unwrap();
         assert_eq!(t.chars().count(), 80);
         assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn a_chat_is_unnamed_until_it_has_a_title() {
+        let mut w = WatchList::new();
+        assert!(!w.is_unnamed("a"), "not watched");
+        w.watch("a", 1);
+        assert!(w.is_unnamed("a"));
+        w.set_info("a", Some("/work/shop/"), None, None);
+        assert!(w.is_unnamed("a"));
+        // Its own title may be its folder's name.
+        w.set_info("a", None, None, Some("shop"));
+        assert!(!w.is_unnamed("a"));
+        // In a saved list that is what an older version put there for want of a name.
+        w.watch("b", 1);
+        w.set_info("b", Some("/work/shop"), None, Some("Fix the cart"));
+        let w = WatchList::from_json(&w.to_json(), 2);
+        assert!(w.is_unnamed("a"));
+        assert_eq!(w.get("b").unwrap().title.as_deref(), Some("Fix the cart"));
     }
 
     #[test]
