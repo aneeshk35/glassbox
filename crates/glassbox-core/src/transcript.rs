@@ -505,14 +505,11 @@ pub struct Backfill {
 }
 
 impl Backfill {
-    /// The title to show: [`Self::title`], else the first prompt, else the folder name (see
-    /// [`crate::watch::chat_title`]).
-    pub fn display_title(&self) -> Option<String> {
-        crate::watch::chat_title(
-            self.title.as_deref(),
-            self.first_prompt.as_deref(),
-            self.cwd.as_deref(),
-        )
+    /// What the chat is called: [`Self::title`], else the first prompt (see
+    /// [`crate::watch::chat_title`]). `None` for a chat with neither yet, shown under its folder's
+    /// name until its first prompt.
+    pub fn own_title(&self) -> Option<String> {
+        crate::watch::chat_title(self.title.as_deref(), self.first_prompt.as_deref(), None)
     }
 
     /// Whether the live envelope `live` (buffered while the backfill ran) is already part of it:
@@ -2481,7 +2478,7 @@ fn is_local_command_output(content: &Value) -> bool {
 
 /// `text` without the Claude Code elements it starts with (`<system-reminder>…</system-reminder>`
 /// and the like: tags with a `-` or `_`, so typed HTML such as `<b>…</b>` stays).
-fn strip_leading_wrappers(mut text: &str) -> &str {
+pub(crate) fn strip_leading_wrappers(mut text: &str) -> &str {
     loop {
         let Some(tag) = wrapper_tag(text).filter(|t| t.contains(['-', '_'])) else {
             return text;
@@ -3240,7 +3237,7 @@ mod tests {
         assert_eq!(b.envelopes.len(), 10);
         assert!(b.dropped > 0);
         assert_eq!(b.title.as_deref(), Some("Release prep"));
-        assert_eq!(b.display_title().as_deref(), Some("Release prep"));
+        assert_eq!(b.own_title().as_deref(), Some("Release prep"));
         assert_eq!(
             b.first_prompt, None,
             "a /glassbox command is not a first prompt"
@@ -3262,10 +3259,11 @@ mod tests {
                 .all(|e| crate::watch::chat_command(e).is_none())
         );
 
-        // Without a custom title, the folder name is the fallback (the only prompt is a command).
+        // Without a custom title, and its only prompt a command, it has no name of its own yet.
         let (_d2, path2) = session_dir(&[prompt(1, "/glassbox on")], &[]);
         let b2 = backfill(&path2, 100).unwrap();
-        assert_eq!(b2.display_title().as_deref(), Some("widgets"));
+        assert_eq!(b2.own_title(), None);
+        assert_eq!(b2.cwd.as_deref(), Some(CWD));
         // A missing transcript is an error the app ignores.
         assert!(backfill(&dir.path().join("missing.jsonl"), 10).is_err());
     }

@@ -56,6 +56,7 @@ use glassbox_core::logs;
 use glassbox_core::normalize::{FileReader, Normalizer};
 use glassbox_core::protocol::{ControlPayload, Envelope, Source};
 use glassbox_core::provider::{BACKEND_KEY, PROVIDER_KEY, Provider};
+use glassbox_core::redact::redact_title;
 use glassbox_core::transcript::{self, Backfill};
 use glassbox_core::watch::{self, ChatInfo};
 use serde_json::Value;
@@ -89,6 +90,8 @@ const MAX_FILLED: usize = 256;
 pub const CLEAR_LINK_MS: u64 = 10_000;
 /// Most halves of a `/clear` waiting for their other half.
 const MAX_CLEAR_NOTES: usize = 8;
+/// Most chats remembered as going by another's title (see [`Pipeline::borrowed`]).
+const MAX_BORROWED: usize = 64;
 /// Most Codex rollouts looked for by id at once ([`Pipeline::start_find`]); more chats wait for
 /// a hook that names theirs.
 const MAX_FINDS: usize = 16;
@@ -146,7 +149,7 @@ pub struct ShardFill {
     pub events: Vec<Event>,
     /// Where those live events start in `events` (the history comes before).
     pub live_at: usize,
-    /// Its title (the transcript's own, else its first prompt, else its folder).
+    /// Its title (the transcript's own, else its first prompt); `None` when it has neither yet.
     pub title: Option<String>,
     /// False when the transcript could not be read (`events` is empty: keep what is shown).
     pub ok: bool,
@@ -504,6 +507,9 @@ pub struct Pipeline {
     filled: HashSet<String>,
     /// Halves of a `/clear` waiting for the other (at most [`MAX_CLEAR_NOTES`]).
     clears: VecDeque<ClearNote>,
+    /// Chats shown under the title of the one they took over from (see
+    /// [`Pipeline::move_watch`]) until they have their own (at most [`MAX_BORROWED`]).
+    borrowed: HashSet<String>,
     /// The rollouts of turned-on Codex chats being followed.
     live: LiveTail,
     /// Codex chats whose rollout a thread looks for by id (at most [`MAX_FINDS`]).
@@ -547,6 +553,7 @@ impl Pipeline {
             done_rx,
             filled: HashSet::new(),
             clears: VecDeque::new(),
+            borrowed: HashSet::new(),
             live: LiveTail::default(),
             finds: HashMap::new(),
             codex_backends: HashMap::new(),
@@ -758,6 +765,9 @@ impl Pipeline {
                         out.extend(on);
                     }
                 }
+                if opt_in {
+                    self.name_by_prompt(info);
+                }
             }
         }
         // A turned-on Codex chat: what its rollout added first, and a tool event both report
@@ -851,6 +861,30 @@ impl Pipeline {
         if shown { Admit::Pass } else { Admit::Drop }
     }
 
+    /// Names a watched chat after its first prompt, as reading its history would: a chat turned
+    /// on before it had any is not read again until it is opened after a restart, and would go by
+    /// its folder's name until then. A chat that has a name keeps it.
+    fn name_by_prompt(&mut self, info: &ChatInfo<'_>) {
+        // Masked before it is clipped: a secret cut short may no longer look like one.
+        let title = info
+            .prompt
+            .filter(|_| !info.in_subagent)
+            .and_then(|p| watch::chat_title(None, Some(&redact_title(p)), None));
+        let Some(title) = title else {
+            return;
+        };
+        let borrowed = self.borrowed.remove(info.session);
+        let mut g = self.gate.lock();
+        let w = g.watched_mut();
+        if (borrowed || w.is_unnamed(info.session))
+            && w.set_info(info.session, None, None, Some(&title))
+        {
+            g.mark_watch_dirty();
+            drop(g);
+            self.gate.bump();
+        }
+    }
+
     /// Follows a watched chat through `/clear`: Claude Code ends its session (reason `clear`) and
     /// starts a new one (source `clear`) in the same folder. Whichever half comes second (they
     /// come from separate hook processes) within [`CLEAR_LINK_MS`] of the other moves the watch
@@ -913,8 +947,8 @@ impl Pipeline {
     }
 
     /// Shows `to` in place of `from` (see [`Pipeline::follow_clear`]): `from` is turned off,
-    /// `to` on (with `from`'s title until its own history names it, `from`'s agent unless
-    /// `known` says, and `from`'s pin and nickname).
+    /// `to` on (with `from`'s title until its first prompt or its own history names it, `from`'s
+    /// agent unless `known` says, and `from`'s pin and nickname).
     fn move_watch(&mut self, from: &str, to: &str, known: Known<'_>, ts_ms: u64) -> Vec<UiMsg> {
         let (title, agent, pinned, nickname) = self.gate.lock().watched().get(from).map_or_else(
             || (None, None, false, None),
@@ -939,6 +973,15 @@ impl Pipeline {
             return off;
         };
         let loading = *loading;
+        self.borrowed.remove(from);
+        // One that started first may have been named by its first prompt meanwhile.
+        let title = title.filter(|_| self.gate.lock().watched().is_unnamed(to));
+        if title.is_some() {
+            if self.borrowed.len() >= MAX_BORROWED {
+                self.borrowed.clear();
+            }
+            self.borrowed.insert(to.to_string());
+        }
         {
             let mut g = self.gate.lock();
             let w = g.watched_mut();
@@ -1437,10 +1480,19 @@ impl Pipeline {
                     for env in bf.dedupe(live) {
                         events.extend(normalize_guarded(&mut n, &env));
                     }
-                    let title = bf.display_title();
-                    if let Some(t) = title.as_deref() {
+                    // Its folder's name is no title: it would be kept over its first prompt.
+                    let title = bf.own_title();
+                    if title.is_some() {
+                        self.borrowed.remove(&done.session);
+                    }
+                    {
                         let mut g = self.gate.lock();
-                        if g.watched_mut().set_info(&done.session, None, None, Some(t)) {
+                        let w = g.watched_mut();
+                        let cwd = bf
+                            .cwd
+                            .as_deref()
+                            .filter(|_| w.get(&done.session).is_some_and(|e| e.cwd.is_none()));
+                        if w.set_info(&done.session, cwd, None, title.as_deref()) {
                             g.mark_watch_dirty();
                         }
                     }
@@ -2069,6 +2121,183 @@ mod tests {
     fn at(sec: u32) -> u64 {
         glassbox_core::transcript::parse_rfc3339_ms(&format!("2030-01-02T03:04:{sec:02}.000Z"))
             .expect("time")
+    }
+
+    /// The saved title of a watched chat.
+    fn title_of(g: &Gate, session: &str) -> Option<String> {
+        g.lock()
+            .watched()
+            .get(session)
+            .expect("watched")
+            .title
+            .clone()
+    }
+
+    #[test]
+    fn a_chat_turned_on_before_its_first_prompt_is_named_by_it() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&prompt("shop", "/glassbox on"));
+        assert_eq!(title_of(&g, "shop"), None, "no name yet");
+        // Neither a subagent's prompt, nor a command, nor Claude Code's own notice names it.
+        p.handle(&hook(
+            "shop",
+            "UserPromptSubmit",
+            json!({"prompt": "Look around", "agent_id": "sub1"}),
+        ));
+        p.handle(&prompt("shop", "/glassbox on"));
+        p.handle(&prompt(
+            "shop",
+            "<task-notification>\n<status>completed</status>\n</task-notification>",
+        ));
+        assert_eq!(title_of(&g, "shop"), None);
+        g.lock().take_dirty();
+        let rev = g.revision();
+        p.handle(&prompt("shop", "Add a cart page\nwith a total"));
+        assert_eq!(title_of(&g, "shop").as_deref(), Some("Add a cart page"));
+        assert!(g.revision() > rev, "the UI hears of it");
+        assert!(g.lock().take_dirty().0, "and it is saved");
+        p.handle(&prompt("shop", "Now add dark mode"));
+        assert_eq!(title_of(&g, "shop").as_deref(), Some("Add a cart page"));
+
+        // After a restart it still has its name, and keeps it.
+        let saved = WatchList::from_json(&g.lock().watched().to_json(), glassbox_core::now_ms());
+        let g2 = Arc::new(Gate::new(ChatsSetting::TurnedOn, saved));
+        assert_eq!(title_of(&g2, "shop").as_deref(), Some("Add a cart page"));
+        pipeline(&g2).handle(&prompt("shop", "And a footer"));
+        assert_eq!(title_of(&g2, "shop").as_deref(), Some("Add a cart page"));
+
+        // So is a chat that auto-watch turns on, by its start or by the prompt itself.
+        g.set_auto_watch(true);
+        p.handle(&hook("fresh", "SessionStart", json!({})));
+        p.handle(&prompt("fresh", "Fix the build"));
+        assert_eq!(title_of(&g, "fresh").as_deref(), Some("Fix the build"));
+        p.handle(&prompt("typed", "Write the docs"));
+        assert_eq!(title_of(&g, "typed").as_deref(), Some("Write the docs"));
+
+        // A chat whose own title is its folder's name keeps it.
+        g.lock()
+            .watched_mut()
+            .set_info("shop", None, None, Some("shop"));
+        p.handle(&prompt("shop", "Sort the orders"));
+        assert_eq!(title_of(&g, "shop").as_deref(), Some("shop"));
+        // A secret is masked even where the name is cut in the middle of it.
+        p.handle(&prompt("db", "/glassbox on"));
+        p.handle(&prompt(
+            "db",
+            "Write a migration script for the orders table, db is \
+             postgres://admin:Tr0ub4dor-horse-42@db.internal:5432/orders",
+        ));
+        let title = title_of(&g, "db").expect("named");
+        assert!(title.starts_with("Write a migration"), "{title}");
+        assert!(!title.contains("Tr0ub"), "{title}");
+        // A chat that is not shown is not put on the list.
+        g.set_auto_watch(false);
+        p.handle(&prompt("other", "Hello"));
+        assert!(!g.lock().watched().contains("other"));
+    }
+
+    #[test]
+    fn a_chat_that_follows_a_clear_is_renamed_by_its_first_prompt() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&prompt("old", "/glassbox on"));
+        p.handle(&prompt("old", "Old work"));
+        let cwd = json!("/work/old");
+        p.handle(&hook("old", "SessionEnd", json!({"reason": "clear"})));
+        p.handle(&hook(
+            "new",
+            "SessionStart",
+            json!({"source": "clear", "cwd": cwd}),
+        ));
+        assert_eq!(
+            title_of(&g, "new").as_deref(),
+            Some("Old work"),
+            "until then"
+        );
+        p.handle(&hook(
+            "new",
+            "UserPromptSubmit",
+            json!({"prompt": "New work", "cwd": cwd}),
+        ));
+        assert_eq!(title_of(&g, "new").as_deref(), Some("New work"));
+        p.handle(&hook(
+            "new",
+            "UserPromptSubmit",
+            json!({"prompt": "More of it", "cwd": cwd}),
+        ));
+        assert_eq!(title_of(&g, "new").as_deref(), Some("New work"));
+    }
+
+    /// The old session's end can come after the new one's first prompt (separate hook processes):
+    /// the new chat then has a name, which neither the old title nor its next prompt replaces.
+    #[test]
+    fn a_chat_named_before_the_old_ones_end_keeps_its_name() {
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        p.handle(&prompt("old", "/glassbox on"));
+        p.handle(&prompt("old", "Old work"));
+        g.set_auto_watch(true);
+        let new = |text: &str| {
+            hook(
+                "new",
+                "UserPromptSubmit",
+                json!({"prompt": text, "cwd": "/work/old"}),
+            )
+        };
+        p.handle(&hook(
+            "new",
+            "SessionStart",
+            json!({"source": "clear", "cwd": "/work/old"}),
+        ));
+        p.handle(&new("New work"));
+        p.handle(&hook("old", "SessionEnd", json!({"reason": "clear"})));
+        assert!(!g.lock().watched().contains("old"), "moved");
+        assert_eq!(title_of(&g, "new").as_deref(), Some("New work"));
+        p.handle(&new("More of it"));
+        assert_eq!(title_of(&g, "new").as_deref(), Some("New work"));
+    }
+
+    /// The history of a chat turned on before its first prompt has no name for it: its folder's
+    /// name is not saved as one (it would hide the first prompt), only its folder.
+    #[test]
+    fn a_history_without_a_prompt_does_not_name_its_chat() {
+        let session = "chat-gizmo";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("chat-gizmo.jsonl");
+        std::fs::write(
+            &path,
+            line(
+                "user",
+                1,
+                session,
+                json!({"message": {"role": "user", "content": "/glassbox on"}}),
+            ),
+        )
+        .expect("write");
+        let g = gate(ChatsSetting::TurnedOn);
+        let mut p = pipeline(&g);
+        let mut cmd = prompt(session, "/glassbox on");
+        cmd.payload["transcript_path"] = json!(path.to_string_lossy());
+        cmd.payload.as_object_mut().expect("object").remove("cwd");
+        p.handle(&cmd);
+        let done = p
+            .backfills()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backfill finishes");
+        let out = p.finish_backfill(done);
+        let [UiMsg::Shard(fill)] = out.as_slice() else {
+            panic!("one shard fill, got {out:?}");
+        };
+        assert!(fill.ok);
+        assert_eq!(fill.title, None);
+        assert_eq!(title_of(&g, session), None);
+        assert_eq!(
+            g.lock().watched().get(session).and_then(|e| e.cwd.clone()),
+            Some("/work/gizmo".to_string())
+        );
+        p.handle(&prompt(session, "Polish the gizmo"));
+        assert_eq!(title_of(&g, session).as_deref(), Some("Polish the gizmo"));
     }
 
     #[test]
