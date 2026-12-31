@@ -124,7 +124,8 @@ impl Client {
                 // dsh and Codewhale are off by default in GlassBox (`[providers]`): the app
                 // drops their events until they are turned on.
                 Client::Dsh | Client::Codewhale { .. } => "GlassBox: showing this chat (if it \
-                     does not appear, turn this agent on in GlassBox under Settings > Providers)"
+                     does not appear, turn this agent on in GlassBox under Settings > Advanced > \
+                     More agents)"
                     .into(),
                 _ => "GlassBox: showing this chat".into(),
             },
@@ -347,6 +348,8 @@ mod tests {
     fn replies_to_chat_commands() {
         let r = Client::Dsh.command_reply(ChatCmd::On, CmdResult::Done);
         assert!(r.starts_with("GlassBox: showing this chat"), "{r}");
+        // Where the settings window has the switch.
+        assert!(r.contains("Settings > Advanced > More agents)"), "{r}");
         assert!(
             Client::Dsh
                 .command_reply(ChatCmd::On, CmdResult::NotRunning)

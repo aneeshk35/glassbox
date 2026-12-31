@@ -12,7 +12,7 @@ use crate::motion::{AnimClock, Class};
 use crate::otel::DEFAULT_ADDR;
 use crate::settings::{
     ChatOrder, ChatsSetting, ChimeSetting, Corner, Density, GraphicsSetting, HexColor,
-    ReduceMotionSetting, Settings, ThemeSetting,
+    QualitySetting, ReduceMotionSetting, Settings, ThemeSetting,
 };
 use crate::theme;
 
@@ -69,6 +69,8 @@ impl SettingsUiState {
 pub struct SettingsCx<'a> {
     /// The code panel follows the newest file.
     pub follow: bool,
+    /// The 3D quality tier in use.
+    pub quality: QualitySetting,
     /// Global hotkey registrations.
     pub hotkeys: &'a Hotkeys,
     /// IPC endpoint.
@@ -125,6 +127,68 @@ pub enum SettingsAction {
     ResetLayout,
     /// Show a notification and play the chime as an alert would.
     TestNotification,
+    /// Set the 3D quality tier.
+    Quality(QualitySetting),
+}
+
+/// Where a fold keeps whether it is open.
+fn fold_id(title: &str) -> egui::Id {
+    egui::Id::unique(("settings_fold", title))
+}
+
+/// A part that starts closed: a row that opens it, with what is inside it said beside the title.
+/// `open_now` opens it (a link from elsewhere leads into it).
+fn fold(
+    ui: &mut egui::Ui,
+    title: &str,
+    inside: &str,
+    open_now: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let id = fold_id(title);
+    let mut open = open_now || ui.data(|d| d.get_temp(id).unwrap_or(false));
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, title));
+    if resp.clicked() {
+        open = !open;
+    }
+    ui.data_mut(|d| d.insert_temp(id, open));
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(r, CornerRadius::same(8), theme::SURFACE_2);
+    }
+    let glyph = if open {
+        theme::icon::CARET_DOWN
+    } else {
+        theme::icon::CARET_RIGHT
+    };
+    let cy = r.center().y;
+    let left = egui::Align2::LEFT_CENTER;
+    p.text(
+        egui::pos2(r.min.x + 6.0, cy),
+        left,
+        glyph,
+        theme::icon_font(),
+        *theme::DIM,
+    );
+    let t = p.text(
+        egui::pos2(r.min.x + 26.0, cy),
+        left,
+        title,
+        egui::FontId::proportional(theme::FONT_TITLE),
+        *theme::TEXT,
+    );
+    let hint = p.layout_no_wrap(inside.to_owned(), theme::caption(), *theme::FAINT);
+    if t.max.x + 12.0 + hint.size().x < r.max.x {
+        p.galley(
+            egui::pos2(t.max.x + 12.0, cy - hint.size().y / 2.0),
+            hint,
+            *theme::FAINT,
+        );
+    }
+    if open {
+        add(ui);
+    }
 }
 
 /// Section heading; scrolls itself into view when it is the requested section.
@@ -152,6 +216,38 @@ fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             add(ui);
         });
+}
+
+/// A menu showing `selected`, its name beside it; above it where the two do not fit side by side
+/// (the name would break into single letters).
+fn menu(ui: &mut egui::Ui, name: &str, selected: &str, choices: impl FnOnce(&mut egui::Ui)) {
+    let text_w = |text: &str| {
+        egui::WidgetText::from(text)
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x
+    };
+    let space = ui.spacing();
+    let button =
+        text_w(selected) + space.icon_width + space.icon_spacing + 2.0 * space.button_padding.x;
+    let both = button.max(space.combo_width) + space.item_spacing.x + text_w(name);
+    if both <= ui.available_width() {
+        egui::ComboBox::from_label(name)
+            .selected_text(selected)
+            .show_ui(ui, choices);
+    } else {
+        let label = ui.label(name).id;
+        egui::ComboBox::from_id_salt(name)
+            .selected_text(selected)
+            .show_ui(ui, choices)
+            .response
+            .labelled_by(label);
+    }
 }
 
 /// "0 s" / "45 s" / "2 min" / "2 min 30 s", for duration sliders.
@@ -275,7 +371,7 @@ pub fn chats_hint(c: ChatsSetting) -> &'static str {
     }
 }
 
-/// The switch label of `p` in the Providers section.
+/// The switch label of `p`, under Agents or More agents.
 pub(crate) fn provider_label(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "Claude Code",
@@ -299,24 +395,21 @@ pub(crate) fn provider_hint(p: Provider) -> &'static str {
     }
 }
 
-/// The Providers section: a switch per agent (`[providers]` in `config.toml`). Returns whether
-/// one changed.
-fn providers(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+/// A switch for each agent of `which` (`[providers]` in `config.toml`). Returns whether one
+/// changed.
+fn providers(ui: &mut egui::Ui, settings: &mut Settings, which: &[Provider]) -> bool {
     let mut changed = false;
-    for p in Provider::ALL {
+    for p in which {
         changed |= ui
-            .checkbox(settings.provider_enabled_mut(p), provider_label(p))
+            .checkbox(settings.provider_enabled_mut(*p), provider_label(*p))
             .changed();
-        hint(ui, provider_hint(p));
+        hint(ui, provider_hint(*p));
     }
-    ui.add_space(4.0);
-    hint(
-        ui,
-        "An agent switched off: its chats leave the list and its events are dropped as they \
-         arrive. Applies at once, like [providers] in config.toml.",
-    );
     changed
 }
+
+/// The fold with the settings few people need.
+const ADVANCED: &str = "Advanced";
 
 /// Shows the settings window when `state.open`. Edits `settings` in place and returns what the
 /// app must act on.
@@ -325,16 +418,25 @@ pub fn settings_window(
     state: &mut SettingsUiState,
     settings: &mut Settings,
     cx: &SettingsCx,
+    previews: &mut crate::look_view::Previews,
     clock: &mut AnimClock,
 ) -> Vec<SettingsAction> {
     let mut out = Vec::new();
     if !state.open {
+        previews.clear();
         return out;
     }
     let mut open = true;
     let mut changed = false;
-    // A new window's first frame is a sizing pass; scroll on the next one.
-    let target = state.section.filter(|_| state.frames > 0);
+    // A link into Advanced opens it first.
+    let inside = matches!(
+        state.section,
+        Some(SettingsSection::Usage | SettingsSection::Hotkeys | SettingsSection::Diagnostics)
+    );
+    let opening = inside && !ctx.data(|d| d.get_temp(fold_id(ADVANCED)).unwrap_or(false));
+    // A new window's first frame is a sizing pass, and so is the one that opens Advanced: scroll
+    // on the next one.
+    let target = state.section.filter(|_| state.frames > 0 && !opening);
     let at = |s: SettingsSection| target == Some(s);
     let screen = ctx.content_rect();
     let width = (screen.width() - 32.0).clamp(240.0, 520.0);
@@ -363,92 +465,41 @@ pub fn settings_window(
                         .color(theme::DIM),
                     );
 
-                    heading(ui, theme::icon::EYE, "Display", at(SettingsSection::General));
+                    heading(
+                        ui,
+                        theme::icon::SPARKLE,
+                        "Look",
+                        at(SettingsSection::Appearance),
+                    );
                     group(ui, |ui| {
-                        let mut follow = cx.follow;
-                        if ui
-                            .checkbox(&mut follow, "Code panel follows the newest file")
-                            .changed()
-                        {
-                            settings.follow_newest_file = follow;
-                            out.push(SettingsAction::Follow(follow));
-                            changed = true;
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut settings.read_files_from_disk,
-                                "Read edited files from disk to show them in full (up to 2 MiB)",
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut settings.redact_secrets,
-                                "Hide secrets (API keys, tokens, private keys, .env values)",
-                            )
-                            .on_hover_text(
-                                "Masks them as they arrive, so they never show on screen. \
-                                 Turning this off applies to new activity only.",
-                            )
-                            .changed();
-                        egui::ComboBox::from_label("Reduce motion")
-                            .selected_text(settings.reduce_motion.label())
-                            .show_ui(ui, |ui| {
-                                for m in ReduceMotionSetting::ALL {
-                                    changed |= ui
-                                        .selectable_value(&mut settings.reduce_motion, m, m.label())
-                                        .changed();
-                                }
-                            });
+                        changed |= crate::look_view::settings_ui(ui, settings, previews);
+                        ui.separator();
+                        changed |= appearance(ui, settings);
+                        menu(ui, "Reduce motion", settings.reduce_motion.label(), |ui| {
+                            for m in ReduceMotionSetting::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut settings.reduce_motion, m, m.label())
+                                    .changed();
+                            }
+                        });
                         if !cfg!(windows) {
                             hint(
                                 ui,
                                 "Follow system reads the animation setting on Windows only; here it keeps motion on.",
                             );
                         }
-                        egui::ComboBox::from_label("Feed density")
-                            .selected_text(settings.density.label())
-                            .show_ui(ui, |ui| {
-                                for d in Density::ALL {
-                                    changed |= ui
-                                        .selectable_value(&mut settings.density, d, d.label())
-                                        .changed();
-                                }
-                            });
                     });
-
-                    heading(
-                        ui,
-                        theme::icon::SPARKLE,
-                        "Appearance",
-                        at(SettingsSection::Appearance),
-                    );
-                    group(ui, |ui| changed |= appearance(ui, settings));
 
                     heading(ui, theme::icon::CHAT_TEXT, "Chats", at(SettingsSection::Chats));
                     group(ui, |ui| {
-                        egui::ComboBox::from_label("Show")
-                            .selected_text(settings.chats.label())
-                            .show_ui(ui, |ui| {
-                                for c in ChatsSetting::ALL {
-                                    changed |= ui
-                                        .selectable_value(&mut settings.chats, c, c.label())
-                                        .changed();
-                                }
-                            });
+                        menu(ui, "Show", settings.chats.label(), |ui| {
+                            for c in ChatsSetting::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut settings.chats, c, c.label())
+                                    .changed();
+                            }
+                        });
                         hint(ui, chats_hint(settings.chats));
-                        egui::ComboBox::from_label("Order")
-                            .selected_text(settings.chat_order.label())
-                            .show_ui(ui, |ui| {
-                                for o in ChatOrder::ALL {
-                                    changed |= ui
-                                        .selectable_value(&mut settings.chat_order, o, o.label())
-                                        .changed();
-                                }
-                            });
-                        hint(
-                            ui,
-                            "Pinned chats come first. Right-click a chip to pin, rename or turn it off.",
-                        );
                         changed |= ui
                             .checkbox(
                                 &mut settings.auto_watch_new,
@@ -465,88 +516,135 @@ pub fn settings_window(
                     heading(
                         ui,
                         theme::icon::ROBOT,
-                        "Providers (agents)",
+                        "Agents",
                         at(SettingsSection::Providers),
                     );
-                    group(ui, |ui| changed |= providers(ui, settings));
-
-                    heading(ui, theme::icon::SQUARES_FOUR, "Layout", false);
                     group(ui, |ui| {
-                        changed |= ui
-                            .checkbox(&mut settings.restore_layout, "Restore last layout")
-                            .changed();
-                        hint(
-                            ui,
-                            "On start: the windows where they were, the overview's tiles and \
-                             the panels as you arranged them.",
-                        );
-                        if ui
-                            .button("Reset layout")
-                            .on_hover_text("Tiles, panels and windows back to the automatic layout")
-                            .clicked()
-                        {
-                            out.push(SettingsAction::ResetLayout);
-                        }
+                        changed |= providers(ui, settings, &[Provider::ClaudeCode, Provider::Codex]);
                     });
 
                     heading(ui, theme::icon::BELL, "Notifications", false);
                     group(ui, |ui| changed |= notifications(ui, settings, &mut out));
 
-                    heading(ui, theme::icon::PICTURE_IN_PICTURE, "HUD overlay", false);
+                    heading(ui, theme::icon::PICTURE_IN_PICTURE, "Small overlay (HUD)", false);
                     group(ui, |ui| {
                         changed |= ui
                             .checkbox(&mut settings.start_in_hud, "Start in HUD mode")
                             .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut settings.hud_opacity,
-                                    Settings::MIN_HUD_OPACITY..=1.0,
-                                )
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                .text("Resting opacity"),
-                            )
-                            .changed();
-                        egui::ComboBox::from_label("Dock corner")
-                            .selected_text(settings.hud_corner.label())
-                            .show_ui(ui, |ui| {
-                                for c in Corner::ALL {
-                                    if ui
-                                        .selectable_value(&mut settings.hud_corner, c, c.label())
-                                        .changed()
-                                    {
-                                        changed = true;
-                                        out.push(SettingsAction::Redock);
-                                    }
+                        menu(ui, "Dock corner", settings.hud_corner.label(), |ui| {
+                            for c in Corner::ALL {
+                                if ui
+                                    .selectable_value(&mut settings.hud_corner, c, c.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                    out.push(SettingsAction::Redock);
                                 }
-                            });
-                        changed |= ui
-                            .checkbox(
-                                &mut settings.hud_expanded_on_hover,
-                                "Expand into a card on hover",
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut settings.hud_click_through,
-                                "Click-through (clicks reach the windows below)",
-                            )
-                            .changed();
-                        hint(ui, &click_through_hint(settings, cx.hotkeys));
-                        if cx.hotkeys.wayland() {
-                            hint(
-                                ui,
-                                "On Wayland the HUD cannot stay on top or dock in a corner: the \
-                                 compositor places windows.",
-                            );
-                        }
+                            }
+                        });
                     });
 
-                    heading(ui, theme::icon::CUBE, "Graphics", false);
+                    heading(ui, theme::icon::EYE, "Privacy", at(SettingsSection::General));
                     group(ui, |ui| {
-                        egui::ComboBox::from_label("Graphics API (applies at next start)")
-                            .selected_text(settings.graphics.label())
-                            .show_ui(ui, |ui| {
+                        changed |= ui
+                            .checkbox(
+                                &mut settings.redact_secrets,
+                                "Hide secrets (API keys, tokens, private keys, .env values)",
+                            )
+                            .on_hover_text(
+                                "Masks them as they arrive, so they never show on screen. \
+                                 Turning this off applies to new activity only.",
+                            )
+                            .changed();
+                    });
+
+                    ui.add_space(14.0);
+                    fold(
+                        ui,
+                        ADVANCED,
+                        "Panels, colours, shortcuts, usage tracking, diagnostics",
+                        inside,
+                        |ui| {
+                            heading(ui, theme::icon::CODE, "Panels", false);
+                            group(ui, |ui| {
+                            let mut follow = cx.follow;
+                            if ui
+                                .checkbox(&mut follow, "Code panel follows the newest file")
+                                .changed()
+                            {
+                                settings.follow_newest_file = follow;
+                                out.push(SettingsAction::Follow(follow));
+                                changed = true;
+                            }
+                            changed |= ui
+                                .checkbox(
+                                    &mut settings.read_files_from_disk,
+                                    "Read edited files from disk to show them in full (up to 2 MiB)",
+                                )
+                                .changed();
+                            menu(ui, "Feed density", settings.density.label(), |ui| {
+                                for d in Density::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut settings.density, d, d.label())
+                                        .changed();
+                                }
+                            });
+                                changed |= ui
+                                    .checkbox(
+                                        &mut settings.extra_numbers,
+                                        "Extra numbers in the header and the status bar",
+                                    )
+                                    .on_hover_text(
+                                        "In the header: running calls, tool calls, files and subagents. In the status bar: events per second",
+                                    )
+                                    .changed();
+                            menu(ui, "Order", settings.chat_order.label(), |ui| {
+                                for o in ChatOrder::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut settings.chat_order, o, o.label())
+                                        .changed();
+                                }
+                            });
+                            hint(
+                                ui,
+                                "Pinned chats come first. Right-click a chip to pin, rename or turn it off.",
+                            );
+                            changed |= ui
+                                .checkbox(&mut settings.restore_layout, "Restore last layout")
+                                .changed();
+                            hint(
+                                ui,
+                                "On start: the windows where they were, the overview's tiles and \
+                                 the panels as you arranged them.",
+                            );
+                            if ui
+                                .button("Reset layout")
+                                .on_hover_text("Tiles, panels and windows back to the automatic layout")
+                                .clicked()
+                            {
+                                out.push(SettingsAction::ResetLayout);
+                            }
+                            });
+
+                            heading(ui, theme::icon::CIRCLE, "Colours", false);
+                            group(ui, |ui| changed |= state_colors(ui, settings));
+
+                            heading(ui, theme::icon::CUBE, "3D scene and graphics", false);
+                            group(ui, |ui| {
+                                changed |= ui
+                                    .checkbox(&mut settings.zen, zen_label(Os::CURRENT))
+                                    .changed();
+                                menu(ui, "3D quality", cx.quality.label(), |ui| {
+                                    for q in QualitySetting::ALL {
+                                        if ui
+                                            .selectable_label(q == cx.quality, q.label())
+                                            .clicked()
+                                        {
+                                            out.push(SettingsAction::Quality(q));
+                                        }
+                                    }
+                                });
+                            menu(ui, "Graphics API (next start)", settings.graphics.label(), |ui| {
                                 for g in [
                                     GraphicsSetting::Auto,
                                     GraphicsSetting::OpenGl,
@@ -557,125 +655,178 @@ pub fn settings_window(
                                         .changed();
                                 }
                             });
-                        hint(
-                            ui,
-                            "Auto uses OpenGL on Windows (lowest memory), Metal on macOS and Vulkan on Linux \
-                             (OpenGL if Vulkan is missing).",
-                        );
-                    });
+                            hint(
+                                ui,
+                                "Auto uses OpenGL on Windows (lowest memory), Metal on macOS and Vulkan on Linux \
+                                 (OpenGL if Vulkan is missing).",
+                            );
+                            });
 
-                    heading(ui, theme::icon::BINOCULARS, "Research", false);
-                    group(ui, |ui| {
-                        changed |= ui
-                            .checkbox(
-                                &mut settings.research_friendly_errors,
-                                "Plain-English errors (\"Not found\", \"Blocked\")",
-                            )
-                            .changed();
-                        hint(
-                            ui,
-                            "Status codes, sizes and the exact error show on hover and when you \
-                             click a card.",
-                        );
-                        changed |= ui
-                            .checkbox(&mut settings.research_site_icons, "Show site icons")
-                            .changed();
-                        hint(
-                            ui,
-                            if cfg!(windows) {
-                                "Off by default: GlassBox then asks each site the agent opened \
-                                 (not search results it only listed) for its icon \
-                                 (https://<site>/favicon.ico), so those sites see a request from \
-                                 this computer. Icons are kept on disk (200 at most)."
-                            } else {
-                                "Windows only for now: elsewhere sites keep their letter badges."
-                            },
-                        );
-                    });
+                            heading(ui, theme::icon::PICTURE_IN_PICTURE, "Small overlay", false);
+                            group(ui, |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut settings.hud_opacity,
+                                        Settings::MIN_HUD_OPACITY..=1.0,
+                                    )
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .text("Resting opacity"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut settings.hud_expanded_on_hover,
+                                    "Expand into a card on hover",
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut settings.hud_click_through,
+                                    "Click-through (clicks reach the windows below)",
+                                )
+                                .changed();
+                            hint(ui, &click_through_hint(settings, cx.hotkeys));
+                            if cx.hotkeys.wayland() {
+                                hint(
+                                    ui,
+                                    "On Wayland the HUD cannot stay on top or dock in a corner: the \
+                                     compositor places windows.",
+                                );
+                            }
+                            });
 
-                    heading(
-                        ui,
-                        theme::icon::COINS,
-                        "Token and cost usage",
-                        at(SettingsSection::Usage),
-                    );
-                    group(ui, |ui| {
-                        let mut usage = settings.usage_receiver_enabled;
-                        if ui
-                            .checkbox(
-                                &mut usage,
-                                format!("Usage receiver (OTLP/HTTP JSON on {DEFAULT_ADDR})"),
-                            )
-                            .changed()
-                        {
-                            out.push(SettingsAction::UsageReceiver(usage));
-                        }
-                        receiver_status(ui, cx.usage);
-                        ui.add_space(4.0);
-                        telemetry_setup(ui, clock, cx.usage_key);
-                    });
+                            heading(ui, theme::icon::BELL, "Notifications", false);
+                            group(ui, |ui| changed |= quiet_times(ui, settings));
 
-                    heading(
-                        ui,
-                        theme::icon::LIGHTNING,
-                        "Shortcuts",
-                        at(SettingsSection::Hotkeys),
-                    );
-                    group(ui, |ui| {
-                        changed |= shortcuts(ui, settings, cx.hotkeys, cx.settings_path);
-                    });
+                            heading(ui, theme::icon::BINOCULARS, "Research", false);
+                            group(ui, |ui| {
+                            changed |= ui
+                                .checkbox(
+                                    &mut settings.research_friendly_errors,
+                                    "Plain-English errors (\"Not found\", \"Blocked\")",
+                                )
+                                .changed();
+                            hint(
+                                ui,
+                                "Status codes, sizes and the exact error show on hover and when you \
+                                 click a card.",
+                            );
+                            changed |= ui
+                                .checkbox(&mut settings.research_site_icons, "Show site icons")
+                                .changed();
+                            hint(
+                                ui,
+                                if cfg!(windows) {
+                                    "Off by default: GlassBox then asks each site the agent opened \
+                                     (not search results it only listed) for its icon \
+                                     (https://<site>/favicon.ico), so those sites see a request from \
+                                     this computer. Icons are kept on disk (200 at most)."
+                                } else {
+                                    "Windows only for now: elsewhere sites keep their letter badges."
+                                },
+                            );
+                            });
 
-                    heading(
-                        ui,
-                        theme::icon::INFO,
-                        "What GlassBox can and cannot see",
-                        at(SettingsSection::About),
-                    );
-                    group(ui, |ui| {
-                        for line in [
-                            "Claude Desktop chat prose is not visible; only tool calls are, and they arrive when complete.",
-                            "Claude Code shows prompts, tool calls, file edits, shell output and subagents as hooks fire; hooks run asynchronously, so events can lag by a moment.",
-                            "After an Edit, the full file is shown only if it is readable from disk (otherwise only the edited snippets).",
-                            "The 3D view shows only what Claude sends through the GlassBox scene_apply tool.",
-                            "Proxied MCP servers show their JSON-RPC traffic, not what the server does internally.",
-                            "Everything stays on this machine: no network calls except the localhost preview, the usage receiver and, if you turn them on, site icons.",
-                        ] {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("•").color(theme::FAINT));
-                                ui.label(
-                                    egui::RichText::new(line)
-                                        .size(theme::FONT_SMALL)
-                                        .color(theme::DIM),
+                            heading(ui, theme::icon::ROBOT, "More agents", false);
+                            group(ui, |ui| {
+                                changed |= providers(
+                                    ui,
+                                    settings,
+                                    &[Provider::DeepSeekHarness, Provider::Codewhale],
+                                );
+                                hint(
+                                    ui,
+                                    "An agent switched off: its chats leave the list and its events are dropped as they arrive. Applies at once, like [providers] in config.toml.",
                                 );
                             });
-                        }
-                    });
 
-                    heading(
-                        ui,
-                        theme::icon::GAUGE,
-                        "Diagnostics",
-                        at(SettingsSection::Diagnostics),
+                            heading(
+                                ui,
+                                theme::icon::COINS,
+                                "Token and cost usage",
+                                at(SettingsSection::Usage),
+                            );
+                            group(ui, |ui| {
+                            let mut usage = settings.usage_receiver_enabled;
+                            if ui
+                                .checkbox(
+                                    &mut usage,
+                                    format!("Usage receiver (OTLP/HTTP JSON on {DEFAULT_ADDR})"),
+                                )
+                                .changed()
+                            {
+                                out.push(SettingsAction::UsageReceiver(usage));
+                            }
+                            receiver_status(ui, cx.usage);
+                            ui.add_space(4.0);
+                            telemetry_setup(ui, clock, cx.usage_key);
+                            });
+
+                            heading(
+                                ui,
+                                theme::icon::LIGHTNING,
+                                "Shortcuts",
+                                at(SettingsSection::Hotkeys),
+                            );
+                            group(ui, |ui| {
+                                changed |= shortcuts(ui, settings, cx.hotkeys, cx.settings_path);
+                            });
+
+                            heading(
+                                ui,
+                                theme::icon::GAUGE,
+                                "Diagnostics",
+                                at(SettingsSection::Diagnostics),
+                            );
+                            group(ui, |ui| {
+                            let diag = format!(
+                                "IPC endpoint: {}\nGraphics adapter: {}\n{}\nSettings file (edits apply while GlassBox runs): {}",
+                                cx.endpoint,
+                                cx.gpu_name,
+                                vitals(cx),
+                                cx.settings_path.display()
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(diag)
+                                        .size(theme::FONT_SMALL)
+                                        .color(theme::DIM),
+                                )
+                                .selectable(true),
+                            );
+                            ui.add_space(6.0);
+                            cx.notices.diagnostics_ui(ui, std::time::Instant::now());
+                            });
+                        },
                     );
-                    group(ui, |ui| {
-                        let diag = format!(
-                            "IPC endpoint: {}\nGraphics adapter: {}\n{}\nSettings file (edits apply while GlassBox runs): {}",
-                            cx.endpoint,
-                            cx.gpu_name,
-                            vitals(cx),
-                            cx.settings_path.display()
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(diag)
-                                    .size(theme::FONT_SMALL)
-                                    .color(theme::DIM),
-                            )
-                            .selectable(true),
-                        );
-                        ui.add_space(6.0);
-                        cx.notices.diagnostics_ui(ui, std::time::Instant::now());
-                    });
+                    fold(
+                        ui,
+                        "What GlassBox can and cannot see",
+                        "",
+                        state.section == Some(SettingsSection::About),
+                        |ui| {
+                            group(ui, |ui| {
+                            for line in [
+                                "Claude Desktop chat prose is not visible; only tool calls are, and they arrive when complete.",
+                                "Claude Code shows prompts, tool calls, file edits, shell output and subagents as hooks fire; hooks run asynchronously, so events can lag by a moment.",
+                                "After an Edit, the full file is shown only if it is readable from disk (otherwise only the edited snippets).",
+                                "The 3D view shows only what Claude sends through the GlassBox scene_apply tool.",
+                                "Proxied MCP servers show their JSON-RPC traffic, not what the server does internally.",
+                                "Everything stays on this machine: no network calls except the localhost preview, the usage receiver and, if you turn them on, site icons.",
+                            ] {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("•").color(theme::FAINT));
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .size(theme::FONT_SMALL)
+                                            .color(theme::DIM),
+                                    );
+                                });
+                            }
+                            });
+                        },
+                    );
                     ui.add_space(6.0);
                 });
         });
@@ -1038,25 +1189,44 @@ fn setup_tab(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
     resp.clicked() && !on
 }
 
-/// The theme, colours, zen mode and zoom; true when something changed.
+/// The theme, the accent and the zoom; true when something changed.
 fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_label("Theme")
-        .selected_text(settings.theme.label())
-        .show_ui(ui, |ui| {
-            for t in ThemeSetting::ALL {
-                changed |= ui
-                    .selectable_value(&mut settings.theme, t, t.label())
-                    .changed();
-            }
-        });
+    menu(ui, "Theme", settings.theme.label(), |ui| {
+        for t in ThemeSetting::ALL {
+            changed |= ui
+                .selectable_value(&mut settings.theme, t, t.label())
+                .changed();
+        }
+    });
+    let d = Settings::default();
+    ui.horizontal(|ui| {
+        changed |= color_row(ui, "Accent", &mut settings.accent, d.accent, *theme::ACCENT);
+    });
+    changed |= ui
+        .add(
+            egui::Slider::new(
+                &mut settings.ui_scale,
+                Settings::MIN_UI_SCALE..=Settings::MAX_UI_SCALE,
+            )
+            .step_by(0.05)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .text("Zoom"),
+        )
+        .on_hover_text(zoom_keys(Os::CURRENT))
+        .changed();
+    changed
+}
+
+/// The window's tint and the colours of the states; true when one changed.
+fn state_colors(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    let mut changed = false;
     let d = Settings::default();
     egui::Grid::new("appearance_colors")
         .num_columns(3)
         .spacing([10.0, 6.0])
         .show(ui, |ui| {
             for (label, slot, default, theme_color) in [
-                ("Accent", &mut settings.accent, d.accent, *theme::ACCENT),
                 (
                     "Background tint",
                     &mut settings.background_tint,
@@ -1096,20 +1266,31 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
         ui,
         "A colour left at its default follows the theme. Text stays readable on any choice.",
     );
-    changed |= ui
-        .checkbox(&mut settings.zen, zen_label(Os::CURRENT))
-        .changed();
-    changed |= ui
-        .add(
-            egui::Slider::new(
-                &mut settings.ui_scale,
-                Settings::MIN_UI_SCALE..=Settings::MAX_UI_SCALE,
+    changed
+}
+
+/// The finer notification settings; true when one changed.
+fn quiet_times(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    ui.add_enabled_ui(settings.alert_done, |ui| {
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut settings.flash_done_after_s, 0..=600)
+                    .step_by(5.0)
+                    .custom_formatter(|v, _| fmt_secs(v))
+                    .text("Long means at least"),
             )
-            .step_by(0.05)
-            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-            .text(format!("Zoom ({})", zoom_keys(Os::CURRENT))),
+            .changed();
+    });
+    changed |= ui
+        .checkbox(
+            &mut settings.respect_os_dnd,
+            "Stay quiet while the system's Do Not Disturb is on",
         )
         .changed();
+    if let Some(h) = os_dnd_hint(Os::CURRENT) {
+        hint(ui, h);
+    }
     changed
 }
 
@@ -1133,16 +1314,6 @@ fn notifications(
         changed |= ui
             .checkbox(&mut settings.alert_done, "When a long turn finishes")
             .changed();
-        ui.add_enabled_ui(settings.alert_done, |ui| {
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.flash_done_after_s, 0..=600)
-                        .step_by(5.0)
-                        .custom_formatter(|v, _| fmt_secs(v))
-                        .text("Long means at least"),
-                )
-                .changed();
-        });
         changed |= ui
             .checkbox(
                 &mut settings.alert_error,
@@ -1157,25 +1328,14 @@ fn notifications(
         changed |= ui
             .checkbox(&mut settings.notify_native, native_label)
             .changed();
-        egui::ComboBox::from_label("Sound")
-            .selected_text(settings.chime.label())
-            .show_ui(ui, |ui| {
-                for c in ChimeSetting::ALL {
-                    changed |= ui
-                        .selectable_value(&mut settings.chime, c, c.label())
-                        .changed();
-                }
-            });
+        menu(ui, "Sound", settings.chime.label(), |ui| {
+            for c in ChimeSetting::ALL {
+                changed |= ui
+                    .selectable_value(&mut settings.chime, c, c.label())
+                    .changed();
+            }
+        });
         if let Some(h) = sound_hint(Os::CURRENT) {
-            hint(ui, h);
-        }
-        changed |= ui
-            .checkbox(
-                &mut settings.respect_os_dnd,
-                "Stay quiet while the system's Do Not Disturb is on",
-            )
-            .changed();
-        if let Some(h) = os_dnd_hint(Os::CURRENT) {
             hint(ui, h);
         }
         if ui
@@ -1188,10 +1348,7 @@ fn notifications(
     });
     hint(
         ui,
-        "Alerts glow the window edge and flash the taskbar; they never take focus. A \
-         notification says only the chat's nickname (else its folder) and its state. None \
-         comes for a turn shorter than \"long\" above, or for the chat you are looking at in \
-         GlassBox.",
+        "Alerts never take focus. A notification names the chat and its state, nothing more.",
     );
     if let Some(h) = jump_hint(Os::CURRENT) {
         hint(ui, h);
@@ -1303,6 +1460,14 @@ fn status_why(status: &Status) -> Option<&str> {
     }
 }
 
+/// `text` with a capital first letter.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
 /// The shortcuts: system-wide on or off, each window toggle's on or off (back on, it takes its
 /// default keys), and how to pick other keys (`[hotkeys]` in `config.toml`). Returns whether the
 /// settings changed.
@@ -1331,58 +1496,75 @@ fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path
              click-through stays off.",
         );
     }
-    egui::Grid::new("hotkeys_grid")
-        .num_columns(3)
-        .spacing([16.0, 6.0])
-        .show(ui, |ui| {
-            for a in HotkeyAction::ALL {
-                let binding = a.binding_mut(settings);
-                let mut on = binding.0.is_some();
-                if ui.checkbox(&mut on, a.description()).changed() {
-                    *binding = if on {
-                        Binding::default_for(a)
-                    } else {
-                        Binding(None)
-                    };
-                    changed = true;
+    // A narrow window has no room for three columns: the keys go under the name there.
+    let narrow = ui.available_width() < 420.0;
+    let mut rows = |ui: &mut egui::Ui| {
+        for a in HotkeyAction::ALL {
+            let binding = a.binding_mut(settings);
+            let mut on = binding.0.is_some();
+            if ui.checkbox(&mut on, sentence(a.description())).changed() {
+                *binding = if on {
+                    Binding::default_for(a)
+                } else {
+                    Binding(None)
+                };
+                changed = true;
+            }
+            let chord = binding.0.map(|c| c.label(os));
+            let status = hotkeys.status(a);
+            let rest = |ui: &mut egui::Ui| {
+                key(ui, chord.as_deref().unwrap_or(""));
+                // A shortcut that does nothing is a warning, not a fact.
+                let color = if matches!(status, Status::Off) || status.works() {
+                    theme::FAINT
+                } else {
+                    theme::WARN
+                };
+                let text = status_text(status).unwrap_or_default();
+                let label = ui.label(
+                    egui::RichText::new(text)
+                        .size(theme::FONT_SMALL)
+                        .color(color),
+                );
+                if let Some(why) = status_why(status) {
+                    label.on_hover_text(why);
                 }
-                match binding.0 {
-                    Some(c) => key(ui, &c.label(os)),
-                    None => {
-                        ui.label("");
-                    }
-                }
-                let status = hotkeys.status(a);
-                match status_text(status) {
-                    Some(t) => {
-                        // A shortcut that does nothing is a warning, not a fact.
-                        let color = if matches!(status, Status::Off) || status.works() {
-                            theme::FAINT
-                        } else {
-                            theme::WARN
-                        };
-                        let label =
-                            ui.label(egui::RichText::new(t).size(theme::FONT_SMALL).color(color));
-                        if let Some(why) = status_why(status) {
-                            label.on_hover_text(why);
-                        }
-                    }
-                    None => {
-                        ui.label("");
-                    }
-                }
+            };
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(24.0);
+                    rest(ui);
+                });
+            } else {
+                rest(ui);
                 ui.end_row();
             }
-            ui.label("Fullscreen (Esc leaves it)");
-            key(ui, "F11");
-            ui.end_row();
-            ui.label("Zoom in, out, reset");
-            key(ui, zoom_keys(os));
-            ui.end_row();
-            ui.label("Zen mode (no 3D scene)");
-            key(ui, zen_key(os));
-            ui.end_row();
-        });
+        }
+        for (what, keys) in [
+            ("Fullscreen (Esc leaves it)", "F11"),
+            ("Zoom in, out, reset", zoom_keys(os)),
+            ("Zen mode (no 3D scene)", zen_key(os)),
+        ] {
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(what);
+                    key(ui, keys);
+                });
+            } else {
+                ui.label(what);
+                key(ui, keys);
+                ui.end_row();
+            }
+        }
+    };
+    if narrow {
+        rows(ui);
+    } else {
+        egui::Grid::new("hotkeys_grid")
+            .num_columns(3)
+            .spacing([16.0, 6.0])
+            .show(ui, rows);
+    }
     hint(
         ui,
         &format!(
@@ -1398,6 +1580,14 @@ fn shortcuts(ui: &mut egui::Ui, settings: &mut Settings, hotkeys: &Hotkeys, path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zen_mode_names_the_key_of_each_os() {
+        assert_eq!(zen_key(Os::Mac), "Cmd+Shift+Z");
+        for os in [Os::Windows, Os::Linux, Os::Other] {
+            assert_eq!(zen_key(os), "Ctrl+Shift+Z", "{os:?}");
+        }
+    }
 
     #[test]
     fn receiver_line_counts_requests_without_the_key() {
@@ -1516,6 +1706,75 @@ mod tests {
         assert_eq!(fmt_secs(60.0), "1 min");
         assert_eq!(fmt_secs(150.0), "2 min 30 s");
         assert_eq!(fmt_secs(-3.0), "0 s");
+    }
+
+    /// In a narrow window a menu's name goes above it rather than breaking into single letters.
+    #[test]
+    fn menu_names_do_not_break_into_letters() {
+        use egui_kittest::kittest::Queryable;
+        let mut settings = Settings {
+            graphics: GraphicsSetting::Native,
+            ..Settings::default()
+        };
+        let (hotkeys, notices) = (Hotkeys::disabled(), crate::toasts::Toasts::default());
+        let mut previews = crate::look_view::Previews::default();
+        for width in [360.0, 1000.0] {
+            let mut themed = false;
+            // The diagnostics are inside Advanced, so it opens.
+            let mut state = SettingsUiState::default();
+            state.open_at(SettingsSection::Diagnostics);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(width, 800.0))
+                .build_ui(|ui| {
+                    if !themed {
+                        theme::apply(ui.ctx());
+                        themed = true;
+                        return;
+                    }
+                    let cx = SettingsCx {
+                        follow: true,
+                        quality: QualitySetting::Medium,
+                        hotkeys: &hotkeys,
+                        endpoint: "",
+                        gpu_name: "",
+                        fps: 0,
+                        settings_path: Path::new("config.toml"),
+                        notices: &notices,
+                        usage: UsageReceiver::Off,
+                        usage_key: "",
+                        ev_per_s: 0,
+                        ram: None,
+                    };
+                    let mut clock = AnimClock::new(Instant::now(), 0);
+                    settings_window(
+                        ui.ctx(),
+                        &mut state,
+                        &mut settings,
+                        &cx,
+                        &mut previews,
+                        &mut clock,
+                    );
+                });
+            h.run_steps(6);
+            for name in [
+                "Theme",
+                "Reduce motion",
+                "Show",
+                "Sound",
+                "Dock corner",
+                "Feed density",
+                "Order",
+                "3D quality",
+                "Graphics API (next start)",
+            ] {
+                // The name with its menu, or the name alone: one line high either way.
+                let high = h
+                    .get_by_role_and_label(egui::accesskit::Role::Label, name)
+                    .rect()
+                    .height();
+                assert!(high < 30.0, "{name} at {width}: {high} high");
+            }
+        }
     }
 
     #[test]

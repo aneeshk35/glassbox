@@ -350,8 +350,10 @@ fn zen_mode_creates_no_scene() {
     save(&mut h, "zen_main_small_800x500");
     resize(&mut h, shape("desktop_1440x900"));
 
-    // The header's button turns it off: the scene is back.
-    h.get_by_label(crate::header::ZEN_TIP).click();
+    // The header's menu turns it off: the scene is back.
+    h.get_by_label("More").click();
+    steps(&mut h, 2);
+    h.get_by_label_contains("Zen mode").click();
     steps(&mut h, 3);
     assert!(!h.state().test_settings().zen);
     assert!(h.state().test_has_viewport());
@@ -415,7 +417,8 @@ fn appearance_settings_change_the_palette() {
     settle_idle(&mut h, "after an appearance change");
 }
 
-/// The settings window's Appearance section: theme, colours, zen mode and zoom.
+/// The settings window's first section: the looks, the theme, the accent and the zoom; the state
+/// colours and zen mode are under Advanced.
 #[test]
 fn settings_appearance_section_renders() {
     let _gpu = gpu_lock();
@@ -431,15 +434,20 @@ fn settings_appearance_section_renders() {
         UiAction::OpenSettingsAt(crate::settings_ui::SettingsSection::Appearance),
     );
     steps(&mut h, 6);
+    for label in ["Theme", "Accent", "Panels", "Aquarium", "Reduce motion"] {
+        assert!(h.query_all_by_label(label).next().is_some(), "{label}");
+    }
+    save(&mut h, "settings_appearance_desktop");
+    h.get_by_label("Advanced").scroll_to_me();
+    steps(&mut h, 3);
+    h.get_by_label("Advanced").click();
+    steps(&mut h, 3);
     for label in [
-        "Theme",
-        "Accent",
         "Needs you",
         crate::settings_ui::zen_label(crate::settings_ui::Os::CURRENT),
     ] {
         assert!(h.query_all_by_label(label).next().is_some(), "{label}");
     }
-    save(&mut h, "settings_appearance_desktop");
     // Picking the light theme there applies it.
     h.state_mut().test_settings_mut().theme = crate::settings::ThemeSetting::Light;
     steps(&mut h, 3);

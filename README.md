@@ -62,6 +62,10 @@ to a small translucent overlay you can keep on top of your editor. The layout ad
 window: fullscreen, a tall strip, a wide band or a small corner window. A strip of chips under the
 header shows each chat you are watching; the **Overview** shows them all at once.
 
+**Looks** replace the panels with one picture of the work: a pocket tape recorder, a toy town, a
+metro map, an aquarium, a departures board, a stained-glass window, loud posters or sheet music.
+Each has options of its own and a small form for the HUD; pick one with the palette button.
+
 Full tour of the window, panels, hotkeys and settings: [docs/USAGE.md](docs/USAGE.md).
 
 ## Install

@@ -53,7 +53,8 @@ use glassbox_core::deepseek::{HarnessSessions, Route};
 use glassbox_core::event::{Event, SessionKey};
 use glassbox_core::jump::ChatOrigin;
 use glassbox_core::logs;
-use glassbox_core::normalize::{FileReader, Normalizer};
+use glassbox_core::normalize::{FileReader, ImageReader, Normalizer};
+use glassbox_core::pictures;
 use glassbox_core::protocol::{ControlPayload, Envelope, Source};
 use glassbox_core::provider::{BACKEND_KEY, PROVIDER_KEY, Provider};
 use glassbox_core::redact::redact_title;
@@ -211,7 +212,9 @@ impl Ingest {
         let (env_tx, env_rx) = envelopes.unwrap_or_else(envelope_queue);
         let (msg_tx, msg_rx) = bounded::<UiMsg>(EVENT_QUEUE);
         let (cmd_tx, cmd_rx) = bounded::<IngestCmd>(COMMAND_QUEUE);
-        let normalizer = Normalizer::new().with_file_reader(disk_reader(read_files));
+        let normalizer = Normalizer::new()
+            .with_image_reader(image_reader(Arc::clone(&read_files)))
+            .with_file_reader(disk_reader(read_files));
         let pipeline = Pipeline::new(normalizer, Arc::clone(&gate));
         let thread = std::thread::Builder::new()
             .name("glassbox-ingest".into())
@@ -244,8 +247,33 @@ pub fn disk_reader(enabled: Arc<AtomicBool>) -> FileReader {
     })
 }
 
+/// Builds the reader of the images a Blender call saves: a regular file of at most
+/// [`pictures::MAX_IMAGE_BYTES`] written at or after the given time, only while `enabled` is set.
+pub fn image_reader(enabled: Arc<AtomicBool>) -> ImageReader {
+    Box::new(move |path: &str, since_ms: u64| {
+        if !enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let path = Path::new(path);
+        let written = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        if written.as_millis() < u128::from(since_ms) {
+            return None;
+        }
+        read_file_limited(path, pictures::MAX_IMAGE_BYTES as u64)
+    })
+}
+
 /// Reads `path` if it is a regular file no larger than `max` bytes and valid UTF-8.
 pub fn read_text_file_limited(path: &Path, max: u64) -> Option<String> {
+    String::from_utf8(read_file_limited(path, max)?).ok()
+}
+
+/// Reads `path` if it is a regular file no larger than `max` bytes.
+fn read_file_limited(path: &Path, max: u64) -> Option<Vec<u8>> {
     if path.as_os_str().is_empty() {
         return None;
     }
@@ -260,7 +288,7 @@ pub fn read_text_file_limited(path: &Path, max: u64) -> Option<String> {
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max {
         return None;
     }
-    String::from_utf8(buf).ok()
+    Some(buf)
 }
 
 /// How long the ingest thread may sleep before it has something to do without a message: until
@@ -1674,6 +1702,28 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         assert_eq!(first, UiMsg::Focus);
+    }
+
+    #[test]
+    fn the_image_reader_takes_only_what_was_just_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sky.png");
+        std::fs::write(&path, b"png").expect("write");
+        let name = path.to_str().expect("utf-8");
+        let on = Arc::new(AtomicBool::new(true));
+        let reader = image_reader(Arc::clone(&on));
+        let written = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970");
+        let ms = u64::try_from(written.as_millis()).expect("ms");
+        assert_eq!(reader(name, ms).as_deref(), Some(b"png".as_slice()));
+        assert_eq!(reader(name, ms + 1), None, "written before the call");
+        assert_eq!(reader(dir.path().to_str().expect("utf-8"), 0), None);
+        assert_eq!(reader("missing.png", 0), None);
+        on.store(false, Ordering::Relaxed);
+        assert_eq!(reader(name, 0), None, "reading files is turned off");
     }
 
     #[test]

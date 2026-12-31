@@ -1458,3 +1458,57 @@ fn a_long_rollout_is_backfilled_from_its_end() {
     assert_eq!(again.first_prompt.as_deref(), Some("remembered"));
     assert_eq!(shown(&again), got);
 }
+
+/// A Blender screenshot is far larger than what a result is cut to, and reaches the app whole,
+/// from an MCP call's end as from a raw output item; another server's does not.
+#[test]
+fn blender_screenshots_survive_the_cut() {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(300_000, 7);
+    let mut b64 = String::from("iVBORw0KGgoH");
+    b64.push_str(&"BwcH".repeat((png.len() - 9) / 3));
+    let long = "x".repeat(200_000);
+    for (server, shown) in [("blender", 1), ("browser", 0)] {
+        let ended = line(
+            2,
+            "event_msg",
+            json!({"type": "mcp_tool_call_end", "call_id": "c1",
+                "invocation": {"server": server, "tool": "shot", "arguments": {}},
+                "result": {"Ok": {"content": [{"type": "text", "text": long},
+                    {"type": "image", "data": b64, "mimeType": "image/png"}]}}}),
+        );
+        let call = line(
+            2,
+            "response_item",
+            json!({"type": "function_call", "call_id": "c1", "arguments": "{}",
+                "name": format!("mcp__{server}__shot")}),
+        );
+        let output = line(
+            3,
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": long},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")}]}),
+        );
+        for lines in [vec![ended], vec![call, output]] {
+            let mut all = vec![meta("s1", "openai")];
+            all.extend(lines);
+            let mut n = crate::normalize::Normalizer::new();
+            let events: Vec<_> = convert(&all).iter().flat_map(|e| n.normalize(e)).collect();
+            let shots = events
+                .iter()
+                .filter(|e| matches!(&e.kind, crate::event::EventKind::Picture { image, .. } if image.get().is_some()))
+                .count();
+            assert_eq!(shots, shown, "{server} {all:.300?}");
+            let ends = events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    crate::event::EventKind::ToolEnd { output_preview, .. } => Some(output_preview),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ends.len(), 1);
+            assert!(!ends[0].contains("BwcHBwcH"), "no picture as text");
+        }
+    }
+}

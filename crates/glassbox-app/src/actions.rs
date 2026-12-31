@@ -50,6 +50,10 @@ pub enum UiAction {
     JumpToTool(String),
     /// Replay history from a sequence number.
     ReplayFrom(u64),
+    /// Play or pause the replay (from the start when live).
+    TogglePlay,
+    /// Show chats in this look (or as panels).
+    SetLook(crate::settings::LookSetting),
     /// Put text on the clipboard.
     CopyText(String),
     /// Open the settings window at a section.
@@ -108,6 +112,7 @@ impl UiAction {
             self,
             UiAction::GoLive
                 | UiAction::ReplayFrom(_)
+                | UiAction::TogglePlay
                 | UiAction::FocusFile(_)
                 | UiAction::JumpToTool(_)
                 | UiAction::PillClicked

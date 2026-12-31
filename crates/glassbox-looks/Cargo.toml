@@ -1,0 +1,48 @@
+[package]
+name = "glassbox-looks"
+description = "GlassBox looks: whole-window pictures of a coding session (a tape recorder, a town, a metro map, ...) drawn from the same live session data."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# One feature per look, so a look can be built (and worked on) without the others.
+default = ["deck", "town", "metro", "tank", "flaps", "window", "poster", "score"]
+deck = []
+town = ["dep:glam"]
+metro = []
+tank = ["dep:glam"]
+flaps = []
+window = []
+poster = []
+score = []
+
+[dependencies]
+glassbox-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+glam = { workspace = true, optional = true }
+log.workspace = true
+# Fills any outline (holes, concave) with triangles.
+lyon_tessellation = "1.0.20"
+# Draws the still parts (metal, wood, paper, glass) once from SVG into a texture. No text, no
+# system fonts, no raster images: only shapes, gradients, masks and filters.
+resvg = { version = "0.51.0", default-features = false }
+# Letter outlines for big, bent and carved words (already in the tree through epaint).
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.0", features = ["wgpu", "eframe"] }
+png = "0.18.1"
+image = { version = "0.25.10", default-features = false }
+egui_system_font_provider = "0.38.0"
+
+[lints]
+workspace = true

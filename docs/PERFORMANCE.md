@@ -37,19 +37,30 @@ every byte cap is full at once and counts every copy, as if nothing were shared:
 | Global model: transcript and terminal text derived from it | `MAX_TRANSCRIPT_TOTAL_BYTES` + `MAX_TERMINAL_TOTAL_BYTES` | 2 + 2 MiB |
 | Global model: file contents and edit snippets | `MAX_RETAINED_FILE_BYTES` | 10 MiB |
 | Chat shards: at most 8 live (`MAX_LIVE_SHARDS`), each 3 MiB of event log, 0.375 + 0.375 MiB of text, 1 MiB of files | `SHARD_EVENT_BYTES`, `SHARD_FILE_BYTES` (glassbox-app `chats.rs`) | 8 × 4.75 = 38 MiB |
+| Pictures from Blender: global model, and those only chat shards still hold | `MAX_PICTURE_BYTES`, `SHARD_PICTURES_BUDGET` | 8 + 4 MiB |
 | A clear's undo copy (kept for at most 60 s) | `UNDO_CLEAR_MAX_BYTES` (glassbox-app `app.rs`) | 12 MiB |
-| **Total** (`PAYLOAD_CEILING_BYTES`) | | **80 MiB (83.9 MB)** |
+| **Total** (`PAYLOAD_CEILING_BYTES`) | | **92 MiB (96.5 MB)** |
 
 GlassBox 0.3.1 used about 60 MB with every demo played (see the results below), when it held
 little payload; the 0.3.2 baseline has not been re-measured yet, so the margin below is an
-estimate until it is. 60 MB + 83.9 MB = about 144 MB, which leaves 16 MB of the 160 MB active budget for
+estimate until it is. 60 MB + 96.5 MB = about 157 MB, which leaves 3 MB of the 160 MB active budget (16 MB while no agent
+uses Blender) for
 allocator slack and for the smaller derived state that is bounded by counts rather than bytes
 (tool calls with inputs of at most 4 KiB each, diffs of at most 400 lines per file, turns, plans,
-the scene). A compile-time check in `app.rs` fails the build if the caps ever add up to more than
-80 MiB. Shards that a view draws are never evicted, so the shards' shared budget
+the scene). That sum is for the
+panels. The looks peak higher (up to 95 MB, see [0.4: the looks](#04-the-looks)), so with a look on
+and every cap full at once it would pass the budget, at about 192 MB; no measured run came near
+its caps. A compile-time check in `app.rs` fails the build if the caps ever add up to more than
+92 MiB. Shards that a view draws are never evicted, so the shards' shared budget
 (`SHARDS_EVENT_BUDGET`, 12 MiB) does not lower the worst case; the table counts each live shard at
 its own caps. In 0.3.1 and earlier the same sum was about 250 MiB (64 MiB of event log and 64 MiB of files
 in the global model alone).
+
+Pictures from Blender are kept as the PNG or JPEG files they came as, shared between the global model
+and the chat's shard. One at a time is decoded for the screen, at most 1600 × 1600 (10 MB); while it
+is decoded it takes 4 bytes a pixel for a moment (33 MB for a 4K render). The texture goes when its
+panel is hidden, its card closed or its chat left. With no picture on show nothing is decoded, and
+one that stands still costs no frames.
 
 **Shared, not copied.** The largest payload, a written file's content (`FileWrite`, up to 2 MiB),
 is reference-counted (`SharedText`): the global model's event log, the chat's shard, a timeline
@@ -257,6 +268,36 @@ Both budgets hold, and nothing grew from 0.3.0: the Codex history readers, the p
 and the panel pop-out machinery cost no idle memory. Every quiet phase read 0.00% CPU (0.3.0: up
 to 0.16%, within the tick noise described above).
 
+### 0.4: the looks
+
+Same machine, release build of the 0.4.0 work in progress, hidden desktop, own endpoint and data
+folder, one copy at a time, OpenGL, measured 2026-12-23. "Peak" is the highest private working set
+while every demo plays (`--scenario all --speed 2`), "after" is 40 s later. Default 1280×760
+window at 100% display scaling.
+
+| Look | Idle | Peak | After | CPU after |
+|---|---|---|---|---|
+| Panels | **48.7 MB** | 59.6 MB | 59.6 MB | 0.00% |
+| Field Recorder | **48.6 MB** | 72.5 MB | 69.8 MB | 0.00% |
+| Little Town | **48.9 MB** | 68.6 MB | 66.8 MB | 0.00% |
+| Metro | **48.7 MB** | 59.5 MB | 58.7 MB | 0.16% |
+| Aquarium | **48.7 MB** | 74.0 MB | 74.0 MB | 0.00% |
+| Departures | **48.5 MB** | 71.2 MB | 61.1 MB | 0.00% |
+| Stained Glass | **48.5 MB** | 80.1 MB | 78.4 MB | 0.16% |
+| Loud Poster | **48.6 MB** | 93.9 MB | 66.0 MB | 0.16% |
+| Sheet Music | **48.7 MB** | 67.1 MB | 65.8 MB | 0.16% |
+
+- **Idle is before any chat.** With a chat shown, a look holds about what "after" says.
+- **A larger window costs little.** Maximised on a 1920×1080 screen at 160% zoom, the highest peak
+  was 95.3 MB (Loud Poster); Stained Glass reached 89.6 MB.
+- **The HUD:** 44.8 MB idle; peak 46.7 MB for the plain HUD, 51.8 MB Loud Poster, 56.6 MB Little
+  Town, 60.1 MB Stained Glass.
+- **The graphics driver sometimes holds about 50 MB more.** Some runs of the same program, the
+  plain panels included, read about 50 MB higher from the start or from the first large picture on
+  (panels idle at 100 MB; Little Town, Aquarium and Stained Glass peaking at 121 to 127 MB).
+  It comes and goes between runs with nothing changed, seen mostly with several copies open. Added
+  to the highest peak above it makes about 145 MB, still inside the 160 MB budget.
+
 ### Graphics backend and memory
 
 | Backend (Windows) | Private working set, idle | Working set, idle |
@@ -279,7 +320,7 @@ wgpu 30's OpenGL backend reports only an opaque composite alpha mode (its WGL pi
 alpha channel), and on Windows only Direct3D 12 presenting through DirectComposition
 (`DxgiFromVisual`, which GlassBox selects for `native`) offers a premultiplied one. Vulkan on
 Windows costs as much memory as Direct3D 12 (see the table above). `--graphics native` (or the
-**Graphics (next start)** setting) switches back to Direct3D 12 with per-pixel transparency. On
+**Graphics API (next start)** setting) switches back to Direct3D 12 with per-pixel transparency. On
 macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling back to OpenGL).
 `WGPU_BACKEND` and `WGPU_POWER_PREF` override the setting.
 
@@ -291,13 +332,17 @@ macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling
 | 3D viewport with 100,000 boxes | one ~12 ms frame to upload the instances, then ~0.1 ms CPU and ~1 ms GPU per frame |
 | Idle CPU (app) | ~0 |
 
-| Release binary (Windows x64) | 0.3.1 | 0.1.0 |
-|---|---|---|
-| `glassbox-app` | 18.3 MB | 12.43 MB |
-| `glassbox` (CLI) | 2.2 MB | 1.53 MB |
-| `glassbox-mcp` | 797 KB | 763 KB |
-| `glassbox-proxy` | 459 KB | 448 KB |
-| `glassbox-hook` | 527 KB | 288 KB |
+| Release binary (Windows x64) | 0.4.0 (in progress) | 0.3.1 | 0.1.0 |
+|---|---|---|---|
+| `glassbox-app` | 35.1 MB | 18.3 MB | 12.43 MB |
+| `glassbox` (CLI) | 2.8 MB | 2.2 MB | 1.53 MB |
+| `glassbox-mcp` | 1.1 MB | 797 KB | 763 KB |
+| `glassbox-proxy` | 0.6 MB | 459 KB | 448 KB |
+| `glassbox-hook` | 0.6 MB | 527 KB | 288 KB |
+
+The looks account for most of the app's growth: about 4.5 MB is their fonts and preview pictures,
+the rest mostly code (the looks and the SVG renderer that draws their pictures). Building the looks
+for size instead of speed saved only 1.2 MB, so they are built for speed.
 
 ### Not measured yet
 

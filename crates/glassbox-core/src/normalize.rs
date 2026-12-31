@@ -84,6 +84,7 @@ use crate::mcp_tools::{
     CodeShowArgs, PreviewWriteArgs, SceneApplyArgs, StatusNoteArgs, TOOL_CODE_SHOW,
     TOOL_PREVIEW_WRITE, TOOL_SCENE_APPLY, TOOL_STATUS_NOTE,
 };
+use crate::pictures::{self, Image};
 use crate::protocol::{ControlPayload, Direction, Envelope, McpToolPayload, Source};
 use crate::provider::{self, Provider, ToolKind};
 use crate::redact;
@@ -93,6 +94,18 @@ use crate::transcript::is_own_prompt;
 /// Reads a file from disk for the "show the whole file after an edit" feature. Returns `None` if
 /// the file is missing, unreadable, binary or larger than the reader's limit.
 pub type FileReader = Box<dyn Fn(&str) -> Option<String> + Send>;
+
+/// Reads an image file from disk, when it was written at or after the given time (ms since the
+/// Unix epoch); `None` for an older one, and whenever a [`FileReader`] would give none.
+pub type ImageReader = Box<dyn Fn(&str, u64) -> Option<Vec<u8>> + Send>;
+
+/// How far before a call's reported start an image it names may have been written (clocks and
+/// file systems round).
+const IMAGE_SLACK_MS: u64 = 3_000;
+/// Most image files remembered per session as named by its Blender calls.
+const MAX_BLENDER_PATHS: usize = 32;
+/// Most running calls whose start is remembered, for the files they save.
+const MAX_BLENDER_CALLS: usize = 256;
 
 /// Tool inputs larger than this are replaced by a truncated preview in `ToolStart.input`
 /// (file content is still delivered in full through `FileWrite`).
@@ -145,6 +158,13 @@ const CODE_ARG_KEYS: [&str; 4] = ["code", "script", "python", "source"];
 /// Stateful normaliser (tracks sessions, subagents and in-flight JSON-RPC ids).
 pub struct Normalizer {
     file_reader: Option<FileReader>,
+    image_reader: Option<ImageReader>,
+    /// The image files each session's Blender calls named: when its agent looks at one of them,
+    /// that is shown too.
+    blender: BoundedMap<String, Vec<String>>,
+    /// When a Blender or shell call started, by session and call: only what it wrote since is
+    /// its picture.
+    blender_calls: BoundedMap<(String, String), u64>,
     /// Sessions already announced with `SessionStart`, with the agent announced for a hook
     /// session.
     sessions: BoundedMap<String, Option<SessionAgent>>,
@@ -233,6 +253,8 @@ struct PendingRpc {
     /// For a research tool's `tools/call`: the detail its arguments give, completed by the
     /// response (see [`crate::tool_detail`]).
     research: Option<Box<ToolDetail>>,
+    /// For a Blender tool's: the image files its arguments name.
+    images: Vec<pictures::Named>,
 }
 
 impl Default for Normalizer {
@@ -246,6 +268,9 @@ impl Normalizer {
     pub fn new() -> Self {
         Self {
             file_reader: None,
+            image_reader: None,
+            blender: BoundedMap::new(MAX_TRACKED_SESSIONS),
+            blender_calls: BoundedMap::new(MAX_BLENDER_CALLS),
             sessions: BoundedMap::new(MAX_TRACKED_SESSIONS),
             agents: BoundedMap::new(MAX_TRACKED_AGENTS),
             idless_calls: BoundedMap::new(MAX_TRACKED_IDLESS),
@@ -272,6 +297,110 @@ impl Normalizer {
                 .flatten()
         }));
         self
+    }
+
+    /// Enables reading the images a Blender call saves (see [`crate::pictures`]), under the same
+    /// rule for paths as [`Normalizer::with_file_reader`].
+    pub fn with_image_reader(mut self, reader: ImageReader) -> Self {
+        self.image_reader = Some(Box::new(move |path: &str, since_ms: u64| {
+            crate::paths::is_plain_local_path(path)
+                .then(|| reader(path, since_ms))
+                .flatten()
+        }));
+        self
+    }
+
+    /// The pictures of the Blender call `id`: those in its `result` and the files it saved
+    /// (`paths`), written after `since_ms` (`None`: files are not read).
+    fn push_pictures(
+        &self,
+        id: &str,
+        result: &Value,
+        paths: &[pictures::Named],
+        since_ms: Option<u64>,
+        out: &mut Out,
+    ) {
+        let mut found: Vec<(Option<String>, Image)> = Vec::new();
+        if let (Some(reader), Some(since)) = (&self.image_reader, since_ms) {
+            for named in paths {
+                let read = |p: &str| Image::new(reader(p, since)?);
+                if let Some((p, image)) = named.iter().find_map(|p| Some((p, read(p)?))) {
+                    let name = p.rsplit(['/', '\\']).next().unwrap_or(p);
+                    found.push((Some(clip(name, MAX_SUMMARY_CHARS)), image));
+                }
+            }
+        }
+        for image in pictures::from_result(result) {
+            // A screenshot tool may answer with the very file it saved.
+            if !found.iter().any(|(_, i)| *i == image) {
+                found.push((None, image));
+            }
+        }
+        for (file, image) in found.into_iter().take(pictures::MAX_PER_CALL) {
+            out.push(EventKind::Picture {
+                id: id.to_string(),
+                file,
+                image: image.into(),
+            });
+        }
+    }
+
+    /// The pictures of a hook's finished call, when it is Blender's: a Blender MCP tool, a shell
+    /// command that runs Blender, or one its agent opens that such a call named.
+    fn hook_pictures(
+        &mut self,
+        id: &str,
+        tool: &str,
+        obj: &Map<String, Value>,
+        duration_ms: Option<u64>,
+        out: &mut Out,
+    ) {
+        let input = obj.get("tool_input").unwrap_or(&Value::Null);
+        let response = obj.get("tool_response").unwrap_or(&Value::Null);
+        let session = out.session.as_str().to_string();
+        let shell = is_shell_tool(tool)
+            && input
+                .get("command")
+                .is_some_and(|c| c.as_str().is_some_and(pictures::is_blender_command));
+        if pictures::is_blender_tool(tool) || shell {
+            let paths = pictures::paths_of_call(pictures::paths_in(input), response);
+            let mut named = self.blender.remove(&session).unwrap_or_default();
+            named.extend(paths.iter().flatten().cloned());
+            let skip = named.len().saturating_sub(MAX_BLENDER_PATHS);
+            self.blender.insert(session.clone(), named.split_off(skip));
+            let started = self
+                .blender_calls
+                .remove(&(session, id.to_string()))
+                .or_else(|| duration_ms.map(|d| out.ts_ms.saturating_sub(d)));
+            // A replayed transcript's files are as they are today, not as the call left them.
+            let live = obj.get("glassbox_replay").and_then(Value::as_bool) != Some(true);
+            // One that does not say when it started has no files that are surely its own.
+            let since = started
+                .filter(|_| live)
+                .map(|t| t.saturating_sub(IMAGE_SLACK_MS));
+            self.push_pictures(id, response, &paths, since, out);
+        } else if ToolKind::of(tool) == ToolKind::Read
+            && let Some(named) = self.blender.get(&session)
+            && let Some(path) = ["file_path", "path"]
+                .iter()
+                .find_map(|k| input.get(k).and_then(Value::as_str))
+            && named.iter().any(|n| pictures::same_path(n, path))
+        {
+            self.push_pictures(id, response, &[], None, out);
+        }
+    }
+
+    /// Notes when a call that may save pictures starts (see [`Normalizer::hook_pictures`]).
+    fn note_blender_start(&mut self, id: &str, tool: &str, input: &Value, out: &Out) {
+        if pictures::is_blender_tool(tool)
+            || (is_shell_tool(tool)
+                && input
+                    .get("command")
+                    .is_some_and(|c| c.as_str().is_some_and(pictures::is_blender_command)))
+        {
+            let key = (out.session.as_str().to_string(), id.to_string());
+            self.blender_calls.insert(key, out.ts_ms);
+        }
     }
 
     /// Converts one envelope into zero or more events. Never panics on malformed input.
@@ -336,6 +465,8 @@ impl Normalizer {
     /// Forgets all sessions, agents and pending requests (after a `Reset`).
     fn reset_state(&mut self) {
         self.sessions.clear();
+        self.blender.clear();
+        self.blender_calls.clear();
         self.agents.clear();
         self.idless_calls.clear();
         self.message_display.clear();
@@ -623,6 +754,7 @@ impl Normalizer {
         if is_glassbox_tool(&tool) {
             return;
         }
+        self.note_blender_start(&id, &tool, input, out);
         if tool == apply_patch::TOOL {
             patch_events(input, str_field(obj, "cwd"), out);
             return;
@@ -708,6 +840,7 @@ impl Normalizer {
 
         if !own {
             self.reread_edited_file(&tool, obj, response, out);
+            self.hook_pictures(&id, &tool, obj, duration_ms, out);
         }
 
         let input = obj.get("tool_input").unwrap_or(&Value::Null);
@@ -1181,9 +1314,20 @@ impl Normalizer {
                         });
                     }
                     let research = tool_detail::from_input(&tool, args).map(Box::new);
+                    let images = if pictures::is_blender_tool(&tool) {
+                        pictures::paths_in(args)
+                    } else {
+                        Vec::new()
+                    };
                     let key = (server.to_string(), rpc.pid, dir, id_key);
                     if let Some(reply) = self.take_early_reply(&key, ts_ms) {
                         // Its response was mirrored first: the call is already over.
+                        if pictures::is_blender_tool(&tool) {
+                            let result = reply.result.as_ref().unwrap_or(&Value::Null);
+                            let images = pictures::paths_of_call(images, result);
+                            let since = ts_ms.min(reply.ts_ms).saturating_sub(IMAGE_SLACK_MS);
+                            self.push_pictures(&event_id, result, &images, Some(since), out);
+                        }
                         let detail = match (reply.ok, research) {
                             (true, r) => r.map(|r| {
                                 let result = reply.result.as_ref().unwrap_or(&Value::Null);
@@ -1208,6 +1352,7 @@ impl Normalizer {
                             tool: Some((event_id, tool)),
                             ts_ms,
                             research,
+                            images,
                         },
                     );
                 } else {
@@ -1228,6 +1373,7 @@ impl Normalizer {
                             tool: None,
                             ts_ms,
                             research: None,
+                            images: Vec::new(),
                         },
                     );
                 }
@@ -1326,8 +1472,14 @@ impl Normalizer {
                 tool: Some((event_id, tool)),
                 ts_ms: started,
                 research,
+                images,
                 ..
             }) => {
+                if pictures::is_blender_tool(&tool) {
+                    let images = pictures::paths_of_call(images, result);
+                    let since = started.saturating_sub(IMAGE_SLACK_MS);
+                    self.push_pictures(&event_id, result, &images, Some(since), out);
+                }
                 let (ok, output_preview) = outcome();
                 let detail = if ok {
                     research.map(|r| Arc::new(tool_detail::complete(*r, &tool, result)))
@@ -2452,7 +2604,7 @@ impl io::Write for ByteCounter {
     }
 }
 
-fn json_len(v: &Value) -> usize {
+pub(crate) fn json_len(v: &Value) -> usize {
     let mut c = ByteCounter(0);
     match serde_json::to_writer(&mut c, v) {
         Ok(()) => c.0,
@@ -4359,5 +4511,227 @@ mod tests {
         assert!(seen.contains("ghp_•••"), "the masked shape stays readable");
         let file = m.files().values().next().unwrap();
         assert_eq!(file.content, "# local\nNAME=•••\n");
+    }
+
+    /// A 1 x 1 PNG, and it in base64.
+    const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    fn post(session: &str, tool: &str, input: Value, response: Value) -> Envelope {
+        let mut env = Envelope::new(
+            Source::Hook,
+            json!({"hook_event_name": "PostToolUse", "session_id": session, "tool_name": tool,
+                   "tool_use_id": "t1", "tool_input": input, "tool_response": response,
+                   "duration_ms": 2_000}),
+        );
+        env.ts_ms = 1_000_000;
+        env
+    }
+
+    /// The pictures' file names (`None`: from the result) in `ev`, each before its call's end.
+    fn pictures_of(ev: &[Event]) -> Vec<Option<String>> {
+        let end = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::ToolEnd { .. }))
+            .expect("an end");
+        ev[..end]
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::Picture { id, file, image } => {
+                    assert!(id == "t1" || id == "blender:7", "{id}");
+                    assert!(image.get().is_some());
+                    Some(file.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads every image as `DOT`, but one named `old` (written before the call), and notes how
+    /// far back it was asked to look.
+    fn image_normalizer(since: &std::sync::Arc<std::sync::Mutex<Vec<u64>>>) -> Normalizer {
+        let since = std::sync::Arc::clone(since);
+        Normalizer::new().with_image_reader(Box::new(move |p, s| {
+            since.lock().expect("lock").push(s);
+            (!p.contains("old")).then(|| {
+                let shade = u8::try_from(p.len()).unwrap_or(0);
+                [b"\x89PNG\r\n\x1a\n".as_slice(), &[shade]].concat()
+            })
+        }))
+    }
+
+    #[test]
+    fn blender_pictures_come_with_their_call_and_no_other_tools_do() {
+        let shot = json!([{"type": "text", "text": "ok"}, {"type": "image", "data": DOT}]);
+        let mut n = Normalizer::new();
+        let blender = "mcp__blender__get_screenshot_of_window_as_image";
+        let ev = n.normalize(&post("s", blender, json!({}), shot.clone()));
+        assert_eq!(pictures_of(&ev), [None]);
+        for tool in [
+            "mcp__browser__screenshot",
+            "mcp__computer-use__screenshot",
+            "Read",
+        ] {
+            let ev = n.normalize(&post("other", tool, json!({}), shot.clone()));
+            assert_eq!(pictures_of(&ev), Vec::<Option<String>>::new(), "{tool}");
+        }
+        // The chat that used Blender opens a render of its; its other pictures stay out.
+        let read = json!({"type": "image", "file": {"base64": DOT, "type": "image/png"}});
+        let render = if cfg!(windows) {
+            "C:/out/r.png"
+        } else {
+            "/out/r.png"
+        };
+        let code = json!({"code": format!("render(r'{render}')")});
+        n.normalize(&post(
+            "s",
+            "mcp__blender__execute_blender_code",
+            code,
+            json!("ok"),
+        ));
+        for (path, session, shown) in [
+            (render, "s", 1),
+            ("/shots/inbox.png", "s", 0),
+            (render, "other", 0),
+        ] {
+            let ev = n.normalize(&post(
+                session,
+                "Read",
+                json!({"file_path": path}),
+                read.clone(),
+            ));
+            assert_eq!(pictures_of(&ev).len(), shown, "{session} {path}");
+        }
+        let ev = n.normalize(&post("s", "mcp__browser__screenshot", json!({}), shot));
+        assert!(pictures_of(&ev).is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn blender_renders_are_read_from_disk_when_the_call_wrote_them() {
+        let since = std::sync::Arc::default();
+        let mut n = image_normalizer(&since);
+        let code = json!({"code": "import bpy\nbpy.data.images.load(r'C:\\in\\old.png')\nbpy.context.scene.render.filepath = r'C:\\out\\sky.png'"});
+        let ev = n.normalize(&post(
+            "s",
+            "mcp__blender__execute_blender_code",
+            code.clone(),
+            json!("done"),
+        ));
+        assert_eq!(pictures_of(&ev), [Some("sky.png".to_string())]);
+        assert_eq!(since.lock().expect("lock").as_slice(), [995_000, 995_000]);
+        // Blender run from a shell says what it saved.
+        let cmd = json!({"command": "blender -b -P build.py"});
+        let out = json!({"stdout": "Fra:1\nSaved: 'C:\\out\\night sky.png'\n", "stderr": ""});
+        let ev = n.normalize(&post("s", "Bash", cmd, out.clone()));
+        assert_eq!(pictures_of(&ev), [Some("night sky.png".to_string())]);
+        // Not another program's, nor a share's, nor a replayed transcript's.
+        let ev = n.normalize(&post("s", "Bash", json!({"command": "magick a b"}), out));
+        assert!(pictures_of(&ev).is_empty());
+        let share = json!({"code": "x = r'\\\\host\\share\\sky.png'\ny"});
+        let ev = n.normalize(&post(
+            "s",
+            "mcp__blender__execute_blender_code",
+            share,
+            json!("ok"),
+        ));
+        assert!(pictures_of(&ev).is_empty());
+        let mut old = post(
+            "s",
+            "mcp__blender__execute_blender_code",
+            code.clone(),
+            json!("done"),
+        );
+        old.payload["glassbox_replay"] = json!(true);
+        assert!(pictures_of(&n.normalize(&old)).is_empty());
+        // An agent that reports no duration (Codex, DeepSeek): since the call was seen to start,
+        // and no file at all when it was not.
+        let mut end = post(
+            "s",
+            "mcp__blender__execute_blender_code",
+            code.clone(),
+            json!("done"),
+        );
+        end.payload
+            .as_object_mut()
+            .expect("object")
+            .remove("duration_ms");
+        since.lock().expect("lock").clear();
+        assert!(pictures_of(&n.normalize(&end)).is_empty());
+        assert!(since.lock().expect("lock").is_empty());
+        let mut start = end.clone();
+        start.payload["hook_event_name"] = json!("PreToolUse");
+        start.ts_ms = 990_000;
+        n.normalize(&start);
+        assert_eq!(
+            pictures_of(&n.normalize(&end)),
+            [Some("sky.png".to_string())]
+        );
+        assert_eq!(since.lock().expect("lock").first(), Some(&987_000));
+    }
+
+    /// The answers of Blender's own MCP server 1.0.3: it renders into its scratch folder, not to
+    /// the path it was asked for, and says so in JSON inside a text block.
+    #[test]
+    #[cfg(windows)]
+    fn the_official_servers_renders_are_found_where_it_says() {
+        let said = "{\n  \"status\": \"ok\",\n  \"result\": {\n    \"status\": \"ok\",\n    \"filepath\": \"C:\\\\Users\\\\me\\\\AppData\\\\Local\\\\Temp\\\\blender_a5\\\\blender_mcp\\\\new skyline.png\",\n    \"message\": null\n  }\n}";
+        let blocks = json!([{"type": "text", "text": said}]);
+        for response in [
+            blocks.clone(),
+            json!({"content": blocks, "isError": false}),
+            json!(said),
+            serde_json::from_str(said).expect("json"),
+        ] {
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = std::sync::Arc::clone(&asked);
+            let mut n = Normalizer::new().with_image_reader(Box::new(move |p, _| {
+                log.lock().expect("lock").push(p.to_string());
+                p.contains("blender_mcp")
+                    .then(|| b"\x89PNG\r\n\x1a\n1".to_vec())
+            }));
+            let ev = n.normalize(&post(
+                "s",
+                "mcp__blender__render_viewport_to_path",
+                json!({"output_path": "new skyline.png"}),
+                response.clone(),
+            ));
+            assert_eq!(
+                pictures_of(&ev),
+                [Some("new skyline.png".to_string())],
+                "{response} {asked:?}"
+            );
+            assert!(
+                asked.lock().expect("lock").iter().any(|p| p
+                    == r"C:\Users\me\AppData\Local\Temp\blender_a5\blender_mcp\new skyline.png")
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_proxied_blender_server_brings_its_pictures() {
+        let since = std::sync::Arc::default();
+        let mut n = image_normalizer(&since);
+        let rpc = |ts: u64, dir, v: Value| {
+            let mut e = Envelope::new(Source::Proxy, v);
+            e.server = Some("blender".into());
+            e.dir = Some(dir);
+            e.ts_ms = ts;
+            e
+        };
+        n.normalize(&rpc(
+            50_000,
+            Direction::ClientToServer,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "render_viewport_to_path", "arguments": {"path": "C:/out/v.png"}}}),
+        ));
+        let ev = n.normalize(&rpc(
+            51_000,
+            Direction::ServerToClient,
+            json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [
+                {"type": "text", "text": "Saved C:/out/v.png"}, {"type": "image", "data": DOT}]}}),
+        ));
+        assert_eq!(pictures_of(&ev), [Some("v.png".to_string()), None]);
+        assert_eq!(since.lock().expect("lock").as_slice(), [47_000]);
     }
 }

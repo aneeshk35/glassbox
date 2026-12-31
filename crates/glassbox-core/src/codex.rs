@@ -97,6 +97,7 @@ use serde_json::{Map, Value, json};
 use crate::apply_patch;
 use crate::logs::{LogAdapter, MAX_DISCOVER_ENTRIES, MAX_TAILED_LOGS, SessionLog};
 use crate::normalize::{INTERRUPTED_KEY, USAGE_EVENT};
+use crate::pictures;
 use crate::protocol::{Envelope, Source, WIRE_VERSION};
 use crate::provider::{BACKEND_KEY, PROVIDER_KEY, Provider, ToolKind};
 use crate::transcript::{self, Backfill};
@@ -1811,12 +1812,16 @@ impl Converter {
 
     /// A raw output item for call `id`.
     fn output(&mut self, id: &str, output: &Value, out: &mut Vec<Envelope>) {
+        let tool = self.open.iter().find(|c| c.id == id).map(|c| &c.tool);
+        if tool.is_some_and(|t| pictures::is_blender_tool(t))
+            && !pictures::from_result(output).is_empty()
+        {
+            // Its pictures would not survive as text.
+            self.end(id, Ok(output.clone()), out);
+            return;
+        }
+        let shell = tool.is_some_and(|t| ToolKind::of(t) == ToolKind::Shell);
         let text = output_text(output);
-        let shell = self
-            .open
-            .iter()
-            .find(|c| c.id == id)
-            .is_some_and(|c| ToolKind::of(&c.tool) == ToolKind::Shell);
         let result = if shell {
             shell_output(&text)
         } else if output.get("success").and_then(Value::as_bool) == Some(false) {
@@ -1844,8 +1849,16 @@ impl Converter {
         extra.insert("tool_input".into(), fit(&call.input, MAX_INPUT_BYTES));
         extra.insert("tool_use_id".into(), json!(id));
         let event = match result {
-            Ok(r) => {
-                extra.insert("tool_response".into(), fit(&r, MAX_OUTPUT_BYTES));
+            Ok(mut r) => {
+                // Blender's pictures are whole or nothing: only the rest is cut to size.
+                let shots = if pictures::is_blender_tool(&call.tool) {
+                    pictures::take_items(&mut r)
+                } else {
+                    Vec::new()
+                };
+                let mut r = fit(&r, MAX_OUTPUT_BYTES);
+                pictures::put_back(&mut r, shots);
+                extra.insert("tool_response".into(), r);
                 "PostToolUse"
             }
             Err(e) => {

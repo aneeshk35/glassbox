@@ -38,7 +38,7 @@ const MAX_LISTED_ERRORS: usize = 12;
 /// Longest skipped-op message listed in the tooltip (characters).
 const MAX_ERROR_CHARS: usize = 160;
 /// Height of the caption and warning chips.
-const STAGE_CHIP_H: f32 = 24.0;
+pub(crate) const STAGE_CHIP_H: f32 = 24.0;
 /// Horizontal padding inside a stage chip.
 const CHIP_PAD_X: f32 = 8.0;
 /// Width of a stage chip's glyph, and the gap after it.
@@ -273,7 +273,7 @@ fn stage(
                 card,
                 theme::icon::CUBE,
                 "No 3D scene yet",
-                "Claude builds here with the scene_apply tool.",
+                "Claude builds here with the scene_apply tool. Pictures from Blender show here too.",
             );
         }
         skipped_chip(ui, inner, summary, fx.opacity);
@@ -465,7 +465,7 @@ fn duration_ms(d: Duration) -> u64 {
 }
 
 /// Lays out `text` on one line in `font`, cut with `…` to `max_w`.
-fn fit_line(
+pub(crate) fn fit_line(
     painter: &egui::Painter,
     text: String,
     font: FontId,
@@ -483,14 +483,14 @@ fn fit_line(
 }
 
 /// Room for text in a stage chip at most `max_w` wide, or `None` when there is too little.
-fn chip_text_max(max_w: f32) -> Option<f32> {
+pub(crate) fn chip_text_max(max_w: f32) -> Option<f32> {
     let w = max_w - 2.0 * CHIP_PAD_X - CHIP_GLYPH_W - CHIP_GLYPH_GAP;
     (w >= 12.0).then_some(w)
 }
 
 /// Paints a stage chip at `pos` (left-centre): `glyph` in `accent`, then the `texts` side by
 /// side, on a raised surface. Returns its rect.
-fn stage_chip(
+pub(crate) fn stage_chip(
     painter: &egui::Painter,
     pos: egui::Pos2,
     glyph: &str,

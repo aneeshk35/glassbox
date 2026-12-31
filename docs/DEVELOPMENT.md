@@ -81,6 +81,7 @@ crates/
                        MCP tool schemas, bounded model, layout engine, highlighter, paths,
                        transcript converter, /glassbox command and watched chats
   glassbox-viewport/   wgpu 3D renderer (instanced meshes, selection outline, lighting tiers)
+  glassbox-looks/      the looks: their options, fonts, pictures and demo scenes
   glassbox-app/        the eframe window, panels, HUD, hotkeys, preview server, OTLP receiver
   glassbox-hook/       Claude Code hook (tiny, never blocks)
   glassbox-mcp/        stdio MCP server with the GlassBox tools

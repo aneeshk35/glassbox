@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 mod chips;
 mod layout;
 mod light;
+mod looks;
+mod pictures;
 mod pixels;
 mod research_cards;
 
@@ -1054,11 +1056,11 @@ fn settings_and_toasts_render() {
             ppp: 1.0,
         },
     );
-    // Control: the window opened without a section starts at the top, so the shortcuts heading
-    // lies below its visible body (the label exists either way; only its place shows the scroll).
+    // The window opened without a section has the expert settings folded away.
+    let shortcuts = format!("{}  Shortcuts", crate::theme::icon::LIGHTNING);
     assert!(
-        !shortcut_in_view(&h),
-        "without a section the shortcuts start out of view"
+        h.query_by_label("Advanced").is_some() && h.query_by_label(&shortcuts).is_none(),
+        "the shortcuts are under Advanced"
     );
     let ctx = h.ctx.clone();
     h.state_mut().test_apply(
@@ -1072,6 +1074,14 @@ fn settings_and_toasts_render() {
     assert!(
         shortcut_in_view(&h),
         "the shortcuts section is scrolled into view"
+    );
+    let window = h
+        .ctx
+        .memory(|m| m.area_rect(egui::Id::unique("glassbox_settings")))
+        .expect("the settings window is open");
+    assert!(
+        window.min.x >= 0.0 && window.max.x <= 360.0,
+        "the settings fit a narrow window, Advanced open: {window:?}"
     );
     // Diagnostics lists the recent notices (where the "+N more" chip leads).
     h.state_mut().test_apply(
@@ -1610,6 +1620,15 @@ fn settings_providers_switch_agents_live() {
     for _ in 0..10 {
         h.step();
     }
+    assert!(
+        h.query_by_label("DeepSeek Harness (experimental)")
+            .is_none(),
+        "the experimental agents are under Advanced"
+    );
+    h.get_by_label("Advanced").click();
+    for _ in 0..4 {
+        h.step();
+    }
     for p in Provider::ALL {
         assert!(
             h.query_by_label(crate::settings_ui::provider_label(p))
@@ -1632,8 +1651,14 @@ fn settings_providers_switch_agents_live() {
     );
     assert!(!h.state().test_settings_dirty());
 
-    h.get_by_label("DeepSeek Harness (experimental)").click();
-    h.get_by_label("Codex").click();
+    for agent in ["DeepSeek Harness (experimental)", "Codex"] {
+        h.get_by_label(agent).scroll_to_me();
+        for _ in 0..12 {
+            h.step();
+        }
+        h.get_by_label(agent).click();
+        h.step();
+    }
     for _ in 0..4 {
         h.step();
     }
@@ -2232,6 +2257,7 @@ fn draw_status_scene(ui: &mut egui::Ui, scene: &mut StatusScene) {
         preview_port: Some(7744),
         notice: None,
         opacity: scene.opacity,
+        extra: true,
     };
     let _ = scene.bar.ui(ui, status, &cx);
     let mut actions = Vec::new();
@@ -3423,8 +3449,9 @@ fn cost_meter_renders() {
             "tall_narrow_480x1000" | "side_strip_360x900" | "tiny_320x240" => {
                 assert!(!trend, "{name}: the value alone");
                 assert!(
-                    h.query_all_by_role(egui::Role::ComboBox).count() > 0,
-                    "{name}: the session picker stays beside the meter"
+                    h.query_all_by_role(egui::Role::ComboBox).count() > 0
+                        || h.query_by_label("Add a chat").is_some(),
+                    "{name}: a way to pick the chat stays (the strip, else the picker)"
                 );
             }
             _ => {}
@@ -3492,8 +3519,9 @@ fn cost_meter_renders() {
     );
 }
 
-/// Without telemetry the meter is a faint `$ –` chip that opens the usage setup; a compact
-/// header leaves it out.
+/// Without the usage receiver the header says nothing about cost. With it on and nothing received
+/// yet, the meter is a faint `$ –` chip that opens the usage setup; a compact header leaves it
+/// out.
 #[test]
 fn cost_meter_off_without_telemetry() {
     let _gpu = gpu_lock();
@@ -3506,6 +3534,11 @@ fn cost_meter_off_without_telemetry() {
         h.query_by_label_contains("Cost ~$").is_none(),
         "no cost without telemetry"
     );
+    assert!(
+        h.query_by_label_contains("Waiting for usage").is_none(),
+        "and no chip while the receiver is off"
+    );
+    h.state_mut().test_usage_listening(true);
     let compact = Shape {
         name: "cost_off_compact_340x600",
         w: 340.0,
@@ -3515,7 +3548,7 @@ fn cost_meter_off_without_telemetry() {
     resize(&mut h, &compact);
     save(&mut h, compact.name);
     assert!(
-        h.query_by_label_contains("Cost tracking is off").is_none(),
+        h.query_by_label_contains("Waiting for usage").is_none(),
         "a compact header has no `$ –` chip"
     );
     let desktop = SHAPES
@@ -3523,7 +3556,7 @@ fn cost_meter_off_without_telemetry() {
         .find(|s| s.name == "desktop_1440x900")
         .expect("desktop shape");
     resize(&mut h, desktop);
-    h.get_by_label_contains("Cost tracking is off").click();
+    h.get_by_label_contains("Waiting for usage").click();
     for _ in 0..10 {
         h.step();
     }
@@ -4248,6 +4281,14 @@ fn alert_and_hud_settings_are_editable() {
         "alert choices are greyed out while DND is on"
     );
 
+    h.get_by_label("Advanced").scroll_to_me();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Advanced").click();
+    for _ in 0..3 {
+        h.step();
+    }
     assert!(h.query_by_label_contains("Leave the HUD with").is_none());
     // Below the fold of the settings window (the Chats section is above it).
     let click_through = "Click-through (clicks reach the windows below)";
@@ -4268,6 +4309,10 @@ fn alert_and_hud_settings_are_editable() {
     );
 
     h.state_mut().test_set_hud_free(true);
+    h.get_by_label("Dock corner").scroll_to_me();
+    for _ in 0..3 {
+        h.step();
+    }
     h.get_by_label("Dock corner").click();
     for _ in 0..3 {
         h.step();
@@ -4700,6 +4745,37 @@ fn terminal_holds_the_selected_block() {
     assert!(
         newest.min.y >= top && h.ctx.content_rect().contains_rect(newest),
         "following the newest again: {newest:?}"
+    );
+}
+
+/// The button over a long output is only as large as the part in view: screen readers and
+/// automation find what is at a point by these rectangles. Runs without a graphics device.
+#[test]
+fn a_long_outputs_button_stays_in_the_terminal() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().expect("tempdir");
+    let mut h = make_harness_no_gpu(data.path());
+    let t0 = glassbox_core::now_ms().saturating_sub(60_000);
+    let out: String = (0..400).map(|i| format!("line {i}\n")).collect();
+    let call = json!({"tool_use_id": "long", "tool_name": "Bash",
+        "tool_input": {"command": "seq 400"}, "tool_response": {"stdout": out, "stderr": ""}});
+    send_hook(&h, "long", "UserPromptSubmit", json!({"prompt": "Go"}), t0);
+    send_hook(&h, "long", "PreToolUse", call.clone(), t0 + 10);
+    send_hook(&h, "long", "PostToolUse", call, t0 + 60);
+    wait_ingest(&mut h);
+    for _ in 0..20 {
+        h.step();
+    }
+    let top = h
+        .get_by_role_and_label(egui::Role::Tab, "Terminal")
+        .rect()
+        .max
+        .y;
+    let button = h.get_by_label("Select command").rect();
+    assert!(
+        button.min.y >= top && h.ctx.content_rect().contains_rect(button),
+        "{button:?} under {top}"
     );
 }
 
@@ -5162,8 +5238,6 @@ fn assert_onboarding_on_screen<S>(h: &Harness<'_, S>, name: &str) {
     for label in [
         "GlassBox is listening",
         "Claude Code hooks installed",
-        "GlassBox MCP server",
-        "Token and cost tracking",
         "Watch Claude work",
         "Play the demo",
         "I'll do it later",
@@ -5271,7 +5345,6 @@ fn onboarding_checklist_states() {
             "Open Diagnostics",
             UiAction::OpenSettingsAt(SettingsSection::Diagnostics),
         ),
-        ("Set up", UiAction::OpenSettingsAt(SettingsSection::Usage)),
         (
             "Copy glassbox install",
             UiAction::CopyText("glassbox install".into()),
@@ -5325,10 +5398,10 @@ fn onboarding_checklist_states() {
         assert_onboarding_on_screen(&h, name);
     }
 
-    // The optional rows tick: their checks stroke in, then settle.
+    // A row that comes good ticks: its check strokes in, then settles.
     let mut h = onboarding_harness(
         OnboardingInputs {
-            ipc_ok: true,
+            ipc_ok: false,
             ..OnboardingInputs::default()
         },
         vec2(1440.0, 900.0),
@@ -5337,8 +5410,7 @@ fn onboarding_checklist_states() {
     for _ in 0..3 {
         h.step();
     }
-    h.state_mut().inputs.mcp_seen = true;
-    h.state_mut().inputs.usage_seen = true;
+    h.state_mut().inputs.ipc_ok = true;
     h.step();
     h.step();
     assert!(h.state().clock.pending().is_some(), "the checks stroke in");
@@ -5348,10 +5420,10 @@ fn onboarding_checklist_states() {
     }
     assert_eq!(h.state().clock.pending(), None, "and settle");
     assert!(
-        h.query_by_label_contains("Token and cost tracking (optional): done")
+        h.query_by_label_contains("GlassBox is listening: done")
             .is_some()
     );
-    save(&mut h, "onboarding_optional_done_1440x900");
+    save(&mut h, "onboarding_ticked_1440x900");
     h.state_mut().inputs.events_seen = true;
     h.step();
     h.step();
@@ -5686,13 +5758,11 @@ fn empty_state_lists_seen_chats_and_shows_one() {
             .is_none(),
         "a chat is shown"
     );
-    let picker: Vec<String> = h
-        .query_all_by_role(egui::Role::ComboBox)
-        .filter_map(|n| n.accesskit_node().value())
-        .collect();
     assert!(
-        picker.iter().any(|v| v.starts_with("Make the parser")),
-        "the session picker names the chat by its title: {picker:?}"
+        h.query_all_by_label_contains("Make the parser")
+            .next()
+            .is_some(),
+        "its chip names the chat by its title"
     );
     // The other chat's events stay out until it is turned on too.
     send_claude_hook(

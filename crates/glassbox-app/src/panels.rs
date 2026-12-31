@@ -700,7 +700,12 @@ fn block_ui<'a>(
     });
     let block = body.map_or(head, |b| head.union(b));
 
-    if let Some(b) = body {
+    // Only the part in view: screen readers and automation go by this rectangle, and that of a
+    // long output reaches over the panels above and below.
+    let in_view = body
+        .map(|b| b.intersect(ui.clip_rect()))
+        .filter(Rect::is_positive);
+    if let Some(b) = in_view {
         let resp = ui.interact(
             b,
             scope.with(("glassbox_term_body", t.id.as_str())),
@@ -2379,6 +2384,14 @@ impl Timeline {
         }
     }
 
+    /// Plays or pauses the replay; live, it starts from the first event.
+    pub(crate) fn toggle_play(&mut self, model: &Model) {
+        if self.replay_seq.is_none() {
+            self.start_replay(model, model.first_seq());
+        }
+        self.playing = !self.playing;
+    }
+
     /// Enters replay mode at `seq` (paused unless already playing).
     pub(crate) fn start_replay(&mut self, model: &Model, seq: u64) {
         self.replay_seq = Some(seq);
@@ -2503,10 +2516,7 @@ impl Timeline {
                 (theme::icon::PLAY, "Replay from the playhead")
             };
             if theme::icon_button(&mut child, glyph, self.playing, has_events, tip).clicked() {
-                if self.replay_seq.is_none() {
-                    self.start_replay(model, first);
-                }
-                self.playing = !self.playing;
+                self.toggle_play(model);
                 if self.playing {
                     fx.clock.want_in(Duration::ZERO, Class::Afterglow);
                 }

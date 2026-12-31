@@ -183,6 +183,17 @@ pub enum EventKind {
     },
     /// 3D scene operations (GlassBox `scene_apply`).
     Scene { ops: Vec<SceneOp> },
+    /// A picture of what a Blender call made (see [`crate::pictures`]), just before that call's
+    /// `ToolEnd`.
+    Picture {
+        /// The call it came with.
+        id: String,
+        /// The file it was saved as, when it was read from one (its name, without the folder).
+        file: Option<String>,
+        /// Never written out: an event read back from JSON has none.
+        #[serde(skip)]
+        image: crate::pictures::ImageRef,
+    },
     /// A subagent started (`SubagentStart`, or first event carrying a new `agent_id`).
     SubagentStart {
         agent_id: String,
@@ -255,7 +266,8 @@ mod shared_detail {
 /// Structured result of a tool call, kept beyond [`EventKind::ToolEnd::output_preview`] for the
 /// tools whose results tell how Claude gets its information. Built by
 /// [`crate::tool_detail::extract`]; every string and list is bounded there (see the `MAX_*`
-/// constants in [`crate::tool_detail`]). Images are never stored.
+/// constants in [`crate::tool_detail`]). Images are not part of it; a
+/// Blender call's travel as [`EventKind::Picture`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolDetail {
@@ -570,6 +582,7 @@ impl Event {
             EventKind::Command { .. } => "shell",
             EventKind::CommandOutput { .. } => "output",
             EventKind::Scene { .. } => "scene",
+            EventKind::Picture { .. } => "picture",
             EventKind::SubagentStart { .. } => "agent start",
             EventKind::SubagentStop { .. } => "agent stop",
             EventKind::McpMessage { .. } => "mcp",

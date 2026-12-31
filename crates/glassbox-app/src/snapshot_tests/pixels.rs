@@ -87,8 +87,8 @@ fn main_window_controls_are_named_on_screen_and_apart() {
             "{name}: the toolbar has its menu ({toolbar:?})"
         );
         assert!(
-            toolbar.iter().any(|(l, _)| l.starts_with("Session shown")),
-            "{name}: the session picker is on the toolbar ({toolbar:?})"
+            !toolbar.iter().any(|(l, _)| l.starts_with("Session shown")),
+            "{name}: the strip picks the chat, not the toolbar too ({toolbar:?})"
         );
         for label in ["Overview", "Add a chat"] {
             let r = rect_of(h.query_all_by_role_and_label(Role::Button, label), label);

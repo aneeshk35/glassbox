@@ -107,12 +107,19 @@ use crate::event::{
 };
 use crate::loopwatch;
 use crate::normalize::{truncate_chars, truncate_value};
+use crate::pictures::Image;
 use crate::provider::{self, Provider, ToolKind};
 use crate::scene::{ApplySummary, SceneOp, SceneState, Shape};
 
 pub const DEFAULT_CAPACITY: usize = 5_000;
 /// Bound on retained tool calls.
 pub const MAX_TOOL_CALLS: usize = 2_000;
+/// Most pictures kept (see [`Model::pictures`]).
+pub const MAX_PICTURES: usize = 24;
+/// Most bytes of pictures kept (encoded): room for the largest one taken.
+pub const MAX_PICTURE_BYTES: usize = crate::pictures::MAX_IMAGE_BYTES;
+/// How far apart (ms) the relay and the agent's hooks tell of the same picture.
+const SAME_PICTURE_MS: u64 = 10_000;
 /// Bound on tool calls that keep a research [`ToolCall::detail`] (web search, fetch, browser);
 /// older calls drop theirs. `Agent` / `Task` links are tiny and always kept.
 pub const MAX_TOOL_DETAILS: usize = 400;
@@ -479,6 +486,25 @@ pub struct ToolCall {
     pub detail: Option<Arc<ToolDetail>>,
 }
 
+/// A picture of what a Blender call made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    /// Sequence number of its event.
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub session: SessionKey,
+    /// The call it came with.
+    pub call: String,
+    /// The file it was saved as, when it was read from one.
+    pub file: Option<String>,
+    /// Shared by every model that keeps it.
+    /// Who told of it.
+    pub origin: Origin,
+    /// When it was last told of (`ts_ms`: when it came).
+    seen_ms: u64,
+    pub image: Arc<Image>,
+}
+
 impl ToolCall {
     /// Whether the call is running at `now_ms`: started, not ended (no result and no end of its
     /// turn), and under [`SPIN_LIMIT_MS`] ago (an older one probably lost its end, as when the
@@ -673,6 +699,7 @@ pub struct Model {
     terminal: VecDeque<TerminalEntry>,
     transcript: VecDeque<TranscriptEntry>,
     scene: SceneState,
+    pictures: VecDeque<Picture>,
     last_scene_summary: Option<ApplySummary>,
     usage: UsageTotals,
     status: Option<StatusLine>,
@@ -813,6 +840,7 @@ impl Model {
             terminal: VecDeque::new(),
             transcript: VecDeque::new(),
             scene: SceneState::new(),
+            pictures: VecDeque::new(),
             last_scene_summary: None,
             usage: UsageTotals::default(),
             status: None,
@@ -856,6 +884,16 @@ impl Model {
         self.next_seq = self.next_seq.max(ev.seq.saturating_add(1));
         clip_event_payload(&mut ev);
         self.apply(&ev);
+        if let EventKind::Picture { image, .. } = &mut ev.kind {
+            // The log points at the one that is kept, so that a replay finds it.
+            let kept = image
+                .get()
+                .and_then(|i| self.pictures.iter().rfind(|p| p.image == i));
+            match kept {
+                Some(p) => *image = crate::pictures::ImageRef::Kept(Arc::downgrade(&p.image)),
+                None => image.release(),
+            }
+        }
         self.retained_bytes = self.retained_bytes.saturating_add(event_weight(&ev));
         self.events.push_back(ev);
         while self.events.len() > 1
@@ -1208,6 +1246,91 @@ impl Model {
     }
     pub fn scene(&self) -> &SceneState {
         &self.scene
+    }
+    /// The pictures Blender's tools made, oldest first: the last [`MAX_PICTURES`], and no more
+    /// than [`MAX_PICTURE_BYTES`].
+    pub fn pictures(&self) -> &VecDeque<Picture> {
+        &self.pictures
+    }
+    /// Bytes of the pictures kept, as they came (they may be shared with other models).
+    pub fn picture_bytes(&self) -> usize {
+        self.pictures.iter().map(|p| p.image.bytes().len()).sum()
+    }
+    /// Lets go of the picture numbered `seq`.
+    pub fn drop_picture(&mut self, seq: u64) {
+        self.pictures.retain(|p| p.seq != seq);
+    }
+    /// Takes `image` for the equal picture numbered `seq`, so that two models share one.
+    pub fn share_picture(&mut self, seq: u64, image: &Arc<Image>) {
+        let Some(p) = self.pictures.iter_mut().find(|p| p.seq == seq) else {
+            return;
+        };
+        let old = std::mem::replace(&mut p.image, Arc::clone(image));
+        for e in &mut self.events {
+            if let EventKind::Picture { image: r, .. } = &mut e.kind
+                && r.get().is_some_and(|i| Arc::ptr_eq(&i, &old))
+            {
+                *r = crate::pictures::ImageRef::Kept(Arc::downgrade(image));
+            }
+        }
+    }
+    fn keep_picture(&mut self, ev: &Event, call: &str, file: Option<&str>, image: Arc<Image>) {
+        let mut new = Picture {
+            seq: ev.seq,
+            ts_ms: ev.ts_ms,
+            session: ev.session.clone(),
+            call: call.to_string(),
+            file: file.map(str::to_string),
+            origin: ev.origin,
+            seen_ms: ev.ts_ms,
+            image,
+        };
+        // A wrapped server's call is told twice, by the relay and by the agent's hooks: the
+        // hook's says whose it is.
+        let proxied = |p: &Picture| p.origin == Origin::Proxy;
+        let told = self.pictures.iter().rposition(|p| {
+            p.session != new.session
+                && proxied(p) != proxied(&new)
+                && p.seen_ms.abs_diff(new.ts_ms) <= SAME_PICTURE_MS
+                && p.image == new.image
+        });
+        if let Some(i) = told {
+            if proxied(&new) {
+                return;
+            }
+            if let Some(relayed) = self.pictures.remove(i) {
+                new.file = new.file.or(relayed.file);
+                new.image = relayed.image;
+            }
+        }
+        // The same picture again in one chat: its history read again, or a render its agent then
+        // opens.
+        let again = self
+            .pictures
+            .iter()
+            .position(|p| p.session == new.session && p.image == new.image);
+        if let Some(i) = again {
+            let newest = self.pictures.iter().rposition(|p| p.session == new.session) == Some(i);
+            let old = &mut self.pictures[i];
+            if old.file.is_none() {
+                old.file.clone_from(&new.file);
+            }
+            old.seen_ms = old.seen_ms.max(new.ts_ms);
+            if newest || old.call == new.call {
+                return;
+            }
+            new.file.clone_from(&old.file);
+            new.image = Arc::clone(&old.image);
+            self.pictures.remove(i);
+        }
+        self.pictures.push_back(new);
+        let mut bytes = self.picture_bytes();
+        while self.pictures.len() > MAX_PICTURES || bytes > MAX_PICTURE_BYTES {
+            let Some(old) = self.pictures.pop_front() else {
+                break;
+            };
+            bytes -= old.image.bytes().len();
+        }
     }
     pub fn last_scene_summary(&self) -> Option<&ApplySummary> {
         self.last_scene_summary.as_ref()
@@ -1672,6 +1795,7 @@ impl Model {
         // Clearing through an op keeps the scene revision monotonic for GPU caches.
         self.scene.apply_all(&[SceneOp::Clear], ts_ms);
         self.last_scene_summary = None;
+        self.pictures.clear();
         self.usage = UsageTotals::default();
         self.status = None;
         self.preview = None;
@@ -2019,6 +2143,11 @@ impl Model {
             }
             EventKind::Scene { ops } => {
                 self.last_scene_summary = Some(self.scene.apply_all(ops, ev.ts_ms));
+            }
+            EventKind::Picture { id, file, image } => {
+                if let Some(image) = image.get() {
+                    self.keep_picture(ev, id, file.as_deref(), image);
+                }
             }
             EventKind::SubagentStart {
                 agent_id,
@@ -3661,6 +3790,8 @@ fn event_weight(ev: &Event) -> usize {
             id, stdout, stderr, ..
         } => id.len() + stdout.len() + stderr.len(),
         EventKind::Scene { ops } => ops.iter().map(scene_op_weight).sum(),
+        // The log only points at the picture (see `Model::pictures`).
+        EventKind::Picture { id, file, .. } => id.len() + opt_len(file.as_ref()),
         EventKind::SubagentStart {
             agent_id,
             agent_type,
@@ -7552,5 +7683,159 @@ mod tests {
         // A replay rebuilds the same details from the log.
         let r = m.replay_until(m.last_seq());
         assert_eq!(r.tool("task").unwrap().agent_link(), Some("ag"));
+    }
+
+    fn picture_event(session: &str, call: &str, ts: u64, bytes: usize, tag: u8) -> Event {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.resize(bytes.max(9), tag);
+        Event::new(
+            ts,
+            Origin::ClaudeCode,
+            SessionKey::new(session),
+            EventKind::Picture {
+                id: call.into(),
+                file: None,
+                image: Image::new(b).expect("a picture").into(),
+            },
+        )
+    }
+
+    #[test]
+    fn pictures_are_bounded_and_never_push_events_out() {
+        let mut m = Model::new(1_000);
+        let big = 3 * 1024 * 1024;
+        for i in 0..6_u8 {
+            m.push(picture_event(
+                "s",
+                &format!("t{i}"),
+                1_000 + u64::from(i),
+                big,
+                i,
+            ));
+        }
+        assert_eq!(m.pictures().len(), MAX_PICTURE_BYTES / big);
+        assert_eq!(m.events().len(), 6);
+        assert!(m.retained_bytes() < 10_000, "the log only points at them");
+        // What the model let go of is gone from the log too.
+        let alive = |m: &Model| {
+            m.events()
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::Picture { image, .. } if image.get().is_some()))
+                .count()
+        };
+        assert_eq!(alive(&m), m.pictures().len());
+        for i in 0..40_u8 {
+            m.push(picture_event("s", &format!("u{i}"), 2_000, 64, i));
+        }
+        assert_eq!(m.pictures().len(), MAX_PICTURES);
+        m.clear();
+        assert!(m.pictures().is_empty());
+    }
+
+    #[test]
+    fn the_same_picture_from_two_calls_or_two_sources_is_one() {
+        let named = |mut e: Event, name: &str| {
+            if let EventKind::Picture { file, .. } = &mut e.kind {
+                *file = Some(name.into());
+            }
+            e
+        };
+        let calls = |m: &Model| {
+            m.pictures()
+                .iter()
+                .map(|p| (p.call.clone(), p.file.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Rendered to a file, then opened by the agent.
+        let mut m = Model::new(100);
+        m.push(named(picture_event("s", "render", 1_000, 64, 1), "sky.png"));
+        m.push(picture_event("s", "read", 2_000, 64, 1));
+        assert_eq!(calls(&m), [("render".into(), Some("sky.png".into()))]);
+        // Opened again after another one: it is the newest again, under its name.
+        m.push(picture_event("s", "shot", 3_000, 64, 2));
+        m.push(picture_event("s", "read2", 4_000, 64, 1));
+        assert_eq!(
+            calls(&m),
+            [
+                ("shot".into(), None),
+                ("read2".into(), Some("sky.png".into()))
+            ]
+        );
+        // Another chat's is its own.
+        m.push(picture_event("t", "x", 4_000, 64, 1));
+        assert_eq!(m.pictures().len(), 3);
+        // The relay's and the hook's, whichever comes first.
+        for relay_first in [true, false] {
+            let mut m = Model::new(100);
+            let mut relay = picture_event("proxy:blender", "blender:7", 1_000, 64, 1);
+            relay.origin = Origin::Proxy;
+            let hook = picture_event("s", "toolu", 1_020, 64, 1);
+            let both = if relay_first {
+                [relay, hook]
+            } else {
+                [hook, relay]
+            };
+            both.into_iter().for_each(|e| {
+                m.push(e);
+            });
+            assert_eq!(calls(&m), [("toolu".into(), None)], "{relay_first}");
+        }
+    }
+
+    /// The same picture again, told by the relay and the hook each time: always one, in a replay
+    /// as live.
+    #[test]
+    fn a_repeated_picture_told_by_two_sources_stays_one() {
+        for relay_first in [true, false] {
+            let mut m = Model::new(100);
+            for (round, at) in [(1, 1_000), (2, 20_000), (3, 40_000)] {
+                let mut relay =
+                    picture_event("proxy:blender", &format!("blender:{round}"), at, 64, 1);
+                relay.origin = Origin::Proxy;
+                let hook = picture_event("s", &format!("t{round}"), at + 20, 64, 1);
+                let both = if relay_first {
+                    [relay, hook]
+                } else {
+                    [hook, relay]
+                };
+                for e in both {
+                    m.push(e);
+                }
+                if round == 2 {
+                    m.push(picture_event("s", "other", at + 50, 64, 2));
+                }
+                let live: Vec<_> = m.pictures().iter().map(|p| p.call.clone()).collect();
+                let want: &[&str] = match round {
+                    1 => &["t1"],
+                    2 => &["t1", "other"],
+                    _ => &["other", "t3"],
+                };
+                assert_eq!(live, want, "{relay_first}");
+                let then = m.replay_until(m.last_seq());
+                let then: Vec<_> = then.pictures().iter().map(|p| p.call.clone()).collect();
+                assert_eq!(then, live, "{relay_first}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_told_twice_is_kept_once_and_replays_show_their_time() {
+        let mut m = Model::new(100);
+        let first = m.push(picture_event("s", "t1", 1_000, 64, 1));
+        m.push(picture_event("s", "t1", 1_001, 64, 1));
+        m.push(picture_event("s", "t1", 1_002, 64, 2));
+        assert_eq!(m.pictures().len(), 2);
+        let then = m.replay_until(first);
+        assert_eq!(then.pictures().len(), 1);
+        assert!(Arc::ptr_eq(
+            &then.pictures()[0].image,
+            &m.pictures()[0].image
+        ));
+        // Written out and read back, an event has no picture.
+        let e = m.events().back().expect("an event");
+        let text = serde_json::to_string(e).expect("json");
+        assert!(text.len() < 400, "{text}");
+        let back: Event = serde_json::from_str(&text).expect("read back");
+        assert!(matches!(back.kind, EventKind::Picture { image, .. } if image.get().is_none()));
     }
 }

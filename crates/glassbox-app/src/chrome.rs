@@ -41,6 +41,7 @@ pub fn signature(model: &Model, id: PanelId) -> u64 {
             .focus_file()
             .map_or(0, |f| f.last_change_seq * 31 + f.revision)
             .wrapping_add(model.files().len() as u64 * 1_000_003),
+        // The view adds the pictures it shows ([`Tabs::observe_with_scene`]).
         PanelId::Viewport => model.scene().revision(),
         PanelId::Terminal => {
             model.terminal().back().map_or(0, |t| {
@@ -70,6 +71,8 @@ pub struct Tabs {
     /// [`Tabs::observe`] / [`Tabs::note_research`]).
     scene_empty: bool,
     research_any: bool,
+    /// The newest picture beside the scene (0: none).
+    pictures: u64,
 }
 
 impl Tabs {
@@ -85,14 +88,21 @@ impl Tabs {
         allow(dead_code, reason = "tests; views observe with the scene")
     )]
     pub fn observe(&mut self, model: &Model, now_ms: u64) {
-        self.observe_with_scene(model, None, now_ms);
+        self.observe_with_scene(model, None, 0, now_ms);
     }
 
     /// [`Tabs::observe`], with the scene's signature taken from `scene` when given (the scene is
-    /// global: a view of one chat still shows every chat's scene).
-    pub fn observe_with_scene(&mut self, model: &Model, scene: Option<&Model>, now_ms: u64) {
+    /// global: a view of one chat still shows every chat's scene), and the signature of the
+    /// newest picture the view shows beside it (0: none).
+    pub fn observe_with_scene(
+        &mut self,
+        model: &Model,
+        scene: Option<&Model>,
+        pictures: u64,
+        now_ms: u64,
+    ) {
         self.now_ms = now_ms;
-        self.scene_empty = scene.unwrap_or(model).scene().is_empty();
+        self.scene_empty = scene.unwrap_or(model).scene().is_empty() && pictures == 0;
         for id in PanelId::ALL {
             if id == PanelId::Research {
                 continue;
@@ -102,7 +112,23 @@ impl Tabs {
             } else {
                 model
             };
-            self.note(id, signature(from, id));
+            let mut s = signature(from, id);
+            if id == PanelId::Viewport {
+                if pictures < self.pictures {
+                    // Some were let go: that is nothing new to look at.
+                    let was = s.wrapping_add(self.pictures);
+                    let s = s.wrapping_add(pictures);
+                    if let Some((sig, _)) = self.sig.get_mut(&id).filter(|(sig, _)| *sig == was) {
+                        *sig = s;
+                        if let Some(seen) = self.seen.get_mut(&id).filter(|seen| **seen == was) {
+                            *seen = s;
+                        }
+                    }
+                }
+                self.pictures = pictures;
+                s = s.wrapping_add(pictures);
+            }
+            self.note(id, s);
         }
     }
 
@@ -533,6 +559,21 @@ mod tests {
             title_icon_color(&tabs, PanelId::Activity),
             (*theme::FAINT_DECOR, None)
         );
+    }
+
+    /// A new picture is news for the Scene panel; one that was let go of is not.
+    #[test]
+    fn only_a_newer_picture_marks_the_scene() {
+        let model = Model::new(100);
+        let mut tabs = Tabs::default();
+        let at = |tabs: &mut Tabs, pictures, now| {
+            tabs.observe_with_scene(&model, None, pictures, now);
+            tabs.changed_at(PanelId::Viewport)
+        };
+        assert_eq!(at(&mut tabs, 0, 1_000), 0);
+        assert_eq!(at(&mut tabs, 7, 2_000), 2_000);
+        assert_eq!(at(&mut tabs, 0, 3_000), 2_000);
+        assert_eq!(at(&mut tabs, 9, 4_000), 4_000);
     }
 
     #[test]

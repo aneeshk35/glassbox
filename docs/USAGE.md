@@ -17,6 +17,7 @@ limits. The short version is in the [README](../README.md). Installing is in
 - [Research panel](#research-panel)
 - [Tray and notifications](#tray-and-notifications)
 - [Hotkeys](#hotkeys)
+- [Looks](#looks)
 - [Settings and graphics backend](#settings-and-graphics-backend)
 - [Live preview security model](#live-preview-security-model)
 - [Optional usage meter](#optional-usage-meter)
@@ -37,7 +38,7 @@ GlassBox has three ways in. Which one applies decides what is visible:
 | Code being written | Yes, every Write/Edit (whole file shown after edits) | When Claude calls `code_show` / `preview_write` | Only if the server's arguments contain it |
 | Shell commands and output | Yes (Bash input, stdout, stderr) | No | No |
 | Subagents | Yes (start, stop, their tool calls) | No | No |
-| 3D scenes | When Claude calls GlassBox's `scene_apply` (the GlassBox MCP server is registered with Claude Code too) | When Claude calls `scene_apply` | No geometry (e.g. Blender MCP sends Python code, which is shown as code) |
+| 3D scenes | When Claude calls GlassBox's `scene_apply` (the GlassBox MCP server is registered with Claude Code too) | When Claude calls `scene_apply` | No geometry (e.g. Blender MCP sends Python code, which is shown as code, with its [pictures](#pictures-from-blender)) |
 | Live web preview | Via `preview_write` | Via `preview_write` | No |
 | Session start / end | Yes | Start on the first tool call; no end event | Server start / exit |
 | Extra tokens spent | **None** (passive) | Yes: tool calls are Claude output | **None** (passive) |
@@ -93,8 +94,78 @@ Arabic, Devanagari...) are drawn with a matching system font, looked up when fir
   in** button, puts the panel back where it was. The Scene in its own window is the same 3D view
   (one scene, one renderer), and the main window always keeps one panel.
 - **Remembered.** The layout (panels popped out included), the chip order and window positions
-  are kept in `state.json` and restored on start (`[layout] restore_last`); Settings > Layout >
+  are kept in `state.json` and restored on start (`[layout] restore_last`); Settings > Advanced > Panels >
   Reset layout goes back to the automatic layout.
+
+## Pictures from Blender
+
+GlassBox shows what Blender sends back while an agent works in it: screenshots of its window and
+the renders it saves. The newest one shows in the **Scene** panel; the arrows in the panel's bar
+step back through the earlier ones, and a button switches between the pictures and a scene built
+with `scene_apply`. With a look on, the picture lies on a card over it: click it to enlarge or
+shrink it, or close it until the next one comes. The card steps aside while an agent needs you.
+
+They are pictures, not the model: you cannot turn the scene around in GlassBox.
+
+To let Claude work in Blender, install the add-on and the MCP server from
+[Blender Lab](https://www.blender.org/lab/mcp-server/) (Blender 5.1 or newer; the add-on needs
+**Allow Online Access** in Blender's preferences and runs while Blender is open), then add the
+server to Claude Code under the name `blender`:
+
+```bash
+claude mcp add --scope user blender -- blender-mcp
+```
+
+GlassBox takes a server for Blender's by the word "blender" in its name. For Claude Desktop, add the
+server to its config and run `glassbox wrap blender` so GlassBox can see it.
+
+- PNG and JPEG are shown, up to 8 MB and 9 megapixels each (a 4K render fits; a progressive JPEG
+  up to 4 megapixels). The last 24 are kept, at most 8 MB together, in memory only: they are gone
+  when you close GlassBox or clear the chat. A chat read back from its transcript has its
+  screenshots but not its renders.
+- A render is read from the path the call names, when it was written during that call. Turning off
+  **Read edited files from disk** turns this off too.
+- When the agent opens one of those renders itself, that is the same picture, shown once.
+- Screenshots from other tools (browsers, your desktop) are not kept or shown, in the same chat
+  either. A command counts as Blender's when it runs the `blender` program, not when it only
+  mentions it.
+
+## Looks
+
+A look replaces the panels with one picture that shows what the agent is doing. Pick one with the
+palette button in the header or under **Settings > Look**; **Panels** is the default and brings
+the feed, the code and the terminal back. The chats and their events stay the same, all of it
+local, with no extra AI calls. A look shows one chat and not the Scene panel, so **All chats in
+one feed** and **Zen mode** leave the **⋯** menu while one is on.
+
+| Look | What it is | How to read it |
+|---|---|---|
+| **Field Recorder** | A pocket tape recorder on a desk | The screen's colour is the kind of work, each paper line is a step, each plug-in module is a helper. |
+| **Little Town** | A toy island town | Every file is a building that grows with the lines added; helpers arrive by boat. |
+| **Metro** | A city metro map that draws itself | Every stop is a step, helpers are branch lines, the blue sign says what happens now. |
+| **Aquarium** | A fish tank in 3D | The big fish is the agent, corals are files, small fish are helpers. |
+| **Departures** | A split-flap board in a station hall | The top row is now, the rows below are the steps, trains are helpers. |
+| **Stained Glass** | A church window | Every step lights a pane; side windows are helpers. |
+| **Loud Poster** | Cut-paper posters | A new poster slams in for each step; ticket stubs keep the results. |
+| **Sheet Music** | An engraved score | Every step is a note, every helper a staff of its own. |
+
+What all of them do:
+
+- **Needs you** is the loudest thing on screen, in a colour used for nothing else, with the
+  command or question and an **Open chat** button. GlassBox only watches, so you answer in the
+  chat itself.
+- **Look back** by dragging the timeline or clicking a step; **Back to now** returns to live.
+- **Real content**: the code being written, the command and its output, the files and the closing
+  words come from the chat as they are. Secrets are hidden as in the panels.
+- **A small key** says what the colours and shapes mean; once you know, turn off **Explain the
+  picture** in the look's options.
+- **Options**: every look has its own (colours, sky, water, paper...) and all share motion (Full,
+  Calm or Still), text size and whether to show the current task or the whole chat. **Reset this
+  look** puts it back. [CONFIG.md](CONFIG.md#looks) lists them all.
+
+The HUD wears the look as well, in three sizes (One line, Normal, Large); turn that off
+with **Use this look for the small overlay too**. A window smaller than 560 x 340 shows the panels until it is larger.
+When nothing happens a look stands still and draws nothing.
 
 ## Watching a chat: /glassbox on
 
@@ -139,8 +210,8 @@ What the skill file behind the command contains is in
   With every chat, `/glassbox off` hides a chat until it says `/glassbox on` again.
 - **The main window** shows one chat at a time: the one you last turned on, else the most
   recently active one. `/glassbox on` switches to its chat and brings the window forward (the
-  HUD stays the HUD and shows it). The session picker in the header lists the chats shown by
-  title and switches between them. With no chat turned on, the window says how to turn one on
+  HUD stays the HUD and shows it). The chat strip switches between them, and **⋯** > **All chats
+  in one feed** mixes them (with the panels; not there while a [look](#looks) is on); a window too small for the strip has a picker in its header instead. With no chat turned on, the window says how to turn one on
   (and whether the `/glassbox` command is installed) and lists the chats GlassBox has seen, each
   with a **Show** button. With *Every Claude Code chat*, it shows every chat at once until you
   pick one. The window title, the taskbar icon and the alerts follow every chat shown; a chat
@@ -153,7 +224,7 @@ What the skill file behind the command contains is in
   chat. Hover it (or right-click) to **Pop out** the chat, **Turn off** the chat or **Copy
   session id**. Right-click also **Pin**s a chat (pinned chips come first) and **Rename**s it: the
   nickname (up to 40 characters; empty brings the title back) shows on its chip, its overview
-  tile, its pop-out and in the session picker, and is kept in `watched-chats.json`. Chips stay
+  tile and its pop-out, and is kept in `watched-chats.json`. Chips stay
   in the order their chats were turned on; drag one to move it (Esc cancels), and the order is
   kept in `state.json`. `[chats] order = "recent"` in `config.toml` puts the most recently
   active first instead. The strip holds still while the pointer is on it or one of its menus is open,
@@ -199,7 +270,7 @@ What the skill file behind the command contains is in
 - **DeepSeek.** Claude Code on DeepSeek's API needs no setup: its chats are badged
   "Claude · DeepSeek" and their cost figures are hidden (GlassBox's prices are Anthropic's).
   DeepSeek Harness (`install --dsh`) is experimental and Codewhale (`install --codewhale`) is
-  behind a flag; both are off in `[providers]` (Settings > Providers) until you turn them on.
+  behind a flag; both are off in `[providers]` (Settings > Advanced > More agents) until you turn them on.
 
 ## Using with Claude Desktop
 
@@ -314,7 +385,7 @@ but cannot raise other windows (those chats are shown in GlassBox instead). The 
 | Ctrl+Alt+Shift+P | Open the live preview in your browser (the latest `preview_write` project; if there is none, the active Claude Code session's folder when it has an `index.html`) |
 | Ctrl+Alt+Shift+R | Reset (clear sessions and the scene; asks first) |
 | F11 | Fullscreen on / off (only while GlassBox has focus; Esc also leaves fullscreen) |
-| Ctrl+Shift+Z (Cmd+Shift+Z on macOS) | Zen mode on / off: no 3D scene (only while GlassBox has focus; also the header's cube button and `appearance.zen`) |
+| Ctrl+Shift+Z (Cmd+Shift+Z on macOS) | Zen mode on / off: no 3D scene (only while GlassBox has focus; also `appearance.zen` and, with the panels rather than a look, the header's **⋯** menu) |
 
 In the main window (when it has focus): Ctrl+Tab / Ctrl+Shift+Tab, Alt+Right / Alt+Left and
 Ctrl+1..9 switch chats (see [Watching a chat](#watching-a-chat-glassbox-on)).
@@ -323,7 +394,7 @@ The Ctrl+Alt+Shift hotkeys are global, so they work while Claude Desktop or your
 focus. On macOS they are Ctrl+Option+Shift. They include Shift because Windows sends AltGr as
 Ctrl+Alt: a global Ctrl+Alt+letter would swallow AltGr characters such as `]` on Czech or
 Hungarian layouts. Change or turn off each one, or all global hotkeys, under `[hotkeys]` in
-`config.toml` (Settings > Shortcuts has the switches; see [CONFIG.md](CONFIG.md)). A
+`config.toml` (Settings > Advanced > Shortcuts has the switches; see [CONFIG.md](CONFIG.md)). A
 hotkey that is not global (turned off system-wide, owned by another app, or on Wayland) still
 works while GlassBox has focus, and the status bar says why. Zen mode is not global: on macOS it
 is Cmd+Shift+Z, as zoom is Cmd+= / Cmd+- / Cmd+0.
@@ -333,10 +404,14 @@ hotkey works globally, since it is then the only way back to a clickable window.
 
 ## Settings and graphics backend
 
-The app's settings are: 3D quality (Low, Medium, High), always-on-top, start in HUD mode, HUD
-opacity, reading edited files from disk to show them in full (up to 2 MiB), following the newest
-file in the code panel, the optional usage receiver, which agents GlassBox listens to
-(**Providers**), and **Graphics (next start)**. They are
+Settings (**⋯** > **Settings**, or the gear in a narrow window) opens with what most people change: the
+[look](#looks), theme, accent and zoom; which chats show; which agents GlassBox listens to; the
+notifications; where the small overlay sits; and hiding secrets. **Advanced**, closed until you
+open it, has the rest: the panels, the state colours, the 3D scene and graphics (including
+**Graphics API (next start)**), the overlay's opacity and click-through, quiet times, research,
+the experimental agents, the usage receiver, the shortcuts, **Extra numbers in the header and the
+status bar** (agents, tools and files in the header, the event rate in the status bar) and the
+diagnostics. They are
 saved to `config.toml` in the data directory (see [Privacy in detail](#privacy-in-detail)): a
 commented file you can also edit by hand. [CONFIG.md](CONFIG.md) lists every key with its
 default, and the `state.json` layout file. Edits apply while GlassBox runs (it looks when its
@@ -404,7 +479,7 @@ Details: [SECURITY.md](SECURITY.md).
 ## Optional usage meter
 
 The app can show token and cost totals from Claude Code's OpenTelemetry export. It is off by
-default; when you enable the usage receiver in the app's settings, it listens on
+default; when you enable the usage receiver under Settings > Advanced > Token and cost usage, it listens on
 `127.0.0.1:4318` (the standard OTLP/HTTP port; if another collector already uses that port the
 receiver cannot start). Then start Claude Code with:
 
@@ -418,7 +493,7 @@ export OTEL_EXPORTER_OTLP_HEADERS=x-glassbox-key=<key>
 
 `<key>` is this install's secret (in `usage-receiver.key` in GlassBox's data directory); the
 receiver refuses telemetry without it, so other local users cannot feed it fake numbers. The
-setup snippet under Settings > Token and cost usage has it filled in, ready to copy. If another
+setup snippet under Settings > Advanced > Token and cost usage has it filled in, ready to copy. If another
 program holds port 4318, GlassBox says so instead of starting: Claude Code's telemetry (your
 account email, session ids) would go to that program.
 
@@ -463,7 +538,7 @@ macOS and Linux have not been measured yet (see
   other belongs to the same user; see [SECURITY.md](SECURITY.md).
 - No network access except the optional preview server and OTLP receiver, both bound to
   `127.0.0.1`, and the opt-in site icons below.
-- **Site icons are off by default.** With `[research] site_icons = true` (Settings > Research >
+- **Site icons are off by default.** With `[research] site_icons = true` (Settings > Advanced > Research >
   Show site icons), GlassBox asks each site the agent opened (read or visited; not search
   results it only listed) for its `/favicon.ico`: only sites on screen, once per run, on a
   short background thread (never at idle), at most 16 KB each and about 3 s per site, no
@@ -509,7 +584,8 @@ macOS and Linux have not been measured yet (see
   never do).
 - **Cowork is not supported.**
 - **Blender MCP (and similar) sends Python, not geometry.** When wrapped, GlassBox shows the
-  script Claude sent and the server's reply; it cannot render the Blender scene.
+  script Claude sent, the server's reply and the pictures Blender sends back; it cannot render the
+  Blender scene itself.
 - **Hooks see only the agents GlassBox connects to:** Claude Code, Codex, DeepSeek Harness and
   Codewhale (see [AGENTS.md](AGENTS.md)). Other agents and IDE integrations (aider,
   Continue, OpenCode, Cline) are invisible.

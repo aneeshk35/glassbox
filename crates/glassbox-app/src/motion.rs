@@ -83,6 +83,8 @@ pub enum Class {
     Indicator,
     /// Fades and washes (66 ms, 15 fps).
     Afterglow,
+    /// A look's living motion while the agent works (50 ms, 20 fps).
+    Flow,
     /// Ticking clocks (once a second, aligned to the wall-clock second).
     Ticker,
 }
@@ -94,6 +96,7 @@ impl Class {
             Class::Typing | Class::Arrival => 16,
             Class::Indicator => 100,
             Class::Afterglow => 66,
+            Class::Flow => 50,
             Class::Ticker => 1000,
         })
     }
@@ -105,6 +108,7 @@ impl Class {
             Class::Arrival => "arrival",
             Class::Indicator => "indicator",
             Class::Afterglow => "afterglow",
+            Class::Flow => "flow",
             Class::Ticker => "ticker",
         }
     }

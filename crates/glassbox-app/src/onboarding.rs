@@ -39,12 +39,6 @@ pub struct OnboardingInputs {
         reason = "superseded by onboarding's own settings.json check; app.rs still passes it"
     )]
     pub hooks_hint: (),
-    /// An MCP client (Claude Desktop) has connected.
-    pub mcp_seen: bool,
-    /// Usage (token and cost) records have arrived.
-    pub usage_seen: bool,
-    /// The usage receiver is running.
-    pub otel_enabled: bool,
 }
 
 /// What onboarding did this frame.
@@ -137,14 +131,12 @@ const COPY_SIDE: f32 = 22.0;
 const TICK: Duration = Duration::from_millis(220);
 
 /// Rows of the checklist.
-const ROWS: usize = 5;
+const ROWS: usize = 3;
 
 /// The checklist, in order.
 const LISTENING: &str = "GlassBox is listening";
 const HOOKS: &str = "Claude Code hooks installed";
 const SKILL: &str = "/glassbox command installed";
-const MCP: &str = "GlassBox MCP server (optional, for 3D scenes)";
-const USAGE: &str = "Token and cost tracking (optional)";
 
 const TITLE: &str = "Watch Claude work";
 const SUBTITLE: &str = "Every tool call, edit and command Claude runs, live as it happens.";
@@ -443,8 +435,6 @@ enum Fix {
     OpenDiagnostics,
     /// The install command as a mono chip, with a copy button.
     CopyInstall,
-    /// A link to the usage settings.
-    SetUpUsage,
 }
 
 /// One checklist row.
@@ -591,55 +581,7 @@ fn checklist(
         brief,
         fix,
     };
-    let mcp = Item {
-        label: MCP,
-        short: "MCP (optional)",
-        status: if inputs.mcp_seen {
-            Status::Done
-        } else {
-            Status::Pending
-        },
-        caption: if inputs.mcp_seen {
-            "Claude Desktop connected".to_owned()
-        } else {
-            // No break inside the command.
-            "Waiting for Claude Desktop \u{b7} glassbox\u{a0}install adds it".to_owned()
-        },
-        brief: if inputs.mcp_seen {
-            "connected"
-        } else {
-            "waiting"
-        },
-        fix: Fix::None,
-    };
-    let usage = if inputs.usage_seen {
-        Item {
-            label: USAGE,
-            short: "Usage (optional)",
-            status: Status::Done,
-            caption: "Receiving usage".to_owned(),
-            brief: "receiving",
-            fix: Fix::None,
-        }
-    } else {
-        Item {
-            label: USAGE,
-            short: "Usage (optional)",
-            status: Status::Pending,
-            caption: if inputs.otel_enabled {
-                "Receiver on \u{b7} waiting for Claude Code telemetry".to_owned()
-            } else {
-                "Off \u{b7} shows tokens and cost per turn".to_owned()
-            },
-            brief: if inputs.otel_enabled {
-                "receiver on"
-            } else {
-                "off"
-            },
-            fix: Fix::SetUpUsage,
-        }
-    };
-    [listening, hooks, command, mcp, usage]
+    [listening, hooks, command]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1057,7 +999,6 @@ fn fix_width(painter: &Painter, fix: Fix) -> f32 {
     match fix {
         Fix::None => 0.0,
         Fix::OpenDiagnostics => one_line_w(painter, "Open Diagnostics", theme::small()),
-        Fix::SetUpUsage => one_line_w(painter, "Set up", theme::small()),
         Fix::CopyInstall => command_chip_width(painter) + 4.0 + COPY_SIDE,
     }
 }
@@ -1436,12 +1377,8 @@ fn draw_fix(cx: &mut Cx, rect: Rect, fix: Fix) {
     let painter = cx.painter.clone();
     match fix {
         Fix::None => {}
-        Fix::OpenDiagnostics | Fix::SetUpUsage => {
-            let (text, section) = if fix == Fix::OpenDiagnostics {
-                ("Open Diagnostics", SettingsSection::Diagnostics)
-            } else {
-                ("Set up", SettingsSection::Usage)
-            };
+        Fix::OpenDiagnostics => {
+            let (text, section) = ("Open Diagnostics", SettingsSection::Diagnostics);
             let g = painter.layout_no_wrap(text.to_owned(), theme::small(), *theme::INFO);
             let at = pos2(rect.min.x, rect.center().y - g.size().y / 2.0);
             let hit = Rect::from_min_size(at, g.size()).expand(3.0);
@@ -1790,35 +1727,14 @@ mod tests {
         );
         assert_eq!(
             statuses(&first_run),
-            [
-                Status::Done,
-                Status::Pending,
-                Status::Pending,
-                Status::Pending,
-                Status::Pending
-            ]
+            [Status::Done, Status::Pending, Status::Pending]
         );
-        assert_eq!(
-            fixes(&first_run),
-            [
-                Fix::None,
-                Fix::CopyInstall,
-                Fix::None,
-                Fix::None,
-                Fix::SetUpUsage
-            ]
-        );
+        assert_eq!(fixes(&first_run), [Fix::None, Fix::CopyInstall, Fix::None]);
         assert_eq!(first_run[0].label, LISTENING);
         assert_eq!(first_run[2].label, SKILL);
         assert_eq!(
             first_run.clone().map(|i| i.short),
-            [
-                "Listening",
-                "Hooks",
-                "/glassbox",
-                "MCP (optional)",
-                "Usage (optional)"
-            ]
+            ["Listening", "Hooks", "/glassbox"]
         );
         assert!(first_run[2].caption.contains("glassbox\u{a0}install"));
 
@@ -1857,8 +1773,6 @@ mod tests {
 
         let connected = OnboardingInputs {
             events_seen: true,
-            mcp_seen: true,
-            usage_seen: true,
             ..inputs()
         };
         let items = checklist(
@@ -1870,15 +1784,6 @@ mod tests {
         assert_eq!(items[1].caption, "Connected \u{b7} first event 2s ago");
         assert_eq!(fixes(&items), [Fix::None; ROWS]);
 
-        let receiver = OnboardingInputs {
-            otel_enabled: true,
-            ..inputs()
-        };
-        let items = checklist(&receiver, (None, None), None);
-        assert!(items[4].caption.starts_with("Receiver on"));
-        assert_eq!(items[4].brief, "receiver on");
-        assert_eq!(items[4].fix, Fix::SetUpUsage);
-
         assert_eq!(ago(Duration::from_millis(300)), "just now");
         assert_eq!(ago(Duration::from_secs(150)), "2m ago");
     }
@@ -1887,13 +1792,7 @@ mod tests {
     fn nothing_moves_when_nothing_changes() {
         let now = Instant::now();
         let mut mem = Memory::default();
-        let s = [
-            Status::Done,
-            Status::Pending,
-            Status::Pending,
-            Status::Pending,
-            Status::Pending,
-        ];
+        let s = [Status::Done, Status::Pending, Status::Pending];
         // Rows already done on the first frame are drawn settled.
         let (p, moving) = mem.tick(s, now, false);
         assert!(!moving);
@@ -1906,13 +1805,7 @@ mod tests {
 
         // A row that ticks strokes its check in, then settles.
         let t0 = now + Duration::from_secs(6);
-        let ticked = [
-            Status::Done,
-            Status::Done,
-            Status::Pending,
-            Status::Pending,
-            Status::Pending,
-        ];
+        let ticked = [Status::Done, Status::Done, Status::Pending];
         let (p, moving) = mem.tick(ticked, t0, false);
         assert!(moving && p[1] < 0.01);
         let (p, moving) = mem.tick(ticked, t0 + TICK / 2, false);

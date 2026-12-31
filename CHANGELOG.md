@@ -4,6 +4,44 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- **Looks.** Eight ways to see a chat besides the panels, each drawn natively for the full window
+  and for the HUD: Field Recorder, Little Town, Metro, Aquarium, Departures, Stained Glass, Loud
+  Poster and Sheet Music. Pick one from the palette button in the header or under Settings > Look,
+  where each has options of its own. The panels stay the default. See
+  [Looks](docs/USAGE.md#looks).
+- **Pictures from Blender.** When an agent works in Blender (Blender's own MCP server, another
+  Blender server, or `blender` run from the terminal), its screenshots and renders show in the
+  **Scene** panel, or on a card over a look; click the card to enlarge it. They are kept in memory
+  only, and no other tool's screenshots are kept. See
+  [Pictures from Blender](docs/USAGE.md#pictures-from-blender).
+
+### Changed
+
+- **Settings start with what most people change.** Look, chats, agents, notifications, the small
+  overlay and privacy come first; everything else is under **Advanced**, closed until you open
+  it. Nothing was removed.
+- **A quieter header.** The chat strip picks the chat, so the header no longer has a second
+  picker next to it. The preview button shows only when there is a page to preview, the `$` chip only
+  when the usage receiver is on, and Zen mode moved into the **⋯** menu. 3D quality moved from
+  there to Settings > Advanced.
+- **Counters are off by default.** Settings > Advanced > **Extra numbers in the header and the
+  status bar** brings back the agents, tools and files counters in the header and the event rate
+  in the status bar.
+- **The first-start card lists three things, not five.** The optional ones are where you look for
+  them: usage tracking under Settings > Advanced, the MCP server in
+  [docs/INSTALL.md](docs/INSTALL.md).
+
+### Fixed
+
+- The settings no longer run off the side of a small window, and the name of a menu in them no
+  longer breaks into single letters there.
+- The Terminal's "Select command" button no longer reaches past the panel for screen readers and
+  other programs that press buttons by name, when the output is long.
+
 ## [0.3.3] - 2026-12-23
 
 ### Fixed

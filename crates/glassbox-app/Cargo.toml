@@ -17,6 +17,7 @@ path = "src/main.rs"
 glassbox-core.workspace = true
 similar.workspace = true
 glassbox-viewport.workspace = true
+glassbox-looks.workspace = true
 eframe.workspace = true
 egui.workspace = true
 serde.workspace = true
@@ -36,6 +37,8 @@ raw-window-handle = "0.6.2"
 egui-phosphor = { version = "0.15.0", default-features = false, features = ["subset"] }
 # Decodes opt-in site icons (favicons). Already in the tree through epaint; no new crate.
 png = "0.18.1"
+# Decodes the JPEG pictures Blender's tools send (pictures_ui); PNG ones use `png`.
+zune-jpeg = "0.5.15"
 
 # The tray icon and its menu (muda, re-exported as `tray_icon::menu`). Windows and macOS here;
 # Linux below, without GTK.

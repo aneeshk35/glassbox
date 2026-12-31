@@ -20,6 +20,7 @@
   ./scripts/measure-ram.ps1 -AppArgs '--hud' -Demos city -Label hud
   ./scripts/measure-ram.ps1 -Demos (@('all') * 20) -Speed 50 -Quiet -Label soak
   ./scripts/measure-ram.ps1 -Demos chats,research -PopOuts 2 -Label chats   # 3 chats, 2 windows
+  ./scripts/measure-ram.ps1 -Look town -Demos agents -Label town
   ./scripts/measure-ram.ps1 -NoBudget                         # report only, never exit 1
 #>
 param(
@@ -41,6 +42,9 @@ param(
   [switch]$Quiet,
   # Chats to pop out into windows of their own as they appear (memory with pop-outs; max 6).
   [int]$PopOuts = 0,
+  # Look to measure (deck, town, metro, tank, flaps, window, poster, score); empty: the panels.
+  # Written to the temporary data folder's config.toml, so not with -SharedEndpoint.
+  [string]$Look = '',
   # Budget for the idle phase's peak private working set, in MB.
   [int]$IdleBudget = 60,
   # Budget for every phase with or after demos, in MB.
@@ -158,6 +162,9 @@ if (-not $SharedEndpoint) {
   New-Item -ItemType Directory -Force (Join-Path $work 'data') | Out-Null
   $env:GLASSBOX_SOCKET = "glassbox-ram-$PID"
   $env:GLASSBOX_DATA_DIR = Join-Path $work 'data'
+  if ($Look) {
+    [System.IO.File]::WriteAllText((Join-Path $work 'data\config.toml'), "version = 3`n`n[appearance]`nlook = `"$Look`"`n")
+  }
 }
 $appExe = (Resolve-Path (Join-Path $Bin 'glassbox-app.exe')).Path
 # The app inherits this process's environment: ask it for pop-outs (memory with several windows).

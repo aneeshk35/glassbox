@@ -4,9 +4,11 @@
 //! Loading never fails: a missing or corrupt file yields defaults. Saving is atomic (write a
 //! temporary sibling, then rename over the target) so a crash can never leave a half-written file.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use glassbox_looks::{LookId, Opts};
 use serde::{Deserialize, Serialize};
 
 use crate::hotkeys::{Binding, HotkeyAction};
@@ -28,6 +30,9 @@ pub enum QualitySetting {
 }
 
 impl QualitySetting {
+    /// Every tier, lowest first.
+    pub const ALL: [QualitySetting; 3] = [Self::Low, Self::Medium, Self::High];
+
     /// Parses `low` / `medium` / `med` / `high` (case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -392,6 +397,79 @@ impl<'de> Deserialize<'de> for HexColor {
     }
 }
 
+/// How the main window shows a chat: today's panels, or one of the looks ([`glassbox_looks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LookSetting(pub Option<LookId>);
+
+impl LookSetting {
+    /// How the file spells the panels.
+    pub const PANELS: &'static str = "panels";
+
+    /// The word in the config file.
+    pub fn id(self) -> &'static str {
+        self.0.map_or(Self::PANELS, LookId::id)
+    }
+
+    /// Its name on screen.
+    pub fn label(self) -> &'static str {
+        self.0.map_or("Panels", LookId::label)
+    }
+
+    /// The panels, then every look.
+    pub fn all() -> impl Iterator<Item = LookSetting> {
+        std::iter::once(LookSetting(None)).chain(LookId::ALL.into_iter().map(|l| Self(Some(l))))
+    }
+}
+
+impl Serialize for LookSetting {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for LookSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<LookSetting, D::Error> {
+        let s = String::deserialize(d)?;
+        let s = s.trim();
+        if s == Self::PANELS {
+            return Ok(LookSetting(None));
+        }
+        LookId::parse(s)
+            .map(|l| LookSetting(Some(l)))
+            .ok_or_else(|| serde::de::Error::custom(format!("not a look: {s:?}")))
+    }
+}
+
+/// How large the HUD is while a look is on.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LookHudSize {
+    /// One line.
+    Line,
+    /// The size the looks are drawn for.
+    #[default]
+    Normal,
+    /// Room for code and steps.
+    Large,
+}
+
+impl LookHudSize {
+    /// Every size, smallest first.
+    pub const ALL: [LookHudSize; 3] = [Self::Line, Self::Normal, Self::Large];
+
+    /// Its name on screen.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Line => "One line",
+            Self::Normal => "Normal",
+            Self::Large => "Large",
+        }
+    }
+}
+
+/// The looks' own options by look id ([`LookId::id`]): only what differs from the defaults.
+pub type LookOptions = BTreeMap<String, Opts>;
+
 /// Everything the app persists.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -465,6 +543,16 @@ pub struct Settings {
     pub translucency: f32,
     /// Zen mode: no 3D scene anywhere.
     pub zen: bool,
+    /// How the main window shows a chat (`[appearance] look`).
+    pub look: LookSetting,
+    /// The HUD wears the look too (`[appearance] look_hud`); off, it stays the plain capsule.
+    pub look_hud: bool,
+    /// How large the HUD is while it wears a look.
+    pub look_hud_size: LookHudSize,
+    /// The looks' own options (`[looks.<look>]`).
+    pub look_options: LookOptions,
+    /// Counters and rates in the header and the status bar (`[appearance] extra_numbers`).
+    pub extra_numbers: bool,
     /// Colour of a working chat.
     pub state_working: HexColor,
     /// Colour of a chat that needs you.
@@ -545,6 +633,11 @@ impl Default for Settings {
             background_tint: HexColor([0x0E, 0x11, 0x16]),
             translucency: 0.0,
             zen: false,
+            look: LookSetting(None),
+            look_hud: true,
+            look_hud_size: LookHudSize::Normal,
+            look_options: LookOptions::new(),
+            extra_numbers: false,
             state_working: HexColor([0xE8, 0xA3, 0x3A]),
             state_needs_you: HexColor([0xF2, 0xC9, 0x4C]),
             state_failed: HexColor([0xEB, 0x57, 0x57]),
@@ -627,6 +720,11 @@ impl Settings {
         self.ui_scale = Self::clamp_ui_scale(self.ui_scale);
         self.flash_done_after_s = self.flash_done_after_s.min(Self::MAX_FLASH_DONE_AFTER_S);
         self.inspector_w = Self::clamp_inspector_w(self.inspector_w);
+        self.look_options = std::mem::take(&mut self.look_options)
+            .into_iter()
+            .filter_map(|(id, o)| Some((id.clone(), o.sanitized(LookId::parse(&id)?.options()))))
+            .filter(|(_, o)| !o.0.is_empty())
+            .collect();
         self.translucency = if self.translucency.is_finite() {
             self.translucency.clamp(0.0, 1.0)
         } else {
@@ -839,6 +937,14 @@ mod tests {
             background_tint: HexColor([4, 5, 6]),
             translucency: 0.25,
             zen: true,
+            look: LookSetting(Some(LookId::Metro)),
+            look_hud: false,
+            look_hud_size: LookHudSize::Line,
+            look_options: LookOptions::from([(
+                "metro".into(),
+                Opts([("text".into(), glassbox_looks::OptVal::Text("large".into()))].into()),
+            )]),
+            extra_numbers: true,
             state_working: HexColor([7, 8, 9]),
             state_needs_you: HexColor([10, 11, 12]),
             state_failed: HexColor([13, 14, 15]),

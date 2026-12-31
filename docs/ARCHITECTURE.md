@@ -88,7 +88,8 @@ them; GlassBox never writes that trust.
 3. **Normalise.** `glassbox_core::normalize::Normalizer` turns each envelope into zero or more
    `Event`s: session start/end, prompts, tool start/end, file writes (with full content), terminal
    output, subagent start/stop, assistant text, scene batches, preview updates, status notes,
-   usage. It keeps the state needed to pair `PreToolUse`/`PostToolUse` and JSON-RPC requests with
+   usage, pictures from Blender (`pictures.rs`; the event only points at the bytes, which the model
+   holds). It keeps the state needed to pair `PreToolUse`/`PostToolUse` and JSON-RPC requests with
    responses.
 4. **Fold.** The UI thread pushes events into `glassbox_core::model::Model`: a ring buffer of
    events plus bounded derived state (sessions, tool calls, files, terminal, transcript, scene).
@@ -136,6 +137,7 @@ Full details, payload shapes and the cross-crate contracts are in [PROTOCOL.md](
 | `glassbox-core` | Everything shared: protocol, IPC, events, normaliser, scene schema and state, MCP tool schemas, model, layout, highlighter, paths. No GUI dependencies. New in 0.3: `provider` (which agent and backend a chat runs on, tool kinds), `logs` (the session-log adapter contract, Claude Code's transcripts), `codex` (Codex rollouts as hook-shaped payloads), `codex_live` (following a turned-on Codex chat's rollout), `apply_patch` (Codex's patch format as per-file edits), `deepseek` (dsh sessions, Codewhale's environment-variable hooks), `jump` (where a chat runs and how to bring it forward), `friendly` (plain-English research failures), `sites` and `favicon` (site names and the pure parts of site icons), `tiles`, `layout::dock` and `winplace` (tile packing, panel docks, window positions). |
 | `glassbox-viewport` | The wgpu renderer for `SceneState`, used through an egui paint callback. Runs on whichever backend the app picked: OpenGL by default on Windows (lowest memory), Direct3D 12 / Metal / Vulkan otherwise; see "Settings and graphics backend" in [USAGE.md](USAGE.md#settings-and-graphics-backend). |
 | `glassbox-app` | The eframe application. New in 0.3: `config` (`config.toml`, edited in place) and `ui_state` (`state.json`), `place` (window positions, reopening pop-outs), `dock_ui` (dragging and sizing panels), `notify` (when to alert) over `desktop` (what each OS can do: notifications, chime, Do Not Disturb, deep links, raising windows), `tray`, `favicons` (the opt-in site-icon fetcher and cache), `badge` (provider badges). New in 0.3.1: `panel_popout` (a main-view panel in a window of its own, drawn from the main view's state; the Scene shares the one renderer). |
+| `glassbox-looks` | The eight [looks](USAGE.md#looks). `story` turns the model into what a look draws (steps, files, helpers, the question, the closing words); `host` runs one look (fonts, timing, looking back, which frames it still needs); `kit` has the drawing tools (paths, pictures baked from SVG, big letters, code and terminal cards, off-screen wgpu targets); `looks/<id>` are the looks, each behind a Cargo feature. `examples/render.rs` draws any of them to PNG files without a window. The app side is `look_view` in `glassbox-app`. |
 | `glassbox-hook`, `glassbox-mcp`, `glassbox-proxy` | Producers. Small dependency trees, fast start-up. |
 | `glassbox-cli` | Installer, wrapper, doctor, demo, launcher. Pure JSON-editing functions plus thin command handlers. New in 0.3: `codex` (Codex's `hooks.json` and `$glassbox` skill; doctor reads its trust state) and `deepseek` (`install --dsh` / `--codewhale`). |
 

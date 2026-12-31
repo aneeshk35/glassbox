@@ -382,6 +382,7 @@ pub fn popout_ui(
                 selected: selected.as_deref(),
                 actions: &mut actions,
             };
+            p.view.pictures.tidy();
             let vout = view_ui(ui, body, &mut p.view, vcx, &mut vfx);
             p.view.replay_cache = replay;
             actions.extend(vout.actions);

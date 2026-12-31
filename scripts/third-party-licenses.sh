@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 
 out=THIRD_PARTY_LICENSES.md
 fonts=crates/glassbox-app/assets/fonts
+look_fonts=crates/glassbox-looks/assets/fonts
 
 # The hash covers Cargo.lock without CRs (a Windows checkout and CI hash the same bytes) and
 # without GlassBox's own version lines (its crates are not listed, so a version bump changes
@@ -28,6 +29,12 @@ trap 'rm -f "$tmp"' EXIT
   for f in Inter JetBrainsMono; do
     printf '### %s\n\n```text\n' "$f"
     tr -d '\r' < "$fonts/$f-OFL.txt"
+    printf '\n```\n\n'
+  done
+  printf 'The looks embed these (in `%s`), all under the SIL Open Font License 1.1.\n\n' "$look_fonts"
+  for f in "$look_fonts"/*-OFL.txt; do
+    printf '### %s\n\n```text\n' "$(basename "$f" -OFL.txt)"
+    tr -d '\r' < "$f"
     printf '\n```\n\n'
   done
 } > "$tmp"

@@ -417,6 +417,8 @@ pub struct SceneState {
     camera_revision: u64,
     grid: Grid,
     revision: u64,
+    /// When the last batch was applied (its event's time).
+    changed_ms: u64,
 }
 
 /// Per-batch bookkeeping for [`SceneState::apply_all`].
@@ -482,6 +484,11 @@ impl SceneState {
         self.grid
     }
 
+    /// When the scene last changed (its event's time; 0: never).
+    pub fn changed_ms(&self) -> u64 {
+        self.changed_ms
+    }
+
     /// Changes on every mutation.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -515,6 +522,7 @@ impl SceneState {
         self.selection_set.retain(|id| index.contains_key(id));
         summary.total_objects = self.objects.len();
         self.revision = self.revision.wrapping_add(1);
+        self.changed_ms = now_ms;
         summary
     }
 

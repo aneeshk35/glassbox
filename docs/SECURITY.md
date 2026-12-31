@@ -114,7 +114,7 @@ body cap and a loopback `Host` header, and only extracts usage counters from the
 
 - **Per-install secret.** Loopback TCP is open to every local account, so every request must
   carry `x-glassbox-key: <key>` (Claude Code sends it from `OTEL_EXPORTER_OTLP_HEADERS`, which
-  the setup snippet in Settings > Token and cost usage includes). The key is 128 random bits in
+  the setup snippet in Settings > Advanced > Token and cost usage includes). The key is 128 random bits in
   `<data dir>/usage-receiver.key` (0600 on macOS/Linux), kept across runs. Requests without it
   get `401` and are never read, so another user cannot inject usage records. Settings counts
   them ("N requests without this install's key"), and the first one raises a notice once a run,
@@ -245,6 +245,13 @@ agent's tool call, possibly one its sandbox refused, so the app never opens a UN
 over SMB or WebDAV and offer your NTLM credentials), or a path under the `/net` automounter. A drive letter mapped to a network share (`Z:`) cannot
 be told apart from a local drive and is still read; turn off "Read edited files from disk"
 (`read_files_from_disk = false`) if that matters.
+
+Pictures from Blender (a Blender tool's screenshots, and PNG or JPEG files a Blender call names and
+has just written, read under the same rules and the same switch) are kept in memory only, at most
+24 and 8 MB together (plus at most 4 MB that only one chat's view still has). They are never written to disk, exported or part of an event's text.
+Secrets in the text of a picture cannot be masked. Other tools' screenshots are dropped as before.
+Blender's MCP server runs the Python an agent writes, with your user's rights; GlassBox only
+watches it.
 
 ## Reporting a vulnerability
 

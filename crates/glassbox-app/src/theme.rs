@@ -954,8 +954,8 @@ egui_phosphor::subset! {
             GIT_DIFF, FOLDER_OPEN, HOURGLASS, X_CIRCLE, ARROW_SQUARE_OUT, CARET_RIGHT,
             USERS_THREE, STOP, BELL, CORNERS_OUT, CORNERS_IN, MOON, COPY, TRASH, CIRCLE,
             CIRCLE_DASHED, CHECK_SQUARE, LIST_CHECKS, TIMER, ARROW_UP, ARROW_DOWN, FLAG, RECEIPT,
-            CLIPBOARD_TEXT, STACK, KEYBOARD, DOTS_SIX_VERTICAL, CARET_LEFT, SIDEBAR_SIMPLE, ROWS,
-            SQUARES_FOUR, PLUS, ARROW_SQUARE_IN, BINOCULARS, BOOK_OPEN
+            CLIPBOARD_TEXT, STACK, PALETTE, KEYBOARD, DOTS_SIX_VERTICAL, CARET_LEFT, SIDEBAR_SIMPLE, ROWS,
+            SQUARES_FOUR, PLUS, ARROW_SQUARE_IN, BINOCULARS, BOOK_OPEN, IMAGE
         };
     }
 }
@@ -1147,11 +1147,19 @@ pub fn font_definitions() -> egui::FontDefinitions {
 /// Applies the GlassBox look to the egui context: the fonts, both themes' styles, the theme
 /// preference of this thread's [`Mode`] and the matching palette (see [`sync`]).
 pub fn apply(ctx: &egui::Context) {
-    ctx.set_fonts(font_definitions());
-    // New fonts: text laid out before is stale.
-    bump_epoch();
+    apply_fonts(ctx, &[]);
     ctx.data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(STYLED_ID)));
     sync(ctx);
+}
+
+/// Sets the app's fonts and, for a look, `faces` (each a font family of its own). egui takes them
+/// up at the start of its next pass.
+pub fn apply_fonts(ctx: &egui::Context, faces: &[glassbox_looks::kit::Face]) {
+    let mut defs = font_definitions();
+    glassbox_looks::kit::text::add_fonts(&mut defs, faces);
+    ctx.set_fonts(defs);
+    // New fonts: text laid out before is stale.
+    bump_epoch();
 }
 
 /// Styles `style` (one of egui's two themes) with palette `p`.

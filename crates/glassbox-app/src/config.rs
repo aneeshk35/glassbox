@@ -22,7 +22,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Map, Value as Json};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value as Toml};
 
-use crate::settings::{Settings, atomic_write};
+use glassbox_looks::{LookId, Opts};
+
+use crate::settings::{LookOptions, Settings, atomic_write};
 
 /// Largest config file read (anything bigger is certainly not ours).
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -45,6 +47,10 @@ theme = "system"            # system | dark | light (follows the OS by default)
 accent = "#E8833A"
 background_tint = "#0E1116"
 translucency = 0.0          # not yet supported: the window stays solid
+look = "panels"             # panels | deck | town | metro | tank | flaps | window | poster | score
+look_hud = true             # the HUD wears the look too
+look_hud_size = "normal"    # line | normal | large
+extra_numbers = false       # counters in the header, the event rate in the status bar
 zen = false                 # hide the 3D scene everywhere (Ctrl+Shift+Z; Cmd+Shift+Z on macOS)
 ui_scale = 1.0
 reduce_motion = "auto"      # auto (follow the OS) | on | off
@@ -55,6 +61,10 @@ working   = "#E8A33A"
 needs_you = "#F2C94C"
 failed    = "#EB5757"
 done      = "#3DBA7A"
+
+[looks]
+# Each look's own options go in a table of their own, for example [looks.deck]. Settings writes
+# them; docs/CONFIG.md lists them.
 
 [chats]
 show = "turned_on"          # turned_on | every
@@ -123,6 +133,8 @@ enum Form {
     /// The `chime` word (`off`, `subtle`, `system`); the 0.2 switch is read too (`true` is
     /// `system`).
     Chime,
+    /// A table per look, each with that look's options.
+    Looks,
 }
 
 /// Where one [`Settings`] field lives in the file.
@@ -139,7 +151,9 @@ struct Slot {
 impl Slot {
     /// `table.key`, for log lines.
     fn name(&self) -> String {
-        format!("{}.{}", self.table.join("."), self.key)
+        let mut parts = self.table.to_vec();
+        parts.push(self.key);
+        parts.join(".")
     }
 }
 
@@ -154,6 +168,8 @@ const fn slot(table: &'static [&'static str], key: &'static str, field: &'static
 
 const APPEARANCE: &[&str] = &["appearance"];
 const STATE_COLORS: &[&str] = &["appearance", "state_colors"];
+/// The table that holds a table per look.
+const LOOKS: &str = "looks";
 const CHATS: &[&str] = &["chats"];
 const PROVIDERS: &[&str] = &["providers"];
 const NOTIFICATIONS: &[&str] = &["notifications"];
@@ -169,6 +185,10 @@ const SLOTS: &[Slot] = &[
     slot(APPEARANCE, "accent", "accent"),
     slot(APPEARANCE, "background_tint", "background_tint"),
     slot(APPEARANCE, "translucency", "translucency"),
+    slot(APPEARANCE, "look", "look"),
+    slot(APPEARANCE, "look_hud", "look_hud"),
+    slot(APPEARANCE, "look_hud_size", "look_hud_size"),
+    slot(APPEARANCE, "extra_numbers", "extra_numbers"),
     slot(APPEARANCE, "zen", "zen"),
     slot(APPEARANCE, "ui_scale", "ui_scale"),
     slot(APPEARANCE, "reduce_motion", "reduce_motion"),
@@ -177,6 +197,10 @@ const SLOTS: &[Slot] = &[
     slot(STATE_COLORS, "needs_you", "state_needs_you"),
     slot(STATE_COLORS, "failed", "state_failed"),
     slot(STATE_COLORS, "done", "state_done"),
+    Slot {
+        form: Form::Looks,
+        ..slot(&[], LOOKS, "look_options")
+    },
     slot(CHATS, "show", "chats"),
     slot(CHATS, "auto_watch_new", "auto_watch_new"),
     slot(CHATS, "order", "chat_order"),
@@ -260,19 +284,20 @@ fn template() -> DocumentMut {
     TEMPLATE.parse().unwrap_or_default()
 }
 
-/// The item at `slot` in `doc`, if the file has one (tables may be inline or dotted).
-fn lookup<'a>(doc: &'a DocumentMut, slot: &Slot) -> Option<&'a Item> {
+/// The item at `key` in `table` of `doc`, if the file has one (tables may be inline or dotted).
+fn lookup<'a>(doc: &'a DocumentMut, table: &[&str], key: &str) -> Option<&'a Item> {
     let mut t: &dyn TableLike = doc.as_table();
-    for name in slot.table {
+    for name in table {
         t = t.get(name)?.as_table_like()?;
     }
-    t.get(slot.key)
+    t.get(key)
 }
 
 /// A file value as serde would write the field, or `None` when it cannot be one (an array, a
 /// date, a word `chime` does not know).
 fn from_toml(form: Form, v: &Toml) -> Option<Json> {
     match form {
+        Form::Looks => None,
         Form::Chime => match v {
             Toml::String(s) => crate::settings::ChimeSetting::parse(s.value())
                 .and_then(|c| serde_json::to_value(c).ok()),
@@ -295,7 +320,7 @@ fn to_toml(form: Form, v: &Json) -> Option<Toml> {
     match (form, v) {
         (Form::Chime, Json::String(s)) => Some(Toml::from(s.as_str())),
         (Form::Chime, Json::Bool(b)) => Some(Toml::from(if *b { "system" } else { "off" })),
-        (Form::Chime, _) => None,
+        (Form::Chime, _) | (Form::Looks, _) => None,
         (Form::Plain, Json::Bool(b)) => Some(Toml::from(*b)),
         (Form::Plain, Json::Number(n)) => match n.as_i64() {
             Some(i) => Some(Toml::from(i)),
@@ -308,6 +333,56 @@ fn to_toml(form: Form, v: &Json) -> Option<Toml> {
         },
         (Form::Plain, Json::String(s)) => Some(Toml::from(s.as_str())),
         (Form::Plain, _) => None,
+    }
+}
+
+/// The `[looks]` table as serde would write [`Settings::look_options`]. What is not a value of a
+/// table in it is skipped; what a look does not know is dropped by [`Settings::sanitized`].
+fn looks_from_toml(item: &Item) -> Option<Json> {
+    let mut looks = Map::new();
+    for (look, opts) in item.as_table_like()?.iter() {
+        let Some(opts) = opts.as_table_like() else {
+            continue;
+        };
+        let opts: Map<String, Json> = opts
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_owned(), from_toml(Form::Plain, v.as_value()?)?)))
+            .collect();
+        looks.insert(look.to_owned(), Json::Object(opts));
+    }
+    Some(Json::Object(looks))
+}
+
+/// Writes the looks' options into `[looks]`: what changed since `have`, and what went back to its
+/// default is taken out. Looks and keys the app does not know stay as they are.
+fn write_looks(doc: &mut DocumentMut, have: &LookOptions, want: &LookOptions) {
+    let none = Opts::default();
+    for look in LookId::ALL.map(LookId::id) {
+        let (have, want) = (
+            have.get(look).unwrap_or(&none),
+            want.get(look).unwrap_or(&none),
+        );
+        for (key, v) in &want.0 {
+            if have.0.get(key) == Some(v) {
+                continue;
+            }
+            if let Some(v) = serde_json::to_value(v)
+                .ok()
+                .and_then(|v| to_toml(Form::Plain, &v))
+            {
+                set(doc, &[LOOKS, look], key, v);
+            }
+        }
+        for key in have.0.keys().filter(|k| !want.0.contains_key(*k)) {
+            if let Some(t) = doc
+                .get_mut(LOOKS)
+                .and_then(Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(look))
+                .and_then(Item::as_table_like_mut)
+            {
+                t.remove(key);
+            }
+        }
     }
 }
 
@@ -325,10 +400,14 @@ fn settings_from_doc(doc: &DocumentMut, log: Option<&Path>) -> Settings {
     };
     let mut file = Map::new();
     for slot in SLOTS {
-        let Some(item) = lookup(doc, slot) else {
+        let Some(item) = lookup(doc, slot.table, slot.key) else {
             continue;
         };
-        match item.as_value().and_then(|v| from_toml(slot.form, v)) {
+        let read = match slot.form {
+            Form::Looks => looks_from_toml(item),
+            form => item.as_value().and_then(|v| from_toml(form, v)),
+        };
+        match read {
             Some(v) => {
                 file.insert(slot.field.into(), v);
             }
@@ -367,8 +446,31 @@ fn fields(s: &Settings) -> Map<String, Json> {
     }
 }
 
-/// Three-way merge, field by field: what `local` changed since `base` wins, every other field
-/// takes `remote` (the file).
+/// [`merge3`] for the looks' options, one option of one look at a time: set, changed or taken
+/// out in `local` since `base` wins, every other option is as in `remote`.
+fn merge_looks(base: &LookOptions, local: &LookOptions, remote: &LookOptions) -> LookOptions {
+    let none = Opts::default();
+    let mut merged = remote.clone();
+    for look in LookId::ALL.map(LookId::id) {
+        let (base, local) = (
+            base.get(look).unwrap_or(&none),
+            local.get(look).unwrap_or(&none),
+        );
+        let opts = &mut merged.entry(look.to_owned()).or_default().0;
+        for (key, v) in &local.0 {
+            if base.0.get(key) != Some(v) {
+                opts.insert(key.clone(), v.clone());
+            }
+        }
+        for key in base.0.keys().filter(|k| !local.0.contains_key(*k)) {
+            opts.remove(key);
+        }
+    }
+    merged
+}
+
+/// Three-way merge, field by field (the looks' options one by one): what `local` changed since
+/// `base` wins, every other field takes `remote` (the file).
 fn merge3(base: &Settings, local: &Settings, remote: &Settings) -> Settings {
     if local == base {
         return remote.clone();
@@ -382,18 +484,24 @@ fn merge3(base: &Settings, local: &Settings, remote: &Settings) -> Settings {
             r.insert(k, v);
         }
     }
-    serde_json::from_value::<Settings>(Json::Object(r))
-        .map(Settings::sanitized)
-        .unwrap_or_else(|_| local.clone())
+    let Ok(mut merged) = serde_json::from_value::<Settings>(Json::Object(r)) else {
+        return local.clone();
+    };
+    merged.look_options = merge_looks(
+        &base.look_options,
+        &local.look_options,
+        &remote.look_options,
+    );
+    merged.sanitized()
 }
 
-/// Sets the value at `slot`, keeping the comment of the value it replaces (a new key takes the
+/// Sets `key` in `table`, keeping the comment of the value it replaces (a new key takes the
 /// template's comment, except in an inline table, where a comment cannot go). Missing tables
 /// are created.
-fn set(doc: &mut DocumentMut, slot: &Slot, mut new: Toml) {
+fn set(doc: &mut DocumentMut, table: &[&str], key: &str, mut new: Toml) {
     let mut inline = false;
     let mut t: &mut dyn TableLike = doc.as_table_mut();
-    for name in slot.table {
+    for name in table {
         if !t.get(name).is_some_and(Item::is_table_like) {
             t.insert(name, Item::Table(Table::new()));
         }
@@ -406,17 +514,17 @@ fn set(doc: &mut DocumentMut, slot: &Slot, mut new: Toml) {
         };
         t = next;
     }
-    match t.get_mut(slot.key) {
+    match t.get_mut(key) {
         Some(Item::Value(old)) => {
             *new.decor_mut() = old.decor().clone();
             *old = new;
         }
         Some(other) => *other = Item::Value(new),
         None => {
-            if !inline && let Some(v) = lookup(&template(), slot).and_then(Item::as_value) {
+            if !inline && let Some(v) = lookup(&template(), table, key).and_then(Item::as_value) {
                 *new.decor_mut() = v.decor().clone();
             }
-            t.insert(slot.key, Item::Value(new));
+            t.insert(key, Item::Value(new));
         }
     }
 }
@@ -424,16 +532,18 @@ fn set(doc: &mut DocumentMut, slot: &Slot, mut new: Toml) {
 /// Writes `s` into `doc`: the values that differ from what `doc` says, and the keys it lacks.
 /// Everything else in `doc` is left exactly as it is.
 fn write_settings(doc: &mut DocumentMut, s: &Settings) {
-    let (have, want) = (fields(&settings_from_doc(doc, None)), fields(s));
+    let old = settings_from_doc(doc, None);
+    write_looks(doc, &old.look_options, &s.look_options);
+    let (have, want) = (fields(&old), fields(s));
     for slot in SLOTS {
         let Some(value) = want.get(slot.field) else {
             continue;
         };
-        if lookup(doc, slot).is_some() && have.get(slot.field) == Some(value) {
+        if lookup(doc, slot.table, slot.key).is_some() && have.get(slot.field) == Some(value) {
             continue;
         }
         if let Some(v) = to_toml(slot.form, value) {
-            set(doc, slot, v);
+            set(doc, slot.table, slot.key, v);
         }
     }
     if doc.get("version").and_then(Item::as_integer) != Some(VERSION) {
@@ -656,8 +766,9 @@ mod tests {
     use crate::hotkeys::{Binding, Chord};
     use crate::settings::{
         ChatOrder, ChatsSetting, ChimeSetting, Corner, Density, GraphicsSetting, HexColor,
-        QualitySetting, ReduceMotionSetting, ThemeSetting,
+        LookHudSize, LookSetting, QualitySetting, ReduceMotionSetting, ThemeSetting,
     };
+    use glassbox_looks::OptVal;
 
     /// Every field set away from its default.
     fn everything_changed() -> Settings {
@@ -691,6 +802,20 @@ mod tests {
             accent: HexColor([1, 2, 3]),
             background_tint: HexColor([4, 5, 6]),
             translucency: 0.3,
+            look: LookSetting(Some(LookId::Town)),
+            look_hud: false,
+            look_hud_size: LookHudSize::Large,
+            look_options: LookOptions::from([
+                (
+                    "town".into(),
+                    Opts([("legend".into(), OptVal::Bool(true))].into()),
+                ),
+                (
+                    "deck".into(),
+                    Opts([("motion".into(), OptVal::Text("still".into()))].into()),
+                ),
+            ]),
+            extra_numbers: true,
             zen: true,
             state_working: HexColor([7, 8, 9]),
             state_needs_you: HexColor([10, 11, 12]),
@@ -729,7 +854,11 @@ mod tests {
         assert_eq!(have, want, "one slot per Settings field");
         let doc = template();
         for slot in SLOTS {
-            assert!(lookup(&doc, slot).is_some(), "template has {}", slot.name());
+            assert!(
+                lookup(&doc, slot.table, slot.key).is_some(),
+                "template has {}",
+                slot.name()
+            );
         }
         assert_eq!(settings_from_doc(&doc, None), Settings::default());
         // Writing the defaults into the template changes nothing.
@@ -740,6 +869,44 @@ mod tests {
         let mut doc = template();
         write_settings(&mut doc, &everything_changed());
         assert_eq!(parse(&doc.to_string()), everything_changed());
+    }
+
+    #[test]
+    fn looks_keep_their_options_and_what_the_app_does_not_know() {
+        let text = "[appearance]\nlook = \"deck\"\n\n[looks.deck]\nmotion = \"calm\"  # mine\n\
+                    legend = false\nfrom_the_future = 3\ntext = \"huge\"\n\n[looks.someday]\na = 1\n";
+        let s = parse(text);
+        assert_eq!(s.look, LookSetting(Some(LookId::Deck)));
+        let deck = &s.look_options["deck"];
+        assert_eq!(deck.0["motion"], OptVal::Text("calm".into()));
+        assert!(!deck.0.contains_key("text"), "not a size: {deck:?}");
+        assert!(!s.look_options.contains_key("someday"));
+        // An option changed, one back to its default, a look touched for the first time.
+        let mut new = s.clone();
+        let deck = new.look_options.get_mut("deck").unwrap();
+        deck.0.insert("motion".into(), OptVal::Text("still".into()));
+        deck.0.remove("legend");
+        new.look_options.insert(
+            "town".into(),
+            Opts([("scope".into(), OptVal::Text("chat".into()))].into()),
+        );
+        let mut doc = text.parse::<DocumentMut>().unwrap();
+        write_settings(&mut doc, &new);
+        let text = doc.to_string();
+        assert_eq!(parse(&text), new);
+        for kept in [
+            "motion = \"still\"  # mine",
+            "from_the_future = 3",
+            "[looks.someday]",
+        ] {
+            assert!(text.contains(kept), "{kept} in:\n{text}");
+        }
+        assert!(!text.contains("legend"), "{text}");
+        // An unknown look is the panels.
+        assert_eq!(
+            parse("[appearance]\nlook = \"disco\"\n").look,
+            LookSetting(None)
+        );
     }
 
     #[test]
@@ -1305,6 +1472,64 @@ quality = { tier = "high" }
         let saved = file.save(&local).unwrap();
         assert!(saved.lock_layout);
         assert_eq!(saved.density, Density::Compact, "the user's edit is kept");
+        assert_eq!(load(&path), Some(saved));
+    }
+
+    /// The looks' options merge one by one: an option typed into the file is kept when the app
+    /// saves another one, of the same look or of any other.
+    #[test]
+    fn look_options_edited_on_both_sides_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let text = |s: &str| OptVal::Text(s.into());
+        std::fs::write(
+            &path,
+            "[looks.deck]\nbody = \"red\"\nlegend = false\n\n[looks.metro]\ntext = \"large\"\n",
+        )
+        .unwrap();
+        let base = load(&path).unwrap();
+        let mut file = ConfigFile::new(path.clone(), base.clone());
+        let mut polled = ConfigFile::new(path.clone(), base.clone());
+        // In the app: the deck's motion, its legend back on, and the metro reset.
+        let mut local = base;
+        let deck = &mut local.look_options.get_mut("deck").unwrap().0;
+        deck.insert("motion".into(), text("calm"));
+        deck.remove("legend");
+        local.look_options.remove("metro");
+        // In an editor, before the app saved: the deck's body taken out and its text set, a
+        // metro option added, the town's season set.
+        std::fs::write(
+            &path,
+            "[looks.deck]\nlegend = false\ntext = \"small\"\n\n[looks.metro]\ntext = \"large\"\n\
+             motion = \"still\"\n\n[looks.town]\nseason = \"autumn\"\n",
+        )
+        .unwrap();
+        touch(&path, 1);
+        let want = LookOptions::from([
+            (
+                "deck".into(),
+                Opts(
+                    [
+                        ("motion".into(), text("calm")),
+                        ("text".into(), text("small")),
+                    ]
+                    .into(),
+                ),
+            ),
+            (
+                "metro".into(),
+                Opts([("motion".into(), text("still"))].into()),
+            ),
+            (
+                "town".into(),
+                Opts([("season".into(), text("autumn"))].into()),
+            ),
+        ]);
+        // Whether the app sees the edit first or finds it when it saves.
+        let seen = polled.poll(Instant::now(), true, &local).expect("changed");
+        assert_eq!(seen.look_options, want);
+        let saved = file.save(&local).unwrap();
+        assert_eq!(saved.look_options, want);
         assert_eq!(load(&path), Some(saved));
     }
 

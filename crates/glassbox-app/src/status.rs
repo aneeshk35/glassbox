@@ -56,6 +56,8 @@ pub struct StatusCx<'a> {
     pub notice: Option<(&'a str, Level)>,
     /// Panel opacity.
     pub opacity: f32,
+    /// The event rate and its sparkline show too (`[appearance] extra_numbers`).
+    pub extra: bool,
 }
 
 /// Events per wall-clock second over the last minute, as a ring of buckets.
@@ -444,7 +446,7 @@ impl StatusBar {
         }
 
         // Right: the vitals, lowest priority dropped first.
-        let items = self.items(&painter);
+        let items = self.items(&painter, cx.extra);
         let widths: Vec<f32> = items.iter().map(Item::width).collect();
         let n = items_for(rect.width(), left_w, &widths);
         let total: f32 = widths[..n].iter().sum::<f32>() + ITEM_GAP * n.saturating_sub(1) as f32;
@@ -530,7 +532,7 @@ impl StatusBar {
     }
 
     /// The right-hand items that have something to show, in priority order.
-    fn items(&self, painter: &egui::Painter) -> Vec<Item> {
+    fn items(&self, painter: &egui::Painter, extra: bool) -> Vec<Item> {
         let v = &self.vitals;
         let mut items = Vec::new();
         let caption = theme::caption();
@@ -578,7 +580,9 @@ impl StatusBar {
             ]))));
         }
         if !self.ring.is_empty() {
-            items.push(Item::Activity);
+            if extra {
+                items.push(Item::Activity);
+            }
         } else if let Some(last) = self.ring.last_event_ms {
             let idle = format!("idle {}", fmt_idle(self.now_ms.saturating_sub(last)));
             items.push(Item::Idle(painter.layout_no_wrap(
@@ -645,8 +649,10 @@ impl StatusBar {
                 let mb = ram as f64 / (1024.0 * 1024.0);
                 vitals.push(format!("{mb:.0} MB (GlassBox)"));
             }
-            lines.push("Listening on the local IPC endpoint".to_owned());
-            lines.push(vitals.join(" \u{b7} "));
+            lines.push("Listening for your agents on this computer".to_owned());
+            if cx.extra {
+                lines.push(vitals.join(" \u{b7} "));
+            }
         }
         if let Some((port, accepted)) = cx.usage {
             lines.push(format!("Usage receiver :{port} \u{b7} {accepted} records"));

@@ -169,6 +169,8 @@ pub struct ViewState {
     pub dock: Prefs,
     /// Moving and sizing panels, empty panels joining a neighbour, and slots sliding.
     pub docking: crate::dock_ui::Docking,
+    /// The pictures from Blender: which one shows, and its texture.
+    pub pictures: crate::pictures_ui::PictureView,
 }
 
 impl ViewState {
@@ -196,6 +198,7 @@ impl ViewState {
             status: StatusBar::default(),
             dock: Prefs::default(),
             docking: crate::dock_ui::Docking::new(id == ViewId::MAIN),
+            pictures: crate::pictures_ui::PictureView::default(),
         }
     }
 
@@ -213,13 +216,17 @@ impl ViewState {
         self.focus_panel = None;
         self.session = None;
         self.docking.reset();
+        self.pictures = crate::pictures_ui::PictureView::default();
     }
 
     /// Shows `session`'s chat (`None`: every chat), drawn from `model`: forgets what the view
     /// showed of the previous one (selection, replay, scroll, tabs) and takes what `model`
     /// already holds as seen, so its files do not type out again.
     pub fn show_chat(&mut self, session: Option<SessionKey>, model: &Model) {
+        self.pictures.leave();
+        let pictures = std::mem::take(&mut self.pictures);
         self.reset();
+        self.pictures = pictures;
         self.problems = ProblemIndex::new();
         self.session = session;
         self.code.mark_seen(model.last_seq());
@@ -407,6 +414,7 @@ pub fn view_ui(
         prev_orientation,
         dock: prefs,
         docking,
+        pictures,
         ..
     } = view;
     let mut actions = Vec::new();
@@ -510,10 +518,12 @@ pub fn view_ui(
             fx.clock.now(),
         );
     }
+    // The pictures from Blender share the scene's panel.
+    let made = crate::pictures_ui::of_view(shown, session.as_ref(), cx.shown);
     let input = LayoutInput {
         width: central.width(),
         height: central.height(),
-        scene_active: scene_model.is_some_and(|m| !m.scene().is_empty()),
+        scene_active: scene_model.is_some_and(|m| !m.scene().is_empty() || !made.is_empty()),
         scene_available: cx.scene.is_some(),
         code_active: !shown.files().is_empty(),
         terminal_active: !shown.terminal().is_empty(),
@@ -556,7 +566,8 @@ pub fn view_ui(
                 fx.clock.now(),
                 fx.reduce_motion,
             );
-            tabs.observe_with_scene(shown, scene_model, now_ms);
+            let shots = crate::pictures_ui::signature(&made);
+            tabs.observe_with_scene(shown, scene_model, shots, now_ms);
             tabs.note_research(research.signature(), !research.trail().is_empty());
             lay
         }
@@ -689,6 +700,19 @@ pub fn view_ui(
             PanelId::Viewport => {
                 if let Some(s) = cx.scene.as_mut() {
                     let scene = if replay_seq.is_some() { shown } else { s.model };
+                    let built = scene.scene();
+                    let changed = (!built.is_empty()).then(|| built.changed_ms());
+                    let mut picture = pictures.shows(&made, changed);
+                    let bar = match changed {
+                        Some(ms) if !made.is_empty() => {
+                            pictures.switch(ui, bar, &mut picture, &made, ms)
+                        }
+                        _ => bar,
+                    };
+                    if picture {
+                        pictures.panel_ui(ui, content, bar, &made);
+                        continue;
+                    }
                     scene_panel::ui(
                         s.viewport,
                         s.quality,
@@ -722,10 +746,13 @@ pub fn view_ui(
         }
         let sig = match b.panel {
             PanelId::Research => research.signature(),
-            PanelId::Viewport => scene_model.map_or(0, |m| m.scene().revision()),
+            PanelId::Viewport => scene_model
+                .map_or(0, |m| m.scene().revision())
+                .wrapping_add(crate::pictures_ui::signature(&made))
+                .wrapping_add(made.len() as u64),
             p => crate::chrome::signature(shown, p),
         };
-        let make = || bar_line(b.panel, shown, scene_model, research);
+        let make = || bar_line(b.panel, shown, scene_model, made.len(), research);
         docking.bar_ui(ui, rect, b.panel, (sig, make), prefs, opacity);
     }
     if let Some(r) = lay.timeline {
@@ -772,7 +799,13 @@ pub fn view_ui(
 
 /// A collapsed panel's live line: what the feed did last, the file in the code panel, the
 /// latest command, how many files or scene objects, the latest research step.
-fn bar_line(p: PanelId, shown: &Model, scene: Option<&Model>, research: &ResearchView) -> String {
+fn bar_line(
+    p: PanelId,
+    shown: &Model,
+    scene: Option<&Model>,
+    pictures: usize,
+    research: &ResearchView,
+) -> String {
     match p {
         PanelId::Activity => shown.tool_calls().back().map_or_else(
             || {
@@ -813,7 +846,11 @@ fn bar_line(p: PanelId, shown: &Model, scene: Option<&Model>, research: &Researc
             })
             .unwrap_or_default(),
         PanelId::Viewport => match scene.map_or(0, |m| m.scene().len()) {
-            0 => String::new(),
+            0 => match pictures {
+                0 => String::new(),
+                1 => "1 picture".to_owned(),
+                n => format!("{n} pictures"),
+            },
             1 => "1 object".to_owned(),
             n => format!("{n} objects"),
         },

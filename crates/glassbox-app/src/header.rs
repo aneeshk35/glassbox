@@ -30,8 +30,8 @@ use crate::app::human_count;
 use crate::glance::{self, Glance};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::motion::{self, Class, FrameCtx};
-use crate::settings::QualitySetting;
-use crate::settings_ui::{Os, SettingsSection, zen_key};
+use crate::settings::LookSetting;
+use crate::settings_ui::SettingsSection;
 use crate::theme::{self, icon};
 
 /// Read-only inputs for the header.
@@ -40,12 +40,18 @@ pub struct HeaderInfo<'a> {
     pub ipc_error: bool,
     /// When the last event arrived.
     pub last_event_at: Option<Instant>,
+    /// The frame's clock.
+    pub now: Instant,
     /// HUD mode on.
     pub hud: bool,
     /// Pinned on top.
     pub pinned: bool,
-    /// Current quality.
-    pub quality: QualitySetting,
+    /// How chats are shown: the panels or a look.
+    pub look: LookSetting,
+    /// Counters beside the toolbar (`[appearance] extra_numbers`).
+    pub extra_numbers: bool,
+    /// The chat strip is under the header: it picks the chat, so the header has no picker.
+    pub strip: bool,
     /// Timeline is replaying.
     pub replaying: bool,
     /// Preview button enabled.
@@ -218,9 +224,14 @@ pub fn header_ui(
         info.now_ms
     };
     let cost = cost_summary(ui, view, filter.as_ref(), cost_now);
-    let cost_ws = cost_widths(&painter, &cost);
+    // Without the usage receiver no cost ever comes: nothing to say about it then.
+    let cost_ws = if cost.has_data() || info.usage_listening {
+        cost_widths(&painter, &cost)
+    } else {
+        CostWidths::default()
+    };
 
-    let stats = if w >= STATS_W {
+    let stats = if w >= STATS_W && info.extra_numbers {
         header_stats(view, filter.as_ref(), info.now_ms)
     } else {
         Vec::new()
@@ -246,6 +257,7 @@ pub fn header_ui(
             pill_compact: glance::pill_width(&painter, g, true),
             chip: chip_w,
             replay: replay_w,
+            picker: !info.strip,
             cost: cost_ws,
             stats: if stats.is_empty() { 0.0 } else { stats_w },
             wordmark: if show_logo { wordmark.size().x } else { 0.0 },
@@ -387,6 +399,8 @@ struct HeaderMeasure {
     chip: f32,
     /// The replay controls.
     replay: f32,
+    /// There is a session picker.
+    picker: bool,
     /// The cost meter at each tier.
     cost: CostWidths,
     /// The stats.
@@ -446,7 +460,8 @@ fn plan_header(m: &HeaderMeasure, fitted: impl Fn(f32, bool) -> f32) -> HeaderPl
     // In a narrow header the picker's monogram (the only way to switch sessions) outranks a
     // meter reduced to its value or the `$ –` chip: the meter takes what the monogram leaves.
     let monogram = MONOGRAM_PICKER_W + ITEM_GAP;
-    if (MIN_MONOGRAM_W..=MONOGRAM_W).contains(&w)
+    if m.picker
+        && (MIN_MONOGRAM_W..=MONOGRAM_W).contains(&w)
         && monogram <= left
         && matches!(cost, Some((CostTier::Value | CostTier::Off, _)))
     {
@@ -457,7 +472,9 @@ fn plan_header(m: &HeaderMeasure, fitted: impl Fn(f32, bool) -> f32) -> HeaderPl
     }
 
     let full_picker = (w * 0.22).clamp(120.0, 230.0);
-    let picker_w = if w > MONOGRAM_W && full_picker + ITEM_GAP <= left {
+    let picker_w = if !m.picker {
+        None
+    } else if w > MONOGRAM_W && full_picker + ITEM_GAP <= left {
         Some(full_picker)
     } else if w > MONOGRAM_W && left - ITEM_GAP >= 120.0 {
         Some(left - ITEM_GAP)
@@ -1354,7 +1371,7 @@ fn paint_logo(painter: &egui::Painter, logo: Rect, info: &HeaderInfo) {
     );
     let live = info
         .last_event_at
-        .is_some_and(|t| t.elapsed() < crate::app::LIVE_WINDOW);
+        .is_some_and(|t| info.now.saturating_duration_since(t) < crate::app::LIVE_WINDOW);
     let dot = if info.ipc_error {
         Some(theme::ERR)
     } else if live {
@@ -1703,15 +1720,18 @@ fn preview_text(port: u16) -> String {
 
 /// Width of the unfolded toolbar.
 fn toolbar_width(painter: &egui::Painter, info: &HeaderInfo) -> f32 {
-    let preview = info.preview_port.map_or(BTN_W, |p| {
-        painter
-            .layout_no_wrap(preview_text(p), theme::num(12.0), *theme::DIM)
-            .size()
-            .x
-            + 16.0
-    });
+    let preview = info
+        .preview_port
+        .map_or(if info.preview_available { BTN_W } else { 0.0 }, |p| {
+            painter
+                .layout_no_wrap(preview_text(p), theme::num(12.0), *theme::DIM)
+                .size()
+                .x
+                + 16.0
+        });
     let spacing = 2.0;
-    4.0 * (BTN_W + spacing) + DIVIDER_W + spacing + preview + spacing
+    let gap = if preview > 0.0 { spacing } else { 0.0 };
+    4.0 * (BTN_W + spacing) + DIVIDER_W + spacing + preview + gap
 }
 
 /// Adds the shortcut keys to a tooltip, as key caps.
@@ -1748,16 +1768,37 @@ fn pin_tip(wayland: bool) -> &'static str {
 /// The HUD button's tooltip: click-through is a setting, off by default.
 pub const HUD_TIP: &str = "HUD: small translucent overlay";
 
-/// The zen button's tooltip.
-pub const ZEN_TIP: &str = "Zen mode: no 3D scene";
-/// The zen key on `os`, as its key caps (Cmd on macOS, Ctrl elsewhere, like `app::ZEN_KEY`).
-fn zen_keys(os: Os) -> Vec<&'static str> {
-    zen_key(os).split('+').collect()
+/// The look button's tooltip.
+pub const LOOK_TIP: &str = "Look: how your chats are shown";
+
+/// The looks as a menu: today's panels first, then every look, and the way to their options.
+fn look_menu(ui: &mut egui::Ui, now: LookSetting, actions: &mut Vec<UiAction>) {
+    for l in LookSetting::all() {
+        let on = l == now;
+        let resp = ui.selectable_label(on, l.label());
+        let resp = match l.0 {
+            Some(look) => resp.on_hover_text(look.about()),
+            None => resp,
+        };
+        if resp.clicked() && !on {
+            actions.push(UiAction::SetLook(l));
+        }
+    }
+    ui.separator();
+    if ui.button("Look options\u{2026}").clicked() {
+        actions.push(UiAction::OpenSettingsAt(SettingsSection::Appearance));
+    }
 }
 
-/// The toolbar: `[Pin][HUD][Zen] | [Preview] [⋯]`, right-aligned.
+/// The toolbar: `[Look][Pin][HUD] | [Preview] [⋯]`, right-aligned; the preview only when there is
+/// one.
 fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
     let wayland = info.hotkeys.wayland();
+    let look = theme::icon_button(ui, icon::PALETTE, info.look.0.is_some(), true, LOOK_TIP);
+    egui::Popup::menu(&look).show(|ui| {
+        ui.set_min_width(180.0);
+        look_menu(ui, info.look, actions);
+    });
     let pin = theme::icon_button(
         ui,
         icon::PUSH_PIN,
@@ -1774,11 +1815,6 @@ fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
     if hud.clicked() {
         actions.push(UiAction::Hotkey(HotkeyAction::ToggleHud));
     }
-    let zen = theme::icon_button(ui, icon::CUBE_TRANSPARENT, info.zen, true, ZEN_TIP)
-        .on_hover_ui(|ui| shortcut_keys(ui, &zen_keys(Os::CURRENT)));
-    if zen.clicked() {
-        actions.push(UiAction::ToggleZen);
-    }
     let (div, _) = ui.allocate_exact_size(vec2(DIVIDER_W, theme::CONTROL_H), Sense::hover());
     ui.painter().line_segment(
         [
@@ -1788,19 +1824,18 @@ fn toolbar(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>) {
         Stroke::new(1.0, theme::BORDER_STRONG),
     );
     let preview = match info.preview_port {
-        Some(port) => preview_pill(ui, port),
-        None => {
-            let tip = if info.preview_available {
-                "Open the live preview in your browser"
-            } else {
-                "No preview yet: nothing to open"
-            };
-            theme::icon_button(ui, icon::BROWSER, false, info.preview_available, tip)
+        Some(port) => Some(preview_pill(ui, port)),
+        None => info.preview_available.then(|| {
+            let tip = "Open the live preview in your browser";
+            theme::icon_button(ui, icon::BROWSER, false, true, tip)
+        }),
+    };
+    if let Some(preview) = preview {
+        let preview =
+            preview.on_hover_ui(|ui| shortcut_keys(ui, &keys_of(info, HotkeyAction::OpenPreview)));
+        if preview.clicked() {
+            actions.push(UiAction::Hotkey(HotkeyAction::OpenPreview));
         }
-    }
-    .on_hover_ui(|ui| shortcut_keys(ui, &keys_of(info, HotkeyAction::OpenPreview)));
-    if preview.clicked() {
-        actions.push(UiAction::Hotkey(HotkeyAction::OpenPreview));
     }
     let more = theme::icon_button(ui, icon::DOTS_THREE, false, true, "More");
     egui::Popup::menu(&more).show(|ui| {
@@ -1890,16 +1925,7 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
         ) {
             actions.push(UiAction::Hotkey(HotkeyAction::ToggleHud));
         }
-        if item(
-            ui,
-            icon::CUBE_TRANSPARENT,
-            *theme::DIM,
-            "Zen mode",
-            info.zen,
-            true,
-        ) {
-            actions.push(UiAction::ToggleZen);
-        }
+        ui.menu_button("Look", |ui| look_menu(ui, info.look, actions));
         let preview = match info.preview_port {
             Some(port) => format!("Open preview (:{port})"),
             None => "Open preview".to_string(),
@@ -1938,13 +1964,33 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
     ) {
         actions.push(UiAction::ToggleFullscreen);
     }
-    ui.label(
-        egui::RichText::new("3D quality")
-            .font(theme::caption())
-            .color(theme::FAINT),
-    );
-    if let Some(q) = quality_segments(ui, info.quality) {
-        actions.push(UiAction::SetQuality(q));
+    // A look has no 3D scene panel to hide.
+    if info.look.0.is_none()
+        && item(
+            ui,
+            icon::CUBE_TRANSPARENT,
+            *theme::DIM,
+            "Zen mode (no 3D scene)",
+            info.zen,
+            true,
+        )
+    {
+        actions.push(UiAction::ToggleZen);
+    }
+    // (A look shows one chat.)
+    if info.strip
+        && info.look.0.is_none()
+        && info.chats.len() > 1
+        && item(
+            ui,
+            icon::LIST_BULLETS,
+            *theme::DIM,
+            "All chats in one feed",
+            false,
+            true,
+        )
+    {
+        actions.push(UiAction::ShowChat(None));
     }
     if item(
         ui,
@@ -1972,76 +2018,9 @@ fn menu_items(ui: &mut egui::Ui, info: &HeaderInfo, actions: &mut Vec<UiAction>,
     }
 }
 
-/// The 3D quality as a three-way segmented control; returns a newly picked tier.
-fn quality_segments(ui: &mut egui::Ui, current: QualitySetting) -> Option<QualitySetting> {
-    const TIERS: [QualitySetting; 3] = [
-        QualitySetting::Low,
-        QualitySetting::Medium,
-        QualitySetting::High,
-    ];
-    let (track, _) = ui.allocate_exact_size(vec2(210.0, theme::CONTROL_H - 2.0), Sense::hover());
-    let painter = ui.painter();
-    let radius = CornerRadius::same(theme::CONTROL_ROUNDING);
-    painter.rect_filled(track, radius, theme::SURFACE_2);
-    painter.rect_stroke(
-        track,
-        radius,
-        Stroke::new(1.0, theme::BORDER_STRONG),
-        egui::StrokeKind::Inside,
-    );
-    let seg_w = track.width() / 3.0;
-    let mut picked = None;
-    for (i, q) in TIERS.into_iter().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
-        let x = track.min.x + seg_w * i as f32;
-        let seg =
-            Rect::from_min_size(pos2(x, track.min.y), vec2(seg_w, track.height())).shrink(2.0);
-        let resp = ui.interact(seg, ui.scope_id().with(("quality_seg", i)), Sense::click());
-        let on = q == current;
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, q.label())
-        });
-        let seg_radius = CornerRadius::same(theme::CONTROL_ROUNDING.saturating_sub(2));
-        if on {
-            painter.rect_filled(
-                seg,
-                seg_radius,
-                theme::tint(theme::ACCENT, theme::TINT_CHIP),
-            );
-            painter.rect_stroke(
-                seg,
-                seg_radius,
-                Stroke::new(1.0, theme::tint(theme::ACCENT, 0.6)),
-                egui::StrokeKind::Inside,
-            );
-        } else if resp.hovered() {
-            painter.rect_filled(seg, seg_radius, theme::SURFACE_3);
-        }
-        painter.text(
-            seg.center(),
-            egui::Align2::CENTER_CENTER,
-            q.label(),
-            theme::body(),
-            if on { *theme::TEXT } else { *theme::DIM },
-        );
-        if resp.clicked() && !on {
-            picked = Some(q);
-        }
-    }
-    picked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zen_tooltip_names_the_key_of_each_os() {
-        assert_eq!(zen_keys(Os::Mac), ["Cmd", "Shift", "Z"]);
-        for os in [Os::Windows, Os::Linux, Os::Other] {
-            assert_eq!(zen_keys(os), ["Ctrl", "Shift", "Z"], "{os:?}");
-        }
-    }
 
     #[test]
     fn monograms() {
@@ -2312,6 +2291,7 @@ mod tests {
             pill_compact: 110.0,
             chip,
             replay: 0.0,
+            picker: true,
             cost,
             stats: if inner >= STATS_W { 200.0 } else { 0.0 },
             wordmark: 72.0,

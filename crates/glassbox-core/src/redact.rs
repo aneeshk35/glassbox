@@ -149,6 +149,11 @@ pub fn redact_event(kind: &mut EventKind, env_context: bool) {
             redact_output(stderr, env_context);
         }
         EventKind::McpMessage { summary, .. } => redact_string(summary),
+        EventKind::Picture { file, .. } => {
+            if let Some(f) = file {
+                redact_string(f);
+            }
+        }
         EventKind::SessionStart { .. }
         | EventKind::SessionEnd { .. }
         | EventKind::Resumed

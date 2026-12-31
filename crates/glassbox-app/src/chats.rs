@@ -107,6 +107,9 @@ pub const MAX_KEPT_SHARDS: usize = MAX_LIVE_SHARDS - 1;
 /// shown). Shards that views draw are never evicted, so the memory ceiling counts every live
 /// shard at its own caps ([`SHARD_PAYLOAD_BYTES`]).
 pub const SHARDS_EVENT_BUDGET: usize = 12 * 1024 * 1024;
+/// Most bytes of pictures from Blender the live shards keep that the global model has let go of
+/// (those it still has are shared with it). Beyond it the oldest go.
+pub const SHARD_PICTURES_BUDGET: usize = 4 * 1024 * 1024;
 /// Most live events kept for a shard while the backfill the UI asked for has not started.
 const MAX_EARLY_EVENTS: usize = 1_000;
 /// Most chats whose history a clear cut ([`Chats::clear_history`]).
@@ -749,6 +752,15 @@ impl Chats {
     /// shard, or a new one (built from `global`) while fewer than [`MAX_LIVE_SHARDS`] are live or
     /// one has been idle long. A `Reset` clears every shard, as it does the global model.
     pub fn route(&mut self, ev: Event, global: &Model) {
+        let picture = matches!(ev.kind, EventKind::Picture { .. });
+        self.route_event(ev, global);
+        if picture {
+            // It may have pushed another chat's out of the global model.
+            self.trim_pictures(global);
+        }
+    }
+
+    fn route_event(&mut self, ev: Event, global: &Model) {
         if matches!(ev.kind, EventKind::Reset) {
             self.clear_history(global, ev.ts_ms);
             self.clear();
@@ -761,7 +773,8 @@ impl Chats {
         let tick = self.tick;
         if let Some(s) = self.shards.get_mut(&ev.session) {
             s.used = tick;
-            if s.early_open {
+            // The models hold the pictures (see `kept_pictures`).
+            if s.early_open && !matches!(ev.kind, EventKind::Picture { .. }) {
                 if s.early.len() >= MAX_EARLY_EVENTS {
                     s.early.remove(0);
                 }
@@ -791,6 +804,7 @@ impl Chats {
         self.create_shard(ev.session.clone(), global);
         if let Some(s) = self.shards.get_mut(&ev.session)
             && s.early_open
+            && !matches!(ev.kind, EventKind::Picture { .. })
         {
             s.early.push(ev);
         }
@@ -825,6 +839,19 @@ impl Chats {
             .values()
             .map(|s| s.model.retained_bytes() + s.model.derived_text_bytes())
             .sum()
+    }
+
+    /// The pictures that only chats still hold, oldest first (at most [`SHARD_PICTURES_BUDGET`]).
+    pub fn own_pictures(&self, global: &Model) -> Vec<Arc<glassbox_core::pictures::Image>> {
+        let mut own: Vec<_> = self
+            .shards
+            .values()
+            .flat_map(|s| s.model.pictures())
+            .filter(|p| !global.pictures().iter().any(|g| g.image == p.image))
+            .map(|p| (p.ts_ms, Arc::clone(&p.image)))
+            .collect();
+        own.sort_by_key(|(at, _)| *at);
+        own.into_iter().map(|(_, i)| i).collect()
     }
 
     /// Makes sure `key` has a live shard (evicting the least recently used one not in use if
@@ -897,6 +924,38 @@ impl Chats {
                     self.budget_evicted.push_back(k);
                 }
                 None => return,
+            }
+        }
+    }
+
+    /// Keeps the pictures only shards hold within [`SHARD_PICTURES_BUDGET`].
+    fn trim_pictures(&mut self, global: &Model) {
+        let mut own: Vec<(u64, usize, u64, SessionKey)> = Vec::new();
+        for (k, s) in &mut self.shards {
+            let mut shared = Vec::new();
+            for p in s.model.pictures() {
+                match global.pictures().iter().find(|g| g.image == p.image) {
+                    // The same bytes twice (the relay's and the hook's): one is enough.
+                    Some(g) if !Arc::ptr_eq(&g.image, &p.image) => {
+                        shared.push((p.seq, Arc::clone(&g.image)));
+                    }
+                    Some(_) => {}
+                    None => own.push((p.ts_ms, p.image.bytes().len(), p.seq, k.clone())),
+                }
+            }
+            for (seq, image) in shared {
+                s.model.share_picture(seq, &image);
+            }
+        }
+        own.sort_unstable();
+        let mut bytes: usize = own.iter().map(|o| o.1).sum();
+        for (_, size, seq, key) in own {
+            if bytes <= SHARD_PICTURES_BUDGET {
+                return;
+            }
+            if let Some(s) = self.shards.get_mut(&key) {
+                s.model.drop_picture(seq);
+                bytes -= size;
             }
         }
     }
@@ -1012,6 +1071,8 @@ impl Chats {
                 i <= live_at || !late.repeats_said(e)
             });
         }
+        let shots = kept_pictures(&session, old.as_ref().map(|s| &s.model), global);
+        put_pictures(&mut events, shots, cleared);
         let mut model = new_shard_model();
         // A view that drew the old shard (or the global model) sees the numbers go on, so
         // nothing it caches by them is taken for the new history.
@@ -1037,6 +1098,7 @@ impl Chats {
             },
         );
         self.keep_budget(&session);
+        self.trim_pictures(global);
         if !self.replaced.contains(&session) {
             self.replaced.push(session);
         }
@@ -1704,6 +1766,65 @@ fn retired_session(g: &GateState, mode: ChatsSetting, off: u8, s: &Session) -> b
                 && g.seen().get(k).is_some());
     }
     !listed_session(g, mode, off, s)
+}
+
+/// The pictures of `session` that the live models hold, oldest first, as the events that brought
+/// them: a chat's history read again has none of those that were read from a file.
+fn kept_pictures(session: &SessionKey, old: Option<&Model>, global: &Model) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::new();
+    let mut taken: Vec<Arc<glassbox_core::pictures::Image>> = Vec::new();
+    for p in old
+        .into_iter()
+        .chain([global])
+        .flat_map(|m| m.pictures())
+        .filter(|p| p.session == *session)
+    {
+        if taken.iter().any(|i| Arc::ptr_eq(i, &p.image)) {
+            continue;
+        }
+        taken.push(Arc::clone(&p.image));
+        out.push(Event::new(
+            p.ts_ms,
+            p.origin,
+            p.session.clone(),
+            EventKind::Picture {
+                id: p.call.clone(),
+                file: p.file.clone(),
+                image: glassbox_core::pictures::ImageRef::Held(Arc::clone(&p.image)),
+            },
+        ));
+    }
+    out.sort_by_key(|e| e.ts_ms);
+    out
+}
+
+/// Puts `shots` into a chat's history `events`, each before the end of its call (else by its
+/// time), but for those from before the chat was cleared.
+fn put_pictures(events: &mut Vec<Event>, shots: Vec<Event>, cleared: Option<u64>) {
+    for shot in shots {
+        if cleared.is_some_and(|at| shot.ts_ms <= at) {
+            continue;
+        }
+        let EventKind::Picture {
+            id: call, image, ..
+        } = &shot.kind
+        else {
+            continue;
+        };
+        let image = image.get();
+        let there = events.iter().any(|e| {
+            matches!(&e.kind, EventKind::Picture { id, image: i, .. } if id == call && i.get() == image)
+        });
+        if there {
+            continue;
+        }
+        let at = events
+            .iter()
+            .position(|e| matches!(&e.kind, EventKind::ToolEnd { id, .. } if id == call))
+            .or_else(|| events.iter().position(|e| e.ts_ms > shot.ts_ms))
+            .unwrap_or(events.len());
+        events.insert(at, shot);
+    }
 }
 
 /// The events of `early` (live events a backfill did not buffer) that `history` (what it read
@@ -3474,5 +3595,153 @@ mod tests {
             ["old"],
             "the same folder, but its other half is gone"
         );
+    }
+
+    fn tool_event(key: &SessionKey, ts_ms: u64, id: &str, end: bool) -> Event {
+        let kind = if end {
+            EventKind::ToolEnd {
+                id: id.into(),
+                tool: "mcp__blender__render".into(),
+                ok: true,
+                output_preview: String::new(),
+                duration_ms: None,
+                detail: None,
+            }
+        } else {
+            EventKind::ToolStart {
+                id: id.into(),
+                tool: "mcp__blender__render".into(),
+                summary: String::new(),
+                input: serde_json::Value::Null,
+            }
+        };
+        Event::new(ts_ms, Origin::ClaudeCode, key.clone(), kind)
+    }
+
+    fn picture(key: &SessionKey, ts_ms: u64, call: &str, bytes: usize, tag: u8) -> Event {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.resize(bytes.max(9), tag);
+        Event::new(
+            ts_ms,
+            Origin::ClaudeCode,
+            key.clone(),
+            EventKind::Picture {
+                id: call.into(),
+                file: Some(format!("{tag}.png")),
+                image: glassbox_core::pictures::Image::new(b).expect("png").into(),
+            },
+        )
+    }
+
+    fn shots(m: &Model) -> Vec<(String, u64)> {
+        m.pictures()
+            .iter()
+            .map(|p| (p.call.clone(), p.ts_ms))
+            .collect()
+    }
+
+    /// A chat's history has its calls but not the renders they saved: those are kept from the
+    /// models that saw them live, but for what a clear cut.
+    #[test]
+    fn renders_outlive_a_backfill() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        for (at, id, tag) in [(1_000, "a", 1), (2_000, "b", 2)] {
+            feed(&mut chats, &mut global, tool_event(&w, at, id, false));
+            feed(&mut chats, &mut global, picture(&w, at + 9, id, 64, tag));
+            feed(&mut chats, &mut global, tool_event(&w, at + 9, id, true));
+        }
+        let want = [("a".to_string(), 1_009), ("b".to_string(), 2_009)];
+        assert_eq!(shots(chats.model_for(&w).expect("shard")), want);
+        // The transcript's own times differ a little; "b" ended before it was read.
+        let history = vec![
+            tool_event(&w, 1_001, "a", false),
+            tool_event(&w, 1_012, "a", true),
+            tool_event(&w, 2_001, "b", false),
+        ];
+        chats.apply_fill(fill(&w, history.clone(), Vec::new()), &mut global);
+        let m = chats.model_for(&w).expect("shard");
+        assert_eq!(shots(m), want);
+        let order: Vec<String> = kinds(m)
+            .into_iter()
+            .map(|k| {
+                if k.starts_with("Picture") {
+                    "picture".into()
+                } else {
+                    k
+                }
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["start a", "picture", "end a", "start b", "picture", "end b"]
+        );
+        assert_eq!(m.pictures()[0].file.as_deref(), Some("1.png"));
+        // After a clear, only the later one.
+        let mut events = history;
+        let held = kept_pictures(&w, chats.model_for(&w), &global);
+        put_pictures(&mut events, held, Some(1_500));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::Picture { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pictures_only_shards_hold_stay_in_their_budget() {
+        let (mut chats, mut global, _cmds, _) = watched_rig();
+        chats.set_mode(ChatsSetting::Every);
+        let keys: Vec<SessionKey> = (0..6).map(|i| SessionKey::new(format!("c{i}"))).collect();
+        let size = 3 * 1024 * 1024;
+        for (i, k) in keys.iter().enumerate() {
+            let at = 1_000 + i as u64;
+            let tag = u8::try_from(i).expect("few");
+            feed(&mut chats, &mut global, tool_event(k, at, "t", false));
+            feed(&mut chats, &mut global, picture(k, at, "t", size, tag));
+        }
+        assert_eq!(global.pictures().len(), 2, "its own cap");
+        let held: Vec<usize> = keys
+            .iter()
+            .map(|k| chats.model_for(k).map_or(0, |m| m.pictures().len()))
+            .collect();
+        // The two the global model still has cost nothing; of the others one fits.
+        assert_eq!(held, [0, 0, 0, 1, 1, 1]);
+        // A clear and its undo: what only the chat held comes back while it is held on to.
+        for keep in [true, false] {
+            let own = chats.own_pictures(&global);
+            assert_eq!(own.len(), 1, "the one that fits");
+            let own = keep.then_some(own);
+            let copy = global.clone();
+            global.clear();
+            chats.clear();
+            global = copy;
+            assert!(chats.ensure_shard(&keys[3], &global));
+            drop(own);
+            let back = chats.model_for(&keys[3]).expect("shard").pictures().len();
+            assert_eq!(back, usize::from(keep));
+        }
+    }
+
+    /// The relay's copy is the one the global model keeps; the chat's own is not kept beside it.
+    #[test]
+    fn a_chat_shares_the_picture_the_global_model_keeps() {
+        let (mut chats, mut global, _cmds, w) = watched_rig();
+        let size = 5 * 1024 * 1024;
+        feed(&mut chats, &mut global, tool_event(&w, 1_000, "a", false));
+        let mut relay = picture(&SessionKey::new("proxy:blender"), 1_010, "r", size, 1);
+        relay.origin = Origin::Proxy;
+        feed(&mut chats, &mut global, relay);
+        feed(&mut chats, &mut global, picture(&w, 1_020, "a", size, 1));
+        let shard = chats.model_for(&w).expect("shard");
+        assert_eq!(shots(shard), [("a".to_string(), 1_020)]);
+        assert_eq!(shots(&global), [("a".to_string(), 1_020)]);
+        assert!(Arc::ptr_eq(
+            &shard.pictures()[0].image,
+            &global.pictures()[0].image
+        ));
+        let then = shard.replay_until(shard.last_seq());
+        assert_eq!(then.pictures().len(), 1, "a replay finds it too");
     }
 }

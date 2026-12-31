@@ -58,6 +58,10 @@ Every key, with its default:
 | `ui_scale` | `1.0` | UI zoom, 0.9 to 1.6. |
 | `reduce_motion` | `"auto"` | `auto` follows the OS animation setting; `on`; `off`. |
 | `density` | `"comfortable"` | Row density: `comfortable` or `compact`. |
+| `look` | `"panels"` | How chats are shown: `panels`, or a look: `deck`, `town`, `metro`, `tank`, `flaps`, `window`, `poster` or `score`. See [`[looks]`](#looks). |
+| `look_hud` | `true` | The HUD wears the look too; `false` keeps the capsule. |
+| `look_hud_size` | `"normal"` | The HUD's size while it wears a look: `line` (460 x 60), `normal` (460 x 150) or `large` (520 x 300). |
+| `extra_numbers` | `false` | The agents, tools and files counters in the header, and the event rate in the status bar. |
 
 ### `[appearance.state_colors]`
 
@@ -81,7 +85,8 @@ The colours of a chat's state on chips, tiles and the HUD (`#RRGGBB`).
 ### `[providers]`
 
 Which agents GlassBox listens to. The events of an agent turned off here are dropped as they
-arrive. Settings > Providers (agents) has a switch for each, written here and applied at once.
+arrive. Settings > Agents has a switch for Claude Code and Codex, and Settings > Advanced > More
+agents for the others, written here and applied at once.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -165,7 +170,7 @@ Turned on, GlassBox asks each site the agent opened (a page it read or visited) 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, the Research panel, chat titles, replays and the HUD. Settings > General > Display has the same switch. |
+| `redact_secrets` | `true` | Mask secrets in everything GlassBox shows: the Activity feed, the terminal and code panels, the Research panel, chat titles, replays and the HUD. Settings > Privacy has the same switch. |
 
 **What is masked.** API keys and tokens of well-known shapes (Anthropic `sk-ant-`, OpenAI `sk-`,
 GitHub `ghp_`/`gho_`/`github_pat_`, GitLab `glpat-`, AWS `AKIA`, Slack `xox.-`, Google `AIza`,
@@ -205,6 +210,120 @@ what was masked stays masked. It is a heuristic: a secret with no telling shape 
 password typed into a prompt) is not found, and code that only names a secret
 (`token = next_token()`, `password: &str`, `API_KEY = settings.API_KEY`) is left as it is.
 
+### `[looks]`
+
+Options of each [look](USAGE.md#looks), in a table of its own. Only what you changed is written; a
+missing or wrong value means the default. For example:
+
+```toml
+[looks.town]
+season = "autumn"
+motion = "calm"
+```
+
+<!-- looks: written by the test `the_docs_list_every_look_option` -->
+
+**Every look:**
+
+| Key | Values | Meaning |
+|---|---|---|
+| `motion` | `"full"` (default), `"calm"`, `"still"` | **Motion.** Calm keeps only the moves that show something happened. Still shows none. |
+| `scope` | `"task"` (default), `"chat"` | **Shows.** The task being worked on, or everything since the chat began. |
+| `text` | `"normal"` (default), `"large"`, `"small"` | **Small text.** The size of labels and code. The big words keep theirs. |
+| `legend` | `true` (default), `false` | **Explain the picture.** A short key that says what the colours and shapes mean. |
+
+**Field Recorder** (`[looks.deck]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `body` | `"aluminium"` (default), `"black"`, `"cream"`, `"red"` | **Recorder.** The colour of the recorder's case. |
+| `desk` | `"green"` (default), `"walnut"`, `"slate"`, `"plain"` | **Desk.** What the recorder lies on. |
+| `screen` | `"job"` (default), `"amber"`, `"green"` | **Screen.** A colour for every job, or one glowing colour as on an old display. |
+| `worker` | `true` (default), `false` | **Little worker.** A small box-headed worker acts out each job; without it code and output get more room. |
+| `reels` | `true` (default), `false` | **Turning reels.** The reels of the cassette turn while the agent works. |
+| `paper` | `true` (default), `false` | **Paper strip.** The printed list of steps; without it the screen is wider. |
+
+**Little Town** (`[looks.town]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `season` | `"summer"` (default), `"autumn"`, `"snow"`, `"candy"` | **Season.** The colours of the land, the trees and the roofs. |
+| `sky` | `"follow"` (default), `"day"`, `"night"` | **Time of day.** The day goes by as the task does and night falls when it is done, or it stays day or night. |
+| `camera` | `"still"` (default), `"drift"`, `"close"` | **Camera.** Stand still, drift slowly while the agent works, or stay close to the builder. |
+| `water` | `"waves"` (default), `"calm"` | **Water.** Small moving waves, or a calm sea that mirrors the town. |
+| `signs` | `"all"` (default), `"work"`, `"none"` | **Signs on houses.** File names on every house, only where someone works, or none. |
+| `quality` | `"sharp"` (default), `"light"` | **Picture.** Sharp looks best. Light uses fewer pixels and no mirror in the water, for small graphics chips. |
+
+**Metro** (`[looks.metro]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `map` | `"paper"` (default), `"night"`, `"cream"` | **Map paper.** The paper the map is printed on. |
+| `line` | a colour as `"#rrggbb"`; default: the look's own | **Main line.** The colour of the main agent's line. Red turns plum, because red is kept for when you are needed. |
+| `sign` | `"blue"` (default), `"black"`, `"green"` | **Station sign.** The enamel of the sign that says what happens now. |
+| `route` | `"angular"` (default), `"flowing"` | **Route.** Straight lines with crisp bends, or long sweeping curves. |
+| `names` | `"all"` (default), `"important"`, `"none"` | **Station names.** Important ones are edits, commands, failures and where the train is. Point at a station to read any name. |
+| `river` | `true` (default), `false` | **River and parks.** A river with a ferry, and parks, behind the lines. |
+
+**Aquarium** (`[looks.tank]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `water` | `"blue"` (default), `"deep"`, `"green"`, `"night"` | **Water.** The colour of the water and the light in it. |
+| `fish` | `"orange"` (default), `"koi"`, `"tang"` | **Big fish.** The fish that is the agent. |
+| `lid` | `"white"` (default), `"wood"`, `"black"` | **Lid and cabinet.** What the tank is made of. Black also makes the lists and the code dark. |
+| `rays` | `true` (default), `false` | **Light rays.** Shafts of sunlight falling through the water. |
+| `bubbles` | `true` (default), `false` | **Bubbles.** Air rising from the sand and from the chest. |
+| `tags` | `true` (default), `false` | **Name tags.** Names on every coral and helper. Off, only the files being worked on are named. |
+| `quality` | `"sharp"` (default), `"light"` | **Picture.** Light uses less of the graphics chip and its memory; the water looks a little softer. |
+
+**Departures** (`[looks.flaps]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `board` | `"black"` (default), `"navy"`, `"cream"` | **Board.** The colour of the flaps. |
+| `frame` | `"brass"` (default), `"steel"`, `"iron"` | **Frame.** The metal around the board, the clock and the poster. |
+| `speed` | `50` to `200`, default `100` | **Flap speed.** How fast the flaps turn. |
+| `rows` | `8` to `20`, default `14` | **Rows on the board.** The most it shows at once. A short task gets fewer rows with bigger letters. |
+| `times` | `"start"` (default), `"took"` | **Times.** When each step began, counted from the start, or how long it took. |
+| `trains` | `true` (default), `false` | **Trains.** Helpers arrive as trains with their work on the side. |
+| `hall` | `true` (default), `false` | **Station hall.** The hall with its big window; off leaves a plain wall. |
+
+**Stained Glass** (`[looks.window]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `picture` | `"ship"` (default), `"rose"` | **Picture.** What the glass shows: a ship under the moon, or a rose window of petals and rings. |
+| `glass` | `"classic"` (default), `"rose"`, `"winter"`, `"harvest"` | **Glass.** The colours of the glass. Each kind of step keeps a colour of its own. |
+| `stone` | `"warm"` (default), `"pale"`, `"dark"` | **Stone.** The wall around the window. |
+| `floor_light` | `true` (default), `false` | **Light on the floor.** The glass throws its colours on the floor and the wall beside it. |
+| `names` | `true` (default), `false` | **Names on the glass.** Writes the latest file or command on each part of the picture. |
+| `glow` | `40` to `160`, default `100` | **Glow.** How strongly the light spills from the glass. |
+
+**Loud Poster** (`[looks.poster]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `inks` | `"yellow"` (default), `"pink"`, `"blue"`, `"paper"` | **Inks.** The colours the posters are printed in. Red stays for "Needs you" in all of them. |
+| `slam` | `"hard"` (default), `"soft"`, `"none"` | **How posters land.** Slam them onto the wall, slide them on gently, or just change them. |
+| `letters` | `"cut"` (default), `"plain"` | **Big letters.** Cut out by hand with scissors, or printed in a plain bold face. |
+| `tilt` | `0` to `100`, default `100` | **Tilt.** How steep the big words run. At 0 everything is level. |
+| `dots` | `true` (default), `false` | **Printed dots.** The dots of cheap print in the colours and letters. Off leaves plain, flat colour. |
+| `stickers` | `true` (default), `false` | **Helper stickers.** Helpers show up as stickers with a face, their name and what they do. |
+
+**Sheet Music** (`[looks.score]`):
+
+| Key | Values | Meaning |
+|---|---|---|
+| `paper` | `"cold"` (default), `"ivory"`, `"night"` | **Paper.** The sheet the music is printed on. Night blue has silver ink. |
+| `ink` | a colour as `"#rrggbb"`; default: the look's own | **Ink.** The colour of the notes and words. The red for "needs you" stays as it is. |
+| `stave` | `"sweep"` (default), `"straight"` | **Stave.** Whether the music sweeps up across the page or runs straight. |
+| `words` | `"upright"` (default), `"italic"` | **Big word.** Whether the biggest word stands upright or leans. |
+| `labels` | `"all"` (default), `"important"`, `"none"` | **Words at the notes.** Name every step, only edits, tests and failures, or none. |
+| `column` | `true` (default), `false` | **Files and code.** Show the files and the code or output beside the music. |
+
+<!-- /looks -->
+
 ### `[layout]`
 
 | Key | Default | Meaning |
@@ -218,7 +337,7 @@ password typed into a prompt) is not found, and code that only names a secret
 Keyboard shortcuts for the window toggles. Each one is modifiers and a key joined by `+`, in any
 order and case: modifiers `Ctrl`, `Alt` (or `Option`), `Shift`, `Cmd` (or `Win`, `Super`); keys
 `A` to `Z`, `0` to `9`, `F1` to `F12`. A shortcut needs Ctrl, Alt or Cmd. `"off"` (or `""`) turns
-one off. A value GlassBox cannot read keeps its default, with a log line. Settings > Shortcuts
+one off. A value GlassBox cannot read keeps its default, with a log line. Settings > Advanced > Shortcuts
 has the switches; edits to the file apply while GlassBox runs.
 
 | Key | Default | Meaning |
@@ -235,7 +354,7 @@ layouts. On macOS, Alt is the Option key. With `enabled = false`, and on a Wayla
 (which has no global hotkeys), the shortcuts work only while GlassBox has focus, except those with
 `Win`/`Super` on Windows and Linux: GlassBox's window cannot see that key there, so they work
 system-wide or not at all. A shortcut another app already owns never reaches GlassBox, focused or
-not, and the same keys set for two actions work only for the first. Settings > Shortcuts marks
+not, and the same keys set for two actions work only for the first. Settings > Advanced > Shortcuts marks
 each of these ("taken by another app", "duplicate of toggle_hud: does nothing", "does nothing:
 Win works only system-wide"), and the status bar says so when it happens.
 
@@ -262,7 +381,7 @@ The 0.2 settings that have no better home.
 ## state.json
 
 The app writes this file; you do not need to edit it. The layout in it is restored on start
-only when `[layout] restore_last = true`; Settings > Layout > **Reset layout** returns tiles,
+only when `[layout] restore_last = true`; Settings > Advanced > Panels > **Reset layout** returns tiles,
 panels and windows to the automatic layout.
 
 - Written about 2 seconds after a change (never once per frame) and at exit, atomically.

@@ -34,6 +34,7 @@ use crate::header::{HeaderInfo, PickChat, header_ui};
 use crate::hotkeys::{HotkeyAction, Hotkeys};
 use crate::hud::{self, HudOut, Tier};
 use crate::ingest::{ChatMsg, Ingest, MAX_DRAIN_PER_FRAME, UiMsg, Waker};
+use crate::look_view::LookCx;
 use crate::motion::{self, AnimClock, Class, FrameCtx, OsMotionPref};
 use crate::onboarding::{self, OnboardingInputs};
 use crate::otel::OtelReceiver;
@@ -78,8 +79,8 @@ const UNDO_CLEAR_MAX_FOR: Duration = Duration::from_secs(60);
 /// Largest model (event log, file contents, transcript and terminal text) a clear keeps a copy
 /// of for undo; clearing a bigger one asks first instead.
 const UNDO_CLEAR_MAX_BYTES: usize = 12 * 1024 * 1024;
-/// The most payload bytes (event logs, file contents, transcript and terminal text) the byte caps
-/// let the app hold at once, counting every copy as if none were shared: the global model, every
+/// The most payload bytes (event logs, file contents, transcript and terminal text, pictures) the
+/// byte caps let the app hold at once, counting every copy as if none were shared: the global model, every
 /// live chat shard at its own caps, and a clear's undo copy. Replays while the timeline is
 /// scrubbed come on top (see "Memory caps" in `docs/PERFORMANCE.md`).
 pub(crate) const PAYLOAD_CEILING_BYTES: usize = glassbox_core::model::payload_limit(
@@ -87,11 +88,14 @@ pub(crate) const PAYLOAD_CEILING_BYTES: usize = glassbox_core::model::payload_li
     glassbox_core::model::MAX_RETAINED_FILE_BYTES,
 ) + crate::chats::MAX_LIVE_SHARDS
     * crate::chats::SHARD_PAYLOAD_BYTES
+    + glassbox_core::model::MAX_PICTURE_BYTES
+    + crate::chats::SHARD_PICTURES_BUDGET
     + UNDO_CLEAR_MAX_BYTES;
 /// What the active memory budget (160 MB) leaves for [`PAYLOAD_CEILING_BYTES`]: the app uses about
-/// 60 MB with every demo played (little payload), and 16 MB stays spare for allocator slack and
-/// the smaller derived state bounded by counts. 80 MiB is 83.9 MB.
-const PAYLOAD_BUDGET_BYTES: usize = 80 * 1024 * 1024;
+/// 60 MB with every demo played (little payload), and the rest stays spare for allocator slack and
+/// the smaller derived state bounded by counts. 92 MiB is 96.5 MB, 12 of them pictures from
+/// Blender.
+const PAYLOAD_BUDGET_BYTES: usize = 92 * 1024 * 1024;
 const _: () = assert!(PAYLOAD_CEILING_BYTES <= PAYLOAD_BUDGET_BYTES);
 /// Most loop alerts remembered with their chat, to take back when it is turned off.
 const MAX_LOOP_TOASTS: usize = 8;
@@ -283,7 +287,22 @@ struct ClearUndo {
     files_selected: Option<String>,
     /// The chats' clear marks before the clear (an undo brings their histories back).
     marks: ClearMarks,
+    /// The pictures only the chats still held.
+    shots: Vec<std::sync::Arc<glassbox_core::pictures::Image>>,
     at: Instant,
+}
+
+/// How often the chat's folder is looked at for a page to preview.
+const PAGE_PEEK_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a chat's folder has a page to preview, as last seen.
+struct PagePeek {
+    dir: String,
+    has: bool,
+    /// When it was last looked at.
+    at: Option<Instant>,
+    /// The look under way.
+    answer: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 /// The GlassBox app.
@@ -323,6 +342,19 @@ pub struct GlassBoxApp {
     /// [`crate::spaces::Relevel`]).
     relevel: crate::spaces::Relevel,
     viewport: Option<Viewport>,
+    /// The look in use instead of the panels, if any.
+    look: crate::look_view::LookView,
+    /// The chat a look shows (see [`Self::pick_look_chat`]).
+    look_chat: Option<SessionKey>,
+    /// A look fills the main view (as of the last frame).
+    look_drawn: bool,
+    /// When the pointer last moved over a full-screen look, which has no header.
+    look_pointer_at: Option<Instant>,
+    /// The request of the live chat the user has had before them (its chat and when it began),
+    /// while a look may be showing the past.
+    look_request: Option<(SessionKey, u64)>,
+    /// The folder last checked for a page to preview.
+    preview_page: Option<PagePeek>,
     gpu_name: String,
     hotkeys: Hotkeys,
     /// A Wayland limit (keep on top, HUD docking) was explained this run: said once.
@@ -480,6 +512,9 @@ pub struct GlassBoxApp {
     /// Test hook: the window's outer rect to report (tests have no window).
     #[cfg(test)]
     test_outer: Option<Rect>,
+    /// Test hook: the header takes the usage receiver as listening (tests open no port).
+    #[cfg(test)]
+    test_usage_on: bool,
 }
 
 impl GlassBoxApp {
@@ -554,9 +589,9 @@ impl GlassBoxApp {
             opts.watch_path.clone(),
         );
 
-        // Zen mode: no scene, so none of its GPU resources either (see `sync_zen`).
+        // Zen mode or a look: no scene, so none of its GPU resources either (see `sync_zen`).
         let (viewport, gpu_name) = match cc.wgpu_render_state.as_ref() {
-            Some(rs) if !opts.settings.zen => {
+            Some(rs) if !opts.settings.zen && opts.settings.look.0.is_none() => {
                 let vp = Viewport::new(rs);
                 let name = vp.gpu_name().to_string();
                 (Some(vp), name)
@@ -666,6 +701,12 @@ impl GlassBoxApp {
             fullscreen_pending: false,
             relevel: crate::spaces::Relevel::default(),
             viewport,
+            look: crate::look_view::LookView::default(),
+            look_chat: None,
+            look_drawn: false,
+            look_pointer_at: None,
+            look_request: None,
+            preview_page: None,
             gpu_name,
             hotkeys,
             wayland_told: false,
@@ -751,6 +792,8 @@ impl GlassBoxApp {
             test_monitor: None,
             #[cfg(test)]
             test_outer: None,
+            #[cfg(test)]
+            test_usage_on: false,
         };
         app.main.dock = dock;
         if app.settings.usage_receiver_enabled {
@@ -1039,9 +1082,74 @@ impl GlassBoxApp {
             .unwrap_or_else(|| self.main.glance.shown_kind())
     }
 
+    /// The HUD is drawn in the look rather than as the capsule.
+    fn hud_wears_look(&self) -> bool {
+        self.settings.look_hud && self.settings.look.0.is_some() && self.look_chat.is_some()
+    }
+
+    /// Picks the chat a look shows: the one picked in the strip, else the one it shows already
+    /// (a look shows one chat, and must not jump to another with every event), else the latest.
+    /// Only a chat that needs the user takes its place. `None` while there is nothing to draw:
+    /// the panels, the first-start card or the plain HUD show then.
+    fn pick_look_chat(&mut self, ctx: &egui::Context, now_ms: u64) {
+        self.answer_first(ctx);
+        // Looking back, it stays with the chat looked at.
+        let back = self.main.timeline.replay_seq.is_some();
+        let set = self.settings.look.0.is_some();
+        // A look goes on over one chat, not over all of them.
+        if set && !self.look.is_on() {
+            self.overview = false;
+        }
+        self.look_chat = if set {
+            let old = self.look_chat.take();
+            let rows = self.chats.list(&self.model, now_ms);
+            let live = self.chats.main_model(&self.model);
+            let there = |k: &SessionKey| {
+                live.sessions().contains_key(k) && rows.iter().any(|r| r.key == *k)
+            };
+            match &self.main.session {
+                Some(k) => Some(k.clone()).filter(there),
+                None => {
+                    let needs =
+                        |k: &SessionKey| live.run_state(k, now_ms).kind == RunKind::NeedsYou;
+                    let latest = Some(self.main.glance.view.session.clone()).filter(there);
+                    match old.filter(there) {
+                        Some(k) if back || needs(&k) => Some(k),
+                        Some(k) => latest.filter(needs).or(Some(k)),
+                        None => latest,
+                    }
+                }
+            }
+        } else {
+            None
+        };
+    }
+
+    /// A new request for the user ends looking back where nothing else would tell of it: in the
+    /// HUD and in a full-screen look. (A window with its header says so there.)
+    fn answer_first(&mut self, ctx: &egui::Context) {
+        let view = &self.main.glance.view;
+        let request =
+            (view.kind == RunKind::NeedsYou).then(|| (view.session.clone(), view.since_ms));
+        let back = self.main.timeline.replay_seq.is_some();
+        let bare = self.hud || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if back && !bare && request.is_some() {
+            // Still to be told should the window become one of those.
+            return;
+        }
+        if back && self.look_chat.is_some() && request.is_some() && request != self.look_request {
+            self.main.go_live();
+        }
+        self.look_request = request;
+    }
+
     /// The HUD window's size now: the capsule or the card, or room for an open dialog.
     fn hud_window_size(&self) -> Vec2 {
-        let size = hud::hud_size(self.hud_kind(), self.hud_expanded);
+        let size = if self.hud_wears_look() {
+            crate::look_view::hud_size(self.settings.look_hud_size)
+        } else {
+            hud::hud_size(self.hud_kind(), self.hud_expanded)
+        };
         if self.dialog_open() {
             size.max(hud::DIALOG_SIZE)
         } else {
@@ -1057,6 +1165,10 @@ impl GlassBoxApp {
         if self.hud != self.hud_applied {
             self.hud_applied = self.hud;
             self.hud_geom_sent = None;
+            if self.hud {
+                // The HUD opens on what happens now; a look's can go back from there.
+                self.main.go_live();
+            }
             self.hud_expanded = false;
             self.hud_hover_since = None;
             self.hud_left_at = None;
@@ -1175,7 +1287,11 @@ impl GlassBoxApp {
         if hovered {
             self.hud_left_at = None;
             let since = *self.hud_hover_since.get_or_insert(now);
-            if !self.hud_expanded && self.settings.hud_expanded_on_hover && !self.dialog_open() {
+            if !self.hud_expanded
+                && self.settings.hud_expanded_on_hover
+                && !self.hud_wears_look()
+                && !self.dialog_open()
+            {
                 let at = since + hud::EXPAND_AFTER;
                 if now >= at {
                     self.hud_expanded = true;
@@ -1314,7 +1430,7 @@ impl GlassBoxApp {
     }
 
     /// Raises, once a run, a notice that telemetry reaches the usage receiver without this
-    /// install's key (an exporter set up before the key existed), pointing at Settings > Usage
+    /// install's key (an exporter set up before the key existed), pointing at the settings
     /// where the new setup is. The receiver wakes the UI only for the first such request.
     fn note_keyless_usage(&mut self) {
         let keyless = self
@@ -1325,7 +1441,7 @@ impl GlassBoxApp {
             self.otel_keyless_noticed = true;
             self.notice(
                 "usage receiver: Claude Code's telemetry arrives without this install's key and \
-                 is ignored; copy the new setup from Settings > Usage",
+                 is ignored; copy the new setup from Settings > Advanced > Token and cost usage",
                 Level::Warning,
                 Some(NoticeAction::OpenSettings(SettingsSection::Usage)),
             );
@@ -1394,7 +1510,10 @@ impl GlassBoxApp {
     /// keep a copy of) asks first. A clear while the previous one can still be undone adds to it:
     /// the new toast's Undo brings back both, and the older toast goes.
     fn request_clear(&mut self, ctx: &egui::Context) {
-        let kept = self.undo.as_ref().map_or(0, |u| clear_bytes(&u.model));
+        let shots = self.chats.own_pictures(&self.model);
+        let held = self.undo.iter().flat_map(|u| &u.shots).chain(&shots);
+        let kept = held.map(|i| i.bytes().len()).sum::<usize>()
+            + self.undo.as_ref().map_or(0, |u| clear_bytes(&u.model));
         if clear_bytes(&self.model).saturating_add(kept) > self.undo_limit {
             self.ask_clear(ctx);
             return;
@@ -1416,9 +1535,11 @@ impl GlassBoxApp {
                 selected: self.main.selected.clone(),
                 files_selected: self.main.files_selected.clone(),
                 marks: ClearMarks::default(),
+                shots: Vec::new(),
                 at: now,
             },
         };
+        undo.shots.extend(shots);
         let n = undo.model.events().len();
         let marks = self.reset();
         if !merged {
@@ -1459,9 +1580,12 @@ impl GlassBoxApp {
         // them again).
         self.chats.restore_history(undo.marks);
         self.chats.clear();
-        if let Some(k) = self.chats.active().cloned() {
+        // While `undo.shots` holds their pictures.
+        let shown = self.chats.active().cloned();
+        for k in self.popouts.list.iter().map(|p| p.key.clone()).chain(shown) {
             self.chats.ensure_shard(&k, &self.model);
         }
+        drop(undo.shots);
         let seen_seq = self.chats.main_model(&self.model).last_seq();
         let main = &mut self.main;
         main.replay_cache = None;
@@ -1823,11 +1947,14 @@ impl GlassBoxApp {
 
     /// The pill of `view` was clicked: acknowledges a wait, or jumps to the running tool.
     fn pill_clicked(&mut self, view: ViewId) {
+        let in_look = self.look_drawn && view == ViewId::MAIN;
         let Some((v, _)) = self.view_and_model(view) else {
             return;
         };
         match v.glance.view.kind {
             RunKind::NeedsYou => self.ladder.ack(),
+            // A look shows the running step already.
+            RunKind::Working if in_look => {}
             RunKind::Working => {
                 if let Some(id) = v.glance.running_tool.clone() {
                     v.jump_to_tool(id);
@@ -1952,6 +2079,53 @@ impl GlassBoxApp {
         }
     }
 
+    /// Whether the chat's folder has a page to preview. Looked up on a thread of its own (the
+    /// folder may be on a drive that takes long to answer) when the folder changes and, while
+    /// frames are drawn, every few seconds after that.
+    fn folder_has_page(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        let Some(cwd) = self.selected_or_active_cwd() else {
+            self.preview_page = None;
+            return false;
+        };
+        if self.preview_page.as_ref().is_none_or(|p| p.dir != cwd) {
+            self.preview_page = Some(PagePeek {
+                dir: cwd,
+                has: false,
+                at: None,
+                answer: None,
+            });
+        }
+        let Some(p) = self.preview_page.as_mut() else {
+            return false;
+        };
+        match p.answer.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return p.has,
+            Some(answer) => {
+                p.has = answer.unwrap_or(false);
+                p.at = Some(now);
+                p.answer = None;
+            }
+            None => {}
+        }
+        if p.at
+            .is_none_or(|at| now.saturating_duration_since(at) >= PAGE_PEEK_EVERY)
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (dir, had, ctx) = (PathBuf::from(&p.dir), p.has, ctx.clone());
+            let spawned = std::thread::Builder::new()
+                .name("glassbox-preview-peek".into())
+                .spawn(move || {
+                    let has = guess_entry(&dir).is_some();
+                    if tx.send(has).is_ok() && has != had {
+                        ctx.request_repaint();
+                    }
+                });
+            p.at = Some(now);
+            p.answer = spawned.is_ok().then_some(rx);
+        }
+        p.has
+    }
+
     fn selected_or_active_cwd(&self) -> Option<String> {
         session_cwd(
             self.chats.main_model(&self.model),
@@ -2002,6 +2176,12 @@ impl GlassBoxApp {
             UiAction::RequestClear => self.request_clear(ctx),
             UiAction::ConfirmClear => self.confirm_clear(),
             UiAction::UndoClear => self.undo_clear(),
+            UiAction::SetLook(l) => {
+                if self.settings.look != l {
+                    self.settings.look = l;
+                    self.mark_settings_dirty();
+                }
+            }
             UiAction::ToggleDnd => {
                 self.settings.dnd = !self.settings.dnd;
                 self.mark_settings_dirty();
@@ -2072,6 +2252,7 @@ impl GlassBoxApp {
             // View-scoped: applied to their view above.
             UiAction::GoLive
             | UiAction::ReplayFrom(_)
+            | UiAction::TogglePlay
             | UiAction::FocusFile(_)
             | UiAction::JumpToTool(_)
             | UiAction::PillClicked
@@ -2089,6 +2270,26 @@ impl GlassBoxApp {
             self.pill_clicked(view);
             return;
         }
+        if view == ViewId::MAIN && self.look_drawn {
+            // The panels are out of sight: a look shows a step by looking back to it.
+            match action {
+                UiAction::JumpToTool(id) | UiAction::SelectTool(id) => {
+                    let model = self.chats.main_model(&self.model);
+                    if let Some((chat, seq, last)) = crate::look_view::moment_of_tool(model, &id) {
+                        // It may be another chat's (of all of them in one feed).
+                        self.look_chat = Some(chat);
+                        if seq >= last {
+                            self.main.go_live();
+                        } else {
+                            self.main.timeline.start_replay(model, seq);
+                        }
+                    }
+                    return;
+                }
+                UiAction::FocusPanel(_) => return,
+                _ => {}
+            }
+        }
         if let UiAction::DismissLoop(key) = action {
             // Loop alerts are the app's: a dismissed loop stays dismissed in every view.
             self.dismissed_loops.insert(key);
@@ -2099,6 +2300,7 @@ impl GlassBoxApp {
         match action {
             UiAction::GoLive => v.go_live(),
             UiAction::ReplayFrom(seq) => v.timeline.start_replay(model, seq),
+            UiAction::TogglePlay => v.timeline.toggle_play(model),
             UiAction::FocusFile(p) => {
                 v.code.focus(&p);
                 v.files_selected = Some(p);
@@ -2544,6 +2746,7 @@ impl GlassBoxApp {
         let mut n = 0usize;
         let mut focus = false;
         self.chats.begin_frame();
+        self.main.pictures.tidy();
         while n < MAX_DRAIN_PER_FRAME {
             let Ok(msg) = self.ingest.messages.try_recv() else {
                 break;
@@ -2774,7 +2977,7 @@ impl GlassBoxApp {
         let esc_free = esc
             && fullscreen
             && !dragging
-            && self.main.selected.is_none()
+            && (self.main.selected.is_none() || self.look_drawn)
             && !self.overview
             && !self.dialog_open()
             && !egui::Popup::is_any_open(ctx)
@@ -2895,10 +3098,18 @@ impl GlassBoxApp {
         }
     }
 
-    /// Zen mode drops the 3D scene's viewport (its GPU resources go with it); leaving zen mode
-    /// makes it again (with a graphics device).
-    fn sync_zen(&mut self, frame: &eframe::Frame) {
-        if self.settings.zen {
+    /// Zen mode drops the 3D scene's viewport (its GPU resources go with it), and so does a look,
+    /// which has no scene panel (unless the window is too small for the look, or the scene has a
+    /// window of its own); leaving them makes it again (with a graphics device).
+    fn sync_zen(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let in_look = self.look_chat.is_some()
+            && (self.hud || crate::look_view::fits(ctx.content_rect()))
+            && !self
+                .panel_windows
+                .list
+                .iter()
+                .any(|w| w.panel == PanelId::Viewport);
+        if self.settings.zen || in_look {
             self.viewport = None;
         } else if self.viewport.is_none()
             && let Some(rs) = frame.wgpu_render_state()
@@ -2986,6 +3197,7 @@ impl GlassBoxApp {
             preview_port: self.preview.as_ref().and_then(PreviewServer::port),
             notice: self.toasts.status_line(),
             opacity: self.panel_opacity(),
+            extra: self.settings.extra_numbers,
         }
     }
 
@@ -3074,7 +3286,7 @@ impl GlassBoxApp {
         }
     }
 
-    /// Settings > Layout > Reset layout: tiles, panels (popped-out ones back in the main window)
+    /// Settings > Advanced > Panels > Reset layout: tiles, panels (popped-out ones back in the main window)
     /// and windows to the automatic layout.
     fn reset_layout(&mut self) {
         let now = self.now().0;
@@ -3095,6 +3307,7 @@ impl GlassBoxApp {
         let cx = SettingsCx {
             usage_key: &usage_key,
             follow: self.main.code.follow,
+            quality: self.quality,
             hotkeys: &self.hotkeys,
             endpoint: &self.ipc.endpoint,
             gpu_name: &self.gpu_name,
@@ -3119,6 +3332,7 @@ impl GlassBoxApp {
             &mut self.settings_ui,
             &mut self.settings,
             &cx,
+            &mut self.look.previews,
             &mut self.clock,
         );
         for a in actions {
@@ -3147,6 +3361,7 @@ impl GlassBoxApp {
                     self.mark_settings_dirty();
                 }
                 SettingsAction::TestNotification => self.notifier.test(&self.settings),
+                SettingsAction::Quality(q) => self.set_quality(q),
             }
         }
     }
@@ -3213,13 +3428,15 @@ fn wants_zoom_hint(logical_width: f32, ui_scale: f32) -> bool {
     logical_width > ZOOM_HINT_WIDTH && ui_scale < ZOOM_HINT_SCALE
 }
 
-/// What keeping a copy of `model` for an undo costs: its events and its files' content.
+/// What keeping a copy of `model` for an undo costs: its events, its files' content and its
+/// pictures.
 fn clear_bytes(model: &Model) -> usize {
     let files: usize = model.files().values().map(|f| f.content.len()).sum();
     model
         .retained_bytes()
         .saturating_add(files)
         .saturating_add(model.derived_text_bytes())
+        .saturating_add(model.picture_bytes())
 }
 
 /// Pushes `events` (already shown live) onto `model`. A preview they asked to open was opened
@@ -3282,7 +3499,9 @@ impl eframe::App for GlassBoxApp {
         let esc_free = self.local_shortcuts(&ctx);
         let reduce_motion = self.apply_motion_and_zoom(&ctx, now);
         self.apply_appearance();
-        self.sync_zen(frame);
+        self.pick_look_chat(&ctx, now_ms);
+        self.sync_zen(&ctx, frame);
+        self.look.sync(&ctx, &self.settings, self.hud);
         // Which view of this window takes the selection keys (the main view, or a pop-out
         // embedded in this window).
         let keys_to = self.key_focus.target(&ctx, ViewId::MAIN);
@@ -3360,12 +3579,29 @@ impl eframe::App for GlassBoxApp {
         // Bars collapse on very small windows so the panels keep the space; the strip shows a
         // state card in place of the header, and the smaller tiers no chrome at all.
         let chrome = matches!(tier, Tier::Full | Tier::Strip);
-        let header_h = if tier == Tier::Full && full.height() >= 90.0 {
+        // A look fills the window under the header; full screen, the whole of it. (The settings
+        // name one a frame before its fonts are there.)
+        let look = self.look.ready(&ctx);
+        let look_chat = self.look_chat.clone();
+        let look_on = look_chat.is_some()
+            && tier == Tier::Full
+            && !self.overview
+            && crate::look_view::fits(full);
+        let bare = look_on
+            && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+            && !self.dialog_open();
+        self.look_drawn = look_on;
+        if look_on && self.panel_windows.list.is_empty() {
+            // The feed's selection is out of sight: nothing may wait for it (Esc would).
+            self.main.selected = None;
+            self.main.focus_panel = None;
+        }
+        let header_h = if tier == Tier::Full && full.height() >= 90.0 && !bare {
             theme::HEADER_H
         } else {
             0.0
         };
-        let status_h = if chrome && full.height() >= 240.0 && full.width() >= 240.0 {
+        let status_h = if chrome && !look_on && full.height() >= 240.0 && full.width() >= 240.0 {
             theme::STATUS_H
         } else {
             0.0
@@ -3382,10 +3618,12 @@ impl eframe::App for GlassBoxApp {
             pos2(full.max.x - margin, status_rect.min.y - margin),
         );
 
-        // The glanceable tiers have no timeline to show a replay or to leave it: they go live.
-        if !chrome {
+        // The glanceable tiers have no timeline to show a replay or to leave it: they go live. A
+        // look's HUD has both.
+        if !chrome && !(tier.is_hud() && self.hud_wears_look()) {
             self.main.go_live();
         }
+        let has_page = chrome && self.folder_has_page(&ctx, now);
         // Take the replay model out so panels can borrow it alongside `&mut self` views.
         let replay = self.main.replay_cache.take();
         let replay_seq = replay.as_ref().map(|(s, _)| *s);
@@ -3394,6 +3632,8 @@ impl eframe::App for GlassBoxApp {
         let mut routed: Vec<(ViewId, UiAction)> = Vec::new();
         let mut actions: Vec<UiAction> = Vec::new();
         let mut hud_out = HudOut::default();
+        // The look had nothing to draw: its chat was not there yet at the moment looked back to.
+        let mut no_story = false;
         // The live dot on the logo turns idle LIVE_WINDOW after the last event.
         if let Some(t) = self.last_event_at
             && now.duration_since(t) < LIVE_WINDOW
@@ -3440,14 +3680,14 @@ impl eframe::App for GlassBoxApp {
                 // Toasts show again.
                 self.hud_notice = None;
             }
-            let look = hud::Look {
+            let hud_look = hud::Look {
                 square: tier.is_hud() && !self.see_through_panels(),
                 grow_up: hud::grows_up(self.settings.hud_corner) && !self.hud_free,
                 alert: self.tier_alert(),
                 glow: self.glow.is_some() && !tier.is_hud(),
             };
             let dialog = self.dialog_open();
-            if tier == Tier::HudExpanded && look.alert.is_some() {
+            if tier == Tier::HudExpanded && hud_look.alert.is_some() {
                 self.hud_notice_seen = self.hud_notice.is_some();
             }
             let opacity = self.panel_opacity();
@@ -3489,12 +3729,14 @@ impl eframe::App for GlassBoxApp {
             let info = HeaderInfo {
                 ipc_error: self.ipc.error.is_some(),
                 last_event_at: self.last_event_at,
+                now,
                 hud: self.hud,
                 pinned: self.pinned,
-                quality: self.quality,
+                look: self.settings.look,
+                extra_numbers: self.settings.extra_numbers,
+                strip: strip_full,
                 replaying: replay_seq.is_some(),
-                preview_available: self.model.preview().is_some()
-                    || session_cwd(live, self.main.session.as_ref()).is_some(),
+                preview_available: self.model.preview().is_some() || has_page,
                 preview_port: self.preview.as_ref().and_then(PreviewServer::port),
                 now_ms,
                 opacity,
@@ -3502,7 +3744,10 @@ impl eframe::App for GlassBoxApp {
                 dnd: self.settings.dnd,
                 glance: shown,
                 problems: &self.main.problems,
+                #[cfg(not(test))]
                 usage_listening: self.otel.is_some(),
+                #[cfg(test)]
+                usage_listening: self.otel.is_some() || self.test_usage_on,
                 chats: &pick,
                 overview: overview_on,
                 zen: self.settings.zen,
@@ -3530,15 +3775,20 @@ impl eframe::App for GlassBoxApp {
                 Tier::Strip | Tier::Full => {}
             }
             match tier {
-                Tier::Micro => hud::micro_ui(ui, full, shown, &look, &mut fx),
-                Tier::Ticker => hud::ticker_ui(ui, full, shown, &look, &mut fx),
+                Tier::Micro => hud::micro_ui(ui, full, shown, &hud_look, &mut fx),
+                Tier::Ticker => hud::ticker_ui(ui, full, shown, &hud_look, &mut fx),
                 Tier::HudCapsule | Tier::HudExpanded => {
                     // The window is the capsule: a larger one (just resized, or room for a
                     // dialog) shows it in the docked corner, where it was. An opaque window is
                     // filled edge to edge.
                     let expanded = tier == Tier::HudExpanded;
-                    let size = if look.square && !dialog {
+                    let worn = look
+                        .zip(look_chat.as_ref())
+                        .filter(|_| self.settings.look_hud);
+                    let size = if hud_look.square && !dialog {
                         full.size()
+                    } else if worn.is_some() {
+                        crate::look_view::hud_size(self.settings.look_hud_size).min(full.size())
                     } else {
                         hud::hud_size(shown.shown_kind(), expanded).min(full.size())
                     };
@@ -3548,13 +3798,28 @@ impl eframe::App for GlassBoxApp {
                     } else {
                         full.min.x
                     };
-                    let y = if look.grow_up {
+                    let y = if hud_look.grow_up {
                         full.max.y - size.y
                     } else {
                         full.min.y
                     };
                     let rect = Rect::from_min_size(pos2(x, y), size);
-                    hud_out = if expanded {
+                    let in_look = worn.and_then(|(l, session)| {
+                        let cx = LookCx {
+                            live,
+                            shown: view,
+                            replay: replay.is_some().then_some(self.main.timeline.playing),
+                            session,
+                            settings: &self.settings,
+                            gpu: frame.wgpu_render_state(),
+                        };
+                        self.look
+                            .hud_ui(ui, rect, l, &cx, hud_look.alert.as_ref(), &mut fx)
+                    });
+                    no_story = worn.is_some() && in_look.is_none();
+                    hud_out = if let Some(out) = in_look {
+                        out
+                    } else if expanded {
                         let research = self.main.research.hud_line(
                             view,
                             &shown.view.session,
@@ -3565,9 +3830,17 @@ impl eframe::App for GlassBoxApp {
                             shown.running_tool.as_deref(),
                             &ResearchPrefs::from_settings(&self.settings, &self.favicons),
                         );
-                        hud::expanded_ui(ui, rect, view, shown, research.as_ref(), &look, &mut fx)
+                        hud::expanded_ui(
+                            ui,
+                            rect,
+                            view,
+                            shown,
+                            research.as_ref(),
+                            &hud_look,
+                            &mut fx,
+                        )
                     } else {
-                        hud::capsule_ui(ui, rect, shown, &look, &mut fx)
+                        hud::capsule_ui(ui, rect, shown, &hud_look, &mut fx)
                     };
                 }
                 Tier::Strip | Tier::Full => {
@@ -3634,13 +3907,6 @@ impl eframe::App for GlassBoxApp {
                         // A chat not shown yet proves the hooks work too.
                         events_seen: self.last_event_at.is_some() || hook_seen,
                         hooks_hint: (),
-                        mcp_seen: self
-                            .model
-                            .events()
-                            .iter()
-                            .any(|e| e.origin == Origin::McpClient),
-                        usage_seen: self.model.usage().requests > 0,
-                        otel_enabled: self.otel.is_some(),
                     });
                     let mut onboarding = false;
                     if let Some(inputs) = onboarding_inputs.as_ref().filter(|_| empty) {
@@ -3688,6 +3954,61 @@ impl eframe::App for GlassBoxApp {
                             &cx,
                             &mut fx,
                         );
+                    } else if !onboarding
+                        && look_on
+                        && (look.is_none()
+                            || look.zip(look_chat.as_ref()).is_some_and(|(l, session)| {
+                                let r = Rect::from_min_max(
+                                    pos2(
+                                        full.min.x,
+                                        central.min.y - if bare { margin } else { 0.0 },
+                                    ),
+                                    full.max,
+                                );
+                                let cx = LookCx {
+                                    live,
+                                    shown: view,
+                                    replay: replay.is_some().then_some(self.main.timeline.playing),
+                                    session,
+                                    settings: &self.settings,
+                                    gpu: frame.wgpu_render_state(),
+                                };
+                                // The picture lies over the look: the wheel there is not its.
+                                // Windows over both still get it.
+                                let wheel = ui.input(|i| i.smooth_scroll_delta);
+                                let covered =
+                                    ui.input(|i| self.main.pictures.covers(i.pointer.hover_pos()));
+                                if covered {
+                                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                                }
+                                no_story = !self.look.full_ui(ui, r, l, &cx, &mut fx);
+                                if covered {
+                                    ui.input_mut(|i| i.smooth_scroll_delta = wheel);
+                                }
+                                let asks =
+                                    matches!(view.run_brief(session, now_ms).0, RunKind::NeedsYou);
+                                if !no_story && !asks {
+                                    // A look has no Scene panel: the pictures lie over it, but
+                                    // for one that asks for the user.
+                                    let made =
+                                        crate::pictures_ui::of_view(view, Some(session), None);
+                                    self.main.pictures.card_ui(ui, r, l, &made);
+                                }
+                                !no_story
+                            }))
+                    {
+                        self.main_rect = Some(central);
+                        self.swipe_block.clear();
+                        self.slide = None;
+                        if bare {
+                            crate::look_view::corner_buttons(
+                                ui,
+                                full,
+                                &mut self.look_pointer_at,
+                                now,
+                                &mut fx,
+                            );
+                        }
                     } else if !onboarding && central.width() > 40.0 && central.height() > 40.0 {
                         // A view of every chat follows only the chats still shown.
                         let shown = self
@@ -3776,12 +4097,20 @@ impl eframe::App for GlassBoxApp {
             self.main.status.overlay(ui, full, self.stats.fps(), &fx);
         }
         self.main.replay_cache = replay;
+        if no_story {
+            self.look_drawn = false;
+            if replay_seq.is_some() {
+                self.main.go_live();
+                self.clock.want_in(Duration::ZERO, Class::Arrival);
+            }
+        }
         routed.extend(actions.into_iter().map(|a| (ViewId::MAIN, a)));
         // The chats in windows of their own (drawn whatever this window's tier).
         let popped = self.popouts_ui(&ctx, keys_to, reduce_motion, now_ms);
         routed.extend(popped);
         // The main view's panels in windows of their own.
         let panels = self.panel_windows_ui(&ctx, keys_to, reduce_motion, now_ms);
+        let from_panels = routed.len();
         routed.extend(panels);
         if hud_out.drag_started {
             self.hud_drag = Some(HudDrag {
@@ -3806,8 +4135,12 @@ impl eframe::App for GlassBoxApp {
             // Applied after drawing: show their effect in a follow-up frame.
             self.clock.want_in(Duration::ZERO, Class::Arrival);
         }
-        for (view, a) in routed {
+        for (i, (view, a)) in routed.into_iter().enumerate() {
+            // A panel in a window of its own is in sight, whatever the main window wears.
+            let drawn = self.look_drawn;
+            self.look_drawn &= i < from_panels;
             self.apply_ui_action(&ctx, view, a);
+            self.look_drawn = drawn;
         }
         self.settings_window(&ctx);
         self.layout_changes(&ctx, now);
@@ -4011,6 +4344,11 @@ impl GlassBoxApp {
         self.note_work_area(area);
     }
 
+    /// Test hook: the header takes the usage receiver as listening.
+    pub(crate) fn test_usage_listening(&mut self, on: bool) {
+        self.test_usage_on = on;
+    }
+
     /// Test hook: the HUD was dragged off its corner (it no longer docks).
     pub(crate) fn test_set_hud_free(&mut self, free: bool) {
         self.hud_free = free;
@@ -4157,7 +4495,7 @@ impl GlassBoxApp {
         &self.panel_windows
     }
 
-    /// Test hook: Settings > Layout > Reset layout.
+    /// Test hook: Settings > Advanced > Panels > Reset layout.
     pub(crate) fn test_reset_layout(&mut self) {
         self.reset_layout();
     }
@@ -4171,6 +4509,11 @@ impl GlassBoxApp {
         &mut self.popouts
     }
 
+    /// Test hook: the chat a look shows.
+    pub(crate) fn test_look_chat(&self) -> Option<&SessionKey> {
+        self.look_chat.as_ref()
+    }
+
     pub(crate) fn test_overview(&self) -> bool {
         self.overview
     }
@@ -4182,6 +4525,12 @@ impl GlassBoxApp {
     /// Test hook: the 3D scene's viewport exists (with its GPU resources).
     pub(crate) fn test_has_viewport(&self) -> bool {
         self.viewport.is_some()
+    }
+
+    /// The main view's pictures from Blender.
+    #[cfg(test)]
+    pub fn test_pictures(&mut self) -> &mut crate::pictures_ui::PictureView {
+        &mut self.main.pictures
     }
 
     pub(crate) fn test_settings_mut(&mut self) -> &mut Settings {

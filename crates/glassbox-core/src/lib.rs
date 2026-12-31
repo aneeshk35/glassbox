@@ -70,6 +70,7 @@ pub mod model;
 pub mod normalize;
 pub mod panic_guard;
 pub mod paths;
+pub mod pictures;
 pub mod protocol;
 pub mod provider;
 pub mod redact;
