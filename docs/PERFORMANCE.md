@@ -297,6 +297,13 @@ window at 100% display scaling.
   (panels idle at 100 MB; Little Town, Aquarium and Stained Glass peaking at 121 to 127 MB).
   It comes and goes between runs with nothing changed, seen mostly with several copies open. Added
   to the highest peak above it makes about 145 MB, still inside the 160 MB budget.
+- **With pictures from Blender** (2026-12-31: two demos and eight 1.4 MB renders): 60 MB with the
+  panels, 60 to 73 MB with a look, and 131 MB in the one run (Stained Glass) that held the driver's
+  50 MB.
+- **Trying every look in one sitting costs more.** Going three times through all eight levelled off
+  at 134 to 150 MB, and going back to the panels gave little of it back until a restart; 65 MB
+  staying on the panels. In a maximised window with three long chats open the same tour read 165 to
+  181 MB, over the budget.
 
 ### Graphics backend and memory
 
