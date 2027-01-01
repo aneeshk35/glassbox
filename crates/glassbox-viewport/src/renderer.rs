@@ -660,13 +660,16 @@ impl SceneRenderer {
             };
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let sampled = attach | wgpu::TextureUsages::TEXTURE_BINDING;
+        // The scene pass clears these and discards them when it ends, so tile-based GPUs (Apple
+        // silicon) can keep them in tile memory and never allocate them. Ignored elsewhere.
+        let transient = attach | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
         let msaa = (samples > 1).then(|| {
-            make("glassbox msaa colour", SCENE_FORMAT, samples, attach)
+            make("glassbox msaa colour", SCENE_FORMAT, samples, transient)
                 .create_view(&wgpu::TextureViewDescriptor::default())
         });
         let resolved = make("glassbox resolved colour", SCENE_FORMAT, 1, sampled)
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let depth = make("glassbox depth", DEPTH_FORMAT, samples, attach)
+        let depth = make("glassbox depth", DEPTH_FORMAT, samples, transient)
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mask = make("glassbox selection mask", MASK_FORMAT, 1, sampled)
             .create_view(&wgpu::TextureViewDescriptor::default());

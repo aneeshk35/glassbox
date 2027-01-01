@@ -4,6 +4,13 @@ All notable changes to GlassBox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.4] - Unreleased
+
+### Changed
+
+- The 3D view uses less memory on Macs with Apple silicon: about 32 MB less at the default window
+  size.
+
 ## [0.3.3] - 2026-12-23
 
 ### Fixed
