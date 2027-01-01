@@ -950,17 +950,19 @@ impl Pipeline {
     /// `to` on (with `from`'s title until its first prompt or its own history names it, `from`'s
     /// agent unless `known` says, and `from`'s pin and nickname).
     fn move_watch(&mut self, from: &str, to: &str, known: Known<'_>, ts_ms: u64) -> Vec<UiMsg> {
-        let (title, agent, pinned, nickname) = self.gate.lock().watched().get(from).map_or_else(
-            || (None, None, false, None),
-            |e| {
-                (
-                    e.title.clone(),
-                    Some((e.provider, e.backend.clone())),
-                    e.pinned,
-                    e.nickname.clone(),
-                )
-            },
-        );
+        let (title, agent, pinned, nickname) =
+            self.gate
+                .lock()
+                .watched()
+                .get(from)
+                .map_or((None, None, false, None), |e| {
+                    (
+                        e.title.clone(),
+                        Some((e.provider, e.backend.clone())),
+                        e.pinned,
+                        e.nickname.clone(),
+                    )
+                });
         let off = self.turn(from, false, false, true, Known::default(), ts_ms);
         let known = Known {
             agent: known
