@@ -122,7 +122,8 @@ with other macOS apps.
 `measure-ram.ps1` on Windows: it starts the app on an endpoint and data folder of its own, samples
 the physical footprint and RSS once a second idle and while `glassbox demo` scenarios play, prints
 a table and exits 1 when a phase goes over the budget (`--no-budget` only reports). It opens a
-real window.
+real window. On a physical Mac the default budgets are 100 MB idle and 240 MB active instead of 60
+and 160; see [macOS results](#macos-results).
 
 ### Linux
 
@@ -299,10 +300,36 @@ macOS `Auto` is Metal; on Linux `Auto` is wgpu's default choice (Vulkan, falling
 | `glassbox-proxy` | 459 KB | 448 KB |
 | `glassbox-hook` | 527 KB | 288 KB |
 
+### macOS results
+
+Default settings and window size, with `scripts/measure-ram.sh --demos "code city chats research"`.
+Values are the physical footprint; each column is one run.
+
+| Scenario | GitHub's virtual Mac, 0.3.3 with transient 3D targets | M4 with a Retina display, 0.3.3 |
+|---|---|---|
+| Idle, 60 s after start | **37 MB** | **79 MB** |
+| Highest while a demo plays | **50 MB** | **250 MB** |
+| After all four demos | **47 MB** | **142 MB** |
+
+The M4 run is from before the 3D view's multisampled colour and depth targets became transient,
+which takes 32 MB off every phase after the 3D view first draws. It has not been repeated since.
+
+The physical Mac needs more for two reasons:
+
+- **Retina.** The window has four times the pixels, so its two surfaces alone take 30 MB.
+- **Redraws.** The GPU driver holds memory while the window draws and for a few seconds after
+  (about 92 MB here). An empty Metal window of the same size does this too (about 50 MB), and idles
+  at about 64 MB. Why GlassBox's share is larger is not known yet.
+
+So a physical Mac has budgets of its own: 100 MB idle and 240 MB active, about 10% above the 218 MB
+expected with transient targets (250 less 32). The virtual runners keep 60 and 160, so the weekly workflow still
+catches small regressions.
+
 ### Not measured yet
 
-- macOS and Linux on real machines (the [RAM workflow](../.github/workflows/ram.yml) measures
-  them on CI runners; see [Linux](#linux)). On Linux, `Auto` lets wgpu enumerate every Vulkan
+- A physical Mac since the 3D targets became transient, and Linux on real machines (the
+  [RAM workflow](../.github/workflows/ram.yml) measures both on CI runners; see
+  [Linux](#linux)). On Linux, `Auto` lets wgpu enumerate every Vulkan
   adapter, which cost 256 MB idle on a hybrid Windows laptop; if it does the same on Linux,
   `--graphics gl` is the way out.
 - The Direct3D 12 single-adapter and Vulkan rows above are from before the current UI.
