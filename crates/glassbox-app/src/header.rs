@@ -1114,7 +1114,7 @@ fn models_used(view: &Model, filter: Option<&SessionKey>, n: usize) -> Vec<Strin
 fn cache_share(u: &UsageTotals) -> Option<f64> {
     let all = u.input_tokens.saturating_add(u.cache_read_tokens);
     #[allow(clippy::cast_precision_loss)]
-    (u.cache_read_tokens > 0 && all > 0).then(|| u.cache_read_tokens as f64 * 100.0 / all as f64)
+    (u.cache_read_tokens > 0 && all > 0).then_some(u.cache_read_tokens as f64 * 100.0 / all as f64)
 }
 
 /// A caption heading a part of the breakdown.

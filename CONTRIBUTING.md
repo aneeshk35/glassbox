@@ -27,8 +27,8 @@ cargo test --workspace
 A few rules the project holds to:
 
 - **Native only.** GlassBox is Rust with egui and wgpu. No webviews, Electron or bundled browser.
-- **Small footprint.** Idle memory stays under 60 MB and an idle window draws no frames. See
-  [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **Small footprint.** Idle memory stays under 60 MB (100 MB on a Retina Mac) and an idle window
+  draws no frames. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - **No extra AI calls and no network by default.** GlassBox only reads what agents already emit.
 - **Private by default.** Everything stays on the user's machine. Tests use synthetic data only:
   never commit real transcripts, session ids, paths or keys, even in fixtures.

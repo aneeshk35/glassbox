@@ -6,7 +6,8 @@
 # hooks of Claude Code chats running on the same machine cannot reach it and your settings are
 # not touched), waits, samples its memory once a second, plays `glassbox demo` scenarios against
 # it, prints a table and stops the app. Exits 1 when a phase goes over the memory budget (idle
-# under 60 MB, active under 160 MB; see docs/PERFORMANCE.md).
+# under 60 MB, active under 160 MB; 100 and 240 MB on a physical Mac, whose Retina window and GPU
+# driver take more; see docs/PERFORMANCE.md).
 #
 # The app opens a real window at its default 1280x760 size. On Linux without a display
 # (no DISPLAY or WAYLAND_DISPLAY), the script runs itself again under `xvfb-run`.
@@ -39,8 +40,8 @@
 #   --quiet               play the demos back to back without sampling during them, then measure
 #                         once at the end
 #   --popouts N           chats to pop out into windows of their own as they appear (max 6)
-#   --idle-budget MB      idle budget (default 60)
-#   --active-budget MB    budget while and after demos play (default 160)
+#   --idle-budget MB      idle budget (default 60; 100 on a physical Mac)
+#   --active-budget MB    budget while and after demos play (default 160; 240 on a physical Mac)
 #   --no-budget           only report; never exit 1 for memory
 set -euo pipefail
 
@@ -60,6 +61,12 @@ quiet=0
 popouts=0
 idle_budget=60
 active_budget=160
+# A physical Mac draws at Retina scale and its GPU driver holds memory for a few seconds after each
+# redraw. Virtual Macs (GitHub's runners) do neither, so they keep the stricter budgets.
+if [[ "$(uname -s)" == Darwin && "$(sysctl -n kern.hv_vmm_present 2> /dev/null || echo 0)" == 0 ]]; then
+  idle_budget=100
+  active_budget=240
+fi
 check_budget=1
 
 need() {

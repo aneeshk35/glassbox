@@ -7,7 +7,8 @@ name: RAM
 # Runners have no real GPU except macOS' paravirtual Metal device. Linux renders on lavapipe
 # (Mesa's software Vulkan) under Xvfb; Windows has no OpenGL 3.3 driver, so it runs Direct3D 12
 # on WARP (software). Software renderers hold more memory than a GPU driver does, so the user
-# budgets (idle under 60 MB, active under 160 MB; see docs/PERFORMANCE.md) fail the run only on
+# budgets (idle under 60 MB, active under 160 MB; the higher ones for physical Macs do not apply to
+# these virtual runners; see docs/PERFORMANCE.md) fail the run only on
 # macOS. Linux and Windows report their numbers without failing until a baseline for the software
 # renderers exists (each matrix entry's `budget`; the `budget` input overrides it on demand).
 
